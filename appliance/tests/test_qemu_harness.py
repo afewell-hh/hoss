@@ -650,6 +650,33 @@ class StateStartupTests(Base):
         self.assertEqual(err, "t: state unit active but k3s binary missing")
         self.assertIn("t", lab.ev["diagnostics"])
 
+    def test_active_missing_or_bad_result_never_passes(self):
+        for out, msg in (("ActiveState=active", "Result property missing"),
+                         ("ActiveState=active\nResult=", "Result is not success"),
+                         ("ActiveState=active\nResult=exit-code", "Result is not success"),
+                         ("ActiveState=active\nResult=Success", "Result is not success")):
+            lab, err = self.run_check([("ActiveState", (0, out)), ("mountpoint", (0, "")), ("test -x", (0, ""))])
+            self.assertIsNotNone(err, out)
+            self.assertIn(msg, err)
+            self.assertIn("t", lab.ev["diagnostics"])
+
+    def test_findmnt_commands_are_independent_target_lookups(self):
+        cmds = dict(gate.DIAG_CMDS)
+        self.assertNotIn("findmnt_root_state", cmds)
+        self.assertEqual(cmds["findmnt_root"], "findmnt -n -o TARGET,SOURCE,MAJ:MIN --target /")
+        self.assertEqual(cmds["findmnt_state"], "findmnt -n -o TARGET,SOURCE,MAJ:MIN --target /var/lib/hoss")
+
+    @unittest.skipUnless(shutil.which("findmnt"), "findmnt not installed")
+    def test_findmnt_forms_run_on_real_linux(self):
+        # Benign: real findmnt, syntax/selection check. A path that is not itself a mountpoint resolves to its
+        # containing filesystem, so /var/lib/hoss (absent on a CI host) still yields that backing fs, not an error.
+        for key in ("findmnt_root", "findmnt_state"):
+            cmd = dict(gate.DIAG_CMDS)[key].replace("/var/lib/hoss", "/tmp")
+            r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(r.stdout.strip().splitlines()), 1, r.stdout)
+            self.assertRegex(r.stdout.split()[-1], r"^\d+:\d+$")
+
     def test_unmounted_fails(self):
         _, err = self.run_check([("ActiveState", (0, "ActiveState=active\nResult=success")), ("mountpoint", (1, ""))])
         self.assertIn("not mounted", err)

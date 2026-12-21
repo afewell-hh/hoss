@@ -415,7 +415,9 @@ DIAG_MAX = 2000   # bytes kept per diagnostic command
 DIAG_CMDS = (
     ("systemd_state_k3s", "systemctl show hoss-state.service hoss-k3s.service -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus --no-pager"),
     ("journal_hoss_state", "journalctl -u hoss-state.service -n 40 --no-pager -o cat"),   # helper only; no credentials
-    ("findmnt_root_state", "findmnt -n -o TARGET,SOURCE,MAJ:MIN / /var/lib/hoss"),
+    # Two independent --target lookups: positional paths are a source/target filter, not two lookups.
+    ("findmnt_root", "findmnt -n -o TARGET,SOURCE,MAJ:MIN --target /"),
+    ("findmnt_state", "findmnt -n -o TARGET,SOURCE,MAJ:MIN --target /var/lib/hoss"),
     ("lsblk", "lsblk -o NAME,TYPE,PKNAME,MAJ:MIN,PARTLABEL,PARTUUID,MOUNTPOINTS"),
 )
 
@@ -448,7 +450,11 @@ def check_state_mount(lab, vm, tag, wait=90, interval=5):
         elif props["ActiveState"] == "failed":
             why = "hoss-state.service failed"
             break
-        elif props["ActiveState"] == "active" and props.get("Result", "success") == "success":
+        elif props["ActiveState"] == "active" and props.get("Result") != "success":
+            why = ("state unit active but Result property missing" if "Result" not in props
+                   else "state unit active but Result is not success")
+            break
+        elif props["ActiveState"] == "active":
             rc1, _ = vm.run("mountpoint -q /var/lib/hoss", 30)
             rc2, _ = vm.run("test -x /var/lib/hoss/bin/k3s", 30)
             if rc1 == 0 and rc2 == 0:
