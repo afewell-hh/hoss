@@ -91,4 +91,13 @@ check run mt "PATH=$WORK/ex-ok:$SYS" "${COMMON[@]}" >"$WORK/mt.log" 2>&1
 check grep -q "existing hhfab matches pinned 0.41.3" "$WORK/mt.log"
 check test ! -e "$WORK/bin-mt/hhfab"
 
+# 8. lookalike versions (0.41.30, 0.41.3-rc1) must not be certified as pinned
+for lk in 0.41.30 0.41.3-rc1; do
+  d="$WORK/ex-lk-$lk"; mkdir -p "$d"; cp "$WORK/pkg/oras" "$d/oras"
+  printf '#!/bin/sh\necho "hhfab version v%s"\n' "$lk" > "$d/hhfab"; chmod +x "$d/hhfab"
+  check run "lk-$lk" "PATH=$d:$SYS" "${COMMON[@]}" >"$WORK/lk-$lk.log" 2>&1
+  check grep -q "::warning::.*not pinned 0.41.3" "$WORK/lk-$lk.log"
+  check test -x "$WORK/bin-lk-$lk/hhfab"
+done
+
 if [ "$fail" = 0 ]; then echo PASS; else exit 1; fi

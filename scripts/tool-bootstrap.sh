@@ -108,10 +108,13 @@ if ! command -v oras >/dev/null 2>&1; then
   install_oras
 fi
 
+# Exact semantic-version match: some whitespace-separated token, minus an optional
+# leading "v", must equal the pinned version (so 0.41.30 / 0.41.3-rc do not match).
+ver_is_pinned() { local t; for t in $1; do [[ "${t#v}" == "${HHFAB_VERSION}" ]] && return 0; done; return 1; }
 hhfab_ver() { hhfab --version 2>&1 | head -n 1 || true; }
 if command -v hhfab >/dev/null 2>&1; then
   have="$(hhfab_ver)"
-  if [[ "$have" == *"${HHFAB_VERSION}"* ]]; then
+  if ver_is_pinned "$have"; then
     echo "[bootstrap] existing hhfab matches pinned ${HHFAB_VERSION}: ${have}"
   else
     # Compat behaviour: never certify a different version as the pinned one.
@@ -129,5 +132,5 @@ echo "[bootstrap] versions:"
 command -v oras  && oras version || true
 if command -v hhfab >/dev/null 2>&1; then
   echo "hhfab: $(hhfab_ver)"
-  [[ "$(hhfab_ver)" == *"${HHFAB_VERSION}"* ]] || echo "::warning::[bootstrap] active hhfab does not report ${HHFAB_VERSION}: $(command -v hhfab)"
+  ver_is_pinned "$(hhfab_ver)" || echo "::warning::[bootstrap] active hhfab does not report ${HHFAB_VERSION}: $(command -v hhfab)"
 fi

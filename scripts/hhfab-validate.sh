@@ -191,7 +191,9 @@ for i in "${!TOPOLOGIES[@]}"; do
       artifact_paths=$(find "$target_dir" -type f | sed "s|^$target_dir/||" | jq -R . | jq -s . || echo "[]")
     fi
 
-    target_warnings=$(grep -ciE '(^|[^a-z])(warn|warning|wrn)([^a-z]|$)' "$validation_log" 2>/dev/null || true)
+    # Count only tool-emitted warning levels (ConsoleWriter: optional HH:MM:SS then WRN/WARN
+    # at line start); wrapper lines start with '[target-N]' and INF text/paths never match.
+    target_warnings=$(grep -cE '^([0-9]{2}:[0-9]{2}:[0-9]{2}[[:space:]]+)?(WRN|WARN)([[:space:]]|$)' "$validation_log" 2>/dev/null || true)
     target_warnings=${target_warnings:-0}
     [[ "$target_warnings" =~ ^[0-9]+$ ]] || target_warnings=0
 

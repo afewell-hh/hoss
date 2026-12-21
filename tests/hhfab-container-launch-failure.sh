@@ -104,7 +104,8 @@ echo "hhfab $* (cwd=$PWD)" >> "$HHFAB_CALLS"
 [[ "${1:-}" == "--version" ]] && { echo "hhfab fake"; exit 0; }
 [[ "${1:-}" == "init" && -n "${FAKE_INIT_FAIL:-}" ]] && { echo "init error" >&2; exit 4; }
 [[ "${1:-}" == "validate" && -n "${FAKE_VALIDATE_FAIL:-}" ]] && { echo "validation error" >&2; exit 3; }
-[[ "${1:-}" == "validate" && -n "${FAKE_VALIDATE_WARN:-}" ]] && echo "WRN something suspicious"
+[[ "${1:-}" == "validate" && -n "${FAKE_VALIDATE_WARN:-}" ]] && printf '%s\n' "$FAKE_VALIDATE_WARN"
+[[ "${1:-}" == "validate" ]] && echo "09:00:00 INF warning: this INFO text mentions warning"
 exit 0
 FAKE
 chmod +x "$FH/hhfab"
@@ -162,8 +163,20 @@ check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0' $SU
 PATH="$FH:$PATH" runv "$(printf 'samples/good.yaml\nsamples/empty.yaml')"
 check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==1 and .counts.failures==1' $SUM >/dev/null
 # Warnings are counted (strict gate requires zero)
-FAKE_VALIDATE_WARN=1 PATH="$FH:$PATH" runv "samples/good.yaml"
-check jq -e '.counts.warnings>=1' $SUM >/dev/null
+FAKE_VALIDATE_WARN="WRN something suspicious" PATH="$FH:$PATH" runv "samples/good.yaml"
+check jq -e '.counts.warnings==1' $SUM >/dev/null
+FAKE_VALIDATE_WARN="09:00:01 WRN timestamped diagnostic" PATH="$FH:$PATH" runv "samples/good.yaml"
+check jq -e '.counts.warnings==1' $SUM >/dev/null
+# Zero warnings: INFO text mentioning "warning" is not a warning (hhfab stub emits one)
+PATH="$FH:$PATH" runv "samples/good.yaml"
+check jq -e '.status=="ok" and .counts.warnings==0' $SUM >/dev/null
+# Same valid data under names/paths containing "warn"/"warning" must still be zero warnings
+for nm in normal.yaml warning.yaml; do
+  PATH="$FH:$PATH" runv "samples/good.yaml"
+  mkdir -p samples/warn-dir; cp samples/good.yaml "samples/warn-dir/$nm"
+  rc=0; PATH="$FH:$PATH" STRICT=true HHFAB_CALLS="$PWD/calls.txt" HHFAB_MATRIX="samples/warn-dir/$nm" bash "$ROOT/scripts/hhfab-validate.sh" >v.log 2>&1 || rc=$?
+  check test "$rc" -eq 0; check jq -e '.status=="ok" and .counts.validated==1 and .counts.warnings==0' $SUM >/dev/null
+done
 
 # BusyBox-style date: exits 0 but prints literal %3N. Must fall back to numeric seconds, no worker drop.
 BB="$WORK/bbdate"; mkdir -p "$BB"
