@@ -92,11 +92,24 @@ jobs:
         run: echo "::add-matcher::${HHFAB_MATCHER_PATH}"
       - name: Bootstrap tools (best-effort)
         run: bash scripts/tool-bootstrap.sh
+      - name: Test validator failure handling and tool bootstrap
+        run: |
+          set -Eeuo pipefail
+          bash tests/hhfab-container-launch-failure.sh
+          bash tests/tool-bootstrap.sh
       - name: Run local hhfab validator
         id: run
         uses: ./.github/actions/hhfab-validate-fixed
         with:
           matrix: ${{ steps.read-matrix.outputs.matrix }}
+      - name: Verify local validation result
+        env:
+          SUMMARY_PATH: ${{ steps.run.outputs.summary_path }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$SUMMARY_PATH" && test -s "$SUMMARY_PATH"
+          jq -e '.status == "ok" and (.counts.validated // 0) > 0 and
+            (.counts.failures // 1) == 0 and (.counts.warnings // 1) == 0' "$SUMMARY_PATH"
       - name: Remove hhfab matcher
         if: always()
         run: echo "::remove-matcher owner=hhfab::"
@@ -163,6 +176,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: read
       issues: write
       security-events: write
     steps:
