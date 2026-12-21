@@ -47,10 +47,74 @@ jobs:
           done
           python3 --version
           python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
+      - name: Provision kernel-limited extraction scratch
+        run: |
+          set -Eeuo pipefail
+          quota_root="$RUNNER_TEMP/hoss-extract-quota"
+          mkdir -p "$quota_root"
+          sudo mount -t tmpfs -o "size=16G,nr_inodes=1000000,nodev,nosuid,noexec,mode=0700,uid=$(id -u),gid=$(id -g)" tmpfs "$quota_root"
+          printf 'HOSSFAB_EXTRACT_ROOT=%s\n' "$quota_root" >> "$GITHUB_ENV"
+          findmnt --target "$quota_root" --output TARGET,FSTYPE,OPTIONS
+          df -B1 "$quota_root"
+          df -i "$quota_root"
+          tiny_root="$RUNNER_TEMP/hoss-extract-tiny"
+          mkdir -p "$tiny_root"
+          sudo mount -t tmpfs -o "size=512K,nr_inodes=64,nodev,nosuid,noexec,mode=0700,uid=$(id -u),gid=$(id -g)" tmpfs "$tiny_root"
+          printf 'HOSSFAB_TEST_QUOTA_ROOT=%s\n' "$tiny_root" >> "$GITHUB_ENV"
       - name: Validate config, build fixtures, installer and guest cleanup
         run: |
           set -Eeuo pipefail
           make -C appliance test PY=python3
+      - name: Prove real byte and inode exhaustion without root
+        env:
+          PYTHONPATH: ${{ github.workspace }}/appliance
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PYQUOTA'
+          import json, os, pathlib, subprocess, tempfile
+          from hossfab import diskscan, scan
+          from hossfab.errors import HossfabError, SCAN
+
+          assert os.geteuid() != 0
+          quota = pathlib.Path(os.environ["HOSSFAB_TEST_QUOTA_ROOT"])
+          os.environ["HOSSFAB_EXTRACT_ROOT"] = str(quota)
+          assert diskscan.verify_extract_root() == str(quota)
+          v = os.statvfs(quota)
+          assert v.f_blocks * v.f_frsize <= 512 * 1024 and v.f_files <= 64
+          results = {"uid": os.geteuid(), "kernel_max_bytes": v.f_blocks * v.f_frsize, "kernel_max_inodes": v.f_files}
+          with tempfile.TemporaryDirectory(prefix="hoss-quota-proof-") as temp:
+              root = pathlib.Path(temp)
+              scratch = root / "scratch"
+              scratch.mkdir()
+              for case in ("clean", "hardlinks", "inodes"):
+                  src = root / case
+                  src.mkdir()
+                  if case == "hardlinks":
+                      (src / "f0").write_bytes(b"x" * (256 << 10))
+                      for i in range(1, 8):
+                          os.link(src / "f0", src / ("f%d" % i))
+                  elif case == "inodes":
+                      for i in range(200):
+                          (src / ("e%03d" % i)).touch()
+                  else:
+                      (src / "a").write_bytes(b"clean")
+                  image = root / (case + ".img")
+                  with image.open("wb") as out:
+                      out.truncate(8 << 20)
+                  subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", str(src), str(image)], check=True, capture_output=True)
+                  try:
+                      scan._scan_file(str(image), case, [b"CANARY-never-present"], 0, str(scratch), pat=False)
+                  except HossfabError as error:
+                      assert case != "clean" and error.code == SCAN, (case, error.code)
+                      results[case] = "refused(6)"
+                  else:
+                      assert case == "clean", case + " unexpectedly accepted despite kernel quota"
+                      results[case] = "PASS"
+                  assert not list(quota.iterdir()), "extractor private directories left behind"
+                  assert not list(scratch.iterdir()), "scanner scratch left behind"
+              results["cleanup_empty"] = True
+          print(json.dumps(results, sort_keys=True))
+          PYQUOTA
       - name: Scan the verified pinned Flatcar image without root
         if: github.event_name == 'workflow_dispatch' && inputs.real_flatcar_preflight
         env:
@@ -81,3 +145,18 @@ jobs:
               print(json.dumps({"real_flatcar_scan": "PASS", "elapsed_seconds": round(time.monotonic() - started, 2), "max_child_rss_kib": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, "scanner_scratch_empty": True}), flush=True)
           print("Pinned image and preflight temporary directory removed", flush=True)
           PY
+      - name: Remove kernel-limited extraction scratch
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          for quota_root in "$RUNNER_TEMP/hoss-extract-tiny" "$RUNNER_TEMP/hoss-extract-quota"; do
+          if mountpoint -q "$quota_root"; then
+            empty=0
+            if python3 -c 'import pathlib,sys; sys.exit(bool(list(pathlib.Path(sys.argv[1]).iterdir())))' "$quota_root"; then empty=1; fi
+            sudo umount -- "$quota_root"
+            rmdir -- "$quota_root"
+            test "$empty" = 1
+          elif test -d "$quota_root"; then
+            rmdir -- "$quota_root"
+          fi
+          done
