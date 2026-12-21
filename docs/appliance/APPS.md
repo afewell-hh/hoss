@@ -1,0 +1,169 @@
+# Offline operational suite (#84): Gitea, Argo CD, Grafana, Prometheus, Loki
+
+Story #84, parent epic #78. Depends on #82 (offline boot slice, accepted at `a88476a`) and #79 (artifact contract).
+All sources: `appliance/apps/` (inventory, values, tooling, node scripts, tests). **Status: packaging, rendering and
+node scripts are built and unit-tested; the actual egress-disabled appliance run is NOT done yet** (see §9 and §10).
+
+## 1. Separation of duties (Fabricator pattern, pinned reference `aa61846`)
+
+| Layer | Owner | Where |
+|---|---|---|
+| Host bootstrap, k3s runtime, state mount | systemd (`hoss-state`, `hoss-k3s`, from #82) | `installer/hoss-install.sh` |
+| Image import, per-install Secrets, manifest apply, readiness | systemd oneshot `hoss-apps.service` (after `hoss-k3s.service`) running a bounded script | `apps/scripts/hoss-apps-install.sh` |
+| The five workloads, their restart/persistence | Kubernetes (Deployments/StatefulSet + local-path PVCs on the state partition) | rendered manifests |
+
+Divergences from Fabricator (deliberate): Fabricator installs charts with Helm at runtime and reconciles them with a
+controller. HOSS pre-renders the **hash-pinned charts at build time** (`helm template --include-crds`) and applies plain
+manifests with `kubectl apply --server-side` once per bundle, because Flatcar has no Helm and no controller is in scope
+(#84 is single-node, no HA). Upgrades are therefore "new bundle -> new apply" (§7). Argo CD is a delivered service here,
+not the owner of the platform workloads (the platform is not self-managed by Argo in this story). No Fabricator source
+is copied, so no Apache-2.0 notice is carried.
+
+## 2. Pinned inventory (`appliance/apps/inventory.yaml`)
+
+Resolved 2026-12-21. Chart sha256 is the `.tgz` served by the chart repo (verified on every fetch, cached copy
+re-verified and deleted when it mismatches). Image digest is the registry manifest-list digest (`skopeo inspect`);
+images are fetched `ref@digest` for linux/amd64 only.
+
+| Service | Chart (repo) | Chart sha256 | App version | Images (tag -> index digest) |
+|---|---|---|---|---|
+| Gitea | gitea 12.7.0 (`https://dl.gitea.com/charts/`) | `5881ef9c...0167` | 1.27.0 | `docker.gitea.com/gitea:1.27.0-rootless` `sha256:414ba5b2...b852` |
+| Argo CD | argo-cd 10.20.12 (`https://argoproj.github.io/argo-helm`) | `f97db3ac...2d22` | v3.6.6 | `quay.io/argoproj/argocd:v3.6.6` `sha256:f9e5538c...57dc`; `ecr-public.aws.com/docker/library/redis:8.6.4-alpine` `sha256:2cc044fc...0763` |
+| Grafana | grafana 10.5.15 (`https://grafana.github.io/helm-charts`) | `c08c8796...5d79` | 12.3.1 | `docker.io/grafana/grafana:12.3.1` `sha256:2175aaa9...a31f`; `docker.io/library/busybox:1.37.0` `sha256:5b0da975...1028` (init-chown) |
+| Prometheus | prometheus 31.3.1 (`https://prometheus-community.github.io/helm-charts`) | `4de944ff...d8ec` | v3.17.0 | `quay.io/prometheus/prometheus:v3.17.0` `sha256:6f3b8b7e...1438`; `quay.io/prometheus-operator/prometheus-config-reloader:v0.96.0` `sha256:02d6d5a3...5a2d` |
+| Loki | loki 7.7.0 (`https://grafana.github.io/helm-charts`) | `174c8035...bc43` | 3.6.11 (the image tag the chart deploys; chart appVersion label says 3.6.20) | `docker.io/grafana/loki:3.6.11` `sha256:44148ad2...0945` |
+
+Full digests are in `inventory.yaml` (single source of truth; the `hossapps` tests refuse unpinned/mutable entries and any
+chart whose rendered images differ from the inventory in either direction). k3s's own images (local-path-provisioner,
+busybox helper, pause, coredns) come from the #82 `k3s-airgap-images` artifact, not from this bundle.
+Sources: chart repo indexes and `helm pull` (helm v4.3.3), `skopeo inspect` (skopeo 1.21.0-dev), accessed 2026-12-21.
+
+Scope trims (values in `appliance/apps/values/`): Gitea = SQLite, in-memory cache/session, `queue=level` (no
+PostgreSQL-HA/Valkey); Argo CD = dex and notifications off; Prometheus = server only (no Alertmanager, Pushgateway,
+node-exporter, kube-state-metrics); Loki = single binary, filesystem storage, no gateway/caches/minio/canary.
+No NetBox, Tempo/Mimir, Fabric mutation or HA.
+
+## 3. Endpoints and readiness (named checks, run on the node via `bin/hoss-apps-health.sh`)
+
+Ports follow the labapp observed contract C2/C3 as *mechanism defaults* (NodePorts bound on all node addresses; plaintext
+HTTP; put a firewall/TLS front in front if the node network is untrusted):
+
+| Service | NodePort | Readiness check name | Probe |
+|---|---|---|---|
+| Gitea | 30001 | `gitea-api-healthz` | `GET /api/healthz` contains `"status":"pass"` |
+| Argo CD | 30080 | `argocd-server-healthz` | `GET /healthz` = `ok` |
+| Grafana | 30300 | `grafana-api-health` | `GET /api/health` contains `"database":"ok"` |
+| Prometheus | 30090 | `prometheus-ready` | `GET /-/ready` |
+| Loki | 31000 (extra Service `loki-nodeport`) | `loki-ready` | `GET /ready` |
+
+Output is `READY <service> <check> chart=<v> app=<v>`; any `NOT-READY` makes the exit code non-zero.
+Grafana datasource uids `prometheus` and `loki` (contract T2); Prometheus has the remote-write receiver on (T2/T3).
+No course names, ports beyond the above, or credentials are baked in. The Grafana dashboard-loading sidecar (T1) is **not**
+enabled in #84 (no dashboards are in scope; enabling it adds an image and is a follow-up).
+
+## 4. Per-install credentials (nondisclosure)
+
+- ISO/Git/CI contain none. Renders are checked: any chart-rendered `Secret` outside the allowlist, any Secret with
+  `data`, or credential-looking literals fail the build (`hossapps/render.py`).
+- Gitea and Grafana admin credentials: `hoss-apps-install.sh` creates Secrets `gitea/gitea-admin` and
+  `monitoring/grafana-admin` once (32 random alphanumerics from `/dev/urandom`, handed to `kubectl` through file
+  descriptors, never argv/stdout/log), and never rotates or overwrites them on later boots.
+- Argo CD: the chart's own `argocd-initial-admin-secret` (random per install, generated in-cluster).
+- Retrieval (authorized operator, root on the node):
+  `K="/var/lib/hoss/bin/k3s kubectl"` (with `KUBECONFIG=/etc/rancher/k3s/k3s.yaml`);
+  `$K -n gitea get secret gitea-admin -o jsonpath='{.data.password}' | base64 -d`,
+  `$K -n monitoring get secret grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d`,
+  `$K -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d`.
+  Usernames: Gitea/Grafana `hoss-admin`, Argo CD `admin`. The labapp `admin/admin`, `student01/hedgehog123` values are
+  course data and are never defaults here.
+- Boundary: the secrets live in the k3s datastore on the state partition (plaintext at rest, like any k3s Secret).
+
+## 5. Failure behavior (service-specific)
+
+`hoss-apps-install.sh` verifies before touching the cluster, and reports *every* problem it finds:
+
+- `REFUSED: [grafana] required image docker.io/grafana/grafana:12.3.1 is absent from the bundle`
+- `REFUSED: [loki] required chart charts/loki-7.7.0.tgz is absent from the bundle`
+- `bundle integrity check failed (SHA256SUMS)`; `[svc] image ... digest after import does not match the bundle pin`.
+
+The builder (`hossapps bundle`) likewise refuses per service: chart hash mismatch, offline + cold cache
+(`[argocd] chart argo-cd-10.20.12 absent from cache and offline mode forbids fetching it`), an image not in the
+inventory, or an inventoried image the chart no longer renders. A failed build leaves no partial bundle.
+`hoss-apps.service` retries every 30 s (`Restart=on-failure`), so a late-starting k3s is tolerated.
+
+## 6. Storage and restore inputs
+
+State lives on the `HOSS-STATE` partition (`/var/lib/hoss`, min 40 GiB from #82) via k3s `local-path` at
+`/var/lib/hoss/k3s/storage` and the k3s datastore at `/var/lib/hoss/k3s/server/db`.
+
+| Item | Provisioned (PVC size/limit, sparse) |
+|---|---|
+| Gitea (repos + SQLite) | 10 Gi |
+| Grafana | 1 Gi |
+| Prometheus | 8 Gi, retention 7d / 6GB |
+| Loki | 10 Gi, retention 168h |
+| Argo CD | none (Kubernetes objects in the datastore) |
+| Total claimed | 29 Gi on a >=40 GiB state partition |
+
+Measured: the offline apps bundle is 684 MB (images ~712 MB as OCI tars; charts 1 MB). Actual runtime CPU/RAM
+and used-storage numbers are **not yet measured**; `hoss-apps-proof.sh verify` prints `df`/`du` for the lead's runtime
+evidence. Restore inputs (what a restore needs): the `HOSS-STATE` partition or a filesystem copy of
+`/var/lib/hoss/k3s/storage/*` and `/var/lib/hoss/k3s/server/db` taken with k3s stopped (`systemctl stop hoss-k3s`);
+the matching bundle version (`/var/lib/hoss/apps/SHA256SUMS`); and the Secrets (they are in the datastore, so restoring the
+datastore restores credentials; restoring only PVCs onto a fresh install requires re-creating `gitea-admin` /
+`grafana-admin` with the same values, and Gitea uses `initialOnlyNoReset`). No backup tooling is added in #84.
+
+## 7. Upgrade and rollback
+
+Upgrade = build a new bundle from an edited `inventory.yaml` (new chart version+sha256, new image digests) and install it
+as a new bundle directory; `hoss-apps-install.sh` re-imports changed images and re-applies once (the apply marker is
+keyed to the bundle's `SHA256SUMS`). Rollback = reinstall the previous bundle the same way (its manifests/images are
+self-contained and pinned); data is expected to be untouched because the PVCs are not deleted by `kubectl apply` (not yet runtime-verified).
+Constraints: a Grafana/Prometheus/Loki/Gitea **data** schema migration is one-way, so snapshot the state (§6) before
+upgrading across a major version. Do not delete the namespaces; `kubectl apply` never prunes. Pinned sources for each
+bump must be re-resolved and recorded (never a tag without a digest). The Grafana chart repo marks the `grafana` chart
+deprecated upstream (helm warning, 2026-12-21); a migration to the replacement chart is a follow-up and would be a
+values + inventory change only.
+
+## 8. Shared-file integration proposal for #83 (not applied; owned by #83)
+
+No edit was made to `hossfab/config.py`, `build.py`, `payload.py` or `installer/hoss-install.sh`. Proposed small interface:
+
+1. **config**: `services.gitops.mode` and `services.telemetry.mode` stay for compatibility; add `services.apps:
+   {mode: none|bundle, inventory: apps/inventory.yaml}`. `mode: none` keeps today's ISO byte-for-byte.
+2. **build**: when `bundle`, call `hossapps.bundle.build(inv, <workdir>/apps, cache, offline)` (or `python3 -m hossapps
+   --offline bundle <dir>`) before assembly, and place the directory **as plain files** at `/hoss/apps/` in the ISO
+   (not nested in an archive).
+3. **trust**: add `sha256(SHA256SUMS)` of the bundle to `trust.json` (`params.apps_sums`); the installer verifies it,
+   then `sha256sum --check` the tree, before copying (same pattern as the k3s digest).
+4. **installer**: copy `/hoss/apps` to `$WORK/state/apps` (state partition) with the other state files, and add to the
+   per-node Ignition a unit `hoss-apps.service` whose text is `apps/systemd/hoss-apps.service` (it needs `Requires=
+   hoss-k3s.service`, already present). Enable it. Add `/var/lib/hoss/apps/bin` to the profile PATH if desired.
+5. **scanner**: scan `apps/images/*.tar` canary-only (`_scan_file(..., pat=False)`, the existing upstream-artifact
+   mode) and the rest of the bundle with the normal rules. **Measured finding:** with patterns on, unmodified upstream
+   layers are rejected (`gitea`, `grafana`, `redis`: `lib/ld-musl-x86_64.so.1` rule `crypt-hash`; `argocd`:
+   `usr/bin/ssh` rule `private-key`); with `pat=False` all eight archives pass in ~13 s total at depth 1 (nested depth
+   iso->tar->blob->layer is within `MAX_DEPTH=6`). The images are digest-pinned public content, which is why canary-only
+   is the same policy already used for upstream artifacts; the lead should confirm that policy.
+6. **cache/disk**: extra ISO size ~0.7 GB; `state_min_gib: 40` is sufficient for the PVC budget in §6.
+
+## 9. Test commands (for lead-owned `appliance/Makefile` / CI wiring)
+
+```
+cd appliance/apps && python3 -m unittest discover -s tests -p 'test_*.py'      # 37 tests; needs python3+PyYAML, helm, jq, curl
+python3 -m hossapps validate                                                    # inventory only, no network
+python3 -m hossapps --cache .hossapps-cache render                              # real hash-pinned chart render (network or warm cache)
+python3 -m hossapps --cache .hossapps-cache bundle /tmp/apps-bundle             # full offline bundle (needs skopeo + registry access)
+shellcheck -S warning appliance/apps/scripts/*.sh
+```
+Tests that need helm/jq/network skip with an explicit reason when the tool or network is absent; a green run on a bare
+runner therefore proves less (the PR states which ran).
+
+## 10. Acceptance-to-evidence (status)
+
+| Acceptance | Evidence now | Still required (lead runtime) |
+|---|---|---|
+| One VM, egress off, five healthy services with named checks and pinned versions | Pins in `inventory.yaml`; named checks + READY output format tested against loopback servers | Run installed appliance egress-disabled: `bin/hoss-apps-health.sh` shows five `READY` lines. **Needs #83 integration first** |
+| Repo + Argo Application + metric + log survive reboot; record storage + restore inputs | `hoss-apps-proof.sh seed|verify` (shellcheck only), §6 | `seed`, reboot, `verify` on the real appliance |
+| No credentials/live data in ISO, Git, CI; useful service-specific error when image/chart absent | Render-time Secret/literal checks; install-time generation; stub-k3s tests for absent chart/image, tamper, digest mismatch, secrets once/unique/not printed; builder offline-cold-cache refusal | ISO scan after integration; real run |
+| Exact inventory + upgrade/rollback notes | §2, §7 | none |

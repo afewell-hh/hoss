@@ -1,0 +1,27 @@
+# Grafana: admin credential from Secret grafana-admin (install-time), datasource uids per contract T2.
+testFramework: {enabled: false}
+admin:
+  existingSecret: grafana-admin
+  userKey: admin-user
+  passwordKey: admin-password
+persistence:
+  enabled: true
+  size: 1Gi
+  storageClassName: local-path
+service:
+  type: NodePort
+  port: 3000
+  nodePort: 30300
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+      - {name: Prometheus, type: prometheus, uid: prometheus, access: proxy, isDefault: true,
+         url: "http://prometheus-server.monitoring.svc.cluster.local"}
+      - {name: Loki, type: loki, uid: loki, access: proxy,
+         url: "http://loki.monitoring.svc.cluster.local:3100"}
+initChownData:
+  image:
+    registry: docker.io
+    repository: library/busybox
+    tag: "1.37.0"

@@ -1,0 +1,69 @@
+# Pinned chart + image inventory for the #84 operational suite (Gitea, Argo CD, Grafana, Prometheus, Loki).
+# Contains NO secrets. Every pin below was resolved on 2026-12-21 from the cited upstream source; nothing is
+# fabricated or substituted. Chart sha256 = sha256 of the .tgz served by the chart repo. Image digest = the
+# registry's manifest-list (index) digest for the tag, read with `skopeo inspect`. The builder fetches by
+# digest (verifying content) and `hossapps verify` / hoss-apps-install.sh re-check the digest after import.
+apiVersion: hossapps.hoss.dev/v1alpha1
+kind: ApplianceApps
+schema: 1
+namespaces: {gitea: gitea, argocd: argocd, monitoring: monitoring}
+services:
+  - name: gitea
+    namespace: gitea
+    chart: {name: gitea, version: "12.7.0", repo: "https://dl.gitea.com/charts/", sha256: "5881ef9c59400bee2d5547e77c4cd0efb925143c2f5d93fb4f38446db76b0167"}
+    app_version: "1.27.0"
+    values: values/gitea.yaml
+    release: gitea
+    images: [gitea]
+    readiness: {name: gitea-api-healthz, url: "http://127.0.0.1:30001/api/healthz", expect: '"status":"pass"'}
+    required_secrets: [gitea-admin]
+    persistence: {pvc: gitea-shared-storage, size: 10Gi}
+  - name: argocd
+    namespace: argocd
+    chart: {name: argo-cd, version: "10.20.12", repo: "https://argoproj.github.io/argo-helm", sha256: "f97db3ace770f5e137a21fe0faaa4b5b849276991c4062c1e88ace8b6c147d22"}
+    app_version: "v3.6.6"
+    values: values/argocd.yaml
+    release: argocd
+    images: [argocd, redis]
+    readiness: {name: argocd-server-healthz, url: "http://127.0.0.1:30080/healthz", expect: "ok"}
+    required_secrets: []
+    persistence: {pvc: null, size: "0"}   # state lives in Kubernetes objects (k3s datastore on the state partition)
+  - name: grafana
+    namespace: monitoring
+    chart: {name: grafana, version: "10.5.15", repo: "https://grafana.github.io/helm-charts", sha256: "c08c87969270402e7d5227edb8385af67cc32ee34817bff89773ad02303b5d79"}
+    app_version: "12.3.1"
+    values: values/grafana.yaml
+    release: grafana
+    images: [grafana, busybox]
+    readiness: {name: grafana-api-health, url: "http://127.0.0.1:30300/api/health", expect: '"database": "ok"'}
+    required_secrets: [grafana-admin]
+    persistence: {pvc: grafana, size: 1Gi}
+  - name: prometheus
+    namespace: monitoring
+    chart: {name: prometheus, version: "31.3.1", repo: "https://prometheus-community.github.io/helm-charts", sha256: "4de944ff7a9db1590fbc7558e0fd453d479b660e3f7a2ce7badff63aea19d8ec"}
+    app_version: "v3.17.0"
+    values: values/prometheus.yaml
+    release: prometheus
+    images: [prometheus, prometheus-config-reloader]
+    readiness: {name: prometheus-ready, url: "http://127.0.0.1:30090/-/ready", expect: "Ready"}
+    required_secrets: []
+    persistence: {pvc: prometheus-server, size: 8Gi}
+  - name: loki
+    namespace: monitoring
+    chart: {name: loki, version: "7.7.0", repo: "https://grafana.github.io/helm-charts", sha256: "174c803546f65879a5b4dac60d2780621fd69bc790c1e66de936046e43ccbc43"}
+    app_version: "3.6.11"          # image tag the chart actually deploys (chart appVersion label is 3.6.20)
+    values: values/loki.yaml
+    release: loki
+    images: [loki]
+    readiness: {name: loki-ready, url: "http://127.0.0.1:31000/ready", expect: "ready"}
+    required_secrets: []
+    persistence: {pvc: storage-loki-0, size: 10Gi}
+images:
+  - {name: gitea, ref: "docker.gitea.com/gitea:1.27.0-rootless", digest: "sha256:414ba5b2b1163480e9ed4213a989cd798579cfa88582a2359303273009b2b852"}
+  - {name: argocd, ref: "quay.io/argoproj/argocd:v3.6.6", digest: "sha256:f9e5538c04b2939ba54b4b880af4eeefd5cd8a87b4c64c8eb7bafb2e7fa057dc"}
+  - {name: redis, ref: "ecr-public.aws.com/docker/library/redis:8.6.4-alpine", digest: "sha256:2cc044fc5a07c9b701f8f1255a309ae9ad7856e694ac03513bf3648c01e40763"}
+  - {name: grafana, ref: "docker.io/grafana/grafana:12.3.1", digest: "sha256:2175aaa91c96733d86d31cf270d5310b278654b03f5718c59de12a865380a31f"}
+  - {name: busybox, ref: "docker.io/library/busybox:1.37.0", digest: "sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"}
+  - {name: prometheus, ref: "quay.io/prometheus/prometheus:v3.17.0", digest: "sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438"}
+  - {name: prometheus-config-reloader, ref: "quay.io/prometheus-operator/prometheus-config-reloader:v0.96.0", digest: "sha256:02d6d5a3370df886addab82bc6c117c7b103899964e886d919a12bdd3a775a2d"}
+  - {name: loki, ref: "docker.io/grafana/loki:3.6.11", digest: "sha256:44148ad243c07957113baea950ee5ba9b0c8eff8d7e38ff3cc1c0af705790945"}

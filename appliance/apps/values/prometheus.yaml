@@ -1,0 +1,18 @@
+# Prometheus server only (no alertmanager/pushgateway/node-exporter/kube-state-metrics). Remote-write receiver on (T2).
+alertmanager: {enabled: false}
+prometheus-pushgateway: {enabled: false}
+prometheus-node-exporter: {enabled: false}
+kube-state-metrics: {enabled: false}
+server:
+  retention: 7d
+  retentionSize: 6GB
+  extraFlags:
+    - web.enable-lifecycle
+    - web.enable-remote-write-receiver
+  persistentVolume:
+    enabled: true
+    size: 8Gi
+    storageClass: local-path
+  service:
+    type: NodePort
+    nodePort: 30090

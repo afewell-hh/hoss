@@ -1,0 +1,229 @@
+"""Exercises hoss-apps-install.sh / hoss-apps-health.sh against a stub k3s and loopback HTTP servers.
+
+These prove the scripts' refusal, idempotence, credential-handling and readiness logic. They are NOT runtime proof:
+actual k3s/containerd behaviour is accepted only from the egress-disabled appliance run (see docs/appliance/APPS.md).
+"""
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+
+import helpers as h
+
+SCRIPTS = os.path.join(h.APPS, "scripts")
+STUB = r'''#!/bin/bash
+# stub k3s: state in $STUB_STATE
+S=$STUB_STATE; mkdir -p "$S/secrets" "$S/images"
+echo "$*" >> "$S/calls"
+case "$1" in
+ kubectl) shift
+  case "$1" in
+   get)
+     case "$2" in
+      --raw) exit 0;;
+      nodes) echo True; exit 0;;
+     esac;;
+   -n)
+     ns=$2; shift 2
+     case "$1" in
+      get) [ -e "$S/secrets/$ns.$3" ] && exit 0 || exit 1;;
+      create) name=$4; shift 4
+        for a in "$@"; do case "$a" in --from-file=*) kv=${a#--from-file=}; k=${kv%%=*}; cat "${kv#*=}" > "$S/secrets/$ns.$name.$k";; esac; done
+        : > "$S/secrets/$ns.$name"; exit 0;;
+     esac;;
+   apply) exit 0;;
+  esac;;
+ ctr) shift 3  # drop: ctr -n k8s.io
+  case "$1 $2" in
+   "images ls") ref=${3#name==}; [ -e "$S/images/$(echo "$ref"|tr '/:' '__')" ] && echo "$ref application/vnd.oci.image.manifest.v1+json $(cat "$S/images/$(echo "$ref"|tr '/:' '__')") 1MiB linux/amd64 -"; exit 0;;
+   "images import") exit ${STUB_IMPORT_RC:-0};;
+  esac;;
+esac
+exit 0
+'''
+
+
+class Bundle:
+    def __init__(self, tmp):
+        self.apps = os.path.join(tmp, "apps")
+        self.state = os.path.join(tmp, "state")
+        os.makedirs(self.apps)
+        for d in ("bin", "charts", "manifests", "images"):
+            os.makedirs(os.path.join(self.apps, d))
+        self.stub = os.path.join(tmp, "k3s")
+        with open(self.stub, "w") as f:
+            f.write(STUB)
+        os.chmod(self.stub, 0o755)
+        svcs, images = [], {}
+        for name in ("gitea", "argocd", "grafana", "prometheus", "loki"):
+            self.w(f"charts/{name}-1.0.0.tgz", b"chart-" + name.encode())
+            self.w(f"manifests/{name}.yaml", b"kind: ConfigMap\n")
+            self.w(f"images/{name}.tar", b"img-" + name.encode())
+            images[name] = {"ref": f"example.invalid/{name}:1.0", "digest": "sha256:" + "0" * 64,
+                            "platform_manifest_digest": "sha256:" + hashlib.sha256(name.encode()).hexdigest(), "archive": f"images/{name}.tar"}
+            svcs.append({"name": name, "namespace": name, "chart": f"charts/{name}-1.0.0.tgz", "chart_version": "1.0.0", "chart_sha256": "x",
+                         "app_version": "1.0", "manifest": f"manifests/{name}.yaml", "images": [name],
+                         "readiness": {"name": f"{name}-ready", "url": "http://127.0.0.1:1/", "expect": "ok"}, "required_secrets": []})
+        self.w("manifests/00-namespaces.yaml", b"kind: Namespace\n")
+        self.w("inventory.json", json.dumps({"schema": 1, "services": svcs, "images": images}).encode())
+        for s in ("hoss-apps-health.sh",):
+            self.w("bin/" + s, b"#!/bin/bash\necho HEALTH-STUB-RAN\n")
+            os.chmod(os.path.join(self.apps, "bin", s), 0o755)
+        self.seal()
+
+    def w(self, rel, data):
+        with open(os.path.join(self.apps, rel), "wb") as f:
+            f.write(data)
+
+    def seal(self):
+        files = sorted(os.path.relpath(os.path.join(d, f), self.apps) for d, _, fs in os.walk(self.apps) for f in fs if f != "SHA256SUMS" and not f.startswith("."))
+        with open(os.path.join(self.apps, "SHA256SUMS"), "w") as out:
+            for rel in files:
+                with open(os.path.join(self.apps, rel), "rb") as fh:
+                    out.write(hashlib.sha256(fh.read()).hexdigest() + "  " + rel + "\n")
+
+    def run(self, extra_env=None):
+        env = {**os.environ, "HOSS_APPS_DIR": self.apps, "HOSS_K3S": self.stub, "STUB_STATE": self.state,
+               "HOSS_API_WAIT_SECONDS": "5", "HOSS_READY_WAIT_SECONDS": "1", "KUBECONFIG": "/nonexistent", **(extra_env or {})}
+        return subprocess.run(["bash", os.path.join(SCRIPTS, "hoss-apps-install.sh")], env=env, capture_output=True, text=True, timeout=60)
+
+    def preload_images(self):
+        os.makedirs(os.path.join(self.state, "images"), exist_ok=True)
+        with open(os.path.join(self.apps, "inventory.json")) as fh:
+            inv = json.load(fh)
+        for n, im in inv["images"].items():
+            with open(os.path.join(self.state, "images", im["ref"].replace("/", "_").replace(":", "_")), "w") as f:
+                f.write(im["platform_manifest_digest"])
+
+
+@unittest.skipUnless(h.have("jq"), "jq not installed: node-script tests NOT run")
+class InstallScriptTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.b = Bundle(self.tmp)
+
+    def test_absent_image_refused_with_service_name(self):
+        os.unlink(os.path.join(self.b.apps, "images", "grafana.tar"))
+        r = self.b.run()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("[grafana] required image example.invalid/grafana:1.0 is absent", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.b.state, "calls")), "must refuse before touching the cluster")
+
+    def test_absent_chart_refused_with_service_name(self):
+        os.unlink(os.path.join(self.b.apps, "charts", "loki-1.0.0.tgz"))
+        r = self.b.run()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("[loki] required chart charts/loki-1.0.0.tgz is absent", r.stderr)
+
+    def test_every_missing_item_is_reported(self):
+        os.unlink(os.path.join(self.b.apps, "images", "gitea.tar"))
+        os.unlink(os.path.join(self.b.apps, "charts", "argocd-1.0.0.tgz"))
+        r = self.b.run()
+        self.assertIn("[gitea]", r.stderr)
+        self.assertIn("[argocd]", r.stderr)
+
+    def test_tampered_bundle_refused(self):
+        self.b.w("images/loki.tar", b"tampered")
+        r = self.b.run()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("integrity check failed", r.stderr)
+
+    def test_digest_mismatch_after_import_refused(self):
+        r = self.b.run()  # stub import records nothing -> digest never matches
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("digest after import does not match", r.stderr)
+
+    def test_happy_path_creates_unique_secrets_once_and_never_prints_them(self):
+        self.b.preload_images()
+        r = self.b.run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("HEALTH-STUB-RAN", r.stdout)
+        sec = os.path.join(self.b.state, "secrets")
+        gp = h.slurp(os.path.join(sec, "gitea.gitea-admin.password"))
+        wp = h.slurp(os.path.join(sec, "monitoring.grafana-admin.admin-password"))
+        self.assertEqual((len(gp), len(wp)), (32, 32))
+        self.assertNotEqual(gp, wp)
+        self.assertNotIn(gp, r.stdout + r.stderr)
+        self.assertNotIn(wp, r.stdout + r.stderr)
+        self.assertNotIn(gp, h.slurp(os.path.join(self.b.state, "calls")), "password must not appear in any kubectl argument")
+        # reboot: second run must neither rotate the credential nor re-apply manifests
+        calls1 = h.slurp(os.path.join(self.b.state, "calls")).count("apply --server-side")
+        self.assertEqual(calls1, 6)
+        r2 = self.b.run()
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(h.slurp(os.path.join(sec, "gitea.gitea-admin.password")), gp)
+        self.assertEqual(h.slurp(os.path.join(self.b.state, "calls")).count("apply --server-side"), calls1)
+
+    def test_two_installs_get_different_credentials(self):
+        pw = []
+        for _ in range(2):
+            tmp = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, tmp, True)
+            b = Bundle(tmp)
+            b.preload_images()
+            self.assertEqual(b.run().returncode, 0)
+            pw.append(h.slurp(os.path.join(b.state, "secrets", "gitea.gitea-admin.password")))
+        self.assertNotEqual(*pw)
+
+    def test_no_credentials_in_bundle_sources(self):
+        text = ""
+        for d, _, fs in os.walk(h.APPS):
+            if "__pycache__" in d or d.endswith("tests"):
+                continue
+            for f in fs:
+                if f.endswith((".yaml", ".sh", ".py", ".service")):
+                    text += h.slurp(os.path.join(d, f))
+        for bad in ("r8sA8CPHD9", "hedgehog123", "admin/admin", "password: admin"):
+            self.assertNotIn(bad, text)
+
+
+@unittest.skipUnless(h.have("jq") and h.have("curl"), "jq/curl not installed: health tests NOT run")
+class HealthScriptTests(unittest.TestCase):
+    def serve(self, body):
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(s):
+                s.send_response(200)
+                s.end_headers()
+                s.wfile.write(body)
+
+            def log_message(s, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
+
+    def run_health(self, ports_bodies):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        svcs = []
+        for (name, body), n in zip(ports_bodies, range(9)):
+            port = self.serve(body)
+            svcs.append({"name": name, "chart_version": "1.0.0", "app_version": "2.0",
+                         "readiness": {"name": f"{name}-ready", "url": f"http://127.0.0.1:{port}/", "expect": '"database": "ok"'}})
+        with open(os.path.join(tmp, "inventory.json"), "w") as f:
+            json.dump({"services": svcs}, f)
+        return subprocess.run(["bash", os.path.join(SCRIPTS, "hoss-apps-health.sh")], env={**os.environ, "HOSS_APPS_DIR": tmp}, capture_output=True, text=True, timeout=30)
+
+    def test_all_ready_lists_named_checks_and_versions(self):
+        r = self.run_health([(n, b'{\n  "database":   "ok"\n}') for n in ("gitea", "argocd", "grafana", "prometheus", "loki")])
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.stdout.count("READY "), 5)
+        self.assertIn("READY grafana grafana-ready chart=1.0.0 app=2.0", r.stdout)
+
+    def test_one_unready_service_fails_overall(self):
+        r = self.run_health([("gitea", b'{"database":"ok"}'), ("loki", b"starting")])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NOT-READY loki loki-ready", r.stdout)
+        self.assertIn("READY gitea", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

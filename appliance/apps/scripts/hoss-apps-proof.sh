@@ -1,0 +1,60 @@
+#!/bin/bash
+# Runtime persistence proof for the operational suite (run as root ON the appliance; no egress needed).
+#   hoss-apps-proof.sh seed    create a Gitea repo+commit, an Argo CD Application, a Loki log line; record markers
+#   hoss-apps-proof.sh verify  after a reboot, assert every marker survived; print storage usage
+# Credentials are read from the in-cluster Secrets and handed to curl on stdin; they are never printed or stored.
+set -euo pipefail
+K3S=${HOSS_K3S:-/var/lib/hoss/bin/k3s}
+export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
+STATE=${HOSS_PROOF_STATE:-/var/lib/hoss/apps-proof.json}
+GITEA=http://127.0.0.1:30001 PROM=http://127.0.0.1:30090 LOKI=http://127.0.0.1:31000
+k() { "$K3S" kubectl "$@"; }
+sec() { k -n "$1" get secret "$2" -o "jsonpath={.data.$3}" | base64 -d; }
+gcurl() { # authenticated Gitea call; credential via stdin config, not argv
+  local u p; u=$(sec gitea gitea-admin username); p=$(sec gitea gitea-admin password)
+  printf 'user = "%s:%s"\n' "$u" "$p" | curl -fsS --max-time 20 -K - "$@"
+}
+owner() { sec gitea gitea-admin username; }
+case "${1:-}" in
+seed)
+  [ ! -e "$STATE" ] || { echo "proof state $STATE already exists; refusing to reseed" >&2; exit 1; }
+  o=$(owner); repo=hoss-proof-$(date +%s)
+  gcurl -X POST -H 'Content-Type: application/json' -d "{\"name\":\"$repo\",\"auto_init\":true,\"default_branch\":\"main\",\"private\":false}" "$GITEA/api/v1/user/repos" >/dev/null
+  cm=$(printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: hoss-proof, namespace: default}\ndata: {marker: persisted}\n' | base64 -w0)
+  commit=$(gcurl -X POST -H 'Content-Type: application/json' -d "{\"content\":\"$cm\",\"message\":\"proof\"}" "$GITEA/api/v1/repos/$o/$repo/contents/cm.yaml" | jq -r .commit.sha)
+  k apply -f - >/dev/null <<APP
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: hoss-proof, namespace: argocd}
+spec:
+  project: default
+  source: {repoURL: "http://gitea-http.gitea.svc.cluster.local:3000/$o/$repo.git", targetRevision: main, path: .}
+  destination: {server: "https://kubernetes.default.svc", namespace: default}
+  syncPolicy: {automated: {prune: true, selfHeal: true}}
+APP
+  marker=hoss-proof-$(date +%s)-$RANDOM; ts=$(date +%s)
+  curl -fsS --max-time 10 -H 'Content-Type: application/json' "$LOKI/loki/api/v1/push" \
+    -d "{\"streams\":[{\"stream\":{\"job\":\"hoss-proof\"},\"values\":[[\"$((ts*1000000000))\",\"$marker\"]]}]}" >/dev/null
+  sleep 20   # let Prometheus take at least one scrape after $ts
+  jq -n --arg o "$o" --arg r "$repo" --arg c "$commit" --arg m "$marker" --argjson t "$ts" '{owner:$o,repo:$r,commit:$c,loki_marker:$m,ts:$t}' > "$STATE"
+  chmod 600 "$STATE"; echo "seeded: repo=$o/$repo commit=${commit:0:12} loki_marker=$marker ts=$ts" ;;
+verify)
+  [ -r "$STATE" ] || { echo "no proof state at $STATE; run seed first" >&2; exit 1; }
+  o=$(jq -r .owner "$STATE"); repo=$(jq -r .repo "$STATE"); want=$(jq -r .commit "$STATE")
+  m=$(jq -r .loki_marker "$STATE"); ts=$(jq -r .ts "$STATE"); rc=0
+  chk() { if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1"; rc=1; fi; }
+  gitea_ok() { [ "$(gcurl "$GITEA/api/v1/repos/$o/$repo/commits?limit=50" | jq -r --arg c "$want" '[.[]|select(.sha==$c)]|length')" = 1 ]; }
+  argo_ok()  { [ "$(k -n argocd get application hoss-proof -o jsonpath='{.status.sync.status}')" = Synced ] && [ "$(k -n default get cm hoss-proof -o jsonpath='{.data.marker}')" = persisted ]; }
+  loki_ok()  { [ "$(curl -fsS --max-time 20 -G "$LOKI/loki/api/v1/query_range" --data-urlencode 'query={job="hoss-proof"}' --data-urlencode "start=$(((ts-60)*1000000000))" --data-urlencode "end=$(((ts+3600)*1000000000))" | jq -r --arg m "$m" '[.data.result[].values[]|select(.[1]==$m)]|length')" -ge 1 ]; }
+  prom_ok()  { [ "$(curl -fsS --max-time 20 -G "$PROM/api/v1/query_range" --data-urlencode 'query=up{job="prometheus"}' --data-urlencode "start=$((ts-30))" --data-urlencode "end=$((ts+30))" --data-urlencode step=5 | jq -r '[.data.result[].values[]]|length')" -ge 1 ]; }
+  chk "gitea repo $o/$repo has commit ${want:0:12}" gitea_ok
+  chk "argo Application hoss-proof Synced, its ConfigMap present" argo_ok
+  chk "loki log line survived (marker $m)" loki_ok
+  chk "prometheus has a pre-reboot sample of up{job=prometheus} around ts=$ts" prom_ok
+  echo "--- storage usage (restore inputs: see docs/appliance/APPS.md) ---"
+  df -h /var/lib/hoss | tail -n1
+  du -sh /var/lib/hoss/k3s/storage/* 2>/dev/null || true
+  du -sh /var/lib/hoss/k3s/server/db 2>/dev/null || true
+  exit "$rc" ;;
+*) echo "usage: $0 seed|verify" >&2; exit 2 ;;
+esac
