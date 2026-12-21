@@ -260,6 +260,29 @@ class StateBinding(InstallerTrust):
         # the scrub script never carries the seed secrets
         self.assertNotIn("$6$", script)
 
+    def test_k3s_hard_requires_scrub_so_failure_blocks_start(self):
+        rc, log, guid, ign = self.full_run()
+        self.assertEqual(rc, 0, log)
+        u = self.units(ign)
+        k3s = u["hoss-k3s.service"]
+        self.assertIn("Requires=hoss-state.service hoss-scrub.service", k3s)
+        self.assertIn("hoss-scrub.service", k3s.split("After=")[1].split("\n")[0])
+        # skipped-by-condition (already scrubbed) counts as success for Requires; a failed scrub does not
+        self.assertIn("ConditionPathExists=!/etc/hoss/scrubbed", u["hoss-scrub.service"])
+        self.assertNotIn("RemainAfterExit", u["hoss-scrub.service"])
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze not installed")
+    def test_units_verify_and_dependency_graph(self):
+        rc, log, guid, ign = self.full_run()
+        self.assertEqual(rc, 0, log)
+        d = tempfile.mkdtemp()
+        for n, c in self.units(ign).items():
+            open(os.path.join(d, n), "w").write(c)
+        r = subprocess.run(["systemd-analyze", "verify", "--recursive-errors=no", os.path.join(d, "hoss-k3s.service")],
+                           capture_output=True, text=True)
+        # unit syntax/dependency parsing must not complain about dependencies between our units
+        self.assertNotIn("hoss-scrub.service", r.stderr.replace("Command /opt/bin/hoss-scrub.sh", ""), r.stderr)
+
     def test_mount_is_helper_bound_to_guid_not_label_or_global_symlink(self):
         rc, log, guid, ign = self.full_run()
         self.assertEqual(rc, 0, log)

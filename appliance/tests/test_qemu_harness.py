@@ -607,6 +607,11 @@ class SecretLeakTests(Base):
             for d in gate.T8_DIRS.split():
                 self.assertFalse(f.startswith(d + "/"), (f, d))
 
+    def test_nested_journal_roots_are_scanned_despite_xdev(self):
+        dirs = gate.T8_DIRS.split()
+        for d in ("/var/log/journal", "/run/log/journal", "/var/lib/hoss", "/etc", "/root", "/home", "/tmp"):
+            self.assertIn(d, dirs)
+
     def _real(self, files, extra=None):
         import subprocess
         root = tempfile.mkdtemp()

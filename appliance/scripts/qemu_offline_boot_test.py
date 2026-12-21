@@ -723,7 +723,9 @@ def check_no_failed_units(lab, vm, tag):
 # root-protected /usr/share/oem/config.ign (0600 root) and /etc/shadow. Anywhere else (state, k3s data, logs, journal,
 # temp, home, other /etc files) is a leak. Excluded by file NAME only for those two permitted files; their modes are
 # verified separately. The seed carries no token in this release (keys: admin.password_hash, ssh keys, hostname).
-T8_DIRS = "/etc /var/lib/hoss /var/log /root /home /tmp /run /usr/share/oem"
+# -xdev below stops at nested mounts, so credential-bearing journal locations are ALSO listed as their own roots:
+# a separately mounted /var/log/journal or tmpfs /run/log/journal is still scanned (each root is its own device).
+T8_DIRS = "/etc /var/lib/hoss /var/log /var/log/journal /root /home /tmp /run /run/log/journal /usr/share/oem"
 # Harness scratch lives in /dev/shm, which is NOT a scanned directory, so the pattern file (which holds the secrets) and
 # the journal dump can never match themselves. Created 0600 under umask 077 and removed at the end.
 T8_PATFILE = "/dev/shm/.hoss-t8.pat"
