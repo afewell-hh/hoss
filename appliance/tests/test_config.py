@@ -56,6 +56,23 @@ class T1(unittest.TestCase):
             self.assertEqual(code, 4, val)
             self.assertNotIn(val, out)
 
+    def test_bare_64hex_url_credential_rejected_but_digest_fields_kept(self):
+        from hossfab import lint
+        bearer = "3f9a1c7e5b2d8046af1e9c3b7d5a2f80c4e6b8a1d3f5072949b6c8e0a2d4f6b1"
+        self.assertEqual(len(bearer), 64)
+        for url in (f"https://registry.example/{bearer}/k3s", f"https://registry.example/k3s/{bearer}",
+                    f"https://registry.example/v1.37.3%2Bk3s1/{bearer}"):
+            doc = example_doc(); doc["artifacts"][2]["source"] = url
+            code, out, _ = check(doc)
+            self.assertEqual(code, 4, url)
+            self.assertNotIn(bearer, out)
+        self.assertTrue(lint.lint_config({"metadata": {"name": bearer}}))
+        # legitimate digest uses stay accepted: *.sha256 fields and @sha256: OCI suffixes
+        self.assertEqual(lint.lint_config({"artifacts": [{"sha256": bearer}]}), [])
+        self.assertEqual(lint.lint_config({"source": "registry.example/r/i@sha256:" + bearer}), [])
+        self.assertEqual(check(example_doc())[0], 0)
+
+
     def test_digest_qualified_refs_t1b(self):
         h = "a" * 63 + "b"
         ok = [f"registry.example/repo/img:tag@sha256:{h}", f"registry.example/repo/img@sha256:{h}"]

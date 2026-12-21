@@ -268,7 +268,7 @@ class Lab:
             open(q, "w").write(sha256(p) + "\n")
             sh("mcopy", "-i", img, q, "::seed.yaml.sha256")
         os.unlink(p)
-        return {"img": img, "digest": digest, "password": pw}
+        return {"img": img, "digest": digest, "password": pw, "hash": h}
 
     def new_disk(self, name):
         d = os.path.join(self.tmp, f"{name}.qcow2")
@@ -684,6 +684,78 @@ def check_no_failed_units(lab, vm, tag):
     lab.step(f"{tag}: no failed units", not units, failed=len(units))
 
 
+# T8 (installer-contract §10): the seed's password hash (and the console password) may appear on the installed node only in
+# root-protected /usr/share/oem/config.ign (0600 root) and /etc/shadow. Anywhere else (state, k3s data, logs, journal,
+# temp, home, other /etc files) is a leak. Excluded by file NAME only for those two permitted files; their modes are
+# verified separately. The seed carries no token in this release (keys: admin.password_hash, ssh keys, hostname).
+T8_DIRS = "/etc /var/lib/hoss /var/log /root /home /tmp /run /usr/share/oem"
+T8_LOGTMP = "/run/.hoss-t8.log"
+T8_SECRET_RE = re.compile(r"[A-Za-z0-9./$_-]{8,300}")
+T8_MODE_RE = re.compile(r"([0-7]{3,4}) root")
+
+
+def t8_scan_cmd(hsh, pw):
+    for v in (hsh, pw):
+        if not T8_SECRET_RE.fullmatch(v):
+            raise InstrumentationError("T8 pattern has unexpected characters; refusing to build the scan command")
+    pat = f"-e '{hsh}' -e '{pw}'"
+    return (f"for d in {T8_DIRS}; do [ -d $d ] || continue; grep -rlF {pat} --exclude=shadow --exclude=config.ign $d; "
+            f"r=$?; [ $r -le 1 ] || echo T8GREPERR; done; "
+            f"journalctl --no-pager -a >{T8_LOGTMP} 2>&1; jr=$?; dmesg >>{T8_LOGTMP} 2>&1; dr=$?; "
+            f"grep -qF {pat} {T8_LOGTMP}; g=$?; rm -f {T8_LOGTMP}; echo T8LOG jr=$jr dr=$dr g=$g; echo T8SCAN-DONE")
+
+
+def evaluate_leak_scan(rc, out):
+    """Returns the list of leaking locations (paths, plus 'journal/dmesg'). Raises InstrumentationError when the probe
+    itself did not run to completion: a failed or partial scan is never evidence of absence."""
+    if rc != 0:
+        raise InstrumentationError(f"T8 scan failed (exit {rc})")
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    if not lines or lines[-1] != "T8SCAN-DONE":
+        raise InstrumentationError("T8 scan did not run to completion")
+    if "T8GREPERR" in lines:
+        raise InstrumentationError("T8 scan: grep reported an error on a scanned directory")
+    logl = [l for l in lines if l.startswith("T8LOG ")]
+    m = re.fullmatch(r"T8LOG jr=(\d+) dr=(\d+) g=(\d+)", logl[0]) if len(logl) == 1 else None
+    if not m or m.group(1) != "0" or m.group(2) != "0" or m.group(3) not in ("0", "1"):
+        raise InstrumentationError("T8 scan: journal/dmesg collection or search failed")
+    leaks = [l for l in lines if not l.startswith("T8LOG ") and l != "T8SCAN-DONE"]
+    for l in leaks:
+        if not l.startswith("/"):
+            raise InstrumentationError("T8 scan: unexpected output line")
+    if m.group(3) == "0":
+        leaks.append("journal/dmesg")
+    return leaks
+
+
+def check_mode(rc, out, must_exist, mask):
+    """Permitted credential file must be root-owned and not accessible beyond `mask`. Absent is allowed only if not must_exist."""
+    if rc != 0:
+        raise InstrumentationError(f"T8 mode probe failed (exit {rc})")
+    out = out.strip()
+    if not out:
+        if must_exist:
+            raise InstrumentationError("T8 mode probe: required file missing")
+        return True
+    m = T8_MODE_RE.fullmatch(out)
+    if not m:
+        raise InstrumentationError("T8 mode probe: malformed output")
+    return int(m.group(1), 8) & mask == 0
+
+
+def check_no_secret_leaks(lab, vm, tag, seed):
+    """T8 verdict: fails on a leak or on any probe failure. Evidence records counts/paths only, never the secrets."""
+    rc, out = vm.run(t8_scan_cmd(seed["hash"], seed["password"]), 900)
+    leaks = evaluate_leak_scan(rc, out)
+    lab.step(f"{tag}: seed hash/password absent outside permitted root-protected files", not leaks,
+             leaks=[lab.redact(l)[:200] for l in leaks][:20])
+    rc, out = vm.run("stat -c '%a %U' /etc/shadow")
+    ok_shadow = check_mode(rc, out, True, 0o027)
+    rc, out = vm.run("[ ! -e /usr/share/oem/config.ign ] || stat -c '%a %U' /usr/share/oem/config.ign")
+    ok_ign = check_mode(rc, out, False, 0o077)
+    lab.step(f"{tag}: permitted credential files are root-only (shadow no other access, config.ign 0600)", ok_shadow and ok_ign)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--iso", required=True)
@@ -735,7 +807,7 @@ def main():
             verify_node(lab, vm, f"T5 {name}")
             ids[name] = identity(vm)
             vm.run("echo marker-$RANDOM > /var/lib/hoss/marker; cat /var/lib/hoss/marker > /var/lib/hoss/marker.ref; /var/lib/hoss/bin/k3s kubectl create configmap hoss-marker --from-literal=a=b")
-            vm.run("grep -rl '" + seed["password"] + "' /var/lib/hoss/instance-id /etc/hostname 2>/dev/null | wc -l")
+            check_no_secret_leaks(lab, vm, f"T8 {name} boot1", seed)
             if a.tests == "quick-install":
                 vm.kill(); lab.save_log(vm); continue
             # T6: soft reboot, then hard power-off
@@ -755,6 +827,7 @@ def main():
             lab.step(f"T6 {name}: Ready after hard power-off", True, seconds=round(t, 1))
             check_persistence(lab, vm, f"T6 {name} after hard power-off")
             lab.step(f"T6 {name}: same identity after power-off", identity(vm) == ids[name])
+            check_no_secret_leaks(lab, vm, f"T8 {name} after power-off", seed)
             check_no_failed_units(lab, vm, f"T6 {name}")
             vm.kill(); lab.save_log(vm)
         check_distinct(lab, ids["vmA"], ids["vmB"])

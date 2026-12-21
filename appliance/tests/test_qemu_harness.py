@@ -509,6 +509,67 @@ class ProbeIntegrityTests(Base):
         self.assertEqual(err, "t: system pods Running/Completed")
 
 
+class SecretLeakTests(Base):
+    H = "$6$saltsalt$" + "A" * 86
+    PW = "pw-Zq9Xk2Lm4Np6Rs8Tv0"
+    DONE = "T8LOG jr=0 dr=0 g=1\nT8SCAN-DONE"
+
+    def seed(self):
+        return {"hash": self.H, "password": self.PW}
+
+    def run_check(self, scan, shadow=(0, "640 root"), ign=(0, "600 root")):
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        lab.secrets_.extend([self.H, self.PW])
+        vm = FakeVM([("grep -rlF", scan), ("stat -c '%a %U' /etc/shadow", shadow), ("config.ign", ign)])
+        try:
+            gate.check_no_secret_leaks(lab, vm, "t", self.seed())
+            return lab, None
+        except (AssertionError, gate.InstrumentationError) as e:
+            return lab, type(e).__name__
+        finally:
+            lab.finish()
+
+    def test_clean_control_passes(self):
+        self.assertIsNone(self.run_check((0, self.DONE))[1])
+
+    def test_leak_in_any_location_fails(self):
+        for out in ("/var/lib/hoss/k3s/x\n" + self.DONE, "/var/log/y\n" + self.DONE, "/etc/world-readable\n" + self.DONE,
+                    "T8LOG jr=0 dr=0 g=0\nT8SCAN-DONE"):
+            self.assertEqual(self.run_check((0, out))[1], "AssertionError", out)
+
+    def test_probe_failures_fail_closed(self):
+        for scan in ((1, self.DONE), (0, ""), (0, "T8GREPERR\n" + self.DONE), (0, "T8LOG jr=1 dr=0 g=1\nT8SCAN-DONE"),
+                     (0, "T8LOG jr=0 dr=0 g=2\nT8SCAN-DONE"), (0, "T8LOG jr=0 dr=0 g=1"), (0, "garbage\n" + self.DONE),
+                     (0, "T8SCAN-DONE")):
+            self.assertEqual(self.run_check(scan)[1], "InstrumentationError", scan)
+
+    def test_permitted_file_modes(self):
+        self.assertEqual(self.run_check((0, self.DONE), shadow=(0, "644 root"))[1], "AssertionError")
+        self.assertEqual(self.run_check((0, self.DONE), ign=(0, "644 root"))[1], "AssertionError")
+        self.assertIsNone(self.run_check((0, self.DONE), shadow=(0, "600 root"), ign=(0, ""))[1])
+        self.assertEqual(self.run_check((0, self.DONE), shadow=(0, ""))[1], "InstrumentationError")
+        self.assertEqual(self.run_check((0, self.DONE), shadow=(1, "x"))[1], "InstrumentationError")
+        self.assertEqual(self.run_check((0, self.DONE), ign=(0, "600 core"))[1], "InstrumentationError")
+
+    def test_evidence_and_output_never_contain_secrets(self):
+        lab, _ = self.run_check((0, "/etc/" + self.PW + "\n" + self.DONE))
+        ev = open(os.path.join(lab.out, "evidence.json")).read()
+        self.assertNotIn(self.PW, ev)
+        self.assertNotIn(self.H, ev)
+
+    def test_command_scans_contract_locations_and_excludes_only_permitted_files(self):
+        cmd = gate.t8_scan_cmd(self.H, self.PW)
+        for d in ("/var/lib/hoss", "/var/log", "/etc", "/run", "/usr/share/oem", "journalctl", "dmesg"):
+            self.assertIn(d, cmd)
+        self.assertIn("--exclude=shadow --exclude=config.ign", cmd)
+        with self.assertRaises(gate.InstrumentationError):
+            gate.t8_scan_cmd("x'; rm -rf /; '", self.PW)
+
+    def test_wired_into_positive_path(self):
+        src = open(gate.__file__).read()
+        self.assertEqual(src.count("check_no_secret_leaks(lab, vm,"), 3)  # definition + 2 call sites
+
+
 class PersistenceTests(Base):
     def lab_run(self, rc, out):
         lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)

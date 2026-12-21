@@ -31,8 +31,9 @@ def entropy_hit(text):
     text = DIGEST_SUFFIX_RE.sub("", text)
     for m in TOKEN_RE.finditer(text):
         tok = m.group(0)
-        if re.fullmatch(r"[0-9a-f]{64}", tok):  # bare sha256 values are digests, not secrets
-            continue
+        # No bare-64-hex exemption: a digest is exempt only where its FIELD is known (`*.sha256`, handled in
+        # lint_config) or as the `@sha256:` suffix of an OCI ref (stripped above). A 64-hex run in a URL path
+        # or any other value can be a reusable bearer and is treated as a secret.
         if _entropy(tok) < 3.8 or not any(c.isdigit() for c in tok):
             continue
         mixed_case = any(c.isupper() for c in tok) and any(c.islower() for c in tok)
