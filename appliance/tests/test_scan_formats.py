@@ -306,5 +306,61 @@ class TarMetadata(Base):
                     self.run_scan(wrap(t))
 
 
+class TarPaddingAndBudget(Base):
+    def _raw_tar(self, typ=b"0", data=b"x", size=None):
+        import tarfile
+        ti = tarfile.TarInfo("m")
+        ti.size = len(data) if size is None else size
+        ti.type = typ
+        return ti.tobuf(tarfile.USTAR_FORMAT)
+
+    def _with_pad(self, pad_byte_at=0, payload=b"x"):
+        blk = self._raw_tar(data=payload) + payload + b"\0" * (512 - len(payload))
+        blk = bytearray(blk)
+        blk[512 + len(payload) + pad_byte_at] = 0x41
+        return bytes(blk) + b"\0" * 1024
+
+    def test_clean_tar_passes(self):
+        t = self._raw_tar() + b"x" + b"\0" * 511 + b"\0" * 1024
+        self.run_scan(t)
+        self.run_scan(gzip.compress(t))
+
+    def test_nonzero_padding_rejected_plain_and_compressed(self):
+        t = bytearray(self._raw_tar() + b"x" + b"\0" * 511 + b"\0" * 1024)
+        t[513:513 + len(C)] = C
+        for wrap in (lambda x: x, gzip.compress):
+            with self.assertRaises(HossfabError):
+                self.run_scan(wrap(bytes(t)))
+
+    def test_unsupported_type_with_data_rejected(self):
+        inner = gzip.compress(C)
+        t = self._raw_tar(typ=b"Z", data=inner) + inner + b"\0" * (512 - len(inner)) + b"\0" * 1024
+        for wrap in (lambda x: x, gzip.compress):
+            with self.assertRaises(HossfabError):
+                self.run_scan(wrap(t))
+
+    def test_decoded_budget_exhaustion_and_cleanup(self):
+        old = (scan.SPOOL_MAX_BYTES, scan.SPOOL_MAX_FILE)
+        self.addCleanup(lambda: setattr(scan, "SPOOL_MAX_BYTES", old[0]) or setattr(scan, "SPOOL_MAX_FILE", old[1]))
+        t = self._raw_tar(data=b"y" * 4096) + b"y" * 4096 + b"\0" * 1024
+        wrapped = gzip.compress(t)
+        scan.SPOOL_MAX_BYTES = scan.SPOOL_MAX_FILE = 2048     # smaller than the decoded archive
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(self.d, "f")
+            open(p, "wb").write(wrapped)
+            with self.assertRaises(HossfabError):
+                scan._scan_file(p, "t", [C], 0, tmp, pat=False)
+            self.assertEqual(os.listdir(tmp), [])
+            self.assertEqual(scan._SPOOL_FILES, {})
+            self.assertEqual(scan._SPOOL_LIVE, {})
+        # member budget: archive fits, member does not
+        scan.SPOOL_MAX_BYTES = scan.SPOOL_MAX_FILE = 1 << 20
+        scan.SPOOL_MAX_FILE = 1000
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(HossfabError):
+                scan._scan_file(p, "t", [C], 0, tmp, pat=False)
+            self.assertEqual(os.listdir(tmp), [])
+
+
 if __name__ == "__main__":
     unittest.main()

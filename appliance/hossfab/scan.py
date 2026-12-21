@@ -33,6 +33,62 @@ class Finding(Exception):
         self.where, self.rule = where, rule
 
 
+# Decoded-byte budgets for scanner scratch spools (archive/member/trailer/cpio copies). Charged BEFORE each write, so a
+# small compressed bomb is refused while writing, not after it has filled the scratch filesystem. Aggregate = all spools
+# currently live under one scan temp dir (nested spools coexist); released when the spool is removed.
+SPOOL_MAX_BYTES = 16 << 30
+SPOOL_MAX_FILE = 4 << 30
+_SPOOL_LIVE = {}    # tmp -> live bytes
+_SPOOL_FILES = {}   # path -> (tmp, bytes)
+
+
+def _charge(tmp, path, n, where):
+    t, cur = _SPOOL_FILES.get(path, (tmp, 0))
+    if cur + n > SPOOL_MAX_FILE or _SPOOL_LIVE.get(tmp, 0) + n > SPOOL_MAX_BYTES:
+        raise HossfabError(SCAN, f"{where}: decoded data exceeds the scratch budget (cannot inspect)")
+    _SPOOL_FILES[path] = (tmp, cur + n)
+    _SPOOL_LIVE[tmp] = _SPOOL_LIVE.get(tmp, 0) + n
+
+
+def _spool_new(tmp, prefix):
+    fd, path = tempfile.mkstemp(dir=tmp, prefix=prefix)
+    _SPOOL_FILES[path] = (tmp, 0)
+    return fd, path
+
+
+def _spool_release(path):
+    t, n = _SPOOL_FILES.pop(path, (None, 0))
+    if t is not None:
+        _SPOOL_LIVE[t] = max(0, _SPOOL_LIVE.get(t, 0) - n)
+        if not _SPOOL_LIVE[t]:
+            _SPOOL_LIVE.pop(t, None)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def _spool_copy(src, tmp, prefix, where, head=b""):
+    """Copy head+src to a new private spool, charging the budget before every write. Returns the path; on any
+    failure the partial spool is removed and its charge released."""
+    fd, path = _spool_new(tmp, prefix)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            if head:
+                _charge(tmp, path, len(head), where)
+                out.write(head)
+            while True:
+                c = src.read(CHUNK)
+                if not c:
+                    break
+                _charge(tmp, path, len(c), where)
+                out.write(c)
+    except BaseException:
+        _spool_release(path)
+        raise
+    return path
+
+
 def _scan_stream(fobj, where, canaries, pat=True):
     tail = b""
     while True:
@@ -152,14 +208,11 @@ def _scan_decompressed(stream, where, canaries, depth, tmp, pat=True):
         while stream.read(CHUNK):   # force full consumption so trailing-data checks in the decompressor always run
             pass
         return
-    fd, spool = tempfile.mkstemp(dir=tmp, prefix="spool-")
+    spool = _spool_copy(stream, tmp, "spool-", where, head)
     try:
-        with os.fdopen(fd, "wb") as out:
-            out.write(head)
-            shutil.copyfileobj(stream, out, CHUNK)
         _scan_file(spool, where + "!", canaries, depth + 1, tmp, pat)
     finally:
-        os.unlink(spool)
+        _spool_release(spool)
 
 
 def _scan_tar(path, where, canaries, depth, tmp, pat=True):
@@ -185,9 +238,20 @@ def _scan_tar(path, where, canaries, depth, tmp, pat=True):
                         left -= len(c)
                         _check_bytes(tail + c, where_h, canaries, pat)
                         tail = c[-OVERLAP:]
-                    if not m.isreg():
-                        continue
-                    _scan_tar_member(t, m, where, canaries, depth, tmp, pat)
+                    nxt = t.offset
+                    if m.issparse():
+                        raise HossfabError(SCAN, f"{where}: sparse tar member (cannot inspect)")
+                    if not m.isreg() and m.size:
+                        # symlink/dir/device/fifo/unknown-type flags must carry no data: it would be uninspected
+                        raise HossfabError(SCAN, f"{where}: tar member of unsupported type carries data (cannot inspect)")
+                    if m.isreg():
+                        _scan_tar_member(t, m, where, canaries, depth, tmp, pat)
+                    # alignment padding after the data must exist completely and be all zero
+                    dend = m.offset_data + m.size
+                    raw.seek(dend)
+                    pad = raw.read(nxt - dend)
+                    if len(pad) != nxt - dend or pad.count(0) != len(pad):
+                        raise HossfabError(SCAN, f"{where}: non-zero or truncated tar member padding (cannot inspect)")
             end = t.offset   # start of the end-of-archive marker
         _scan_tar_trailer(path, end, where, canaries, depth, tmp, pat)
     except tarfile.TarError as e:
@@ -195,13 +259,11 @@ def _scan_tar(path, where, canaries, depth, tmp, pat=True):
 
 
 def _scan_tar_member(t, m, where, canaries, depth, tmp, pat):
-    fd, spool = tempfile.mkstemp(dir=tmp, prefix="member-")
+    spool = _spool_copy(t.extractfile(m), tmp, "member-", f"{where}:{m.name}")
     try:
-        with os.fdopen(fd, "wb") as out:
-            shutil.copyfileobj(t.extractfile(m), out, CHUNK)
         _scan_file(spool, f"{where}:{m.name}", canaries, depth + 1, tmp, pat)
     finally:
-        os.unlink(spool)
+        _spool_release(spool)
 
 
 def _scan_tar_trailer(path, end, where, canaries, depth, tmp, pat):
@@ -226,14 +288,12 @@ def _scan_trailer(path, end, where, canaries, depth, tmp, pat, what):
         # unknown prefix, plaintext, opaque bytes - cannot be inspected and fails closed. No magic searching.
         if not _looks_nested(blk):
             raise HossfabError(SCAN, f"{where}: unrecognised non-padding data after the {what} end-of-archive marker (cannot inspect)")
-        fd, spool = tempfile.mkstemp(dir=tmp, prefix="trailer-")
+        f.seek(pos)
+        spool = _spool_copy(f, tmp, "trailer-", where)
         try:
-            f.seek(pos)
-            with os.fdopen(fd, "wb") as out:
-                shutil.copyfileobj(f, out, CHUNK)
             _scan_file(spool, where + ":<trailer>", canaries, depth + 1, tmp, pat)
         finally:
-            os.unlink(spool)
+            _spool_release(spool)
 
 
 CPIO_MAGICS = (b"070701", b"070702")   # newc and newc+crc; odc/binary variants are rejected (fail closed)
@@ -306,7 +366,7 @@ def _scan_cpio(path, where, canaries, depth, tmp, pat=True):
                 raise HossfabError(SCAN, f"{where}: cpio non-regular member carries data (cannot inspect)")
             csum = 0
             if fsize:
-                fd, spool = tempfile.mkstemp(dir=tmp, prefix="cpio-")
+                fd, spool = _spool_new(tmp, "cpio-")
                 try:
                     f.seek(dpos)
                     left = fsize
@@ -315,6 +375,7 @@ def _scan_cpio(path, where, canaries, depth, tmp, pat=True):
                             c = f.read(min(CHUNK, left))
                             if not c:
                                 raise HossfabError(SCAN, f"{where}: truncated cpio member data (cannot inspect)")
+                            _charge(tmp, spool, len(c), where)
                             out.write(c)
                             csum = (csum + sum(c)) & 0xFFFFFFFF
                             left -= len(c)
@@ -322,7 +383,7 @@ def _scan_cpio(path, where, canaries, depth, tmp, pat=True):
                         raise HossfabError(SCAN, f"{where}: cpio checksum mismatch (cannot inspect)")
                     _scan_file(spool, f"{where}:{label}", canaries, depth + 1, tmp, pat)
                 finally:
-                    os.unlink(spool)
+                    _spool_release(spool)
             elif hdr[:6] == b"070702" and check != 0:
                 raise HossfabError(SCAN, f"{where}: cpio checksum mismatch (cannot inspect)")
             _cpio_zero(f, dpos + fsize, nxt, where, "data")
