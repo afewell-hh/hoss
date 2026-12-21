@@ -880,6 +880,38 @@ class TerminalControlTests(Base):
         rc, _ = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + b"err\n__ENDabcd__3\n"])
         self.assertEqual(rc, 3)
 
+    # Captured interleaving: kernel printk inside stdout of `systemctl is-active` (rc 0, service active).
+    PRINTK = (b"echo __ENDabcd__$?\n[   34.605130] cni0: port 4(veth) entered blocking state\n"
+              b"active[   34.613641] veth: entered promiscuous mode\n\n__ENDabcd__0\n")
+
+    def test_captured_printk_interleave_is_not_silently_accepted(self):
+        # Without console quieting the body is corrupted; exact checks must NOT treat it as 'active'.
+        rc, body = self.run_framed([self.PRINTK])
+        self.assertEqual(rc, 0)
+        self.assertNotEqual(body.split()[-1], "active")
+        self.assertNotEqual(body, "active")
+
+    def test_quiet_console_command_and_clean_frame(self):
+        self.assertEqual(gate.QUIET_CMD, "dmesg -n 1")
+        rc, body = self.run_framed([b"echo __ENDabcd__$?\nactive\n__ENDabcd__0\n"])
+        self.assertEqual((rc, body), (0, "active"))
+
+    def test_quiet_console_setup_failure_is_fatal(self):
+        class V(FakeVM):
+            def __init__(s, rc):
+                super().__init__([]); s.rc = rc; s.cmds = []
+            def run(s, cmd, timeout=60):
+                s.cmds.append(cmd); return (s.rc, "")
+        v = V(0); gate.quiet_console(v); self.assertEqual(v.cmds, [gate.QUIET_CMD])
+        with self.assertRaises(gate.InstrumentationError):
+            gate.quiet_console(V(1))
+
+    def test_inactive_and_nonzero_rc_still_fail(self):
+        _, body = self.run_framed([b"echo __ENDabcd__$?\ninactive\n__ENDabcd__3\n"])
+        self.assertNotEqual(body, "active")
+        rc, _ = self.run_framed([b"echo __ENDabcd__$?\ninactive\n__ENDabcd__3\n"])
+        self.assertEqual(rc, 3)
+
     def test_unterminated_sequence_is_bounded(self):
         vm = self.feed([b"\x1b]3008;" + b"x" * (gate.PENDING_MAX + 10), b"visible\n"])
         self.assertIn(b"visible", vm.buf)

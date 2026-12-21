@@ -427,7 +427,23 @@ def boot_installed(lab, name, disk, vars_fd, password, login_timeout=600):
     vm.expect(r"[Pp]assword: ", 30)
     vm.send(password)
     vm.expect(r"[#\$] ", 60, "root shell")
+    quiet_console(vm)
     return vm, t_login
+
+
+# Ephemeral TEST-CONSOLE setup only: lower the kernel's console printk level so unsolicited informational kernel
+# messages (e.g. "cni0: port 4 ... entered blocking state") cannot interleave inside a command's stdout on the
+# shared serial console. It changes neither product units nor the journal/dmesg ring buffer (messages are still
+# collected, just not printed to the console) and is gone on the next boot. Level 1 = alerts only.
+# Limitation: messages already in flight, or a console-level alert/panic, can still interleave; any such corruption
+# fails the exact-value probes closed rather than being filtered out.
+QUIET_CMD = "dmesg -n 1"
+
+
+def quiet_console(vm):
+    rc, out = vm.run(QUIET_CMD, 30)
+    if rc != 0:
+        raise InstrumentationError(f"test-console setup failed (exit {rc}); command responses cannot be trusted")
 
 
 class StateStartupError(RuntimeError):
