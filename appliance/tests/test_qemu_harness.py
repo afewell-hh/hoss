@@ -333,8 +333,8 @@ GOOD_PODS = "kube-system  coredns-1  1/1  Running  0  5m\nkube-system  helper-x 
 READY = ("get nodes", (0, "hoss-1   Ready   control-plane   2m"))
 
 
-GOOD_IMGS = json.dumps({"images": [{"id": "sha256:a", "repoTags": ["docker.io/rancher/mirrored-pause:3.6"]},
-                                   {"id": "sha256:b", "repoTags": ["docker.io/rancher/mirrored-coredns-coredns:1.12"]}]})
+GOOD_IMGS = json.dumps({"images": [{"id": "sha256:a", "repoTags": ["docker.io/rancher/mirrored-pause:3.10.2"]},
+                                   {"id": "sha256:b", "repoTags": ["docker.io/rancher/mirrored-coredns-coredns:1.15.0"]}]})
 
 
 def probe(answers, tag="t"):
@@ -393,7 +393,7 @@ class ProbeIntegrityTests(Base):
 
     def test_bad_image_inventories_fail(self):
         for rc, out in ((0, ""), (0, "rancher"), (0, "{}"), (0, '{"images": []}'), (0, '{"images": [{"repoTags": []}]}'),
-                        (0, '{"images": [{"repoTags": ["docker.io/rancher/mirrored-pause:3.6"]}]}'), (0, "[1]"), (1, GOOD_IMGS)):
+                        (0, '{"images": [{"repoTags": ["docker.io/rancher/mirrored-pause:3.10.2"]}]}'), (0, "[1]"), (1, GOOD_IMGS)):
             with self.assertRaises(gate.InstrumentationError, msg=repr((rc, out))):
                 gate.check_images(rc, out)
         self.assertEqual(gate.check_images(0, GOOD_IMGS), 2)
@@ -403,6 +403,39 @@ class ProbeIntegrityTests(Base):
         self.assertNotIn("/var/lib/rancher", gate.CRICTL_CMD)
         self.assertIn("-o json", gate.CRICTL_CMD)
         self.assertNotIn("2>&1", gate.CRICTL_CMD)   # stderr must not contaminate the JSON
+        self.assertIn("2>/run/hoss-crictl.err", gate.CRICTL_CMD)
+
+    def test_malformed_shapes_and_lookalikes_rejected(self):
+        def inv(tags):
+            return json.dumps({"images": [{"repoTags": tags}]})
+        P, C = "docker.io/rancher/mirrored-pause:3.10.2", "docker.io/rancher/mirrored-coredns-coredns:1.15.0"
+        bad = [inv([["mirrored-pause"], ["mirrored-coredns"]]), inv([1, 2]), inv("mirrored-pause"),
+               json.dumps({"images": ["x"]}), json.dumps({"images": {}}), json.dumps([]), json.dumps({"images": [{"repoTags": None}]}),
+               inv([P]), inv([C]),
+               inv([P, "docker.io/rancher/mirrored-coredns-coredns:1.14.0"]),
+               inv(["docker.io/rancher/mirrored-pause:3.10.20", C]),
+               inv(["evil.io/rancher/mirrored-pause:3.10.2", C]),
+               inv(["docker.io/evil/rancher/mirrored-pause:3.10.2", C]),
+               inv(["x-mirrored-pause-mirrored-coredns", P + "x", C + "x"])]
+        for out in bad:
+            with self.assertRaises(gate.InstrumentationError, msg=out):
+                gate.check_images(0, out)
+        self.assertEqual(gate.check_images(0, inv([P, C])), 1)
+        self.assertEqual(gate.check_images(0, inv(["rancher/mirrored-pause:3.10.2", C])), 1)
+
+    def test_failure_includes_bounded_redacted_client_stderr(self):
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        lab.secrets_.append("s3cretpw")
+        answers = [READY, ("is-active", (0, "active")), ("get pods", (0, GOOD_PODS)), ("command -v curl", (0, "")),
+                   ("CURLRC", (0, "CURLRC=28")), ("images -o json", (1, "")), ("head -c", (0, "stat x: no such file s3cretpw"))]
+        try:
+            with self.assertRaises(AssertionError):
+                gate.verify_node(lab, FakeVM(answers), "t")
+            err = lab.ev["steps"][-1]["error"]
+        finally:
+            lab.finish()
+        self.assertIn("no such file", err)
+        self.assertNotIn("s3cretpw", err)
 
     def test_persistent_bad_pod_query_fails_after_bounded_wait(self):
         clock = [1000.0]

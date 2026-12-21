@@ -566,26 +566,43 @@ def check_pods(rc, text):
 # k3s runs with --data-dir=/var/lib/hoss/k3s. The `k3s crictl` wrapper locates its extracted crictl.yaml under the data
 # dir taken from K3S_DATA_DIR (default /var/lib/rancher/k3s, which does not exist here: observed failure
 # "stat /var/lib/rancher/k3s/data/<hash>/bin/crictl.yaml"). stderr is NOT merged so JSON stays parseable.
-CRICTL_CMD = "K3S_DATA_DIR=/var/lib/hoss/k3s /var/lib/hoss/bin/k3s crictl images -o json 2>/dev/null"
-REQUIRED_IMAGES = ("mirrored-pause", "mirrored-coredns")   # core images in the pinned k3s airgap tarball
+CRICTL_ERR = "/run/hoss-crictl.err"
+CRICTL_CMD = f"K3S_DATA_DIR=/var/lib/hoss/k3s /var/lib/hoss/bin/k3s crictl images -o json 2>{CRICTL_ERR}"
+CRICTL_ERR_CMD = f"head -c 400 {CRICTL_ERR}"   # bounded client stderr, fetched only after a failure, never mixed into the JSON
+# Exact identities from the pinned release's k3s-images.txt (v1.37.3+k3s1), registry-normalized: crictl reports the
+# fully qualified name (docker.io/rancher/...), so only a leading "docker.io/" is stripped before an exact compare.
+REQUIRED_IMAGES = ("rancher/mirrored-pause:3.10.2", "rancher/mirrored-coredns-coredns:1.15.0")
+
+
+def _norm_image(tag):
+    return tag[len("docker.io/"):] if tag.startswith("docker.io/") else tag
 
 
 def check_images(rc, text):
     """Validate `crictl images -o json` from the HOSS containerd. Returns image count; raises on any fault.
-    Proves: query succeeded against the HOSS runtime and the core pause/coredns images are present (offline,
+    Proves: query succeeded against the HOSS runtime and the exact pinned pause/coredns images are present (offline,
     so they were imported from the airgap tarball). Does not prove every tarball image was imported."""
     if rc != 0:
         raise InstrumentationError(f"crictl query failed (exit {rc})")
     try:
         doc = json.loads(text)
-        images = doc["images"]
-        tags = [t for i in images for t in i.get("repoTags", [])]
-    except (ValueError, KeyError, TypeError, AttributeError):
-        raise InstrumentationError("crictl output is not a valid image inventory")
-    if not images or not tags:
-        raise InstrumentationError("crictl image inventory is empty")
+    except ValueError:
+        raise InstrumentationError("crictl output is not valid JSON")
+    images = doc.get("images") if isinstance(doc, dict) else None
+    if not isinstance(images, list) or not images:
+        raise InstrumentationError("crictl image inventory is missing or empty")
+    tags = []
+    for i in images:
+        if not isinstance(i, dict):
+            raise InstrumentationError("crictl image entry is not an object")
+        rt = i.get("repoTags", [])
+        if not isinstance(rt, list) or not all(isinstance(t, str) for t in rt):
+            raise InstrumentationError("crictl repoTags is not a list of strings")
+        tags.extend(_norm_image(t) for t in rt)
+    if not tags:
+        raise InstrumentationError("crictl image inventory has no tagged images")
     for need in REQUIRED_IMAGES:
-        if not any(need in t for t in tags):
+        if need not in tags:
             raise InstrumentationError(f"expected core image missing: {need}")
     return len(images)
 
@@ -624,6 +641,8 @@ def verify_node(lab, vm, tag):
         ok, err = True, None
     except InstrumentationError as e:
         n_img, ok, err = 0, False, str(e)
+        erc, etxt = vm.run(CRICTL_ERR_CMD)
+        err += " | client stderr: " + (lab.redact(etxt)[:400] if erc == 0 and etxt else "(none)")
     lab.step(f"{tag}: images imported from airgap tarball", ok, images=n_img, error=err)
     return out
 
