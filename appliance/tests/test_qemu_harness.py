@@ -723,5 +723,73 @@ class StateStartupTests(Base):
             self.assertNotIn(bad, joined.replace("hoss-k3s.service -p", ""))
 
 
+class TerminalControlTests(Base):
+    """Captured Flatcar OSC 3008 tags must not contaminate command output; plain text and rc are preserved."""
+    OSC = b"\x1b]3008;boot_id=abc;user=root;comm=systemctl;type=command\x1b\\"
+    OSC_END = b"\x1b]3008;boot_id=abc;type=command;exit=0\x07"
+
+    def vm(self):
+        return gate.VM("t", "/tmp", "d", vars_fd="v", kvm=False)
+
+    def feed(self, chunks):
+        vm = self.vm()
+        for c in chunks:
+            vm.ingest(c)
+        return vm
+
+    def run_framed(self, chunks, tag="abcd"):
+        vm = self.feed(chunks)
+        out = vm.expect(rf"__END{tag}__\d+\s", 1, "x")
+        m = gate.re.search(rf"__END{tag}__(\d+)", out)
+        body = out.split(f"echo __END{tag}__$?", 1)[-1]
+        body = gate.re.sub(rf"__END{tag}__\d+\s*$", "", body).strip()
+        return int(m.group(1)), body
+
+    def props(self, body):
+        return dict(l.split("=", 1) for l in body.splitlines() if "=" in l)
+
+    def test_osc_between_echo_and_output_is_removed(self):
+        raw = b"systemctl show; echo __ENDabcd__$?\n" + self.OSC + b"ActiveState=active\nResult=success\n__ENDabcd__0\n"
+        rc, body = self.run_framed([raw])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.props(body), {"ActiveState": "active", "Result": "success"})
+        self.assertNotIn("\x1b", body)
+
+    def test_bel_and_st_terminators_and_csi(self):
+        raw = b"\x1b[0m" + self.OSC_END + self.OSC + b"ok\r\n" + self.OSC_END
+        self.assertEqual(self.feed([raw]).buf, b"ok\n")
+
+    def test_sequence_split_across_reads(self):
+        raw = b"echo __ENDabcd__$?\n" + self.OSC + b"ActiveState=active\n__ENDabcd__0\n"
+        for cut in range(len(raw)):
+            rc, body = self.run_framed([raw[:cut], raw[cut:]])
+            self.assertEqual((rc, body), (0, "ActiveState=active"), cut)
+
+    def test_byte_at_a_time(self):
+        raw = b"echo __ENDabcd__$?\n" + self.OSC + b"b\n" + self.OSC_END + b"__ENDabcd__0\n"
+        self.assertEqual(self.run_framed([raw[i:i + 1] for i in range(len(raw))]), (0, "b"))
+
+    def test_valid_identity_and_persistence_values_after_cleanup(self):
+        u = b"123e4567-e89b-12d3-a456-426614174000"
+        _, body = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + u + b"\n__ENDabcd__0\n"])
+        self.assertTrue(gate.UUID_RE.fullmatch(body))
+        _, body = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + b"b\n__ENDabcd__0\n"])
+        self.assertEqual(body, "b")
+
+    def test_warnings_and_wrong_values_are_preserved(self):
+        _, body = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + b"warning: x\nb\n__ENDabcd__0\n"])
+        self.assertEqual(body, "warning: x\nb")
+        _, body = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + b"wrongb\n__ENDabcd__0\n"])
+        self.assertNotEqual(body, "b")
+        _, body = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + b"ActiveState\nResult=\n__ENDabcd__0\n"])
+        self.assertNotIn("ActiveState", self.props(body))
+        rc, _ = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + b"err\n__ENDabcd__3\n"])
+        self.assertEqual(rc, 3)
+
+    def test_unterminated_sequence_is_bounded(self):
+        vm = self.feed([b"\x1b]3008;" + b"x" * (gate.PENDING_MAX + 10), b"visible\n"])
+        self.assertIn(b"visible", vm.buf)
+
+
 if __name__ == "__main__":
     unittest.main()

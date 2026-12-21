@@ -25,7 +25,12 @@ import time
 
 OVMF_CODE = next((p for p in ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_CODE.fd") if os.path.exists(p)), None)
 OVMF_VARS = next((p for p in ("/usr/share/OVMF/OVMF_VARS_4M.fd", "/usr/share/OVMF/OVMF_VARS.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd") if os.path.exists(p)), None)
-ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\r")
+# Terminal control syntax: CSI, charset selects, OSC (terminated by BEL or ESC-backslash; Flatcar's systemd emits
+# OSC 3008 shell-integration tags between an echoed command and its output) and CR. Plain text is never touched.
+ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r")
+# A control sequence cut off at the end of a read; held back until the rest arrives (never longer than PENDING_MAX).
+ANSI_PARTIAL = re.compile(rb"\x1b(?:\][^\x07\x1b]*\x1b?|\[[0-9;?]*|[()]?)$")
+PENDING_MAX = 4096
 
 
 def sh(*a, **k):
@@ -82,13 +87,25 @@ class VM:
         s.setblocking(False)
         self.t0 = time.time()
 
+    def ingest(self, d):
+        """Normalize terminal controls AFTER reassembling reads, so a sequence split across socket reads is
+        removed whole. An unterminated trailing sequence is held until completed (bounded)."""
+        data = getattr(self, "_pending", b"") + d
+        self._pending = b""
+        clean = ANSI.sub(b"", data)
+        m = ANSI_PARTIAL.search(clean)
+        if m and len(clean) - m.start() <= PENDING_MAX:
+            self._pending = clean[m.start():]
+            clean = clean[:m.start()]
+        self.buf += clean
+
     def _pump(self, timeout):
         import select
         r, _, _ = select.select([self.s], [], [], timeout)
         if r:
             d = self.s.recv(65536)
             if d:
-                self.buf += ANSI.sub(b"", d)
+                self.ingest(d)
         self._rss()
 
     def _rss(self):
@@ -150,7 +167,7 @@ class VM:
         except OSError:
             d = b""
         if d:
-            self.buf += ANSI.sub(b"", d)
+            self.ingest(d)
         else:  # EOF: stop selecting on the socket; the exit check below still bounds the wait
             self.s.close()
             self.s = None
