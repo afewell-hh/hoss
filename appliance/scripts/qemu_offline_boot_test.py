@@ -513,7 +513,7 @@ def check_persistence(lab, vm, tag):
     The marker file must exist, be nonempty and equal its reference copy; the hoss-marker ConfigMap must
     exist with data a=b. Ready/identity alone never count as persistence."""
     rc, out = vm.run(PERSIST_CMD)
-    lab.step(f"{tag}: state + object survived", rc == 0 and out.strip().endswith("b") and "Error" not in out)
+    lab.step(f"{tag}: state + object survived", rc == 0 and out.strip() == "b")
 
 
 def main():

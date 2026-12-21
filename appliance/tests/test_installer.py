@@ -266,7 +266,7 @@ class StateMountTopology(StateBinding):
     """Run the GENERATED installed-node mount helper against fake block topology (lsblk/findmnt/mount)."""
     GUID = "11111111-2222-3333-4444-555555555555"
 
-    def run_helper(self, table, root="/dev/vda9", guid=None, readlink=None):
+    def run_helper(self, table, root="/dev/vda9", guid=None, readlink=None, target_state="parent"):
         """table: rows (name type pkname partuuid partlabel; '-' = empty) or callable(installed_guid) -> rows.
         guid: expected-GUID argument override (default: the GUID the installer generated)."""
         rc, log, g, ign = self.full_run()
@@ -276,12 +276,23 @@ class StateMountTopology(StateBinding):
         script = self.mount_script(ign)
         d = os.path.join(self.t, "topo%d" % len(os.listdir(self.t)))
         os.makedirs(d)
+        # Never touch the host /var: point the helper's mountpoint at a private directory.
+        target = os.path.join(d, "target", "var", "lib", "hoss")
+        if target_state == "file":
+            os.makedirs(os.path.dirname(target)); open(target, "w").write("x")
+        elif target_state == "ro":
+            os.makedirs(os.path.dirname(target)); os.chmod(os.path.dirname(target), 0o500)
+        else:
+            os.makedirs(os.path.dirname(os.path.dirname(target)))
+            os.makedirs(os.path.dirname(target)) if target_state == "parent" else None
+        txt = open(script).read().replace("/var/lib/hoss", target)
+        open(script, "w").write(txt)
         tab, mlog = os.path.join(d, "table"), os.path.join(d, "mounts")
         open(tab, "w").write("\n".join(" ".join(r) for r in table) + "\n")
         fake(os.path.join(d, "findmnt"), f'echo "{root}"\n' if root is not None else "exit 1\n")
         fake(os.path.join(d, "readlink"), f'echo "{readlink}"\n' if readlink else "exit 1\n")
         fake(os.path.join(d, "mountpoint"), "exit 1\n")
-        fake(os.path.join(d, "mount"), f'echo "$@" >> {mlog}\n')
+        fake(os.path.join(d, "mount"), f'for last; do :; done; [ -d "$last" ] || {{ echo "mount: $last: mount point does not exist" >&2; exit 32; }}\necho "$@" >> {mlog}\n')
         fake(os.path.join(d, "lsblk"),
              'col=""; last=""; while [ $# -gt 0 ]; do case "$1" in -dno) shift; col=$1;; *) last=$1;; esac; shift; done\n'
              'dev=${last#/dev/}\n'
@@ -289,7 +300,10 @@ class StateMountTopology(StateBinding):
         env = {"PATH": d + ":" + os.environ["PATH"]}
         r = subprocess.run(["bash", script, guid or g], env=env, capture_output=True, text=True, timeout=30)
         mounts = open(mlog).read() if os.path.exists(mlog) else ""
-        return r.returncode, r.stderr, mounts, g
+        if target_state == "ro":
+            os.chmod(os.path.dirname(target), 0o700)
+        self.last_target = target
+        return r.returncode, r.stderr, mounts.replace(target, "/var/lib/hoss"), g
 
     def good(self, g):
         return [("vda", "disk", "-", "-", "-"), ("vda9", "part", "vda", "aaaa", "ROOT"), ("vda10", "part", "vda", g, "HOSS-STATE")]
@@ -301,6 +315,25 @@ class StateMountTopology(StateBinding):
         rc, err, mounts, _ = self.run_helper(self.good)
         self.assertEqual(rc, 0, err)
         self.assertEqual(mounts.strip(), "-t ext4 -o noatime /dev/vda10 /var/lib/hoss")
+
+    def test_fresh_absent_mountpoint_is_created_before_mount(self):
+        rc, err, mounts, _ = self.run_helper(self.good, target_state="absent")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.isdir(self.last_target))
+        self.assertIn("/dev/vda10 /var/lib/hoss", mounts)
+
+    def test_mountpoint_creation_failure_fails_closed(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        for st in ("file", "ro"):
+            rc, err, mounts, _ = self.run_helper(self.good, target_state=st)
+            self.assertNotEqual(rc, 0, st)
+            self.assertEqual(mounts, "", st)
+
+    def test_ignition_declares_mountpoint_directory(self):
+        rc, log, guid, ign = self.full_run()
+        self.assertEqual(rc, 0, log)
+        self.assertIn("/var/lib/hoss", [d["path"] for d in ign["storage"]["directories"]])
 
     def test_attacker_disk_with_same_partuuid_is_never_mounted(self):
         """Genuine OS disk vda; attacker disk vdb carries the SAME PARTUUID (authentic k3s + evil manifest)."""

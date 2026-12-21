@@ -160,6 +160,9 @@ dev=/dev/$st
 got=$(one PARTUUID "$dev") || die "state partition has no GUID"
 [ "$(printf '%s' "$got" | tr 'A-F' 'a-f')" = "$GUID" ] || die "state partition GUID mismatch"
 mountpoint -q /var/lib/hoss && die "/var/lib/hoss is already mounted"
+# A oneshot unit (unlike a .mount unit) does not create its target. Create it here, fail closed if that fails.
+mkdir -p -m 0755 /var/lib/hoss || die "cannot create /var/lib/hoss mountpoint"
+[ -d /var/lib/hoss ] || die "/var/lib/hoss is not a directory"
 exec mount -t ext4 -o noatime "$dev" /var/lib/hoss
 MOUNTEOF
 MOUNT_SRC="data:,$(jq -rn --rawfile s "$WORK/state-mount.sh" '$s|@uri')"
@@ -167,7 +170,7 @@ KEYS_JSON=$(printf '%s\n' "${KEYS[@]}" | jq -R . | jq -s .)
 jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg guid "$STATE_GUID" --arg ksum "$K3S_SUM_SRC" --arg msrc "$MOUNT_SRC" '
 { ignition:{version:"3.3.0"},
   passwd:{users:[ {name:"root",passwordHash:$hash}, {name:"core",sshAuthorizedKeys:$keys} ]},
-  storage:{files:[
+  storage:{directories:[{path:"/var/lib/hoss",mode:493,overwrite:false}],files:[
     {path:"/etc/hostname",mode:420,overwrite:true,contents:{source:("data:,"+$host)}},
     {path:"/etc/hoss/state-mount.sh",mode:493,overwrite:true,contents:{source:$msrc}},
     {path:"/etc/hoss/k3s.sha256",mode:292,overwrite:true,contents:{source:$ksum}},

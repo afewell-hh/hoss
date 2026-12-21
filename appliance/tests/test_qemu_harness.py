@@ -452,6 +452,13 @@ class PersistenceTests(Base):
 
     def test_wrong_configmap_value_fails(self):
         self.assertIsNotNone(self.lab_run(0, "x"))
+        self.assertIsNotNone(self.lab_run(0, "wrongb"))
+        self.assertIsNotNone(self.lab_run(0, "bb"))
+
+    def test_extra_output_fails(self):
+        self.assertIsNotNone(self.lab_run(0, "b\nError from server"))
+        self.assertIsNotNone(self.lab_run(0, "warning: x\nb"))
+        self.assertIsNotNone(self.lab_run(0, ""))
 
     def test_probe_runs_for_both_restart_paths(self):
         src = open(gate.__file__).read()
