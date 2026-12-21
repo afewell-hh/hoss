@@ -427,6 +427,7 @@ def boot_installed(lab, name, disk, vars_fd, password, login_timeout=600):
     vm.expect(r"[Pp]assword: ", 30)
     vm.send(password)
     vm.expect(r"[#\$] ", 60, "root shell")
+    disable_history(vm)   # BEFORE any probe that carries a credential (T8 sends the seed hash/password in a command)
     quiet_console(vm)
     return vm, t_login
 
@@ -438,6 +439,17 @@ def boot_installed(lab, name, disk, vars_fd, password, login_timeout=600):
 # Limitation: messages already in flight, or a console-level alert/panic, can still interleave; any such corruption
 # fails the exact-value probes closed rather than being filtered out.
 QUIET_CMD = "dmesg -n 1"
+
+
+# Shell history would persist credential-bearing probe commands into ~/.bash_history and fail T8 on the harness's own
+# traffic. Disable it in EVERY console session (each boot logs in afresh); T8 does not exempt history files.
+HISTORY_OFF_CMD = "set +o history; unset HISTFILE; HISTSIZE=0; HISTFILESIZE=0; rm -f ~/.bash_history"
+
+
+def disable_history(vm):
+    rc, _ = vm.run(HISTORY_OFF_CMD, 30)
+    if rc != 0:
+        raise InstrumentationError(f"could not disable shell history (exit {rc}); credential probes would be recorded")
 
 
 def quiet_console(vm):
@@ -508,6 +520,24 @@ def check_state_mount(lab, vm, tag, wait=90, interval=5):
         time.sleep(interval)
     collect_state_diagnostics(lab, vm, tag)
     raise StateStartupError(f"{tag}: {why}")
+
+
+RESTART_READY_DEADLINE = 300   # installer-contract T6: Ready within five minutes of the restart
+
+
+def wait_ready_after_restart(vm, deadline=RESTART_READY_DEADLINE):
+    """Ready deadline measured from VM startup (vm.t0), so firmware/boot/login/state-mount time counts.
+    Only the remaining time is given to the probe; a late success is still a failure."""
+    remaining = deadline - (time.time() - vm.t0)
+    if remaining <= 0:
+        raise TimeoutError(f"{vm.name}: {deadline}s from VM start elapsed before the Ready probe could begin")
+    try:
+        t, out = wait_ready(vm, remaining)
+    except TimeoutError:
+        raise TimeoutError(f"{vm.name}: node not Ready within {deadline}s of VM start")
+    if time.time() - vm.t0 > deadline:
+        raise TimeoutError(f"{vm.name}: node Ready only after the {deadline}s deadline from VM start")
+    return time.time() - vm.t0, out
 
 
 def wait_ready(vm, timeout=600):
@@ -821,14 +851,14 @@ def main():
             lab.save_log(vm)
             vm, t_login = boot_installed(lab, f"{name}-boot2", disk, v, seed["password"])
             check_state_mount(lab, vm, f"T6 {name} reboot")
-            t, _ = wait_ready(vm)
+            t, _ = wait_ready_after_restart(vm)
             lab.step(f"T6 {name}: Ready after reboot", True, seconds=round(t, 1))
             check_persistence(lab, vm, f"T6 {name} after reboot")
             lab.step(f"T6 {name}: same identity after reboot", identity(vm) == ids[name])
             vm.kill(); lab.save_log(vm)
             vm, t_login = boot_installed(lab, f"{name}-boot3", disk, v, seed["password"])  # hard power-off == kill above
             check_state_mount(lab, vm, f"T6 {name} power-off")
-            t, _ = wait_ready(vm)
+            t, _ = wait_ready_after_restart(vm)
             lab.step(f"T6 {name}: Ready after hard power-off", True, seconds=round(t, 1))
             check_persistence(lab, vm, f"T6 {name} after hard power-off")
             lab.step(f"T6 {name}: same identity after power-off", identity(vm) == ids[name])

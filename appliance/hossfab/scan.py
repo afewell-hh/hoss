@@ -90,9 +90,20 @@ def _scan_file(path, where, canaries, depth, tmp, pat=True):
         _scan_stream(f, where, canaries, pat)
 
 
+def _is_tar_header(head):
+    """Any tar variant (V7, ustar, GNU, pax): a valid header checksum (octal, bytes 148..156 counted as spaces)."""
+    if len(head) < 512 or head[:512] == b"\0" * 512:
+        return False
+    try:
+        want = int(head[148:156].split(b"\0")[0].strip() or b"x", 8)
+    except ValueError:
+        return False
+    return want == sum(head[:148]) + 8 * 32 + sum(head[156:512])
+
+
 def _looks_nested(head):
-    return (head[:3] == b"BZh" or head[:2] == b"\x1f\x8b" or head[:4] == b"\x28\xb5\x2f\xfd"
-            or head[:6] == b"\xfd7zXZ\x00" or head[257:262] == b"ustar")
+    return (_is_tar_header(head) or head[:3] == b"BZh" or head[:2] == b"\x1f\x8b" or head[:4] == b"\x28\xb5\x2f\xfd"
+            or head[:6] == b"\xfd7zXZ\x00")
 
 
 def _scan_decompressed(stream, where, canaries, depth, tmp, pat=True):

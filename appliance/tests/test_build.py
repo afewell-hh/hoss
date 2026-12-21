@@ -255,3 +255,39 @@ class Build(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TarVariantRecognition(unittest.TestCase):
+    """Compressed V7 (non-ustar) tar members must still be recursed into."""
+    def _v7(self, name, data):
+        hdr = bytearray(512)
+        hdr[0:len(name)] = name.encode(); hdr[100:108] = b"0000644\0"; hdr[108:116] = b"0000000\0"; hdr[116:124] = b"0000000\0"
+        hdr[124:136] = b"%011o\0" % len(data); hdr[136:148] = b"00000000000\0"; hdr[156:157] = b"0"
+        hdr[148:156] = b"        "
+        hdr[148:156] = b"%06o\0 " % sum(hdr)
+        return bytes(hdr) + data + b"\0" * (-len(data) % 512) + b"\0" * 1024
+
+    def test_header_detection(self):
+        from hossfab import scan
+        t = self._v7("a", b"hello")
+        self.assertNotEqual(t[257:262], b"ustar")
+        self.assertTrue(scan._is_tar_header(t[:512]))
+        self.assertFalse(scan._is_tar_header(b"\0" * 512))
+        self.assertFalse(scan._is_tar_header(b"BZ" + b"x" * 510))
+        bad = bytearray(t[:512]); bad[0] ^= 1
+        self.assertFalse(scan._is_tar_header(bytes(bad)))
+
+    def test_gzip_wrapped_v7_tar_with_gzip_member_canary_is_found(self):
+        import gzip, tempfile
+        from hossfab import scan
+        from hossfab.errors import HossfabError
+        canary = b"CANARY-V7-0123456789"
+        inner = gzip.compress(b"x" * 100 + canary)
+        outer = gzip.compress(self._v7("m.gz", inner))
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.tar.gz"); open(p, "wb").write(outer)
+            with self.assertRaises(scan.Finding):
+                scan._scan_file(p, "t", [canary], 0, d)
+            clean = os.path.join(d, "c.tar.gz")
+            open(clean, "wb").write(gzip.compress(self._v7("m.gz", gzip.compress(b"nothing"))))
+            scan._scan_file(clean, "t", [canary], 0, d)   # control: no finding

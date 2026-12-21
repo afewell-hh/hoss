@@ -278,6 +278,16 @@ class CredentialUrls(unittest.TestCase):
                 self.assertEqual(code, 4, tok)
                 self.assertNotIn(tok, out + err)
 
+    def test_alphabet_only_path_bearers_rejected_without_echo(self):
+        for tok in ("qwertyuiopasdfghjklzxcvbnmqwertyuiopasdfghjklzx"[:51] + "mzpqkxjvbw",
+                    "kqzjxwvpmbtnhgfdsrlcyaeiouqzjxwvpkmbtnhgfdsr",
+                    "QWERTYUIOPASDFGHJKLZXCVBNMqwertyuiopasdfghjk"):
+            doc = example_doc()
+            self._art(doc, "k3s-binary")["source"] = "https://registry.example/v1.37.3%2Bk3s1/" + tok + "/k3s"
+            code, out, err = check(doc)
+            self.assertEqual(code, 4, tok)
+            self.assertNotIn(tok, out + err)
+
     def test_pinned_example_and_word_urls_still_valid(self):
         from hossfab import lint
         self.assertIsNone(lint.value_rule("https://example.org/k3s-airgap-images-amd64-release-notes-for-the-pinned-version.tar.zst"))

@@ -997,5 +997,56 @@ class TerminalControlTests(Base):
         self.assertIn(b"visible", vm.buf)
 
 
+class HistoryAndDeadlineTests(Base):
+    def test_history_disabled_command_and_failure_fatal(self):
+        for frag in ("set +o history", "unset HISTFILE", "HISTSIZE=0"):
+            self.assertIn(frag, gate.HISTORY_OFF_CMD)
+        class V(FakeVM):
+            def __init__(s, rc):
+                super().__init__([]); s.rc = rc; s.cmds = []
+            def run(s, cmd, timeout=60):
+                s.cmds.append(cmd); return (s.rc, "")
+        v = V(0); gate.disable_history(v); self.assertEqual(v.cmds, [gate.HISTORY_OFF_CMD])
+        with self.assertRaises(gate.InstrumentationError):
+            gate.disable_history(V(1))
+
+    def test_history_disabled_before_quiet_and_every_probe_in_boot_installed(self):
+        import inspect
+        src = inspect.getsource(gate.boot_installed)
+        self.assertLess(src.index("disable_history(vm)"), src.index("quiet_console(vm)"))
+        self.assertNotIn("bash_history", gate.t8_scan_cmd("$6$abcdefgh$" + "A" * 20, "pwpwpwpwpw") .replace("rm -f", ""))
+
+    class V:
+        name = "vm"
+        def __init__(s, age): s.t0 = time.time() - age
+
+    def test_restart_deadline_counts_time_since_vm_start(self):
+        calls = []
+        orig = gate.wait_ready
+        gate.wait_ready = lambda vm, timeout=600: (calls.append(timeout), (1.0, "Ready"))[1]
+        try:
+            t, _ = gate.wait_ready_after_restart(self.V(100))
+            self.assertLessEqual(calls[0], 201); self.assertGreater(calls[0], 195)  # not the 600s default
+            with self.assertRaises(TimeoutError):
+                gate.wait_ready_after_restart(self.V(301))   # login/mount already consumed the budget
+            self.assertEqual(len(calls), 1)
+        finally:
+            gate.wait_ready = orig
+
+    def test_late_success_and_probe_timeout_both_fail(self):
+        orig = gate.wait_ready
+        try:
+            gate.wait_ready = lambda vm, timeout=600: (_ for _ in ()).throw(TimeoutError("x"))
+            with self.assertRaises(TimeoutError):
+                gate.wait_ready_after_restart(self.V(10))
+            def late(vm, timeout=600):
+                vm.t0 -= 1000; return (1.0, "Ready")
+            gate.wait_ready = late
+            with self.assertRaises(TimeoutError):
+                gate.wait_ready_after_restart(self.V(10))
+        finally:
+            gate.wait_ready = orig
+
+
 if __name__ == "__main__":
     unittest.main()

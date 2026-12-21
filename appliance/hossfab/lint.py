@@ -34,7 +34,7 @@ def entropy_hit(text):
         # No bare-64-hex exemption: a digest is exempt only where its FIELD is known (`*.sha256`, handled in
         # lint_config) or as the `@sha256:` suffix of an OCI ref (stripped above). A 64-hex run in a URL path
         # or any other value can be a reusable bearer and is treated as a secret.
-        if _entropy(tok) < 3.8 or not any(c.isdigit() for c in tok):
+        if _entropy(tok) < 3.8:
             continue
         has_upper = any(c.isupper() for c in tok)
         hex_only = re.fullmatch(r"[0-9a-f]+", tok) is not None
