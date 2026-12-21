@@ -45,7 +45,7 @@ def _fetch_into_cache(url, dest_path):
     except Exception as e:  # noqa: BLE001 - any transport failure is a fetch failure; message carries no secrets
         if os.path.exists(tmp):
             os.unlink(tmp)
-        raise HossfabError(ARTIFACT, f"fetch failed for {url}: {type(e).__name__}")
+        raise HossfabError(ARTIFACT, f"fetch failed ({type(e).__name__}; source URL withheld)")
 
 
 def verify_gpg(blob, sig, fingerprint, name):

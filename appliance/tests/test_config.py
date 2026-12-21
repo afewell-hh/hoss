@@ -190,3 +190,54 @@ class CanonicalEmbed(unittest.TestCase):
         emb = config.canonical_config_bytes(doc)
         self.assertNotIn(canary.encode(), emb)
         self.assertEqual(yaml.safe_load(emb), example_doc())
+
+
+class CredentialUrls(unittest.TestCase):
+    CANARY = "example-pass"
+    K3S = "https://operator:example-pass@registry.example/v1.37.3%2Bk3s1/k3s"
+
+    def _art(self, doc, name):
+        return next(a for a in doc["artifacts"] if a["name"] == name)
+
+    def test_userinfo_in_source_rejected_without_echo(self):
+        doc = example_doc()
+        self._art(doc, "k3s-binary")["source"] = self.K3S
+        code, out, err = check(doc)
+        self.assertEqual(code, 4, out)
+        self.assertNotIn(self.CANARY, out + err)
+        self.assertNotIn("operator", out + err)
+
+    def test_userinfo_query_and_fragment_in_signature_source_rejected(self):
+        for bad in ("https://u:example-pass@keys.example/x.sig", "https://keys.example/x.sig?token=example-pass",
+                    "https://keys.example/x.sig#example-pass"):
+            doc = example_doc()
+            self._art(doc, "flatcar-image")["signature"]["source"] = bad
+            code, out, err = check(doc)
+            self.assertEqual(code, 4, bad)
+            self.assertNotIn(self.CANARY, out + err)
+
+    def test_query_in_source_rejected(self):
+        doc = example_doc()
+        a = self._art(doc, "k3s-binary")
+        a["source"] = a["source"] + "?sig=example-pass"
+        code, out, err = check(doc)
+        self.assertEqual(code, 4)
+        self.assertNotIn(self.CANARY, out + err)
+
+    def test_clean_https_and_file_sources_still_valid(self):
+        doc = example_doc()
+        self.assertEqual(check(doc)[0], 0)
+        a = self._art(doc, "k3s-binary")
+        a["source"] = "file:///tmp/v1.37.3%2Bk3s1/k3s"
+        self.assertEqual(check(doc)[0], 0)
+
+    def test_fetch_error_withholds_url(self):
+        from hossfab import artifacts
+        from hossfab.errors import HossfabError
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                artifacts._fetch_into_cache("file:///nonexistent/example-pass/k3s", os.path.join(d, "c", "x"))
+            except HossfabError as e:
+                self.assertNotIn(self.CANARY, str(e))
+            else:
+                self.fail("expected HossfabError")

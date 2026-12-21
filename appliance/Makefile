@@ -3,7 +3,7 @@ PY ?= python3
 EXAMPLE := examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml
 
 .PHONY: test test-qemu-harness test-config test-build validate-example lint-installer
-test: test-config test-qemu-harness test-build lint-installer validate-example
+test: test-config test-qemu-harness test-installer test-build lint-installer validate-example
 
 test-config:
 	cd tests && $(PY) -m unittest test_config

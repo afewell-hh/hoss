@@ -224,21 +224,26 @@ class Lab:
         return vm
 
     def disk_hash(self, disk):
-        # logical content hash of a qcow2 (convert to raw stream)
-        # A failed conversion must never yield a digest: it would compare equal to another failure.
-        with tempfile.TemporaryFile() as errf:
-            p = subprocess.Popen([self.qemu_img, "convert", "-O", "raw", disk, "/dev/stdout"], stdout=subprocess.PIPE, stderr=errf)
-            h = hashlib.sha256()
+        """sha256 of the guest-visible (logical) disk content.
+        qemu-img cannot write raw output to a pipe (/dev/stdout is not seekable), so convert into a
+        seekable temp file inside the private lab dir. A failed or empty conversion never yields a digest:
+        it would compare equal to another failure and fake "unchanged disk" evidence."""
+        fd, raw = tempfile.mkstemp(prefix="diskhash-", suffix=".raw", dir=self.tmp)
+        os.close(fd)
+        try:
+            r = subprocess.run([self.qemu_img, "convert", "-O", "raw", disk, raw], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, timeout=1800)
+            if r.returncode != 0:
+                raise RuntimeError(f"disk_hash: qemu-img convert failed (exit {r.returncode}): "
+                                   + r.stderr.decode(errors="replace")[-200:].strip())
+            if os.path.getsize(raw) == 0:
+                raise RuntimeError("disk_hash: qemu-img convert produced empty output")
+            return sha256(raw)
+        finally:
             try:
-                for c in iter(lambda: p.stdout.read(1 << 22), b""):
-                    h.update(c)
-            finally:
-                p.stdout.close()
-                rc = p.wait()
-            if rc != 0:
-                errf.seek(0)
-                raise RuntimeError(f"disk_hash: qemu-img convert failed (exit {rc}): " + errf.read().decode(errors="replace")[-200:].strip())
-        return h.hexdigest()
+                os.unlink(raw)
+            except OSError:
+                pass
 
     def save_log(self, vm):
         try:

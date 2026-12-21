@@ -1,7 +1,7 @@
 """hossfab.yaml schema, validation and the `init` skeleton (ADR §5)."""
 import os
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import yaml
 
@@ -134,6 +134,20 @@ def _get(d, dotted, default=None):
     return d
 
 
+def url_credential_problem(url):
+    """Reason string if the URL could carry credentials (userinfo, query, fragment); never echoes the value."""
+    try:
+        u = urlsplit(url)
+        _ = u.port
+    except ValueError:
+        return "malformed URL"
+    if "@" in u.netloc or u.username is not None or u.password is not None:
+        return "URL must not contain userinfo (credentials)"
+    if u.query or u.fragment:
+        return "URL must not contain a query or fragment (possible credential material)"
+    return None
+
+
 def artifact_cache_path(cache_dir, sha256):
     return os.path.join(cache_dir, "sha256", sha256)
 
@@ -247,6 +261,8 @@ def validate(doc, base_dir="."):
             errors.append((f"{p}.source", "unresolved placeholder or missing"))
         elif not (src.startswith("https://") or src.startswith("file://")):
             errors.append((f"{p}.source", "must be an https:// or file:// URL"))
+        elif url_credential_problem(src):
+            secrets.append((f"{p}.source", url_credential_problem(src)))
         sha = a.get("sha256")
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
             if f"{p}.sha256" not in secret_paths:
@@ -256,8 +272,13 @@ def validate(doc, base_dir="."):
             if not isinstance(sig, dict) or set(sig) - SIG_KEYS or not {"source", "key_fingerprint"} <= set(sig):
                 errors.append((f"{p}.signature", "must be {source, key_fingerprint}"))
             else:
-                if PLACEHOLDER_RE.search(str(sig["source"])):
+                ss = sig["source"]
+                if not isinstance(ss, str) or PLACEHOLDER_RE.search(ss):
                     errors.append((f"{p}.signature.source", "unresolved placeholder"))
+                elif not (ss.startswith("https://") or ss.startswith("file://")):
+                    errors.append((f"{p}.signature.source", "must be an https:// or file:// URL"))
+                elif url_credential_problem(ss):
+                    secrets.append((f"{p}.signature.source", url_credential_problem(ss)))
                 if not FPR_RE.match(str(sig["key_fingerprint"])):
                     errors.append((f"{p}.signature.key_fingerprint", "must be 40 uppercase hex chars"))
     for n in REQUIRED_ARTIFACTS:

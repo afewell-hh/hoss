@@ -3,6 +3,7 @@ guests are replaced by tiny fake processes through the Lab.cmd_override seam. Th
 import importlib.util
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -174,8 +175,9 @@ class DiskHashTests(Base):
         self.lab.qemu_img = p
 
     def test_success_control_returns_digest_of_stream(self):
-        self.fake_img("printf abc")
+        self.fake_img('for a; do o=$a; done; printf abc > "$o"')
         self.assertEqual(self.lab.disk_hash("x"), gate.hashlib.sha256(b"abc").hexdigest())
+        self.assertEqual([f for f in os.listdir(self.lab.tmp) if f.startswith("diskhash-")], [])
 
     def test_empty_failed_conversion_raises(self):
         self.fake_img("echo 'qemu-img: could not open' >&2; exit 1")
@@ -183,14 +185,53 @@ class DiskHashTests(Base):
             self.lab.disk_hash("x")
 
     def test_partial_then_failed_conversion_raises(self):
-        self.fake_img("printf partial; exit 1")
+        self.fake_img('for a; do o=$a; done; printf partial > "$o"; exit 1')
         with self.assertRaisesRegex(RuntimeError, "exit 1"):
             self.lab.disk_hash("x")
+
+    def test_empty_successful_output_raises_and_cleans_up(self):
+        self.fake_img("exit 0")
+        with self.assertRaisesRegex(RuntimeError, "empty"):
+            self.lab.disk_hash("x")
+        self.assertEqual([f for f in os.listdir(self.lab.tmp) if f.startswith("diskhash-")], [])
 
     def test_two_failures_never_compare_equal_as_unchanged(self):
         self.fake_img("exit 2")
         with self.assertRaises(RuntimeError):
             self.lab.disk_hash("x") == self.lab.disk_hash("x")
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img (qemu-utils) not installed")
+class RealQemuImgTests(Base):
+    """Real qemu-img, tiny disk, no VM/KVM. Catches interoperability the fakes cannot (e.g. non-seekable output)."""
+    def mk(self, name, content=None):
+        d = os.path.join(self.lab.tmp, name)
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", d, "1M"], check=True)
+        if content:
+            subprocess.run(["qemu-io", "-c", f"write -P {content} 0 4096", "-f", "qcow2", d], check=True, capture_output=True)
+        return d
+
+    def test_real_control_is_stable_and_detects_change(self):
+        d = self.mk("a.qcow2")
+        h1 = self.lab.disk_hash(d)
+        self.assertRegex(h1, r"^[0-9a-f]{64}$")
+        self.assertEqual(h1, self.lab.disk_hash(d))
+        self.assertNotEqual(h1, self.lab.disk_hash(self.mk("b.qcow2", "0x5a")))
+        self.assertEqual([f for f in os.listdir(self.lab.tmp) if f.startswith("diskhash-")], [])
+
+    def test_real_missing_and_garbage_disk_raise(self):
+        with self.assertRaises(RuntimeError):
+            self.lab.disk_hash(os.path.join(self.lab.tmp, "missing.qcow2"))
+        g = os.path.join(self.lab.tmp, "garbage.qcow2")
+        with open(g, "wb") as f:
+            f.write(b"\0" * 100)
+        # raw-probed garbage converts fine as raw; a truncated qcow2 header must not
+        good = self.mk("t.qcow2")
+        with open(good, "r+b") as f:
+            f.truncate(20)
+        with self.assertRaises(RuntimeError):
+            self.lab.disk_hash(good)
+        self.assertEqual([f for f in os.listdir(self.lab.tmp) if f.startswith("diskhash-")], [])
 
 
 class FakeVM:
