@@ -124,7 +124,10 @@ for i in "${!TOPOLOGIES[@]}"; do
   topology="${TOPOLOGIES[$i]}"
 
   # Create per-target artifact directory
+  # Clear anything from a previous invocation so a stale result.json can never
+  # stand in for a crashed current worker.
   target_dir="${ARTIFACT_DIR}/target-$i"
+  rm -rf "$target_dir"
   mkdir -p "$target_dir"
 
   # Launch validation in background
@@ -143,11 +146,13 @@ for i in "${!TOPOLOGIES[@]}"; do
 
     if [[ "$topology" == "." ]]; then
       # Current directory mode (fab.yaml in current dir)
-      {
-        hhfab init --dev
-        hhfab vlab gen
-        hhfab validate
-      } >> "$validation_log" 2>&1 || validation_status=$?
+      # Each required command must succeed: inside an `|| ...` list errexit is
+      # disabled, so propagate every failure explicitly.
+      (
+        hhfab init --dev || exit $?
+        hhfab vlab gen || exit $?
+        hhfab validate || exit $?
+      ) >> "$validation_log" 2>&1 || validation_status=$?
     else
       # Topology file mode: every counted success needs a real hhfab run (exit 0).
       # The tool's contract is a workdir (fab.yaml + wiring includes); a single
@@ -165,11 +170,12 @@ for i in "${!TOPOLOGIES[@]}"; do
         scratch=$(mktemp -d "${TMPDIR:-/tmp}/hoss-target-$i-XXXXXX") || { echo "[target-$i] ERROR: cannot create scratch dir" >> "$validation_log"; exit 1; }
         abs_topology="$(cd "$(dirname "$topology")" && pwd)/$(basename "$topology")"
         (
-          cd "$scratch"
+          # errexit is ineffective in an `|| ...` list: check both commands explicitly.
+          cd "$scratch" || exit 1
           echo "[target-$i] + hhfab init --dev --wiring $abs_topology"
-          hhfab init --dev --wiring "$abs_topology"
+          hhfab init --dev --wiring "$abs_topology" || exit $?
           echo "[target-$i] + hhfab validate"
-          hhfab validate
+          hhfab validate || exit $?
         ) >> "$validation_log" 2>&1 || validation_status=$?
         echo "[target-$i] hhfab exit status: $validation_status" >> "$validation_log"
         rm -rf "$scratch"

@@ -102,6 +102,7 @@ cat > "$FH/hhfab" <<'FAKE'
 #!/usr/bin/env bash
 echo "hhfab $* (cwd=$PWD)" >> "$HHFAB_CALLS"
 [[ "${1:-}" == "--version" ]] && { echo "hhfab fake"; exit 0; }
+[[ "${1:-}" == "init" && -n "${FAKE_INIT_FAIL:-}" ]] && { echo "init error" >&2; exit 4; }
 [[ "${1:-}" == "validate" && -n "${FAKE_VALIDATE_FAIL:-}" ]] && { echo "validation error" >&2; exit 3; }
 [[ "${1:-}" == "validate" && -n "${FAKE_VALIDATE_WARN:-}" ]] && echo "WRN something suspicious"
 exit 0
@@ -136,10 +137,25 @@ check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0' $SU
 check grep -q 'unsupported input type' .artifacts/review-kit/target-0/validation.log
 FAKE_VALIDATE_FAIL=1 PATH="$FH:$PATH" runv "samples/good.yaml"
 check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0 and .counts.failures==1' $SUM >/dev/null
-# hhfab missing (jq-only PATH extension, no fake)
-runv "samples/good.yaml"
+# init fails but validate would succeed: must still be a failed target
+FAKE_INIT_FAIL=1 PATH="$FH:$PATH" runv "samples/good.yaml"
+check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0 and .counts.failures==1' $SUM >/dev/null
+check bash -c '! grep -q "hhfab validate" calls.txt'   # fake validate would succeed; init failure alone must fail the target
+# hhfab missing: explicit tools-only PATH without hhfab (independent of host install)
+TOOLS="$WORK/tools"; mkdir -p "$TOOLS"
+for t in bash jq sha256sum awk grep sed find mktemp date hostname uname tr head wc dirname basename cat rm mkdir sort env; do
+  p="$(command -v "$t" 2>/dev/null || true)"; [[ -n "$p" ]] && ln -sf "$p" "$TOOLS/$t"
+done
+check bash -c '! PATH="'"$TOOLS"'" command -v hhfab'
+PATH="$TOOLS" runv "samples/good.yaml"
 check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0' $SUM >/dev/null
 check grep -q 'hhfab not found' .artifacts/review-kit/target-0/validation.log
+# Stale result + crashed worker: a previous ok result must not count for this run
+rm -rf "$WORK/v" && mkdir -p "$WORK/v/samples/" "$WORK/v/.artifacts/review-kit/target-0" && cd "$WORK/v"
+printf 'kind: Switch\n' > samples/good.yaml
+printf '{"path":"samples/good.yaml","status":"ok","validated":1,"warnings":0,"failures":0}' > .artifacts/review-kit/target-0/result.json
+rc=0; PATH="$FH:$PATH" TMPDIR="$WORK/does-not-exist" STRICT=true HHFAB_CALLS="$PWD/calls.txt" HHFAB_MATRIX="samples/good.yaml" bash "$ROOT/scripts/hhfab-validate.sh" >v.log 2>&1 || rc=$?
+check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0' $SUM >/dev/null
 # Mixed: one good + one bad => overall failed, only the good one counted
 PATH="$FH:$PATH" runv "$(printf 'samples/good.yaml\nsamples/empty.yaml')"
 check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==1 and .counts.failures==1' $SUM >/dev/null
