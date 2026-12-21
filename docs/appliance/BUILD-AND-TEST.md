@@ -42,6 +42,8 @@ About 8 GiB free disk (the build unpacks the ISO once for scanning) and ~1.5 min
 sudo apt-get install -y python3-yaml xorriso grub-efi-amd64-bin mtools dosfstools gnupg zstd
 ```
 
+Scan-time tools (needed only when the payload contains that filesystem; the pinned Flatcar image needs all of them): `e2fsprogs` (`debugfs`, ext4 OEM/ROOT), `btrfs-progs` (`btrfs restore`, USR-A), `squashfs-tools` (`unsquashfs`), `p7zip-full`/`7zip` (`7z`, vfat ESP) and `erofs-utils` (`fsck.erofs`, the erofs sysext images under `/usr/share/flatcar/sysext`). A missing one fails the scan with exit 7 (no ISO published), never a silent skip.
+
 ## Build
 
 ```
@@ -137,6 +139,17 @@ Codex security finding (`discussion_r4997353294`): the installer asks on the ins
 
 The QEMU runner fails (never passes) when a probe itself is faulty: pod queries must exit 0 with parseable rows including `kube-system` (bounded 300s wait for pods to settle), `curl` must exist and exit 7 or 28 for the egress-blocked claim, and `crictl images` must succeed. Covered by `tests/test_qemu_harness.py::ProbeIntegrityTests` with scripted fake serial answers; these are not boot evidence.
 
+## Post-build scanner: disk-image coverage
+
+A raw disk image (the decompressed Flatcar `.bin.bz2`) or a bare filesystem is **inspected, not treated as opaque bytes**. `hossfab/diskscan.py` parses the GPT (checksums verified), carves each partition sparsely from the stream, extracts the filesystem in user space (no mounts, loop devices or root) and runs every regular file back through the recursive scanner, so a gzip/zstd/bzip2/xz or tar layer inside a file in the image is unpacked and searched. Nested images (the btrfs `/usr` holds erofs sysext images with their own GPT) recurse to `MAX_DEPTH`.
+
+- **Supported:** GPT with 512-byte sectors; ext2/3/4, btrfs, squashfs, vfat, erofs. Raw-scanned only (no filesystem to unpack): BIOS-boot and dm-verity hash/signature partitions, and all-zero partitions.
+- **Fails closed (exit 6):** MBR or 4Kn tables, bad GPT checksums, overlapping/out-of-range/truncated partitions, a non-empty partition with an unrecognised filesystem, an unsupported filesystem magic (xfs, ntfs, iso9660, f2fs), an extractor error or timeout. A missing extractor tool exits 7.
+- **Bounds:** 32 GiB image, 16 GiB per partition, 4 GiB per extracted file (`RLIMIT_FSIZE`), 16 GiB / 1,000,000 files extracted per filesystem, 1800 s per extractor. Extractors run in their own process group and are killed on timeout or error; extraction trees and carved partitions are deleted after each partition (permissions are normalised first). There are no mounts to clean up.
+- **Limit:** bytes outside a filesystem (partition slack, verity trees, deleted blocks, gaps) are searched only as raw bytes, so a plain-text canary there is found but a compressed one is not.
+
+Regression fixtures (`make test-scan-disk`, Linux, no root): a bzip2-wrapped GPT+ext4 image with a gzip canary file (found), a clean control, btrfs/squashfs/erofs variants, slack/boot-partition canaries, and fail-closed cases (unknown filesystem, MBR, bad checksums, truncation, missing tool, timeout with process-group kill, size/file-count bounds). `HOSSFAB_REAL_FLATCAR_IMAGE=/path/flatcar_production_image.bin.bz2 python3 -m unittest tests.test_scan_disk` scans a real image (4757.2.6: clean, about 55 s).
+
 ## T8 secret-leak scan and first-boot scrub
 
 T8 requires the seed hash and console password to exist only in `/etc/shadow` and `/usr/share/oem/config.ign`.
@@ -144,6 +157,6 @@ T8 requires the seed hash and console password to exist only in `/etc/shadow` an
 - **Enumeration:** `find -xdev` prunes `nsfs`, `proc` and `sysfs` mounts (for example `/run/netns/cni-*`, which fail on read with EINVAL), then `grep -lF -f` runs on regular files. Grep exit 2, a find error or an unreadable file prints `T8GREPERR` and fails the gate, so errors are never suppressed. Only the two absolute paths above are exempt.
 - **Secrets stay out of argv:** the patterns are written to a file under `/dev/shm` by the shell builtin `printf`. No external process carries them, so audit/execve logging cannot copy them into the journal. Probe shell history is disabled.
 - **Observed copies:** Ignition leaves `/etc/shadow-` (shadow-utils backup) and `/run/ignition.json`. `hoss-scrub.service` (one-shot, `/opt/bin/hoss-scrub.sh`, ordered before `hoss-k3s.service`) removes them, flushes, rotates and vacuums the journal, then writes `/etc/hoss/scrubbed`.
-- **Journal match:** on a match the gate prints only the syslog identifier (`T8SRC`), never values.
+- **Journal match:** the journal is dumped with `journalctl --output=export`, which carries every decoded field (including `_CMDLINE`, `_COMM`, `_EXE`; the default and `-a` short formats omit them), and searched with `grep -aF`. On a match the gate prints only the field name (`T8SRC`, or `binary-field`), never values. Negative controls cover a credential in a text and in a length-prefixed `_CMDLINE`.
 
 Limitations: none of this has been run on real Flatcar. The true journal source was not observed (hypothesis: Ignition or process-argument logging), and the effect of `journalctl --vacuum-size=1` is unverified. The lead's cloud replay must confirm both.

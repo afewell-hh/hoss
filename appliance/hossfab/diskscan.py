@@ -1,0 +1,450 @@
+"""Disk-image inspection for the post-build scan (ADR §6.3).
+
+A decompressed raw disk image (the Flatcar ``.bin.bz2``) or a bare filesystem image is *not* opaque: a
+compressed canary inside a file in the image must be found. This module walks a GPT, carves each partition
+out of the sequential stream, extracts the filesystem **in user space** (no mounts, no loop devices, no
+root), and hands every regular file to the caller's recursive scanner.
+
+Supported: GPT (512-byte sectors) and bare ext2/3/4, btrfs (Flatcar /usr), squashfs, vfat, erofs. Everything that looks like a disk
+or filesystem but cannot be inspected fails closed (HossfabError SCAN): MBR tables, 4Kn GPT, a bad GPT
+checksum, overlapping/out-of-range/truncated partitions, a non-empty partition with an unknown filesystem
+(only BIOS-boot / dm-verity partitions, which hold no filesystem, and all-zero partitions are accepted un-extracted),
+a missing extractor tool, an extractor error or timeout.
+
+Resource bounds: total image bytes, bytes per partition, bytes per extracted file (RLIMIT_FSIZE), total
+extracted bytes, file count and wall time per extractor. Partitions are carved sparsely, one at a time, and
+removed before the next. Extractors run in their own process group and are killed on timeout or error.
+Nothing is mounted, so there are no mounts to clean up; temp dirs are always removed (permissions are
+normalised first because extractors preserve mode bits such as 000).
+
+Documented limit: bytes in a partition outside its filesystem (slack, dm-verity trees, deleted blocks) and
+in gaps between partitions are scanned only as raw bytes (plain-text canaries), not unpacked.
+"""
+import os
+import resource
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import tempfile
+import uuid
+import zlib
+
+from .errors import HossfabError, SCAN, ASSEMBLY
+
+HEAD = 1 << 17
+SECTOR = 512
+MAX_IMAGE_BYTES = 32 << 30
+MAX_PART_BYTES = 16 << 30
+MAX_FILE_BYTES = 4 << 30
+MAX_EXTRACT_BYTES = 16 << 30
+MAX_FILES = 1_000_000
+MAX_PARTITIONS = 128
+EXTRACT_TIMEOUT = 1800
+BLOCK = 1 << 16
+READ = 1 << 20
+# Partition types that hold no filesystem: raw boot code and dm-verity hash trees / signatures (Discoverable
+# Partitions Spec, x86-64). They are raw-scanned as they stream by; nothing inside can be unpacked.
+RAW_OK = {
+    "21686148-6449-6e6f-744e-656564454649": "BIOS boot",
+    "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5": "root-x86-64-verity",
+    "77ff5f63-e7b6-4633-acf4-1565b864c0e6": "usr-x86-64-verity",
+    "41092b05-9fc8-4523-994f-2def0408b176": "root-x86-64-verity-sig",
+    "e7bb33fb-06cf-4e81-8273-e543b413e2e2": "usr-x86-64-verity-sig",
+}
+
+_DEBUGFS_BENIGN = ("Operation not permitted while changing ownership of", "while changing ownership")
+
+
+def _fail(where, msg):
+    raise HossfabError(SCAN, f"{where}: {msg}")
+
+
+# ---- classification -------------------------------------------------------------------------------------
+
+def fs_type(head):
+    """Filesystem of a bare image/partition from its first bytes (needs >= 4096), else None."""
+    if len(head) >= 1082 and head[1080:1082] == b"\x53\xef":
+        return "ext"
+    if head[:4] in (b"hsqs", b"sqsh"):
+        return "squashfs"
+    if len(head) >= 1028 and struct.unpack_from("<I", head, 1024)[0] == 0xE0F5E1E2:
+        return "erofs"
+    if len(head) >= 0x10048 and head[0x10040:0x10048] == b"_BHRfS_M":
+        return "btrfs"
+    if len(head) >= 512 and head[510:512] == b"\x55\xaa" and (head[54:57] == b"FAT" or head[82:85] == b"FAT"):
+        return "vfat"
+    return None
+
+
+_UNSUPPORTED_FS = ((0, b"XFSB", "xfs"), (3, b"NTFS    ", "ntfs"), (0x8001, b"CD001", "iso9660"),
+                   (0, b"\xe0\xf5\xe1\xe2", "erofs-be"), (0, b"F2FS", "f2fs"))
+
+
+def _unsupported_fs(head):
+    for off, sig, name in _UNSUPPORTED_FS:
+        if head[off:off + len(sig)] == sig:
+            return name
+    return None
+
+
+def _mbr_table(head):
+    """True when sector 0 carries a plausible MBR partition table: reserved word zero, every entry either all zero
+    or fully valid (status 0/0x80, type, LBA, length), >=1 used entry. Strict on purpose: x86 kernel images
+    (bzImage, which carries a decoy entry) also end sector 0 with 0x55AA and must not be mistaken for a disk."""
+    if len(head) < 512 or head[510:512] != b"\x55\xaa" or head[444:446] != b"\0\0":
+        return False
+    if head[514:518] == b"HdrS":   # Linux boot-protocol header: a kernel image carries a decoy partition entry
+        return False
+    used = 0
+    for i in range(4):
+        e = head[446 + 16 * i:462 + 16 * i]
+        if e == b"\0" * 16:
+            continue
+        ptype, lba, n = e[4], struct.unpack_from("<I", e, 8)[0], struct.unpack_from("<I", e, 12)[0]
+        if e[0] not in (0, 0x80) or not ptype or not lba or not n:
+            return False
+        used += 1
+    return used > 0
+
+
+def classify(head):
+    """-> 'gpt' | 'gpt4k' | ('fs', type) | 'unsupported:<name>' | 'mbr' | None (opaque data)."""
+    if head[512:520] == b"EFI PART":
+        return "gpt"
+    if len(head) >= 4104 and head[4096:4104] == b"EFI PART":
+        return "gpt4k"
+    t = fs_type(head)
+    if t == "vfat" and _mbr_table(head):
+        t = None
+    if t:
+        return ("fs", t)
+    u = _unsupported_fs(head)
+    if u:
+        return "unsupported:" + u
+    if _mbr_table(head):
+        return "mbr"
+    return None
+
+
+# ---- GPT --------------------------------------------------------------------------------------------------
+
+class Part:
+    def __init__(self, n, type_guid, start, size, name):
+        self.n, self.type_guid, self.start, self.size, self.name = n, type_guid, start, size, name
+        self.end = start + size
+
+    def label(self):
+        return f"p{self.n}" + (f"[{self.name}]" if self.name else "")
+
+
+def parse_gpt(head, where):
+    if len(head) < 1024:
+        _fail(where, "truncated GPT header")
+    h = head[512:512 + 92]
+    sig, _rev, hsize, hcrc = struct.unpack_from("<8sIII", h, 0)
+    if sig != b"EFI PART" or not 92 <= hsize <= 512:
+        _fail(where, "invalid GPT header (cannot inspect)")
+    raw = bytearray(head[512:512 + hsize])
+    raw[16:20] = b"\0\0\0\0"
+    if zlib.crc32(bytes(raw)) & 0xFFFFFFFF != hcrc:
+        _fail(where, "GPT header checksum mismatch (cannot inspect)")
+    first_usable, last_usable = struct.unpack_from("<QQ", head, 512 + 40)
+    ent_lba, nent, esize, ecrc = struct.unpack_from("<QIII", head, 512 + 72)
+    if esize < 128 or esize > 512 or esize % 8 or not 0 < nent <= 1024:
+        _fail(where, "unsupported GPT entry geometry")
+    off, total = ent_lba * SECTOR, nent * esize
+    if off + total > len(head):
+        _fail(where, "GPT entry array outside the inspected range")
+    tbl = head[off:off + total]
+    if zlib.crc32(tbl) & 0xFFFFFFFF != ecrc:
+        _fail(where, "GPT entry array checksum mismatch (cannot inspect)")
+    parts = []
+    for i in range(nent):
+        e = tbl[i * esize:(i + 1) * esize]
+        if e[:16] == b"\0" * 16:
+            continue
+        first, last = struct.unpack_from("<QQ", e, 32)
+        if not (first_usable <= first <= last <= last_usable):
+            _fail(where, f"GPT partition {i + 1} out of range")
+        name = e[56:128].decode("utf-16-le", "replace").split("\0")[0]
+        name = "".join(c if c.isalnum() or c in "-_." else "_" for c in name)[:24]
+        guid = str(uuid.UUID(bytes_le=bytes(e[:16])))
+        size = (last - first + 1) * SECTOR
+        if size > MAX_PART_BYTES:
+            _fail(where, f"partition {i + 1} exceeds the {MAX_PART_BYTES >> 30} GiB inspection bound")
+        parts.append(Part(i + 1, guid, first * SECTOR, size, name))
+        if len(parts) > MAX_PARTITIONS:
+            _fail(where, "too many partitions")
+    if not parts:
+        _fail(where, "GPT with no partitions (cannot inspect)")
+    parts.sort(key=lambda p: p.start)
+    for a, b in zip(parts, parts[1:]):
+        if b.start < a.end:
+            _fail(where, f"GPT partitions {a.n} and {b.n} overlap")
+    return parts
+
+
+# ---- extraction ---------------------------------------------------------------------------------------------
+
+def _need(tool, where):
+    if not shutil.which(tool):
+        raise HossfabError(ASSEMBLY, f"missing required host tool(s): {tool} (needed to inspect {where})")
+
+
+def _limits():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FILE_BYTES, MAX_FILE_BYTES))
+    os.setsid()
+
+
+def _run(argv, where):
+    """Run an extractor in its own process group; kill the group on timeout/error. -> (rc, stderr)."""
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                         preexec_fn=_limits)
+    try:
+        _out, err = p.communicate(timeout=EXTRACT_TIMEOUT)
+        return p.returncode, err.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        _fail(where, f"{argv[0]} timed out after {EXTRACT_TIMEOUT}s (cannot inspect)")
+    finally:
+        if p.stderr:
+            p.stderr.close()
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            p.kill()
+            p.wait()
+        else:
+            try:  # reap any stragglers left in the group
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def _extract(kind, img, dest, where):
+    os.makedirs(dest)
+    if kind == "ext":
+        _need("debugfs", where)
+        rc, err = _run(["debugfs", "-R", f'rdump / "{dest}"', img], where)
+        bad = [l for l in err.splitlines() if l.strip() and not l.startswith("debugfs ")
+               and not any(b in l for b in _DEBUGFS_BENIGN)]
+        if rc != 0 or bad:
+            _fail(where, "ext filesystem cannot be inspected: " + (bad[0][:120] if bad else f"debugfs exit {rc}"))
+    elif kind == "squashfs":
+        _need("unsquashfs", where)
+        rc, err = _run(["unsquashfs", "-no-progress", "-no-xattrs", "-f", "-d", os.path.join(dest, "fs"), img], where)
+        if rc != 0:
+            _fail(where, f"squashfs cannot be inspected (unsquashfs exit {rc}: {err.strip()[:120]})")
+    elif kind == "vfat":
+        _need("7z", where)
+        rc, err = _run(["7z", "x", "-y", "-snld", f"-o{dest}", img], where)
+        if rc != 0:
+            _fail(where, f"vfat cannot be inspected (7z exit {rc})")
+    elif kind == "btrfs":
+        _need("btrfs", where)
+        rc, err = _run(["btrfs", "restore", "-S", img, dest], where)
+        if rc != 0:
+            _fail(where, f"btrfs cannot be inspected (btrfs restore exit {rc}: {err.strip()[:120]})")
+    elif kind == "erofs":
+        _need("fsck.erofs", where)
+        rc, err = _run(["fsck.erofs", f"--extract={dest}", img], where)
+        if rc != 0:
+            _fail(where, f"erofs cannot be inspected (fsck.erofs exit {rc})")
+    else:  # pragma: no cover
+        _fail(where, f"no extractor for {kind}")
+
+
+def _normalise(top):
+    """Make an extracted tree readable/removable (extractors preserve mode bits such as 000)."""
+    for root, dirs, files in os.walk(top):
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+        for d in dirs:
+            p = os.path.join(root, d)
+            if not os.path.islink(p):
+                try:
+                    os.chmod(p, 0o700)
+                except OSError:
+                    pass
+
+
+def _regular_files(top, where):
+    count = total = 0
+    stack = [top]
+    while stack:
+        d = stack.pop()
+        os.chmod(d, 0o700)
+        with os.scandir(d) as it:
+            ents = sorted(it, key=lambda e: e.name)
+        for e in ents:
+            st = e.stat(follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                stack.append(e.path)
+            elif stat.S_ISREG(st.st_mode):
+                count += 1
+                total += st.st_size
+                if count > MAX_FILES or total > MAX_EXTRACT_BYTES:
+                    _fail(where, "filesystem exceeds the extraction bound (cannot inspect)")
+                yield e.path, st
+
+
+def _rmtree(path):
+    if os.path.lexists(path):
+        _normalise(path)
+        shutil.rmtree(path, ignore_errors=True)
+
+
+# ---- driver -------------------------------------------------------------------------------------------------------
+
+class _Chain:
+    """Sequential reader: already-read head bytes, then the rest of the stream."""
+
+    def __init__(self, head, stream):
+        self.buf, self.s = memoryview(head), stream
+
+    def read(self, n):
+        if len(self.buf):
+            out, self.buf = bytes(self.buf[:n]), self.buf[n:]
+            return out
+        return self.s.read(n)
+
+
+class _Raw:
+    """Raw-bytes canary/pattern search over everything that streams through (same semantics as scan._scan_stream)."""
+
+    def __init__(self, where, canaries, pat, check):
+        self.where, self.canaries, self.pat, self.check, self.tail = where, canaries, pat, check, b""
+
+    def feed(self, chunk):
+        data = self.tail + chunk
+        self.check(data, self.where, self.canaries, self.pat)
+        self.tail = data[-256:]
+
+
+def read_head(stream, n=HEAD):
+    buf = b""
+    while len(buf) < n:
+        c = stream.read(n - len(buf))
+        if not c:
+            break
+        buf += c
+    return buf
+
+
+def scan_disk_or_fs(kind, head, stream, where, canaries, depth, tmp, pat, scan_file, check_bytes):
+    """kind from classify(). scan_file(path, where, canaries, depth, tmp, pat) is the recursive file scanner and
+    check_bytes(data, where, canaries, pat) raises Finding on a hit."""
+    work = tempfile.mkdtemp(dir=tmp, prefix="disk-")
+    try:
+        seq = _Chain(head, stream)
+        raw = _Raw(where, canaries, pat, check_bytes)
+        try:
+            if isinstance(kind, tuple):
+                _scan_bare_fs(kind[1], seq, raw, work, where, canaries, depth, tmp, pat, scan_file)
+            else:
+                _scan_gpt(head, seq, raw, work, where, canaries, depth, tmp, pat, scan_file)
+        except OSError as e:
+            _fail(where, f"cannot inspect disk image ({type(e).__name__}: {e.strerror or e})")
+    finally:
+        _rmtree(work)
+
+
+def _carve(seq, raw, out_path, size, where, counted):
+    """Copy up to `size` bytes to a sparse file, raw-scanning as they pass. -> (bytes, nonzero)."""
+    nonzero, got = False, 0
+    with open(out_path, "wb") as out:
+        while got < size:
+            chunk = seq.read(min(READ, size - got))
+            if not chunk:
+                break
+            raw.feed(chunk)
+            counted(len(chunk))
+            for i in range(0, len(chunk), BLOCK):
+                blk = chunk[i:i + BLOCK]
+                if blk.count(0) == len(blk):
+                    out.seek(len(blk), os.SEEK_CUR)
+                else:
+                    out.write(blk)
+                    nonzero = True
+            got += len(chunk)
+        out.truncate(got)
+    return got, nonzero
+
+
+def _inspect_fs(kind, img, work, label, where, canaries, depth, tmp, pat, scan_file):
+    dest = os.path.join(work, "x-" + label.split("[")[0])
+    try:
+        _extract(kind, img, dest, f"{where}:{label}")
+        _normalise(dest)
+        for path, _st in _regular_files(dest, f"{where}:{label}"):
+            rel = os.path.relpath(path, dest)
+            scan_file(path, f"{where}:{label}:/{rel}", canaries, depth + 1, tmp, pat)
+    finally:
+        _rmtree(dest)
+
+
+def _scan_bare_fs(kind, seq, raw, work, where, canaries, depth, tmp, pat, scan_file):
+    img = os.path.join(work, "fs.img")
+    total = [0]
+
+    def counted(n):
+        total[0] += n
+        if total[0] > MAX_PART_BYTES:
+            _fail(where, f"filesystem image exceeds the {MAX_PART_BYTES >> 30} GiB inspection bound")
+
+    _carve(seq, raw, img, MAX_PART_BYTES + 1, where, counted)
+    _inspect_fs(kind, img, work, "fs", where, canaries, depth, tmp, pat, scan_file)
+
+
+def _scan_gpt(head, seq, raw, work, where, canaries, depth, tmp, pat, scan_file):
+    parts = parse_gpt(head, where)
+    total = [0]
+
+    def counted(n):
+        total[0] += n
+        if total[0] > MAX_IMAGE_BYTES:
+            _fail(where, f"image exceeds the {MAX_IMAGE_BYTES >> 30} GiB inspection bound")
+
+    pos = 0
+    for p in parts:
+        # gap before the partition (protective MBR, GPT, padding): raw scan only
+        while pos < p.start:
+            chunk = seq.read(min(READ, p.start - pos))
+            if not chunk:
+                _fail(where, f"truncated image before partition {p.n} (cannot inspect)")
+            raw.feed(chunk)
+            counted(len(chunk))
+            pos += len(chunk)
+        img = os.path.join(work, "part.img")
+        got, nonzero = _carve(seq, raw, img, p.size, where, counted)
+        if got != p.size:
+            _fail(where, f"truncated image inside partition {p.n} (cannot inspect)")
+        pos += got
+        try:
+            if not nonzero:
+                continue
+            with open(img, "rb") as f:
+                phead = read_head(f, HEAD)
+            t = fs_type(phead)
+            if t is None:
+                if p.type_guid in RAW_OK and _unsupported_fs(phead) is None:
+                    continue  # raw boot code: raw-scanned, nothing to unpack
+                u = _unsupported_fs(phead)
+                _fail(where, f"partition {p.label()} (type {p.type_guid}) holds "
+                      f"{'an unsupported ' + u + ' filesystem' if u else 'unrecognised data'}; cannot inspect")
+            _inspect_fs(t, img, work, p.label(), where, canaries, depth, tmp, pat, scan_file)
+        finally:
+            if os.path.exists(img):
+                os.unlink(img)
+    # trailing bytes (backup GPT): raw scan, bounded
+    while True:
+        chunk = seq.read(READ)
+        if not chunk:
+            break
+        raw.feed(chunk)
+        counted(len(chunk))

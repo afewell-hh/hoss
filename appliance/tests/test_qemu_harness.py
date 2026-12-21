@@ -612,7 +612,7 @@ class SecretLeakTests(Base):
         for d in ("/var/log/journal", "/run/log/journal", "/var/lib/hoss", "/etc", "/root", "/home", "/tmp"):
             self.assertIn(d, dirs)
 
-    def _real(self, files, extra=None):
+    def _real(self, files, extra=None, journal=None):
         import subprocess
         root = tempfile.mkdtemp()
         for d in ("etc", "var/lib/hoss", "var/log", "root", "home", "tmp", "run", "usr/share/oem", "scratch"):
@@ -630,7 +630,13 @@ class SecretLeakTests(Base):
             cmd = cmd.replace(" " + d + ";", " " + root + d + ";").replace(" " + d + " ", " " + root + d + " ")
         for c in (gate.T8_PATFILE, gate.T8_LOGTMP, gate.T8_LISTTMP):
             cmd = cmd.replace(c, root + "/scratch/" + os.path.basename(c))
-        cmd = cmd.replace("journalctl --no-pager -a >", "true >").replace("dmesg >>", "true >>")
+        jsrc = "true"
+        if journal is not None:
+            jf = os.path.join(root, "scratch", "journal.export")
+            with open(jf, "wb") as fh:
+                fh.write(journal)
+            jsrc = "cat " + jf
+        cmd = cmd.replace("journalctl --no-pager -a --output=export >", jsrc + " >").replace("dmesg >>", "true >>")
         r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
         return root, r.stdout.split(), r.stdout
 
@@ -673,11 +679,37 @@ class SecretLeakTests(Base):
         with self.assertRaises(gate.InstrumentationError):
             gate.evaluate_leak_scan(0, text)
 
+    def _export_entry(self, cmdline):
+        # journalctl --output=export: text fields as NAME=value, binary/multiline fields as NAME\n<le64 len>data\n
+        import struct
+        data = cmdline.encode()
+        return (b"__CURSOR=s=abc\nSYSLOG_IDENTIFIER=sudo\nMESSAGE=ok\n_CMDLINE\n" + struct.pack("<Q", len(data)) + data + b"\n\n")
+
+    def test_credential_in_decoded_cmdline_field_is_found(self):
+        # the short/-a output omits _CMDLINE; the export format carries every decoded field
+        entry = self._export_entry("useradd -p " + self.H + " x")
+        root, out, text = self._real({"etc/shadow": self.H}, journal=entry)
+        self.assertIn("T8LOG jr=0 dr=0 g=0", text)
+        self.assertNotIn(self.H, text)
+        leaks = gate.evaluate_leak_scan(0, text)
+        self.assertTrue(any(l.startswith("journal/dmesg") for l in leaks))
+
+    def test_text_cmdline_field_is_attributed_by_name_only(self):
+        entry = b"_CMDLINE=login " + self.PW.encode() + b"\nMESSAGE=x\n\n"
+        root, out, text = self._real({"etc/shadow": self.H}, journal=entry)
+        self.assertIn("T8SRC _CMDLINE", text)
+        self.assertNotIn(self.PW, text)
+
+    def test_clean_export_journal_passes(self):
+        root, out, text = self._real({"etc/shadow": self.H}, journal=self._export_entry("ls -l /etc"))
+        self.assertIn("T8LOG jr=0 dr=0 g=1", text)
+        self.assertEqual(gate.evaluate_leak_scan(0, text), [])
+
     def test_journal_match_is_attributed_to_identifier_not_value(self):
-        out = "T8SRC ignition[412]:\nT8LOG jr=0 dr=0 g=0\nT8SCAN-DONE"
+        out = "T8SRC SYSLOG_IDENTIFIER\nT8LOG jr=0 dr=0 g=0\nT8SCAN-DONE"
         leaks = gate.evaluate_leak_scan(0, out)
         self.assertEqual(len(leaks), 1)
-        self.assertTrue(leaks[0].startswith("journal/dmesg via ignition"))
+        self.assertTrue(leaks[0].startswith("journal/dmesg via SYSLOG_IDENTIFIER"))
 
     def test_wired_into_positive_path(self):
         src = open(gate.__file__).read()

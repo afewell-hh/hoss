@@ -754,9 +754,9 @@ def t8_scan_cmd(hsh, pw):
             f"-exec sh -c '{T8_GREP_SH}' {T8_PATFILE} {{}} + >>{T8_LISTTMP}; "
             f"r=$?; [ $r -eq 0 ] || echo T8GREPERR; done; "
             f"grep -vxF {perm} {T8_LISTTMP}; "
-            f"journalctl --no-pager -a >{T8_LOGTMP} 2>&1; jr=$?; dmesg >>{T8_LOGTMP} 2>&1; dr=$?; "
-            f"grep -qF -f {T8_PATFILE} {T8_LOGTMP}; g=$?; "
-            f"[ $g -ne 0 ] || grep -F -f {T8_PATFILE} {T8_LOGTMP} | awk '{{print \"T8SRC \" $5}}' | sort -u | head -n 5; "
+            f"journalctl --no-pager -a --output=export >{T8_LOGTMP} 2>&1; jr=$?; dmesg >>{T8_LOGTMP} 2>&1; dr=$?; "
+            f"grep -aqF -f {T8_PATFILE} {T8_LOGTMP}; g=$?; "
+            f"[ $g -ne 0 ] || grep -aF -f {T8_PATFILE} {T8_LOGTMP} | awk '{{print \"T8SRC \" (match($0, /^[A-Z_0-9]+=/) ? substr($0, 1, RLENGTH-1) : \"binary-field\")}}' | sort -u | head -n 5; "
             f"rm -f {T8_PATFILE} {T8_LOGTMP} {T8_LISTTMP}; echo T8LOG jr=$jr dr=$dr g=$g; echo T8SCAN-DONE")
 
 
@@ -780,7 +780,7 @@ def evaluate_leak_scan(rc, out):
         if not l.startswith("/"):
             raise InstrumentationError("T8 scan: unexpected output line")
     if m.group(3) == "0":
-        # attribute the journal match to the logging identifier(s) (field 5 of the short format), never the value
+        # attribute the journal match to the logging identifier(s) (the export-format field name, e.g. _CMDLINE), never the value
         leaks.append("journal/dmesg" + (" via " + ",".join(sorted({l.split(None, 1)[1][:40] for l in srcs if len(l.split(None, 1)) > 1})) if srcs else ""))
     return leaks
 

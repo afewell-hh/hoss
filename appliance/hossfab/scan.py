@@ -17,7 +17,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from . import lint
+from . import diskscan, lint
 from .artifacts import sha256_file
 from .errors import HossfabError, SCAN, ASSEMBLY
 
@@ -87,7 +87,32 @@ def _scan_file(path, where, canaries, depth, tmp, pat=True):
         _scan_tar(path, where, canaries, depth, tmp, pat)
         return
     with open(path, "rb") as f:
-        _scan_stream(f, where, canaries, pat)
+        _scan_raw(f, where, canaries, depth, tmp, pat)
+
+
+def _check_bytes(data, where, canaries, pat):
+    rule = lint.scan_bytes(data) if pat else None
+    if rule:
+        raise Finding(where, rule)
+    for c in canaries:
+        if c in data:
+            raise Finding(where, "canary")
+
+
+def _scan_raw(stream, where, canaries, depth, tmp, pat):
+    """Non-archive payload. A raw disk image (GPT) or bare filesystem is inspected (partitions/filesystems
+    extracted in user space, contained files scanned recursively); anything else is searched as opaque bytes.
+    A recognised-but-uninspectable image fails closed (see diskscan)."""
+    if depth > MAX_DEPTH:
+        raise HossfabError(SCAN, f"{where}: nesting too deep (cannot unpack)")
+    head = diskscan.read_head(stream)
+    kind = diskscan.classify(head)
+    if kind is None:
+        _scan_stream(diskscan._Chain(head, stream), where, canaries, pat)
+        return
+    if kind in ("gpt4k", "mbr") or (isinstance(kind, str) and kind.startswith("unsupported:")):
+        raise HossfabError(SCAN, f"{where}: unsupported disk/filesystem image ({kind}); cannot inspect")
+    diskscan.scan_disk_or_fs(kind, head, stream, where, canaries, depth, tmp, pat, _scan_file, _check_bytes)
 
 
 def _is_tar_header(head):
@@ -110,8 +135,8 @@ def _scan_decompressed(stream, where, canaries, depth, tmp, pat=True):
     if not hasattr(stream, "peek"):
         stream = io.BufferedReader(stream)
     if not _looks_nested(stream.peek(512)[:512]):
-        # opaque payload (e.g. a raw disk image): stream-scan without spooling
-        _scan_stream(stream, where + "!", canaries, pat)
+        # not an archive: raw disk image / filesystem is inspected, other data is stream-scanned without spooling
+        _scan_raw(stream, where + "!", canaries, depth + 1, tmp, pat)
         return
     fd, spool = tempfile.mkstemp(dir=tmp, prefix="spool-")
     try:
