@@ -55,7 +55,7 @@ runs:
           # digest-pin check + failure summary handled inside the launcher
           bash scripts/hhfab-container-run.sh "$IMG"
         else
-          bash scripts/hhfab-validate.sh || true
+          HHFAB_MATRIX="${MATRIX:-}" bash scripts/hhfab-validate.sh || true
         fi
 
         # Ensure we always leave a summary behind
