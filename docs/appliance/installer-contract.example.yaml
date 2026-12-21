@@ -48,14 +48,16 @@ identity:
   seed:
     label: HOSS-SEED                # second removable FAT volume, single file seed.yaml
     required_keys: [admin.password_hash, admin.ssh_authorized_keys]
-    optional_keys: [hostname, network, api_san]
-  secrets_in_iso: forbidden         # not configurable; present only to make intent explicit
+    optional_keys: [hostname, network, jumpbox.ssh_authorized_keys]
+  secrets_in_iso: forbidden         # fixed policy field: exact-path exemption from secret lint (§6.2); any other value is exit 3
 
-jumpbox:                            # non-secret contract only (installer-contract.md §8a); automation is #83
-  kube_context: hoss                # context name the nonprivileged jumpbox user runs: kubectl --context hoss get nodes
+jumpbox:                            # non-secret contract only (installer-contract.md §8a); runs ON the appliance VM
+  mode: local_user                  # local_user (#82 minimal bootstrap) | container (#83 isolated containerized jumpbox)
+  user: jumpbox                     # nonprivileged: no sudo, no privileged groups, SSH key login only (key from seed)
+  kube_context: hoss                # kubectl --context hoss get nodes, run inside the jumpbox
   service_account: hoss-jumpbox     # created on the node at first boot; token generated at runtime, never in ISO/seed/this file
   cluster_role_rules: [{resources: [nodes], verbs: [get, list, watch]}]
-  api_port: 6443
+  api_server: "https://127.0.0.1:6443"
 
 services:                           # later-selection hook; first slice supports "none" only
   gitops:
