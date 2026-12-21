@@ -248,6 +248,35 @@ class CredentialUrls(unittest.TestCase):
             self.assertEqual(code, 4, bad)
             self.assertNotIn(self.CANARY, out + err)
 
+    TOKEN = "aB3dE5fG7hJ9kL2mN4pQ6rS8tU1vW3xY5zA7bC9"
+
+    def _enc(self, t):
+        return "".join("%%%02X" % ord(c) for c in t)
+
+    def test_plaintext_and_percent_encoded_path_token_rejected_without_echo(self):
+        from urllib.parse import quote
+        for tok in (self.TOKEN, self._enc(self.TOKEN), self._enc(self._enc(self.TOKEN)), quote(self.TOKEN)):
+            for where in ("source", "sig"):
+                doc = example_doc()
+                if where == "source":
+                    a = self._art(doc, "k3s-binary")
+                    a["source"] = a["source"].rsplit("/", 1)[0] + "/" + tok + "/k3s"
+                else:
+                    self._art(doc, "flatcar-image")["signature"]["source"] = "https://keys.example/" + tok + "/x.sig"
+                code, out, err = check(doc)
+                self.assertEqual(code, 4, (where, tok))
+                self.assertNotIn(self.TOKEN, out + err)
+                self.assertNotIn(tok, out + err)
+
+    def test_malformed_percent_encoding_does_not_crash_and_safe_urls_pass(self):
+        doc = example_doc()
+        a = self._art(doc, "k3s-binary")
+        a["source"] = a["source"] + "%zz%"
+        code, out, err = check(doc)
+        self.assertNotIn("Traceback", out + err)
+        code, out, err = check(example_doc())
+        self.assertEqual(code, 0, out + err)
+
     def test_query_in_source_rejected(self):
         doc = example_doc()
         a = self._art(doc, "k3s-binary")

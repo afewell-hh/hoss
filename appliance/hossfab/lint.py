@@ -4,6 +4,7 @@ Findings never contain the offending value: only a path and a rule id.
 """
 import math
 import re
+from urllib.parse import unquote
 
 KEY_RE = re.compile(r"(?i)(password|passwd|secret|token|private_?key|credential)")
 HASH_RE = re.compile(r"\$[156y]\$")
@@ -59,6 +60,18 @@ def value_rule(text):
     return None
 
 
+def decoded_forms(text, rounds=3):
+    """The text plus its bounded percent-decoded forms (a %XX-encoded token must not hide from the value rules)."""
+    forms, cur = [text], text
+    for _ in range(rounds):
+        nxt = unquote(cur, errors="replace")
+        if nxt == cur:
+            break
+        forms.append(nxt)
+        cur = nxt
+    return forms
+
+
 def lint_config(node, path=""):
     """Walk a parsed config. Returns list of (path, rule_id)."""
     out = []
@@ -77,9 +90,11 @@ def lint_config(node, path=""):
     elif isinstance(node, str):
         if path.endswith(".sha256"):
             return out  # shape is enforced by config.validate (exit 3); a digest is never treated as a secret
-        rule = value_rule(node)
-        if rule:
-            out.append((path, rule))
+        for form in decoded_forms(node):
+            rule = value_rule(form)
+            if rule:
+                out.append((path, rule))
+                break
     return out
 
 

@@ -125,7 +125,7 @@ SEED = ('admin:\n  password_hash: "$6$salt$' + "a" * 86 + '"\n  ssh_authorized_k
 class StateBinding(InstallerTrust):
     """Full installer run with fake disk tools: state binding to a generated partition GUID + k3s digest check."""
 
-    def full_run(self, partuuid_reply=None, seed_text=SEED, typed=None):
+    def full_run(self, partuuid_reply=None, seed_text=SEED, typed=None, mutate_media=False):
         inst = os.path.join(self.t, "inst%d" % len(os.listdir(self.t)))
         os.makedirs(inst)
         seedf = os.path.join(inst, "seed.yaml")
@@ -135,13 +135,14 @@ class StateBinding(InstallerTrust):
              f'case "$*" in *HOSS-ISO*) echo /dev/sr0;; *HOSS-SEED*) echo /dev/sdz;; *PARTUUID*) cat {guidf};; esac; exit 0\n'
              if partuuid_reply is None else
              f'case "$*" in *HOSS-ISO*) echo /dev/sr0;; *HOSS-SEED*) echo /dev/sdz;; *PARTUUID*) echo {partuuid_reply};; esac; exit 0\n')
-        fake(os.path.join(self.bin, "mount"), f'[ "$1" = -o ] && cp {seedf} "$4/seed.yaml"; exit 0\n')
+        mut = "".join(f'echo evil > "{self.media}/{pp}"; ' for pp in PATHS.values()) if mutate_media else ""
+        fake(os.path.join(self.bin, "mount"), f'[ "$1" = -o ] && {{ cp {seedf} "$4/seed.yaml"; {mut}}}; exit 0\n')
         fake(os.path.join(self.bin, "umount"), "exit 0\n")
         fake(os.path.join(self.bin, "mountpoint"), "exit 0\n")
         fake(os.path.join(self.bin, "sleep"), "exit 0\n")
         fake(os.path.join(self.bin, "lsblk"), 'case "$*" in *NAME,TYPE*) echo "vda disk";; esac; exit 0\n')
         fake(os.path.join(self.bin, "blockdev"), "echo 107374182400\n")
-        fake(os.path.join(self.bin, "flatcar-install"), f'while [ $# -gt 0 ]; do [ "$1" = -i ] && cp "$2" {ignf}; shift; done; exit 0\n')
+        fake(os.path.join(self.bin, "flatcar-install"), f'while [ $# -gt 0 ]; do [ "$1" = -i ] && cp "$2" {ignf}; [ "$1" = -f ] && {{ sha256sum < "$2" | cut -d" " -f1 > {inst}/img.sha; echo "$2" > {inst}/img.path; }}; shift; done; exit 0\n')
         fake(os.path.join(self.bin, "sgdisk"), f'while [ $# -gt 0 ]; do [ "$1" = -u ] && {{ shift; echo "${{1#10:}}" > {guidf}; }}; shift; done; exit 0\n')
         for c in ("systemctl", "mkfs.ext4", "partprobe", "udevadm", "sync"):
             fake(os.path.join(self.bin, c), "exit 0\n")
@@ -153,6 +154,28 @@ class StateBinding(InstallerTrust):
         guid = open(guidf).read().strip() if os.path.exists(guidf) else None
         ign = json.load(open(ignf)) if os.path.exists(ignf) else None
         return r.returncode, log + r.stdout, guid, ign
+
+    def test_media_mutated_after_verification_is_never_consumed(self):
+        """Media bytes change after 'payload digests OK' (during the seed read): the sinks still get the verified staged bytes."""
+        rc, log, guid, ign = self.full_run(mutate_media=True)
+        self.assertEqual(rc, 0, log)
+        inst = os.path.join(self.t, sorted(d for d in os.listdir(self.t) if d.startswith("inst"))[-1])
+        self.assertEqual(open(os.path.join(inst, "img.sha")).read().strip(), sha(self.payload["flatcar-image"]))
+        self.assertNotIn(self.media, open(os.path.join(inst, "img.path")).read())
+        self.assertIn("media not read again", log)
+
+    def test_staging_is_cleaned_on_success_and_failure(self):
+        self.full_run()
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "hoss-install", "stage")))
+        self.full_run(typed="0" * 64)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "hoss-install", "stage")))
+
+    def test_tampered_media_is_rejected_at_staging(self):
+        self.write_media({**self.payload, "k3s-binary": b"evil"})
+        rc, log, guid, ign = self.full_run()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("payload digest mismatch", log)
+        self.assertIsNone(ign)
 
     def units(self, ign):
         return {u["name"]: u["contents"] for u in ign["systemd"]["units"]}

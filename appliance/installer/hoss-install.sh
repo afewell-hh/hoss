@@ -22,9 +22,13 @@ if [ -c "/dev/${CON}" ]; then exec <"/dev/${CON}" >"/dev/${CON}" 2>&1; fi
 
 say()  { printf 'HOSS-INSTALL: %s\n' "$*" | tee -a "$LOG"; }
 fail() { printf 'HOSS-INSTALL: REFUSED: %s\n' "$*" | tee -a "$LOG"; rm -rf "$WORK"; exit 1; }
-cleanup() { umount "$WORK/seedmnt" 2>/dev/null || true; rm -rf "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/state-mount.sh"; }
+cleanup() { umount "$WORK/seedmnt" 2>/dev/null || true; rm -rf "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/state-mount.sh" "$WORK/stage"; }
 trap cleanup EXIT
 mkdir -p "$WORK/seedmnt"
+# Verified payloads are COPIED here (private, root-only, RAM-backed live storage) and only these staged bytes are
+# consumed. The media is never reopened after verification, so a later change on the media cannot reach any sink.
+STAGE=$WORK/stage
+rm -rf "$STAGE"; mkdir -m 0700 "$STAGE"
 
 # ---- 1. media + payload verification against the trust anchor carried by the booted initrd ----
 # The media volume is untrusted bytes: its manifest is informational only. Every payload file must match
@@ -45,21 +49,25 @@ while IFS=$'\t' read -r name path sha; do
   [[ $sha =~ ^[0-9a-f]{64}$ ]] || fail "trust anchor digest malformed: $name"
   case "$path" in hoss/artifacts/*) ;; *) fail "trust anchor path out of bounds: $name";; esac
   case "$path" in *..*) fail "trust anchor path out of bounds: $name";; esac
-  [ -f "$MEDIA/$path" ] || fail "payload file missing: $name"
-  got=$(sha256sum "$MEDIA/$path" | cut -d' ' -f1)
+  [ -f "$MEDIA/$path" ] && [ ! -L "$MEDIA/$path" ] || fail "payload file missing or not a regular file: $name"
+  dst="$STAGE/$name"
+  avail=$(df -Pk "$STAGE" | awk 'NR==2{print $4}'); need=$(( $(stat -c %s "$MEDIA/$path") / 1024 + 1 ))
+  [ "$need" -lt "$avail" ] || fail "not enough live storage to stage payload: $name"
+  cp --no-dereference "$MEDIA/$path" "$dst" || fail "cannot stage payload: $name"
+  chmod 0600 "$dst"
+  got=$(sha256sum "$dst" | cut -d' ' -f1)
   [ "$got" = "$sha" ] || fail "payload digest mismatch: $name (media does not match the booted installer)"
   n=$((n+1))
 done < <(jq -r '.artifacts[] | [.name, .path_in_iso, .sha256] | @tsv' "$TRUST")
 [ "$n" -eq 3 ] || fail "trust anchor must list exactly the 3 payload artifacts"
-say "payload digests OK"
+say "payload digests OK (staged $(du -sk "$STAGE" | cut -f1) KiB in live storage; media not read again)"
+umount "$MEDIA" 2>/dev/null || true
 STATE_MIN_GIB=$(jq -r '.params.state_min_gib' "$TRUST")
 STATE_LABEL=$(jq -r '.params.state_partition_label' "$TRUST")
 HOST_DEFAULT=$(jq -r '.params.hostname_default' "$TRUST")
 [[ $STATE_MIN_GIB =~ ^[0-9]+$ ]] || fail "trust anchor state_min_gib malformed"
 [[ $STATE_LABEL =~ ^[A-Za-z0-9_-]{1,16}$ ]] || fail "trust anchor state label malformed"
 [[ $HOST_DEFAULT =~ ^[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$ ]] || fail "trust anchor default hostname malformed"
-IMG=$(jq -r '.artifacts[] | select(.name=="flatcar-image") | .path_in_iso' "$TRUST")
-K3S=$(jq -r '.artifacts[] | select(.name=="k3s-binary") | .path_in_iso' "$TRUST")
 K3S_SHA=$(jq -r '.artifacts[] | select(.name=="k3s-binary") | .sha256' "$TRUST")
 [[ $K3S_SHA =~ ^[0-9a-f]{64}$ ]] || fail "trust anchor k3s digest malformed"
 AIR=$(jq -r '.artifacts[] | select(.name=="k3s-airgap-images") | .path_in_iso' "$TRUST")
@@ -191,7 +199,7 @@ chmod 600 "$WORK/config.ign"
 
 # ---- 6. write disk: Flatcar image + per-node Ignition, then state partition ----
 say "installing Flatcar image to $DISK"
-flatcar-install -d "$DISK" -i "$WORK/config.ign" -f "$MEDIA/$IMG" >>"$LOG" 2>&1 || fail "flatcar-install failed (see serial log)"
+flatcar-install -d "$DISK" -i "$WORK/config.ign" -f "$STAGE/flatcar-image" >>"$LOG" 2>&1 || fail "flatcar-install failed (see serial log)"
 sgdisk -e "$DISK" >>"$LOG" 2>&1
 sgdisk -n 10:0:0 -t 10:8300 -c "10:$STATE_LABEL" -u "10:$STATE_GUID" "$DISK" >>"$LOG" 2>&1 || fail "cannot create state partition"
 partprobe "$DISK"; udevadm settle
@@ -200,9 +208,9 @@ case "$DISK" in *[0-9]) PART="${DISK}p10";; *) PART="${DISK}10";; esac
 mkfs.ext4 -q -F -L "$STATE_LABEL" "$PART"
 mkdir -p "$WORK/state"; mount "$PART" "$WORK/state"
 mkdir -p "$WORK/state/bin" "$WORK/state/k3s/agent/images"
-cp "$MEDIA/$K3S" "$WORK/state/bin/k3s"; chmod 755 "$WORK/state/bin/k3s"
+cp "$STAGE/k3s-binary" "$WORK/state/bin/k3s"; chmod 755 "$WORK/state/bin/k3s"
 echo "$K3S_SHA  $WORK/state/bin/k3s" | sha256sum --check --status || fail "staged k3s does not match the trust anchor digest"
-cp "$MEDIA/$AIR" "$WORK/state/k3s/agent/images/$AIR_BASE"
+cp "$STAGE/k3s-airgap-images" "$WORK/state/k3s/agent/images/$AIR_BASE"
 printf '%s\n' "$INSTANCE_ID" > "$WORK/state/instance-id"
 sync; umount "$WORK/state"
 rm -rf "$WORK/seed.yaml" "$WORK/seed.env"
