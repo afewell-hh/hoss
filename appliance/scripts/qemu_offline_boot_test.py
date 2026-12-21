@@ -123,7 +123,7 @@ class VM:
         """Run a shell command at the root prompt; returns its output (without echo/prompt)."""
         tag = secrets.token_hex(4)
         self.send(f"{cmd}; echo __END{tag}__$?")
-        out = self.expect(rf"__END{tag}__\d+\s", timeout, f"command {cmd[:40]!r}")
+        out = self.expect(rf"__END{tag}__\d+\s", timeout, f"command {cmd.split()[0] if cmd.split() else ''} (arguments omitted)")
         m = re.search(rf"__END{tag}__(\d+)", out)
         body = out.split(f"echo __END{tag}__$?", 1)[-1]
         body = re.sub(rf"__END{tag}__\d+\s*$", "", body).strip()
@@ -175,7 +175,7 @@ class Lab:
     def step(self, name, ok, **kw):
         rec = {"step": name, "ok": bool(ok), **kw}
         self.ev["steps"].append(rec)
-        print(("PASS " if ok else "FAIL ") + name + (" " + json.dumps(kw) if kw else ""), flush=True)
+        print(self.redact(("PASS " if ok else "FAIL ") + name + (" " + json.dumps(kw) if kw else "")), flush=True)
         if not ok:
             raise AssertionError(name)
 
@@ -260,6 +260,14 @@ class Lab:
             f.write(data)
         return dst
 
+    def redact(self, text):
+        """Remove every registered secret (and its JSON-escaped form) and crypt hashes from any outgoing text."""
+        text = str(text)
+        for s in sorted(self.secrets_, key=len, reverse=True):
+            if s:
+                text = text.replace(s, "<REDACTED>").replace(json.dumps(s)[1:-1], "<REDACTED>")
+        return re.sub(r"\$6\$[A-Za-z0-9./$]+", "<REDACTED-HASH>", text)
+
     def finish(self):
         """Unconditional teardown: kill+wait every guest, save sanitized logs, write evidence, THEN delete temp files.
         Never raises (an original failure must not be masked); cleanup problems are recorded in evidence."""
@@ -282,7 +290,7 @@ class Lab:
         self.ev["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         try:
             with open(os.path.join(self.out, "evidence.json"), "w") as f:
-                json.dump(self.ev, f, indent=1)
+                f.write(self.redact(json.dumps(self.ev, indent=1)))
         except OSError:
             pass
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -301,7 +309,7 @@ def guarded(lab, body):
         rc = 0
     except BaseException as e:
         lab.ev["result"] = "FAIL"
-        lab.ev["failure"] = f"{type(e).__name__}: {e}"
+        lab.ev["failure"] = lab.redact(f"{type(e).__name__}: {e}")
         print("FAILED:", lab.ev["failure"], file=sys.stderr)
         rc = 130 if isinstance(e, (Interrupted, KeyboardInterrupt)) else 1
     finally:

@@ -315,6 +315,67 @@ class ProbeIntegrityTests(Base):
             gate.time.time, gate.time.sleep = orig
         self.assertEqual(err, "t: system pods Running/Completed")
 
+    def test_transient_pending_pod_retries_then_passes(self):
+        class Seq(FakeVM):
+            n = 0
+            def run(self, cmd, timeout=60):
+                if "get pods" in cmd:
+                    Seq.n += 1
+                    return (0, GOOD_PODS + "\nkube-system  svc-x  0/1  ContainerCreating  0  1s") if Seq.n < 3 else (0, GOOD_PODS)
+                return super().run(cmd, timeout)
+        answers = [READY, ("is-active", (0, "active")), ("command -v curl", (0, "")), ("CURLRC", (0, "CURLRC=28")), ("crictl", (0, "rancher"))]
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        orig, gate.time.sleep = gate.time.sleep, lambda s: None
+        try:
+            gate.verify_node(lab, Seq(answers), "t")
+        finally:
+            gate.time.sleep = orig
+            lab.finish()
+        self.assertGreaterEqual(Seq.n, 3)
+
+    def test_persistent_pending_pod_fails_after_bounded_wait(self):
+        clock = [1000.0]
+        orig = gate.time.time, gate.time.sleep
+        gate.time.time = lambda: clock[0]
+        gate.time.sleep = lambda s: clock.__setitem__(0, clock[0] + 100)
+        try:
+            lab, err = probe([READY, ("is-active", (0, "active")),
+                              ("get pods", (0, GOOD_PODS + "\nkube-system  svc-x  0/1  Pending  0  1s"))])
+        finally:
+            gate.time.time, gate.time.sleep = orig
+        self.assertEqual(err, "t: system pods Running/Completed")
+
+
+class RedactionTests(Base):
+    def test_timed_out_command_with_secret_never_reaches_stderr_or_evidence(self):
+        import contextlib, io
+        pw = "Syn7hetic-Passw0rd_canary"
+        self.lab.secrets_.append(pw)
+
+        def body():
+            vm = self.fake_guest("cmd")
+            vm.start()
+            vm.send = lambda line: None
+            vm.run(f"grep -r {pw} /var/lib", timeout=1)
+            self.lab.step(f"leaky step {pw}", False, detail=pw)
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = gate.guarded(self.lab, body)
+        self.assertEqual(rc, 1)
+        ev_text = open(os.path.join(self.out, "evidence.json")).read()
+        self.assertNotIn(pw, err.getvalue())
+        self.assertNotIn(pw, ev_text)
+        self.assertIn("TimeoutError", ev_text)
+
+    def test_every_evidence_field_is_sanitized(self):
+        pw = "Syn7hetic-Passw0rd_canary"
+        self.lab.secrets_.append(pw)
+        self.lab.ev["note"] = f"x {pw} y"
+        self.lab.ev["steps"].append({"step": pw, "ok": True})
+        self.lab.finish()
+        self.assertNotIn(pw, open(os.path.join(self.out, "evidence.json")).read())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -152,8 +152,9 @@ def artifact_cache_path(cache_dir, sha256):
     return os.path.join(cache_dir, "sha256", sha256)
 
 
-def sig_cache_path(cache_dir, name):
-    return os.path.join(cache_dir, "sig", name + ".sig")
+def sig_cache_path(cache_dir, name, sha256):
+    """Keyed by artifact digest as well as name so two pinned versions coexist in one cache."""
+    return os.path.join(cache_dir, "sig", f"{name}.{sha256}.sig")
 
 
 def _shape(doc):
@@ -308,7 +309,7 @@ def validate(doc, base_dir="."):
             if isinstance(a, dict) and isinstance(a.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", a["sha256"]):
                 if not os.path.isfile(artifact_cache_path(cache, a["sha256"])):
                     errors.append((f"artifacts.{a.get('name')}", "offline: true but artifact is not in cache_dir"))
-                if isinstance(a.get("signature"), dict) and not os.path.isfile(sig_cache_path(cache, a.get("name"))):
+                if isinstance(a.get("signature"), dict) and not os.path.isfile(sig_cache_path(cache, a.get("name"), a["sha256"])):
                     errors.append((f"artifacts.{a.get('name')}.signature", "offline: true but signature is not in cache_dir"))
     return errors, secrets
 

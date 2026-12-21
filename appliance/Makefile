@@ -6,7 +6,7 @@ EXAMPLE := examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml
 test: test-config test-qemu-harness test-installer test-build lint-installer validate-example
 
 test-config:
-	cd tests && $(PY) -m unittest test_config
+	cd tests && $(PY) -m unittest test_config test_artifacts
 
 test-qemu-harness:
 	cd tests && $(PY) -m unittest test_qemu_harness

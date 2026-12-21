@@ -87,7 +87,7 @@ def resolve(doc, base_dir):
             raise HossfabError(ARTIFACT, f"artifact {name}: cached file sha256 mismatch (expected {want}, got {got})")
         sig = a.get("signature")
         if sig:
-            sp = sig_cache_path(cache, name)
+            sp = sig_cache_path(cache, name, want)
             if not os.path.isfile(sp):
                 if offline:
                     raise HossfabError(ARTIFACT, f"artifact {name}: signature not in cache and offline: true")
