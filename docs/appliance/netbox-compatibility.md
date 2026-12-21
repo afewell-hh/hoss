@@ -155,11 +155,29 @@ Example: operator adds `VPC demo-a` (`vpc.githedgehog.com/v1beta1`, ns `default`
 - Deployment form: netbox-docker compose is the only path verified against this plugin. For k3s, the bootc chart `8.5.0` (deps: bitnami `postgresql`, `valkey`, `common` OCI charts, `charts/netbox/Chart.yaml`) needs an image override to 4.4.8 and is **untested (B1)**; Bitnami chart image availability is **[U]**.
 - NetBox config: `PLUGINS=['netbox_hedgehog']`, `DATA_UPLOAD_MAX_MEMORY_SIZE >= 10 MiB` (`checks.py` raises `netbox_hedgehog.E001` otherwise) [V].
 
-**Persistent data:** PostgreSQL (all NetBox + plugin models, including the stored fabric token); NetBox volumes `netbox-media-files`, `netbox-reports-files`, `netbox-scripts-files`, and `netbox-postgres-data` (netbox-docker `docker-compose.yml` L17-19, L46, L76-82) [V]; Valkey volumes `netbox-redis-data`/`netbox-redis-cache-data` are queue/cache, rebuildable, not backed up; secrets (SECRET_KEY, DB/redis passwords) must be backed up separately.
+**Persistent data:** PostgreSQL (all NetBox + plugin models, including the stored fabric token); NetBox volumes `netbox-media-files`, `netbox-reports-files`, `netbox-scripts-files`, and `netbox-postgres-data` (netbox-docker `docker-compose.yml` L17-19, L46, L76-82) [V]; Valkey volumes `netbox-redis-data`/`netbox-redis-cache-data` are queue/cache, rebuildable, not backed up (media, reports and scripts volumes ARE backed up; see Backup set); secrets (SECRET_KEY, DB/redis passwords) must be backed up separately.
 
-**Backup:** `pg_dump` (custom format) + media tarball + secret store export, taken together, with NetBox quiesced; restore into the same pinned image. Dump contains the fabric token, so encrypt it.
+**Backup set (all items taken together, NetBox quiesced) [P]:**
+1. `pg_dump` (custom format) of the NetBox database.
+2. Archive of the three writable file volumes, each separately: `netbox-media-files`, `netbox-reports-files`, `netbox-scripts-files`. The pinned compose file mounts them as distinct writable volumes (netbox-docker@`7d6f00662c90c9294911182935d41a6e66f8896b` `docker-compose.yml` L17-19), so neither the DB dump nor the media archive contains custom script or report code (Codex thread r4999390879). Restoring the same image does not recover them.
+3. Secret store export (SECRET_KEY, DB/Redis passwords).
+4. A manifest recording the NetBox image digest, plugin revision, and a `sha256sum` list of every file in the scripts and reports volumes, taken at backup time.
 
-**Upgrade:** pin both NetBox and plugin; upgrade only to a pair the plugin CI has passed; run `pg_dump` first; migrations run on start (plugin also runs `load_diet_reference_data` on every `post_migrate`, `__init__.py`); rollback = restore dump + previous image digest (NetBox migrations are not reversible in place).
+Alternative to item 2 for scripts/reports only: require them to be reproducibly provisioned from another backed-up source (e.g. a pinned Git revision baked into the derived image or synced at start), and record that revision in the manifest. Either way the restore must be verified as below; an unverified path does not count.
+
+Encrypt the dump (it contains the fabric token) and the secret export. Do not put secrets in the manifest.
+
+**Restore and verification (later, on a disposable host; **not run**) [P]:** restore into the same pinned image digest: `pg_restore` the dump, unpack the three volume archives into empty volumes, restore secrets, start. Then verify custom content explicitly:
+```
+# files present and byte-identical to the backup-time manifest
+docker compose exec netbox sh -c 'cd /opt/netbox/netbox/scripts && sha256sum -c -' < scripts.sha256   # expect all OK
+docker compose exec netbox sh -c 'cd /opt/netbox/netbox/reports && sha256sum -c -' < reports.sha256   # expect all OK
+# NetBox discovers them: open Customization > Scripts / Reports in the UI (or nbshell)
+# and confirm a known custom script and report name from the manifest are listed
+```
+In-container paths and the discovery check are **[U]** until verified on the disposable host. Negative control: restore with the scripts/reports archives omitted and confirm the checksum step fails, proving the check detects the gap.
+
+**Upgrade:** pin both NetBox and plugin; upgrade only to a pair the plugin CI has passed; run `pg_dump` first; migrations run on start (plugin also runs `load_diet_reference_data` on every `post_migrate`, `__init__.py`); rollback = restore the full backup set above (dump **and** media, scripts and reports volumes, secrets) + previous image digest, then run the same restore verification (NetBox migrations are not reversible in place). Take the backup set immediately before upgrade and keep its manifest.
 
 ## 7. Acceptance mapping
 
@@ -171,4 +189,4 @@ Example: operator adds `VPC demo-a` (`vpc.githedgehog.com/v1beta1`, ns `default`
 | Recommendation reviewed before the NetBox implementation story | **Open**: needs review on this PR before #86 starts |
 
 ## 8. Explicit unknowns (not asserted)
-Plugin-vs-Fabric v0.148.2 behaviour; in-image Python version; whether any scheduler/webhook uses `sync_interval`; whether other entry points reach `apply_crd`; Bitnami chart image availability offline; full Valkey/volume layout beyond the compose lines cited; `v0.2.0` tag vs main differences.
+Plugin-vs-Fabric v0.148.2 behaviour; in-container script/report paths for the restore check; in-image Python version; whether any scheduler/webhook uses `sync_interval`; whether other entry points reach `apply_crd`; Bitnami chart image availability offline; full Valkey/volume layout beyond the compose lines cited; `v0.2.0` tag vs main differences.
