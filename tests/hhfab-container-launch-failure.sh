@@ -147,4 +147,35 @@ check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==1 and 
 FAKE_VALIDATE_WARN=1 PATH="$FH:$PATH" runv "samples/good.yaml"
 check jq -e '.counts.warnings>=1' $SUM >/dev/null
 
+# BusyBox-style date: exits 0 but prints literal %3N. Must fall back to numeric seconds, no worker drop.
+BB="$WORK/bbdate"; mkdir -p "$BB"
+REALDATE="$(command -v date)"
+cat > "$BB/date" <<BBD
+#!/usr/bin/env bash
+for a in "\$@"; do [[ "\$a" == *%3N* ]] && { echo "\${a//%3N/%3N}" | sed 's/^+//' | tr -d '\\n'; echo; exit 0; }; done
+exec "$REALDATE" "\$@"
+BBD
+chmod +x "$BB/date"
+PATH="$BB:$FH:$PATH" runv "samples/good.yaml"
+check test "$rc" -eq 0
+check jq -e '.status=="ok" and .counts.validated==1' $SUM >/dev/null
+check jq -e '.execution.startTime|test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3})?Z$")' $SUM >/dev/null
+check jq -e '(.matrix.executionTimeMs|type)=="number" and (.matrix.targets[0].executionTimeMs|type)=="number"' $SUM >/dev/null
+check bash -c '! grep -qi "syntax error\|arithmetic" v.log'
+# Real sample: structural sanity + genuine non-comment content, run through instrumented fake hhfab
+check grep -q '^kind: Switch' "$ROOT/samples/topology-min.yaml"
+check grep -qvE '^[[:space:]]*(#|$)' "$ROOT/samples/topology-min.yaml"
+rm -rf "$WORK/v" && mkdir -p "$WORK/v" && cd "$WORK/v" && cp -r "$ROOT/samples" . && : > calls.txt
+rc=0; PATH="$FH:$PATH" STRICT=true HHFAB_CALLS="$PWD/calls.txt" HHFAB_MATRIX="samples/topology-min.yaml" bash "$ROOT/scripts/hhfab-validate.sh" >v.log 2>&1 || rc=$?
+check test "$rc" -eq 0
+check jq -e '.counts.validated==1 and .counts.warnings==0' $SUM >/dev/null
+check grep -q "hhfab init --dev --wiring $WORK/v/samples/topology-min.yaml" calls.txt
+# Committed matrix proposal: exactly the one genuine target; former placeholders rejected
+check test "$(grep -vE '^[[:space:]]*(#|$)' "$ROOT/samples/review-kit-matrix.proposed.txt")" = "samples/topology-min.yaml"
+# Former placeholders fail closed (never counted) even via the real sample dir
+for f in samples/topology-basic.yaml samples/topology-complex.yaml samples/contract-min.json; do
+  PATH="$FH:$PATH" runv "$f"
+  check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0' $SUM >/dev/null
+done
+
 if (( fail == 0 )); then echo "PASS"; else echo "FAILED"; exit 1; fi

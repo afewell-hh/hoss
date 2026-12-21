@@ -32,9 +32,33 @@ fi
 # Max topology limit (security: prevent resource exhaustion)
 MAX_TOPOLOGIES=100
 
+# === Portable time helpers (GNU date and Alpine/BusyBox date) ===
+# BusyBox date may exit 0 yet print a literal "%3N"; only accept numeric output
+# and otherwise fall back to whole-second resolution (documented, never NaN).
+now_ms() {
+  local v
+  v=$(date +%s%3N 2>/dev/null || true)
+  if [[ "$v" =~ ^[0-9]{13,}$ ]]; then
+    echo "$v"
+  else
+    v=$(date +%s 2>/dev/null || true)
+    [[ "$v" =~ ^[0-9]+$ ]] || v=0
+    echo $((v * 1000))
+  fi
+}
+now_iso() {
+  local v
+  v=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ" 2>/dev/null || true)
+  if [[ "$v" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$ ]]; then
+    echo "$v"
+  else
+    date -u +"%Y-%m-%dT%H:%M:%SZ"
+  fi
+}
+
 # === Execution Metadata Collection ===
-EXECUTION_START=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ" 2>/dev/null || date -u +"%Y-%m-%dT%H:%M:%SZ")
-EXECUTION_START_MS=$(date +%s%3N 2>/dev/null || echo $(($(date +%s) * 1000)))
+EXECUTION_START=$(now_iso)
+EXECUTION_START_MS=$(now_ms)
 EXECUTION_HOSTNAME=$(hostname 2>/dev/null || echo "unknown")
 EXECUTION_WORKSPACE=$(pwd)
 
@@ -105,7 +129,7 @@ for i in "${!TOPOLOGIES[@]}"; do
 
   # Launch validation in background
   (
-    target_start_ms=$(date +%s%3N 2>/dev/null || echo $(($(date +%s) * 1000)))
+    target_start_ms=$(now_ms)
 
     # Compute topology checksum (if it's a file)
     topology_checksum=""
@@ -152,7 +176,7 @@ for i in "${!TOPOLOGIES[@]}"; do
       fi
     fi
 
-    target_end_ms=$(date +%s%3N 2>/dev/null || echo $(($(date +%s) * 1000)))
+    target_end_ms=$(now_ms)
     target_execution_time=$((target_end_ms - target_start_ms))
 
     # Collect artifact paths
@@ -209,8 +233,8 @@ for pid in "${PIDS[@]}"; do
 done
 
 # === Execution End Timestamp ===
-EXECUTION_END=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ" 2>/dev/null || date -u +"%Y-%m-%dT%H:%M:%SZ")
-EXECUTION_END_MS=$(date +%s%3N 2>/dev/null || echo $(($(date +%s) * 1000)))
+EXECUTION_END=$(now_iso)
+EXECUTION_END_MS=$(now_ms)
 TOTAL_EXECUTION_TIME=$((EXECUTION_END_MS - EXECUTION_START_MS))
 
 # === Build Tool Metadata JSON ===
@@ -247,7 +271,16 @@ EXECUTION_METADATA=$(jq -n \
 echo "[hoss-validate] Aggregating results..."
 
 # Collect all per-target results
-target_results=$(find "${ARTIFACT_DIR}" -name "result.json" -path "*/target-*/result.json" 2>/dev/null | sort -V | xargs -r cat | jq -s . || echo '[]')
+# Numeric order without relying on sort -V / xargs / find -printf (BusyBox-safe).
+# A missing result.json (crashed worker) is simply absent and fails the count check.
+target_results='[]'
+result_files=()
+for i in "${!TOPOLOGIES[@]}"; do
+  [[ -f "${ARTIFACT_DIR}/target-$i/result.json" ]] && result_files+=("${ARTIFACT_DIR}/target-$i/result.json")
+done
+if [[ ${#result_files[@]} -gt 0 ]]; then
+  target_results=$(jq -s . "${result_files[@]}")
+fi
 
 # Build final aggregated result envelope
 jq -n \
