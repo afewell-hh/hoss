@@ -278,6 +278,27 @@ class CredentialUrls(unittest.TestCase):
                 self.assertEqual(code, 4, tok)
                 self.assertNotIn(tok, out + err)
 
+    def test_structured_lowercase_bearers_rejected_without_echo(self):
+        from urllib.parse import quote
+        base = ("f47ac10b-58cc-4372-a567-0e02b2c3d479", "api_f47ac10b58cc4372a5670e02b2c3d479")
+        toks = list(base) + [quote(t, safe="") for t in base] + [quote(quote(t, safe=""), safe="") for t in base]
+        for tok in toks:
+            for field in ("source", "sig"):
+                doc = example_doc()
+                if field == "source":
+                    self._art(doc, "k3s-binary")["source"] = "https://registry.example/v1.37.3%2Bk3s1/" + tok + "/k3s"
+                else:
+                    self._art(doc, "flatcar-image")["signature"]["source"] = "https://keys.example/" + tok + "/x.sig"
+                code, out, err = check(doc)
+                self.assertEqual(code, 4, tok)
+                self.assertNotIn(tok, out + err)
+
+    def test_legitimate_pinned_names_not_flagged(self):
+        from hossfab import lint
+        for ok in ("k3s-airgap-images-amd64", "flatcar_production_iso_image", "hoss-appliance-0.1.0-dev",
+                   "https://stable.release.flatcar-linux.net/amd64-usr/4757.2.6/flatcar_production_image.bin.bz2"):
+            self.assertFalse(lint.entropy_hit(ok), ok)
+
     def test_alphabet_only_path_bearers_rejected_without_echo(self):
         for tok in ("qwertyuiopasdfghjklzxcvbnmqwertyuiopasdfghjklzx"[:51] + "mzpqkxjvbw",
                     "kqzjxwvpmbtnhgfdsrlcyaeiouqzjxwvpkmbtnhgfdsr",

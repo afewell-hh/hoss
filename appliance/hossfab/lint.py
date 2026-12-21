@@ -43,6 +43,15 @@ def entropy_hit(text):
         # bearers included) is secret-shaped; only lowercase hyphen/underscore-separated words (names) are not.
         if has_upper or hex_only or alnum_only:
             return True
+        # Separator-structured bearers: a UUID (8-4-4-4-12) or a prefixed hex token (`api_<32hex>`) is hex once the
+        # separators are removed; any long mixed letter+digit segment is also secret-shaped. Plain words are not.
+        compact = re.sub(r"[-_+=]", "", tok)
+        if len(compact) >= 32 and re.fullmatch(r"[0-9a-f]+", compact):
+            return True
+        for seg in re.split(r"[-_+=]", tok):
+            if (len(seg) >= 20 and any(c.isdigit() for c in seg) and any(c.isalpha() for c in seg)
+                    and _entropy(seg) >= 3.5):
+                return True
     return False
 
 
