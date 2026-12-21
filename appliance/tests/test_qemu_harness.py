@@ -193,5 +193,87 @@ class DiskHashTests(Base):
             self.lab.disk_hash("x") == self.lab.disk_hash("x")
 
 
+class FakeVM:
+    """Scripted serial answers: [(substring, (rc, output))]; first match wins."""
+    def __init__(self, answers):
+        self.answers = answers
+
+    def run(self, cmd, timeout=60):
+        for key, ans in self.answers:
+            if key in cmd:
+                return ans
+        return (0, "")
+
+
+GOOD_PODS = "kube-system  coredns-1  1/1  Running  0  5m\nkube-system  helper-x  0/1  Completed  0  5m"
+READY = ("get nodes", (0, "hoss-1   Ready   control-plane   2m"))
+
+
+def probe(answers, tag="t"):
+    lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+    try:
+        gate.verify_node(lab, FakeVM(answers), tag)
+        return lab, None
+    except AssertionError as e:
+        return lab, str(e)
+    finally:
+        lab.finish()
+
+
+class ProbeIntegrityTests(Base):
+    def test_check_pods_control_healthy(self):
+        self.assertEqual(gate.check_pods(0, GOOD_PODS), (2, 0))
+
+    def test_check_pods_counts_bad_rows(self):
+        self.assertEqual(gate.check_pods(0, GOOD_PODS + "\nkube-system  x  0/1  CrashLoopBackOff  3  1m"), (3, 1))
+
+    def test_check_pods_rejects_failed_empty_short_and_foreign_output(self):
+        for rc, text in ((1, GOOD_PODS), (0, ""), (0, "   \n"), (0, "kube-system a 1/1"), (0, "error: connection refused"),
+                         (0, "default  p  1/1  Running  0  1m")):
+            with self.assertRaises(gate.InstrumentationError, msg=repr((rc, text))):
+                gate.check_pods(rc, text)
+
+    def test_verify_node_control_passes(self):
+        lab, err = probe([READY, ("is-active", (0, "active")), ("get pods", (0, GOOD_PODS)), ("command -v curl", (0, "")),
+                          ("CURLRC", (0, "CURLRC=28")), ("crictl", (0, "docker.io/rancher/mirrored-pause 3.6"))])
+        self.assertIsNone(err)
+
+    def _fails_at(self, **over):
+        base = dict([READY, ("is-active", (0, "active")), ("get pods", (0, GOOD_PODS)), ("command -v curl", (0, "")),
+                     ("CURLRC", (0, "CURLRC=28")), ("crictl", (0, "rancher")) ])
+        base.update(over)
+        answers = [(k, v) for k, v in base.items()]
+        orig, gate.time.sleep = gate.time.sleep, lambda s: None
+        try:
+            return probe(answers)[1]
+        finally:
+            gate.time.sleep = orig
+
+    def test_empty_is_active_output_is_a_failed_step_not_indexerror(self):
+        self.assertEqual(self._fails_at(**{"is-active": (0, "")}), "t: hoss-k3s active")
+
+    def test_missing_curl_is_not_counted_as_no_egress(self):
+        self.assertEqual(self._fails_at(**{"command -v curl": (1, "")}), "t: curl present (egress probe is valid)")
+
+    def test_wrong_curl_exit_is_not_isolation_evidence(self):
+        self.assertEqual(self._fails_at(**{"CURLRC": (0, "CURLRC=127")}), "t: guest egress blocked")
+        self.assertEqual(self._fails_at(**{"CURLRC": (0, "")}), "t: guest egress blocked")
+        self.assertEqual(self._fails_at(**{"CURLRC": (0, "CURLRC=0")}), "t: guest egress blocked")
+
+    def test_failed_crictl_is_not_image_evidence(self):
+        self.assertEqual(self._fails_at(crictl=(1, "rancher not found: rancher")), "t: images imported from airgap tarball")
+
+    def test_persistent_bad_pod_query_fails_after_bounded_wait(self):
+        clock = [1000.0]
+        orig = gate.time.time, gate.time.sleep
+        gate.time.time = lambda: clock[0]
+        gate.time.sleep = lambda s: clock.__setitem__(0, clock[0] + 100)
+        try:
+            lab, err = probe([READY, ("is-active", (0, "active")), ("get pods", (1, "")), ("command -v curl", (0, ""))])
+        finally:
+            gate.time.time, gate.time.sleep = orig
+        self.assertEqual(err, "t: system pods Running/Completed")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -364,18 +364,56 @@ def identity(vm):
     return {"machine_id": mid.split()[-1], "instance_id": iid.split()[-1], "node_uid": uid.split()[-1], "cluster_ca_sha256": ca.split()[-1], "hostname": host.split()[-1]}
 
 
+class InstrumentationError(RuntimeError):
+    """A probe itself failed (bad exit, empty/garbled output). Never evidence of health or isolation."""
+
+
+def check_pods(rc, text):
+    """Parse `kubectl get pods -A --no-headers`. Returns (total, bad). Raises on any instrumentation fault."""
+    if rc != 0:
+        raise InstrumentationError(f"pod query failed (exit {rc})")
+    rows = [l.split() for l in text.splitlines() if l.strip()]
+    if not rows:
+        raise InstrumentationError("pod query returned no rows")
+    for r in rows:
+        if len(r) < 5:
+            raise InstrumentationError(f"unparseable pod row ({len(r)} fields)")
+    if not any(r[0] == "kube-system" for r in rows):
+        raise InstrumentationError("no kube-system pods listed")
+    bad = [r for r in rows if r[3] not in ("Running", "Completed")]
+    return len(rows), len(bad)
+
+
+EGRESS_BLOCKED_CURL_RC = (7, 28)   # couldn't connect / timed out; anything else is not isolation evidence
+
+
 def verify_node(lab, vm, tag):
     t, out = wait_ready(vm)
     lab.step(f"{tag}: node Ready", True, seconds=round(t, 1))
     rc, active = vm.run("systemctl is-active hoss-k3s")
-    lab.step(f"{tag}: hoss-k3s active", active.split()[-1] == "active")
-    rc, pods = vm.run("/var/lib/hoss/bin/k3s kubectl get pods -A --no-headers", 60)
-    bad = [l for l in pods.splitlines() if l.split() and l.split()[3] not in ("Running", "Completed") if len(l.split()) > 3]
-    lab.step(f"{tag}: system pods Running/Completed", not bad, pods=len(pods.splitlines()), not_ready=len(bad))
-    rc, _ = vm.run("curl -sS -m 8 -o /dev/null https://1.1.1.1/ ; test $? -ne 0")
-    lab.step(f"{tag}: guest egress blocked", rc == 0)
-    rc, _ = vm.run("/var/lib/hoss/bin/k3s crictl images 2>/dev/null | grep -q rancher")  # images came from the ISO payload
-    lab.step(f"{tag}: images imported from airgap tarball", rc == 0)
+    words = active.split()
+    lab.step(f"{tag}: hoss-k3s active", rc == 0 and bool(words) and words[-1] == "active")
+    deadline = time.time() + 300      # bounded wait for system pods; transient/empty results are not accepted as proof
+    while True:
+        rc, pods = vm.run("/var/lib/hoss/bin/k3s kubectl get pods -A --no-headers", 60)
+        try:
+            total, bad = check_pods(rc, pods)
+            if bad == 0:
+                break
+            err = None
+        except InstrumentationError as e:
+            total, bad, err = 0, 0, str(e)
+        if time.time() > deadline:
+            lab.step(f"{tag}: system pods Running/Completed", False, pods=total, not_ready=bad, error=err)
+        time.sleep(10)
+    lab.step(f"{tag}: system pods Running/Completed", True, pods=total, not_ready=bad)
+    rc, _ = vm.run("command -v curl >/dev/null")
+    lab.step(f"{tag}: curl present (egress probe is valid)", rc == 0)
+    rc, body = vm.run("curl -sS -m 8 -o /dev/null https://1.1.1.1/ >/dev/null 2>&1; echo CURLRC=$?")
+    m = re.search(r"CURLRC=(\d+)", body)
+    lab.step(f"{tag}: guest egress blocked", bool(m) and int(m.group(1)) in EGRESS_BLOCKED_CURL_RC, curl_rc=m.group(1) if m else None)
+    rc, imgs = vm.run("/var/lib/hoss/bin/k3s crictl images 2>&1")  # images came from the ISO payload
+    lab.step(f"{tag}: images imported from airgap tarball", rc == 0 and "rancher" in imgs)
     return out
 
 

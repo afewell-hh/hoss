@@ -11,6 +11,9 @@ test-config:
 test-qemu-harness:
 	cd tests && $(PY) -m unittest test_qemu_harness
 
+test-installer:
+	cd tests && $(PY) -m unittest test_installer
+
 test-build:
 	cd tests && $(PY) -m unittest test_build
 

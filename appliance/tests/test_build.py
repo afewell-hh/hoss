@@ -53,6 +53,51 @@ class Build(unittest.TestCase):
         man = json.load(open(os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.manifest.json")))
         self.assertNotEqual(man["built_from"]["source_config_sha256"], man["built_from"]["config_sha256"])
 
+    def test_trust_anchor_is_in_initrd_overlay_not_only_on_media(self):
+        import gzip
+        fx = Fixture(self.tmp)
+        code, out, err = self.build(fx)
+        self.assertEqual(code, 0, out + err)
+        iso = os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.iso")
+        got = os.path.join(self.tmp, "oem.cpio.gz")
+        subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/hoss/oem.cpio.gz", got], check=True, capture_output=True)
+        raw = gzip.decompress(open(got, "rb").read())
+        man = json.load(open(os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.manifest.json")))
+        self.assertIn(b"trust.json", raw)
+        for a in man["artifacts"]:
+            self.assertIn(a["sha256"].encode(), raw)
+
+    def _publish_fail_on(self, fail_name):
+        from hossfab import build as bmod
+        real = bmod._replace
+        def flaky(src, dst):
+            if os.path.basename(dst) == fail_name and ".hossfab-build-" in src and "prev-" not in os.path.basename(src):
+                raise OSError(5, "injected publish failure")
+            real(src, dst)
+        bmod._replace = flaky
+        self.addCleanup(setattr, bmod, "_replace", real)
+
+    def test_second_publish_failure_removes_new_output_and_reports_assembly_error(self):
+        fx = Fixture(self.tmp)
+        self._publish_fail_on("hoss-appliance-0.1.0-dev.manifest.json")
+        code, out, err = self.build(fx)
+        self.assertEqual(code, 7, out + err)
+        self.assertIn("publishing output failed", err)
+        self.assertNoOutput(fx)
+
+    def test_second_publish_failure_restores_prior_valid_pair(self):
+        fx = Fixture(self.tmp)
+        code, out, err = self.build(fx, {"SOURCE_DATE_EPOCH": "1700000000"})
+        self.assertEqual(code, 0, out + err)
+        iso = os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.iso")
+        man = os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.manifest.json")
+        before = (open(iso, "rb").read(), open(man, "rb").read())
+        self._publish_fail_on("hoss-appliance-0.1.0-dev.manifest.json")
+        code, out, err = self.build(fx, {"SOURCE_DATE_EPOCH": "1700001234"})
+        self.assertEqual(code, 7, out + err)
+        self.assertEqual((open(iso, "rb").read(), open(man, "rb").read()), before, "prior pair must be restored intact")
+        self.assertEqual(json.load(open(man))["iso"]["sha256"], __import__("hashlib").sha256(before[0]).hexdigest())
+
     def test_happy_path_emits_real_iso_and_manifest(self):
         fx = Fixture(self.tmp)
         code, out, err = self.build(fx, {"SOURCE_DATE_EPOCH": "1700000000"})

@@ -14,7 +14,7 @@ Nothing here touches `hossctl`, `app-pack/`, release assets or the legacy script
 | `appliance/installer/hoss-install.sh` | public, secret-free installer that runs on the live ISO |
 | `appliance/examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml` | reviewed pinned config |
 | `appliance/keys/flatcar-image-signing.asc` | Flatcar image signing *public* key (fingerprint pinned in config) |
-| `appliance/tests/` | `test_config.py` (T1/T1b/T10), `test_build.py` (T2a/T2b/T9, atomic publish) |
+| `appliance/tests/` | `test_config.py` (T1/T1b/T10), `test_build.py` (T2a/T2b/T9, publish failure), `test_installer.py` (media trust) |
 | `appliance/scripts/qemu_offline_boot_test.py` | offline QEMU install/Ready/reboot/identity gate (T3/T3b/T4-T7) |
 
 ## Pins and source verification (checked 2026-12-21)
@@ -55,13 +55,13 @@ SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 -m hossfab build -f hossfab
 `offline: false` lets the build fetch missing artifacts into `.hossfab-cache/sha256/<digest>` (every file is re-verified on every build).
 Set `offline: true` after warming the cache for a build that must not touch the network.
 Exit codes: 0 ok, 2 usage/would-overwrite, 3 invalid config, 4 secret in config, 5 artifact missing/digest/signature failure, 6 post-build scan hit or un-unpackable content, 7 assembly failure/missing tool.
-Any failure leaves **no** ISO or manifest under the final names (build happens in a temp dir inside `out/`; publish is an atomic rename of both files after the scan).
+Any failure leaves **no** ISO or manifest under the final names (build happens in a temp dir inside `out/`; publish is two atomic renames, ISO then manifest, after the scan; see *Publish guarantee* below).
 
 ### Manifest
 
 `out/hoss-appliance-<v>.manifest.json`: appliance and `hossfab` version, `built_from.{config_sha256,source_commit,source_dirty,installer_sha256,build_host,built_at}`,
 versions, per-artifact `{source, sha256, size, path_in_iso, signature_verified}`, the base ISO digest, sha256 of every HOSS-authored file, scan result, `secrets_in_iso: false`,
-and `iso.{sha256,size,volume_label,boot}`. The same document without the `iso.*` self-reference is embedded at `/hoss/manifest.json`, and the installer re-checks every payload file against it before writing a disk.
+and `iso.{sha256,size,volume_label,boot}`. The same document without the `iso.*` self-reference is embedded at `/hoss/manifest.json`, for provenance only. **The installer does not trust it**: payload digests and install parameters come from `/opt/hoss/trust.json`, written into the booted initrd by the live Ignition (`hoss/oem.cpio.gz`), and every payload file on the media is checked against that before the seed is read or any disk is written.
 An unpublished #82 test ISO is **not a signed release**; signing/verification is #87 (T11b). Re-compute `sha256sum` on the boot host and compare with `iso.sha256` (T11a).
 
 ## Make the seed (operator machine; never commit it)
@@ -107,3 +107,19 @@ The runtime gate is the single real offline boot, not CI.
 4. The installer **powers off** when done (rather than rebooting into the install media again). Static `network` in the seed is rejected; DHCP only.
 5. Reproducibility is claimed only as content-identical manifest sections (`artifacts`, `hoss_files`, `base_iso`, `versions`) for equal inputs and `SOURCE_DATE_EPOCH`; byte-identical ISOs are not claimed.
 6. `hossfab` does not sign. Digest/provenance in the manifest is not release authenticity (#87).
+
+## Trusted-boot boundary (installer media trust)
+
+- The trust anchor is `/opt/hoss/trust.json` inside the live initrd (RAM). It holds only build-input digests (flatcar image, k3s binary, airgap images) and install parameters, so it has no circular dependency on the manifest, the ISO or the initrd. `hoss-install.sh` verifies each media file against it with `sha256sum` (no custom crypto).
+- The installer refuses to run if more than one volume is labelled `HOSS-ISO`, and a replacement manifest plus replacement payload on another volume fails the digest check. Both fail before the seed volume is probed and before any disk write (`tests/test_installer.py`).
+- **Not protected:** the kernel and initrd (including this anchor) are loaded by firmware/GRUB from whatever boot medium the operator selects. Without Secure Boot and signed boot artifacts (not in this release; #87), an attacker who controls the boot medium controls the anchor. The guarantee is: media that differs from the booted installer is rejected, and the operator must boot a trusted ISO (compare the ISO sha256 with the manifest from your build host). GRUB's `search --label HOSS-ISO` only picks the kernel/initrd volume; with duplicates it takes the first match, which is why the installer, not GRUB, enforces uniqueness for the payload.
+
+## Publish guarantee
+
+`build` renames the ISO and then the manifest into `out/`. POSIX has no two-file atomic transaction, so:
+- If a rename fails, new output is removed and the prior pair is restored; the build exits 7 with a structured message.
+- After a crash or power loss between the two renames, `out/` may hold a new ISO with an old (or no) manifest. Detect it by checking the ISO sha256 against `iso.sha256` in the manifest; treat any mismatch as an unpublished build and rebuild.
+
+## Runtime probe integrity
+
+The QEMU runner fails (never passes) when a probe itself is faulty: pod queries must exit 0 with parseable rows including `kube-system` (bounded 300s wait for pods to settle), `curl` must exist and exit 7 or 28 for the egress-blocked claim, and `crictl images` must succeed. Covered by `tests/test_qemu_harness.py::ProbeIntegrityTests` with scripted fake serial answers; these are not boot evidence.

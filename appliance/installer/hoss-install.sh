@@ -5,11 +5,15 @@
 set -euo pipefail
 umask 077
 
-MEDIA=/run/hoss-media
+# HOSS_* path overrides exist for the fixture tests; the systemd unit runs with a clean environment.
+MEDIA=${HOSS_MEDIA:-/run/hoss-media}
+# Trust anchor: written by the live Ignition into the booted initrd (RAM). It is NOT read from the media volume.
+TRUST=${HOSS_TRUST:-/opt/hoss/trust.json}
 CON=${HOSS_CONSOLE:-ttyS0}
 for a in $(cat /proc/cmdline); do case "$a" in hoss.console=*) CON=${a#hoss.console=};; esac; done
-LOG=/run/hoss-install.log
-WORK=/run/hoss-install
+RUN=${HOSS_RUN:-/run}
+LOG=$RUN/hoss-install.log
+WORK=$RUN/hoss-install
 SEED_MAX=65536
 
 # Take over the console so the digest prompt is not raced by a getty.
@@ -22,28 +26,41 @@ cleanup() { umount "$WORK/seedmnt" 2>/dev/null || true; rm -rf "$WORK/seed.yaml"
 trap cleanup EXIT
 mkdir -p "$WORK/seedmnt"
 
-# ---- 1. media + payload verification (against the manifest embedded in the ISO) ----
+# ---- 1. media + payload verification against the trust anchor carried by the booted initrd ----
+# The media volume is untrusted bytes: its manifest is informational only. Every payload file must match
+# a digest from $TRUST, so a replacement manifest + replacement payload on another volume cannot pass.
+[ -s "$TRUST" ] || fail "trust anchor missing from the booted installer environment"
+jq -e '.schema=="hossfab.hoss.dev/trust/v1"' "$TRUST" >/dev/null 2>&1 || fail "trust anchor malformed"
 for _ in $(seq 1 60); do
-  dev=$(blkid -t LABEL=HOSS-ISO -o device 2>/dev/null | head -n1 || true)
-  [ -n "$dev" ] && break; sleep 1
+  devs=$(blkid -t LABEL=HOSS-ISO -o device 2>/dev/null || true)
+  [ -n "$devs" ] && break; sleep 1
 done
-[ -n "${dev:-}" ] || fail "install media (label HOSS-ISO) not found"
+[ -n "${devs:-}" ] || fail "install media (label HOSS-ISO) not found"
+[ "$(printf '%s\n' "$devs" | wc -l)" -eq 1 ] || fail "more than one HOSS-ISO volume attached; refusing to choose"
+dev=$devs
 mkdir -p "$MEDIA"; mountpoint -q "$MEDIA" || mount -o ro "$dev" "$MEDIA"
-MAN="$MEDIA/hoss/manifest.json"; PARAMS="$MEDIA/hoss/install-params.json"
-[ -r "$MAN" ] && [ -r "$PARAMS" ] || fail "embedded manifest or install params missing"
-say "verifying payload digests (this reads the whole payload once)"
+say "verifying payload digests against the boot-time trust anchor (reads the whole payload once)"
+n=0
 while IFS=$'\t' read -r name path sha; do
+  [[ $sha =~ ^[0-9a-f]{64}$ ]] || fail "trust anchor digest malformed: $name"
+  case "$path" in hoss/artifacts/*) ;; *) fail "trust anchor path out of bounds: $name";; esac
+  case "$path" in *..*) fail "trust anchor path out of bounds: $name";; esac
   [ -f "$MEDIA/$path" ] || fail "payload file missing: $name"
   got=$(sha256sum "$MEDIA/$path" | cut -d' ' -f1)
-  [ "$got" = "$sha" ] || fail "payload digest mismatch: $name"
-done < <(jq -r '.artifacts[] | [.name, .path_in_iso, .sha256] | @tsv' "$MAN")
+  [ "$got" = "$sha" ] || fail "payload digest mismatch: $name (media does not match the booted installer)"
+  n=$((n+1))
+done < <(jq -r '.artifacts[] | [.name, .path_in_iso, .sha256] | @tsv' "$TRUST")
+[ "$n" -eq 3 ] || fail "trust anchor must list exactly the 3 payload artifacts"
 say "payload digests OK"
-STATE_MIN_GIB=$(jq -r '.state_min_gib' "$PARAMS")
-STATE_LABEL=$(jq -r '.state_partition_label' "$PARAMS")
-HOST_DEFAULT=$(jq -r '.hostname_default' "$PARAMS")
-IMG=$(jq -r '.artifacts[] | select(.name=="flatcar-image") | .path_in_iso' "$MAN")
-K3S=$(jq -r '.artifacts[] | select(.name=="k3s-binary") | .path_in_iso' "$MAN")
-AIR=$(jq -r '.artifacts[] | select(.name=="k3s-airgap-images") | .path_in_iso' "$MAN")
+STATE_MIN_GIB=$(jq -r '.params.state_min_gib' "$TRUST")
+STATE_LABEL=$(jq -r '.params.state_partition_label' "$TRUST")
+HOST_DEFAULT=$(jq -r '.params.hostname_default' "$TRUST")
+[[ $STATE_MIN_GIB =~ ^[0-9]+$ ]] || fail "trust anchor state_min_gib malformed"
+[[ $STATE_LABEL =~ ^[A-Za-z0-9_-]{1,16}$ ]] || fail "trust anchor state label malformed"
+[[ $HOST_DEFAULT =~ ^[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$ ]] || fail "trust anchor default hostname malformed"
+IMG=$(jq -r '.artifacts[] | select(.name=="flatcar-image") | .path_in_iso' "$TRUST")
+K3S=$(jq -r '.artifacts[] | select(.name=="k3s-binary") | .path_in_iso' "$TRUST")
+AIR=$(jq -r '.artifacts[] | select(.name=="k3s-airgap-images") | .path_in_iso' "$TRUST")
 AIR_BASE=$(basename "$AIR")
 
 # ---- 2. seed: locate, bound, read ONCE, authenticate before any use ----

@@ -43,6 +43,44 @@ def _canaries():
         return [l.strip() for l in f.read().splitlines() if l.strip()]
 
 
+def _replace(src, dst):   # seam for fault injection
+    os.replace(src, dst)
+
+
+def _publish(pairs, tmp):
+    """Publish ISO then manifest. Not a two-file atomic transaction (POSIX has none).
+
+    Guarantees: each rename is atomic; if any rename raises, new outputs are removed and the prior
+    pair (if any) is restored, so a failed build never leaves a mixed new/old pair. A crash or power
+    loss BETWEEN the renames can leave the new ISO beside the old manifest (or none): consumers must
+    check iso.sha256 in the manifest against the ISO, which detects that mix.
+    """
+    saved, placed = [], []
+    try:
+        for _, dst in pairs:
+            if os.path.exists(dst):
+                bak = os.path.join(tmp, "prev-" + os.path.basename(dst))
+                _replace(dst, bak)
+                saved.append((bak, dst))
+        for src, dst in pairs:
+            _replace(src, dst)
+            placed.append(dst)
+    except OSError as e:
+        for dst in placed:
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+        restore_failed = []
+        for bak, dst in saved:
+            try:
+                os.replace(bak, dst)
+            except OSError:
+                restore_failed.append(os.path.basename(dst))
+        note = f"; could NOT restore prior output: {', '.join(restore_failed)}" if restore_failed else "; prior output (if any) restored"
+        raise HossfabError(ASSEMBLY, f"publishing output failed ({e.strerror or type(e).__name__}); new output removed{note}")
+
+
 def build(cfg_path, out, repo_root):
     doc, raw, base = config.check(cfg_path, out)
     payload.require_tools(*TOOLS)
@@ -61,15 +99,16 @@ def build(cfg_path, out, repo_root):
         os.makedirs(os.path.join(stage, "boot"))
         os.makedirs(os.path.join(stage, "syslinux"))
         script = payload.installer_bytes()
-        files = {
-            "hoss/hossfab.yaml": config.canonical_config_bytes(doc),
-            "hoss/install/hoss-install.sh": script,
-            "hoss/oem.cpio.gz": payload.oem_cpio_gz(epoch),
-            "syslinux/syslinux.cfg": payload.syslinux_cfg(),
-        }
         params = {"state_min_gib": doc["node"]["disk"]["state_min_gib"],
                   "state_partition_label": doc["node"]["disk"]["state_partition_label"],
                   "hostname_default": doc["node"]["hostname_default"]}
+        trust = payload.trust_bytes([(n, ART_PATH[n], resolved[n]["sha256"]) for n in ART_PATH], params)
+        files = {
+            "hoss/hossfab.yaml": config.canonical_config_bytes(doc),
+            "hoss/install/hoss-install.sh": script,
+            "hoss/oem.cpio.gz": payload.oem_cpio_gz(epoch, trust),
+            "syslinux/syslinux.cfg": payload.syslinux_cfg(),
+        }
         files["hoss/install-params.json"] = (json.dumps(params, indent=1, sort_keys=True) + "\n").encode()
         for rel, data in files.items():
             with open(os.path.join(stage, rel), "wb") as f:
@@ -94,6 +133,7 @@ def build(cfg_path, out, repo_root):
                            "config_sha256": hashlib.sha256(files["hoss/hossfab.yaml"]).hexdigest(), "hossfab_version": __version__,
                            **_git_source(repo_root),
                            "installer_sha256": hashlib.sha256(script).hexdigest(),
+                           "trust_anchor_sha256": hashlib.sha256(trust).hexdigest(),
                            "build_host": os.uname().nodename,
                            "built_at": datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
             "versions": {"flatcar": doc["versions"]["flatcar"], "k3s": doc["versions"]["k3s"]},
@@ -146,8 +186,6 @@ def build(cfg_path, out, repo_root):
         with open(man_tmp, "w") as f:
             json.dump(final, f, indent=1, sort_keys=True)
             f.write("\n")
-        # atomic publish: rename into place only after everything succeeded
-        os.replace(tmp_iso, final_iso)
-        os.replace(man_tmp, final_man)
+        _publish([(tmp_iso, final_iso), (man_tmp, final_man)], tmp)
     print(f"built {final_iso}\n  sha256 {iso_sha}\nmanifest {final_man}", file=out)
     return final_iso, final_man

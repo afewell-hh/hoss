@@ -39,12 +39,26 @@ def installer_bytes():
         return f.read()
 
 
-def live_ignition():
+def trust_bytes(artifacts, params):
+    """Trust anchor carried INSIDE the booted initrd (live Ignition), not on the media volume.
+
+    Holds only digests/paths/parameters that are build inputs (known before assembly), so there is no
+    circular dependency on the ISO, the manifest or the initrd itself. artifacts: [(name, path_in_iso, sha256)].
+    """
+    doc = {"schema": "hossfab.hoss.dev/trust/v1",
+           "artifacts": [{"name": n, "path_in_iso": p, "sha256": d} for n, p, d in artifacts],
+           "params": params}
+    return (json.dumps(doc, indent=1, sort_keys=True) + "\n").encode()
+
+
+def live_ignition(trust):
     script = installer_bytes().decode()
     ign = {
         "ignition": {"version": "3.3.0"},
         "storage": {"files": [{"path": "/opt/hoss/hoss-install.sh", "mode": 0o755, "overwrite": True,
-                               "contents": {"source": "data:," + quote(script, safe="")}}]},
+                               "contents": {"source": "data:," + quote(script, safe="")}},
+                              {"path": "/opt/hoss/trust.json", "mode": 0o444, "overwrite": True,
+                               "contents": {"source": "data:," + quote(trust.decode(), safe="")}}]},
         "systemd": {"units": [{"name": "hoss-install.service", "enabled": True, "contents": UNIT}]},
     }
     return (json.dumps(ign, indent=1, sort_keys=True) + "\n").encode()
@@ -70,8 +84,8 @@ def _newc(entries, mtime):
     return buf.getvalue()
 
 
-def oem_cpio_gz(epoch):
-    ign = live_ignition()
+def oem_cpio_gz(epoch, trust):
+    ign = live_ignition(trust)
     raw = _newc([("usr", 0o040755, None), ("usr/share", 0o040755, None), ("usr/share/oem", 0o040755, None),
                  ("usr/share/oem/config.ign", 0o100644, ign)], epoch)
     out = io.BytesIO()
