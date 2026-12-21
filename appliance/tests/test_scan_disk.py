@@ -486,13 +486,22 @@ class TarTrailer(unittest.TestCase):
         self.scan(t1 + _tar({"b": b"also fine"}))
         self.scan(t1 + _tar({"b": b"also fine"}), gzip.compress)
 
-    def test_plaintext_trailer_canary_is_found(self):
+    def test_unrecognised_trailer_is_rejected(self):
+        """Plaintext/opaque/unknown-prefix trailers (with or without a canary) fail closed, raw and gzip-wrapped."""
         t1 = _tar({"a": b"fine"})
+        t2 = _tar({"b.gz": gzip.compress(b"x" * 40 + CANARY)})
+        cases = [b"zz" + CANARY, b"\0" * 1024 + CANARY, b"zz" + b"harmless non-secret bytes",
+                 b"X" + gzip.compress(CANARY), b"X" + t2, b"X" + _tar({"b.gz": gzip.compress(CANARY)}),
+                 b"\0" * 512 + b"X" + gzip.compress(b"x" * 40 + CANARY)]
         for wrap in (None, gzip.compress):
-            with self.assertRaises(scan.Finding):
-                self.scan(t1 + b"zz" + CANARY, wrap)
-            with self.assertRaises(scan.Finding):
-                self.scan(t1 + b"\0" * 1024 + CANARY, wrap)
+            for tr in cases:
+                with self.assertRaises(HossfabError):
+                    self.scan(t1 + tr, wrap)
+
+    def test_recognised_trailer_prefixed_zero_blocks_still_scanned(self):
+        t1 = _tar({"a": b"fine"})
+        with self.assertRaises(scan.Finding):
+            self.scan(t1 + b"\0" * 1024 + gzip.compress(b"x" * 40 + CANARY))
 
     def test_second_tar_with_compressed_canary_is_found(self):
         t1 = _tar({"a": b"fine"})

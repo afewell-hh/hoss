@@ -170,7 +170,7 @@ def _scan_tar(path, where, canaries, depth, tmp, pat=True):
 
 def _scan_tar_trailer(path, end, where, canaries, depth, tmp, pat):
     """Bytes after the first end-of-archive marker are NOT padding unless all zero. Skip whole zero blocks, then
-    inspect whatever remains recursively (a further tar, a compressed stream or opaque bytes) instead of ignoring it."""
+    inspect whatever remains recursively ONLY if it starts with a recognised archive/compressed header; otherwise reject."""
     with open(path, "rb") as f:
         f.seek(end)
         pos = end
@@ -181,6 +181,11 @@ def _scan_tar_trailer(path, end, where, canaries, depth, tmp, pat):
             if blk.count(0) != len(blk):
                 break
             pos += len(blk)
+        # Policy: a non-padding trailer must BEGIN (at its first non-zero block) with a recognised archive/compressed
+        # header, which is then inspected recursively (and fully consumed by that recursion). Anything else - an
+        # unknown prefix, plaintext, opaque bytes - cannot be inspected and fails closed. No magic searching.
+        if not _looks_nested(blk):
+            raise HossfabError(SCAN, f"{where}: unrecognised non-padding data after the tar end-of-archive marker (cannot inspect)")
         fd, spool = tempfile.mkstemp(dir=tmp, prefix="trailer-")
         try:
             f.seek(pos)
