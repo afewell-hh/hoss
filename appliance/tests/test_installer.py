@@ -266,7 +266,7 @@ class StateMountTopology(StateBinding):
     """Run the GENERATED installed-node mount helper against fake block topology (lsblk/findmnt/mount)."""
     GUID = "11111111-2222-3333-4444-555555555555"
 
-    def run_helper(self, table, root="/dev/vda9", guid=None, readlink=None, target_state="parent"):
+    def run_helper(self, table, root="/dev/vda9", guid=None, readlink=None, target_state="parent", root_mm="auto"):
         """table: rows (name type pkname partuuid partlabel; '-' = empty) or callable(installed_guid) -> rows.
         guid: expected-GUID argument override (default: the GUID the installer generated)."""
         rc, log, g, ign = self.full_run()
@@ -288,15 +288,18 @@ class StateMountTopology(StateBinding):
         txt = open(script).read().replace("/var/lib/hoss", target)
         open(script, "w").write(txt)
         tab, mlog = os.path.join(d, "table"), os.path.join(d, "mounts")
-        open(tab, "w").write("\n".join(" ".join(r) for r in table) + "\n")
-        fake(os.path.join(d, "findmnt"), f'echo "{root}"\n' if root is not None else "exit 1\n")
+        open(tab, "w").write("\n".join(" ".join(tuple(r) + (self.majmin(r[0]),)) for r in table) + "\n")
+        if root_mm == "auto":   # the mounted root's kernel identity: the genuine device named by `root`
+            root_mm = self.majmin(os.path.basename(root)) if root and root.startswith("/dev/") and "/disk/" not in root else self.majmin("vda9")
+        mmcmd = f'echo "{root_mm}"\n' if root_mm is not None else "exit 1\n"
+        fake(os.path.join(d, "findmnt"), 'case "$*" in *MAJ:MIN*) ' + mmcmd.replace("\n", "") + ';; *) ' + (f'echo "{root}"' if root is not None else "exit 1") + ';; esac\n')
         fake(os.path.join(d, "readlink"), f'echo "{readlink}"\n' if readlink else "exit 1\n")
         fake(os.path.join(d, "mountpoint"), "exit 1\n")
         fake(os.path.join(d, "mount"), f'for last; do :; done; [ -d "$last" ] || {{ echo "mount: $last: mount point does not exist" >&2; exit 32; }}\necho "$@" >> {mlog}\n')
         fake(os.path.join(d, "lsblk"),
              'col=""; last=""; while [ $# -gt 0 ]; do case "$1" in -dno) shift; col=$1;; *) last=$1;; esac; shift; done\n'
              'dev=${last#/dev/}\n'
-             f'awk -v d="$dev" -v c="$col" \'BEGIN{{m["TYPE"]=2;m["PKNAME"]=3;m["PARTUUID"]=4;m["PARTLABEL"]=5}} $1==d{{ if($m[c]!="-") print $m[c]; found=1}} END{{exit !found}}\' {tab}\n')
+             f'awk -v d="$dev" -v c="$col" \'BEGIN{{m["TYPE"]=2;m["PKNAME"]=3;m["PARTUUID"]=4;m["PARTLABEL"]=5;m["MAJ:MIN"]=6}} $1==d{{ if($m[c]!="-") print $m[c]; found=1}} END{{exit !found}}\' {tab}\n')
         env = {"PATH": d + ":" + os.environ["PATH"]}
         r = subprocess.run(["bash", script, guid or g], env=env, capture_output=True, text=True, timeout=30)
         mounts = open(mlog).read() if os.path.exists(mlog) else ""
@@ -304,6 +307,14 @@ class StateMountTopology(StateBinding):
             os.chmod(os.path.dirname(target), 0o700)
         self.last_target = target
         return r.returncode, r.stderr, mounts.replace(target, "/var/lib/hoss"), g
+
+    @staticmethod
+    def majmin(name):
+        import re
+        m = re.fullmatch(r"vd([a-z])(\d*)", name)
+        if m:
+            return "253:%d" % ((ord(m.group(1)) - 97) * 16 + int(m.group(2) or 0))
+        return "259:%d" % (sum(map(ord, name)) % 4000)
 
     def good(self, g):
         return [("vda", "disk", "-", "-", "-"), ("vda9", "part", "vda", "aaaa", "ROOT"), ("vda10", "part", "vda", g, "HOSS-STATE")]
@@ -383,6 +394,25 @@ class StateMountTopology(StateBinding):
         rc, err, mounts, _ = self.run_helper(self.good, root="/dev/disk/by-label/ROOT", readlink="/dev/vda9")
         self.assertEqual(rc, 0, err)
         self.assertIn("/dev/vda10", mounts)
+
+    def test_redirected_label_alias_is_refused(self):
+        """Lead repro: by-label/ROOT alias redirected to vdb9 while the mounted root is vda9 (253:9)."""
+        def tbl(g):
+            return self.good(g) + [("vdb", "disk", "-", "-", "-"), ("vdb9", "part", "vdb", "bbbb", "ROOT"), ("vdb10", "part", "vdb", g, "X")]
+        rc, err, mounts, _ = self.run_helper(tbl, root="/dev/disk/by-label/ROOT", readlink="/dev/vdb9", root_mm="253:9")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(mounts, "")
+        self.assertIn("does not match the mounted root", err)
+
+    def test_missing_or_malformed_root_identity_fails_closed(self):
+        for mm in (None, "", "253", "253:9\n253:10", "a:b", "253:9:1"):
+            rc, err, mounts, _ = self.run_helper(self.good, root_mm=mm)
+            self.assertNotEqual(rc, 0, repr(mm))
+            self.assertEqual(mounts, "", repr(mm))
+            self.assertIn("REFUSED", err, repr(mm))
+        rc, err, mounts, _ = self.run_helper(self.good, root_mm="253:77")   # identity of some other device
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(mounts, "")
 
     def test_nvme_style_disk_uses_p10(self):
         t = lambda g: [("nvme0n1", "disk", "-", "-", "-"), ("nvme0n1p9", "part", "nvme0n1", "a", "ROOT"), ("nvme0n1p10", "part", "nvme0n1", g, "X")]

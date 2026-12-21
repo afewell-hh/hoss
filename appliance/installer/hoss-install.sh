@@ -146,9 +146,15 @@ die() { echo "hoss-state: REFUSED: $*" >&2; exit 1; }
 [[ $GUID =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || die "bad expected state GUID"
 src=$(findmnt -n -o SOURCE --target / 2>/dev/null) || die "cannot determine root source"
 [ "$(printf '%s\n' "$src" | wc -l)" -eq 1 ] && [ -n "$src" ] || die "ambiguous root source"
+# Authoritative identity of the mounted root is the kernel MAJ:MIN of the mount, not any /dev name or alias.
+rootmm=$(findmnt -n -o MAJ:MIN --target / 2>/dev/null) || die "cannot determine root device identity"
+rootmm=$(printf '%s' "$rootmm" | tr -d '[:space:]')
+[[ $rootmm =~ ^[0-9]+:[0-9]+$ ]] || die "root device identity missing, malformed or ambiguous"
 case "$src" in /dev/disk/*) src=$(readlink -f "$src") || die "cannot resolve root source";; esac
 [[ $src =~ ^/dev/[a-z0-9]+$ ]] || die "unexpected root device (device-mapper, overlay or odd name)"
-one() { local v; v=$(lsblk -dno "$1" "$2" 2>/dev/null) || return 1; [ "$(printf '%s\n' "$v" | wc -l)" -eq 1 ] && [ -n "$v" ] || return 1; printf '%s' "$v"; }
+one() { local v; v=$(lsblk -dno "$1" "$2" 2>/dev/null) || return 1; v=$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); [ "$(printf '%s\n' "$v" | wc -l)" -eq 1 ] && [ -n "$v" ] || return 1; printf '%s' "$v"; }
+# A label/alias symlink must resolve to the very device that is mounted; a redirected alias is refused.
+[ "$(one MAJ:MIN "$src")" = "$rootmm" ] || die "root source does not match the mounted root device (redirected alias?)"
 [ "$(one TYPE "$src")" = part ] || die "root device is not a plain partition"
 [ "$(one PARTLABEL "$src")" = ROOT ] || die "root partition is not the Flatcar ROOT partition"
 disk=$(one PKNAME "$src") || die "cannot determine parent disk of root"
