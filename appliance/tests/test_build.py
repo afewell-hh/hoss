@@ -1,0 +1,146 @@
+"""Build-path tests on tiny local fixtures (T2a/T2b/T9/T10 + fail-closed/atomicity). Real xorriso/grub required.
+
+These prove the builder's gates; they are NOT boot evidence (see scripts/qemu_offline_boot_test.py).
+"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from helpers import Fixture, have_build_tools, run_cli, ROOT
+
+
+@unittest.skipUnless(have_build_tools(), "build tools (xorriso, grub-mkstandalone, mtools, gpg, zstd) not installed")
+class Build(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hossfab-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def build(self, fx, env=None):
+        old = dict(os.environ)
+        os.environ.update(env or {})
+        try:
+            return run_cli("build", "-f", fx.cfg())
+        finally:
+            os.environ.clear(); os.environ.update(old)
+
+    def assertNoOutput(self, fx):
+        out = fx.out_dir()
+        leftovers = [f for f in (os.listdir(out) if os.path.isdir(out) else []) if not f.startswith(".hossfab-build-")]
+        self.assertEqual(leftovers, [], "partial/published output left behind")
+
+    def test_happy_path_emits_real_iso_and_manifest(self):
+        fx = Fixture(self.tmp)
+        code, out, err = self.build(fx, {"SOURCE_DATE_EPOCH": "1700000000"})
+        self.assertEqual(code, 0, out + err)
+        iso = os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.iso")
+        man = json.load(open(os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.manifest.json")))
+        with open(iso, "rb") as f:
+            f.seek(0x8000)
+            self.assertEqual(f.read(6), b"\x01CD001")  # ISO9660 primary volume descriptor, not a tar/renamed file
+        toc = subprocess.run(["xorriso", "-indev", iso, "-find", "/", "-type", "f"], capture_output=True, text=True).stdout
+        for p in ("/hoss/oem.cpio.gz", "/hoss/manifest.json", "/hoss/artifacts/k3s", "/boot/efiboot.img", "/flatcar/vmlinuz"):
+            self.assertIn(f"'{p}'", toc)
+        et = subprocess.run(["xorriso", "-indev", iso, "-report_el_torito", "plain"], capture_output=True, text=True).stdout
+        self.assertIn("UEFI", et)
+        self.assertEqual(man["secrets_in_iso"], False)
+        self.assertEqual(man["scan"]["result"], "clean")
+        self.assertEqual({a["name"] for a in man["artifacts"]}, {"flatcar-image", "k3s-binary", "k3s-airgap-images"})
+        import hashlib
+        self.assertEqual(man["iso"]["sha256"], hashlib.sha256(open(iso, "rb").read()).hexdigest())
+        self.assertEqual(man["built_from"]["built_at"], "2023-11-14T22:13:20Z")
+        self.assertNotIn("password", json.dumps(man).lower().replace("password_hash", ""))
+
+    def test_rebuild_is_content_identical(self):
+        fx = Fixture(self.tmp)
+        env = {"SOURCE_DATE_EPOCH": "1700000000"}
+        self.assertEqual(self.build(fx, env)[0], 0)
+        man1 = json.load(open(os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.manifest.json")))
+        self.assertEqual(self.build(fx, env)[0], 0)
+        man2 = json.load(open(os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.manifest.json")))
+        for k in ("artifacts", "hoss_files", "base_iso", "versions"):
+            self.assertEqual(man1[k], man2[k])
+
+    def test_t9_corrupt_cached_artifact_exit5_nothing_published(self):
+        fx = Fixture(self.tmp)
+        victim = fx.doc["artifacts"][2]["sha256"]
+        with open(os.path.join(fx.cfg_dir, "cache", "sha256", victim), "ab") as f:
+            f.write(b"tamper")
+        code, out, err = self.build(fx)
+        self.assertEqual(code, 5, err)
+        self.assertIn("sha256 mismatch", err)
+        self.assertNoOutput(fx)
+
+    def test_missing_artifact_offline_fails_validate_before_build(self):
+        fx = Fixture(self.tmp)
+        os.unlink(os.path.join(fx.cfg_dir, "cache", "sha256", fx.doc["artifacts"][3]["sha256"]))
+        code, out, err = self.build(fx)
+        self.assertEqual(code, 3)
+        self.assertNoOutput(fx)
+
+    def test_online_fetch_digest_mismatch_exit5(self):
+        fx = Fixture(self.tmp, offline=False)
+        shutil.rmtree(os.path.join(fx.cfg_dir, "cache"))
+        with open(os.path.join(fx.dl, "k3s"), "ab") as f:  # upstream bytes changed after pinning
+            f.write(b"x")
+        code, out, err = self.build(fx)
+        self.assertEqual(code, 5, err)
+        self.assertNoOutput(fx)
+
+    def test_t10_bundled_app_pack_no_iso(self):
+        fx = Fixture(self.tmp)
+        fx.doc["app_pack"]["mode"] = "bundled"
+        code, out, err = self.build(fx)
+        self.assertEqual(code, 3)
+        self.assertIn("not supported in this release", out)
+        self.assertNoOutput(fx)
+
+    def test_t2a_exclusion_canaries_in_env_and_home_never_reach_iso(self):
+        fx = Fixture(self.tmp)
+        canary = "CANARY-9f3b7c1d-ambient-secret"
+        cf = os.path.join(self.tmp, "canaries.txt")
+        open(cf, "w").write(canary + "\n")
+        fake_home = os.path.join(self.tmp, "home", ".ssh")
+        os.makedirs(fake_home)
+        open(os.path.join(fake_home, "id_ed25519"), "w").write(canary)
+        code, out, err = self.build(fx, {"HOSSFAB_SCAN_CANARY_FILE": cf, "HOME": os.path.dirname(fake_home), "HOSS_TEST_SECRET": canary})
+        self.assertEqual(code, 0, err)
+        iso = open(os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.iso"), "rb").read()
+        self.assertNotIn(canary.encode(), iso)
+
+    def _scanner_control_run(self, make):
+        canary = b"CANARY-5e2a-contaminated-payload"
+        cf = os.path.join(self.tmp, "c.txt")
+        open(cf, "wb").write(canary + b"\n")
+        fx = Fixture(self.tmp, **make(canary))
+        code, out, err = self.build(fx, {"HOSSFAB_SCAN_CANARY_FILE": cf})
+        self.assertEqual(code, 6, err)
+        self.assertNotIn(canary.decode(), out + err)
+        self.assertNoOutput(fx)
+
+    def test_t2b_canary_in_tarball_layer_inside_zstd(self):
+        self._scanner_control_run(lambda c: {"extra_airgap_tar_member": c})
+
+    def test_t2b_unpackable_fixture_fails_closed(self):
+        fx = Fixture(self.tmp)
+        # a zstd-magic file that is not a valid stream, pinned with its real digest
+        bad = b"\x28\xb5\x2f\xfd" + b"garbage" * 50
+        p = os.path.join(fx.dl, "air.tar.zst")
+        open(p, "wb").write(bad)
+        import hashlib
+        fx.doc["artifacts"][3]["sha256"] = hashlib.sha256(bad).hexdigest()
+        fx.warm_cache()
+        code, out, err = self.build(fx)
+        self.assertEqual(code, 6, err)
+        self.assertNoOutput(fx)
+
+    def test_scan_patterns_catch_embedded_crypt_hash_in_hoss_files(self):
+        from hossfab import lint
+        self.assertEqual(lint.scan_bytes(b'x "$6$saltsalt$' + b"A" * 86 + b'"'), "crypt-hash")
+        self.assertIsNone(lint.scan_bytes(open(os.path.join(ROOT, "installer", "hoss-install.sh"), "rb").read()))
+
+
+if __name__ == "__main__":
+    unittest.main()

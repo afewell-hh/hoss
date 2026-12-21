@@ -1,0 +1,97 @@
+"""Secret lint for hossfab.yaml and scan rules for ISO content (ADR §6.2/§6.3).
+
+Findings never contain the offending value: only a path and a rule id.
+"""
+import math
+import re
+
+KEY_RE = re.compile(r"(?i)(password|passwd|secret|token|private_?key|credential)")
+HASH_RE = re.compile(r"\$[156y]\$")
+PRIVKEY_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY")
+SSH_RE = re.compile(r"ssh-(rsa|ed25519) ")
+TOKEN_RE = re.compile(r"[A-Za-z0-9+=_-]{32,}")
+# exact digest-qualified OCI ref grammar (ADR §6.2): <registry>/<repo>[:<tag>]@sha256:<64 lowercase hex>
+DIGEST_SUFFIX_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+SEED_KEY_RE = re.compile(r"^[a-z0-9_.]+$")
+# Exact-path policy fields exempt from the key regex (value rules still apply).
+POLICY_PATHS = {"identity.secrets_in_iso"}
+
+
+def _entropy(s):
+    counts = {}
+    for c in s:
+        counts[c] = counts.get(c, 0) + 1
+    n = len(s)
+    return -sum(v / n * math.log2(v / n) for v in counts.values())
+
+
+def entropy_hit(text):
+    """True if text contains a >=32 char high-entropy run (digest-qualified refs exempt only for the digest suffix)."""
+    text = DIGEST_SUFFIX_RE.sub("", text)
+    for m in TOKEN_RE.finditer(text):
+        tok = m.group(0)
+        if re.fullmatch(r"[0-9a-f]{64}", tok):  # bare sha256 values are digests, not secrets
+            continue
+        if _entropy(tok) < 3.8 or not any(c.isdigit() for c in tok):
+            continue
+        mixed_case = any(c.isupper() for c in tok) and any(c.islower() for c in tok)
+        hex_only = re.fullmatch(r"[0-9a-f]+", tok) is not None
+        if mixed_case or hex_only:  # all-lowercase hyphenated words (URLs, names) are not secret-shaped
+            return True
+    return False
+
+
+MALFORMED_REF_RE = re.compile(r"(^|@)sha256:")
+
+
+def value_rule(text):
+    """Return a rule id if the text looks like a secret, else None."""
+    if MALFORMED_REF_RE.search(text) and not (DIGEST_SUFFIX_RE.search(text) and text.count("sha256:") == 1 and "@sha256:" in text):
+        return "malformed-digest-ref"
+    if HASH_RE.search(text):
+        return "crypt-hash"
+    if PRIVKEY_RE.search(text):
+        return "private-key"
+    if SSH_RE.search(text):
+        return "ssh-key"
+    if entropy_hit(text):
+        return "high-entropy"
+    return None
+
+
+def lint_config(node, path=""):
+    """Walk a parsed config. Returns list of (path, rule_id)."""
+    out = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            p = f"{path}.{k}" if path else str(k)
+            if KEY_RE.search(str(k)) and p not in POLICY_PATHS:
+                ok_ref = (str(k).endswith("_ref") or str(k).endswith("_seed_key")) and isinstance(v, str) and SEED_KEY_RE.match(v)
+                if not ok_ref:
+                    out.append((p, "secret-key-name"))
+                    continue
+            out.extend(lint_config(v, p))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            out.extend(lint_config(v, f"{path}[{i}]"))
+    elif isinstance(node, str):
+        if path.endswith(".sha256"):
+            return out  # shape is enforced by config.validate (exit 3); a digest is never treated as a secret
+        rule = value_rule(node)
+        if rule:
+            out.append((path, rule))
+    return out
+
+
+def scan_bytes(data):
+    """Scan raw bytes of a HOSS-authored ISO file. Returns rule id or None."""
+    text = data.decode("latin-1")
+    if HASH_RE.search(text):
+        # `$6$` style strings in installer shell source are regex literals, not hashes: require crypt shape
+        if re.search(r"\$[156y]\$[A-Za-z0-9./]{1,16}\$[A-Za-z0-9./]{20,}", text):
+            return "crypt-hash"
+    if PRIVKEY_RE.search(text):
+        return "private-key"
+    if re.search(r"ssh-(rsa|ed25519) AAAA[A-Za-z0-9+/]{20,}", text):
+        return "ssh-key"
+    return None
