@@ -59,7 +59,8 @@ RAW_OK = {
 # debugfs rdump as a non-root user cannot chown: each such file yields exactly one of these lines (plus a version banner).
 # Matching is exact (anchored); anything else on stderr is an unexpected diagnostic and fails closed even when rc == 0.
 _DEBUGFS_BENIGN = (re.compile(r"debugfs \d[\w.]* \([^)]*\)"),
-                   re.compile(r"rdump: Operation not permitted while changing ownership of .*"))
+                   re.compile(r"rdump: Operation not permitted while changing ownership of .*"),
+                   re.compile(r"dump_file: Operation not permitted while changing ownership of .*"))
 MAX_STDERR_BYTES = 256 << 20   # spooled extractor stderr (on disk, not memory); exceeding it fails closed
 STDERR_LINE_MAX = 8192         # longer lines are not valid benign diagnostics
 STDERR_REPORT = 4096           # bytes of stderr tail retained for messages
@@ -380,6 +381,10 @@ def _regular_files(top, where):
             if stat.S_ISDIR(st.st_mode):
                 stack.append(e.path)
             elif stat.S_ISREG(st.st_mode):
+                # Extractors preserve mode bits (e.g. 000). Make this extracted REGULAR file owner-readable so it is
+                # genuinely scanned (not skipped or swallowed as PermissionError). lstat said regular, we are in private scratch.
+                if not st.st_mode & 0o400:
+                    os.chmod(e.path, st.st_mode | 0o600, follow_symlinks=False)
                 count += 1
                 total += st.st_size
                 if count > MAX_FILES or total > MAX_EXTRACT_BYTES:

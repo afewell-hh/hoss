@@ -9,7 +9,7 @@ test-config:
 	cd tests && $(PY) -m unittest test_config test_artifacts
 
 test-scan-disk:
-	cd tests && $(PY) -m unittest test_scan_disk
+	cd tests && $(PY) -m unittest test_scan_disk test_scan_formats
 
 test-qemu-harness:
 	cd tests && $(PY) -m unittest test_qemu_harness

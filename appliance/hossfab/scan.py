@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import zlib
 
 from . import diskscan, lint
 from .artifacts import sha256_file
@@ -62,32 +63,33 @@ def _scan_file(path, where, canaries, depth, tmp, pat=True):
         head512 = f.read(512)
     magic = head512[:6]
     try:
-        if magic[:3] == b"BZh":
-            with bz2.open(path, "rb") as g:
-                return _scan_decompressed(g, where, canaries, depth, tmp, pat)
-        if magic[:2] == b"\x1f\x8b":
-            with gzip.open(path, "rb") as g:
-                return _scan_decompressed(g, where, canaries, depth, tmp, pat)
-        if magic[:4] == b"\x28\xb5\x2f\xfd":
+        kind = _codec(magic)
+        if kind == "zstd":
             p = _zstd_stream(path)
             try:
                 _scan_decompressed(p.stdout, where, canaries, depth, tmp, pat)
+                # zstd -d rejects (rc != 0) trailing garbage and zero padding; a clean exit means every frame was valid
             finally:
                 p.stdout.close()
                 rc = p.wait()
             if rc != 0:
-                raise HossfabError(SCAN, f"{where}: zstd stream is corrupt (cannot unpack)")
+                raise HossfabError(SCAN, f"{where}: zstd stream is corrupt or has trailing data (cannot unpack)")
             return
-        if magic[:6] == b"\xfd7zXZ\x00":
-            with lzma.open(path, "rb") as g:
+        if kind:
+            with io.BufferedReader(_Decomp(path, kind, where), CHUNK) as g:
                 return _scan_decompressed(g, where, canaries, depth, tmp, pat)
-    except (OSError, EOFError, lzma.LZMAError) as e:
+    except (OSError, EOFError, lzma.LZMAError, zlib.error) as e:
         raise HossfabError(SCAN, f"{where}: cannot unpack ({type(e).__name__})")
     # plain file: tar? else opaque raw scan
     # An all-zero head is a valid *empty* tar to tarfile; require a real header so zero-led disk images are inspected.
     if _is_tar_header(head512) and tarfile.is_tarfile(path):
         _scan_tar(path, where, canaries, depth, tmp, pat)
         return
+    if head512[:6] in CPIO_MAGICS:
+        _scan_cpio(path, where, canaries, depth, tmp, pat)
+        return
+    if head512[:6] == b"070707" or head512[:2] in (b"\xc7\x71", b"\x71\xc7"):
+        raise HossfabError(SCAN, f"{where}: unsupported cpio variant (only newc 070701/070702 is inspected)")
     with open(path, "rb") as f:
         _scan_raw(f, where, canaries, depth, tmp, pat)
 
@@ -130,7 +132,7 @@ def _is_tar_header(head):
 
 def _looks_nested(head):
     return (_is_tar_header(head) or head[:3] == b"BZh" or head[:2] == b"\x1f\x8b" or head[:4] == b"\x28\xb5\x2f\xfd"
-            or head[:6] == b"\xfd7zXZ\x00")
+            or head[:6] == b"\xfd7zXZ\x00" or head[:6] in CPIO_MAGICS)
 
 
 def _scan_decompressed(stream, where, canaries, depth, tmp, pat=True):
@@ -139,6 +141,8 @@ def _scan_decompressed(stream, where, canaries, depth, tmp, pat=True):
     if not _looks_nested(stream.peek(512)[:512]):
         # not an archive: raw disk image / filesystem is inspected, other data is stream-scanned without spooling
         _scan_raw(stream, where + "!", canaries, depth + 1, tmp, pat)
+        while stream.read(CHUNK):   # force full consumption so trailing-data checks in the decompressor always run
+            pass
         return
     fd, spool = tempfile.mkstemp(dir=tmp, prefix="spool-")
     try:
@@ -169,6 +173,10 @@ def _scan_tar(path, where, canaries, depth, tmp, pat=True):
 
 
 def _scan_tar_trailer(path, end, where, canaries, depth, tmp, pat):
+    _scan_trailer(path, end, where, canaries, depth, tmp, pat, "tar")
+
+
+def _scan_trailer(path, end, where, canaries, depth, tmp, pat, what):
     """Bytes after the first end-of-archive marker are NOT padding unless all zero. Skip whole zero blocks, then
     inspect whatever remains recursively ONLY if it starts with a recognised archive/compressed header; otherwise reject."""
     with open(path, "rb") as f:
@@ -185,7 +193,7 @@ def _scan_tar_trailer(path, end, where, canaries, depth, tmp, pat):
         # header, which is then inspected recursively (and fully consumed by that recursion). Anything else - an
         # unknown prefix, plaintext, opaque bytes - cannot be inspected and fails closed. No magic searching.
         if not _looks_nested(blk):
-            raise HossfabError(SCAN, f"{where}: unrecognised non-padding data after the tar end-of-archive marker (cannot inspect)")
+            raise HossfabError(SCAN, f"{where}: unrecognised non-padding data after the {what} end-of-archive marker (cannot inspect)")
         fd, spool = tempfile.mkstemp(dir=tmp, prefix="trailer-")
         try:
             f.seek(pos)
@@ -194,6 +202,168 @@ def _scan_tar_trailer(path, end, where, canaries, depth, tmp, pat):
             _scan_file(spool, where + ":<trailer>", canaries, depth + 1, tmp, pat)
         finally:
             os.unlink(spool)
+
+
+CPIO_MAGICS = (b"070701", b"070702")   # newc and newc+crc; odc/binary variants are rejected (fail closed)
+CPIO_MAX_NAME = 4096
+CPIO_MAX_FILE = 4 << 30
+CPIO_MAX_ENTRIES = 1_000_000
+
+
+def _scan_cpio(path, where, canaries, depth, tmp, pat=True):
+    """newc/crc cpio: every regular member is copied to a private generated spool name (member names are never used as
+    paths) and scanned recursively. Truncation, bad fields, oversized names/members fail closed. Bytes after TRAILER!!!
+    are zero padding or a recognised archive/compressed header (inspected), else rejected."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        pos, entries = 0, 0
+        while True:
+            f.seek(pos)
+            hdr = f.read(110)
+            if len(hdr) < 110 or hdr[:6] not in CPIO_MAGICS:
+                raise HossfabError(SCAN, f"{where}: truncated or malformed cpio header (cannot inspect)")
+            try:
+                v = [int(hdr[6 + 8 * i:14 + 8 * i], 16) for i in range(13)]
+            except ValueError:
+                raise HossfabError(SCAN, f"{where}: malformed cpio header field (cannot inspect)")
+            mode, fsize, nsize = v[1], v[6], v[11]
+            entries += 1
+            if entries > CPIO_MAX_ENTRIES or not 1 <= nsize <= CPIO_MAX_NAME or fsize > CPIO_MAX_FILE:
+                raise HossfabError(SCAN, f"{where}: cpio entry exceeds inspection bounds")
+            name = f.read(nsize)
+            if len(name) < nsize or name[-1:] != b"\0":
+                raise HossfabError(SCAN, f"{where}: truncated cpio name (cannot inspect)")
+            name = name[:-1]
+            dpos = pos + 110 + nsize
+            dpos += (4 - dpos % 4) % 4
+            nxt = dpos + fsize
+            nxt += (4 - nxt % 4) % 4
+            if name == b"TRAILER!!!":
+                _scan_trailer(path, min(nxt, size) if nxt <= size else size, where, canaries, depth, tmp, pat, "cpio")
+                return
+            if dpos + fsize > size:
+                raise HossfabError(SCAN, f"{where}: truncated cpio member data (cannot inspect)")
+            _check_bytes(name, where, canaries, False)
+            label = name.decode("utf-8", "replace")[:200]
+            if mode & 0o170000 in (0o100000, 0o120000) and fsize:
+                fd, spool = tempfile.mkstemp(dir=tmp, prefix="cpio-")
+                try:
+                    f.seek(dpos)
+                    left = fsize
+                    with os.fdopen(fd, "wb") as out:
+                        while left:
+                            c = f.read(min(CHUNK, left))
+                            if not c:
+                                raise HossfabError(SCAN, f"{where}: truncated cpio member data (cannot inspect)")
+                            out.write(c)
+                            left -= len(c)
+                    _scan_file(spool, f"{where}:{label}", canaries, depth + 1, tmp, pat)
+                finally:
+                    os.unlink(spool)
+            pos = nxt
+
+
+_CODECS = ((b"BZh", "bz2"), (b"\x1f\x8b", "gzip"), (b"\x28\xb5\x2f\xfd", "zstd"), (b"\xfd7zXZ\x00", "xz"))
+
+
+def _codec(head):
+    for m, k in _CODECS:
+        if head.startswith(m):
+            return k
+    return None
+
+
+class _Decomp(io.RawIOBase):
+    """Streaming decompressor over a file that requires COMPLETE input consumption. Concatenated members/streams are
+    handled; after a stream ends, only zero padding (gzip/xz) followed by end of input or another stream of the same
+    codec is allowed, anything else is rejected. Output buffering is bounded (max_length) so a 32 GiB image streams."""
+
+    def __init__(self, path, kind, where):
+        super().__init__()
+        self.f, self.kind, self.where = open(path, "rb"), kind, where
+        self.magic = {"bz2": b"BZh", "gzip": b"\x1f\x8b", "xz": b"\xfd7zXZ\x00"}[kind]
+        self.d, self.pending, self.out, self.done, self.started = None, b"", b"", False, False
+
+    def readable(self):
+        return True
+
+    def close(self):
+        try:
+            self.f.close()
+        finally:
+            super().close()
+
+    def _bad(self, why):
+        raise HossfabError(SCAN, f"{self.where}: {why} (cannot unpack)")
+
+    def _new(self):
+        if self.kind == "bz2":
+            return bz2.BZ2Decompressor()
+        if self.kind == "xz":
+            return lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+        return zlib.decompressobj(wbits=31)
+
+    def _step(self):
+        d = self.d
+        if d is None:
+            while len(self.pending) < len(self.magic):
+                c = self.f.read(CHUNK)
+                if not c:
+                    break
+                self.pending += c
+                if self.started and not self.pending.strip(b"\0"):
+                    self.pending = b""          # zero padding between/after streams
+            if self.started and self.kind != "bz2":
+                self.pending = self.pending.lstrip(b"\0")
+                while not self.pending:
+                    c = self.f.read(CHUNK)
+                    if not c:
+                        break
+                    self.pending = c.lstrip(b"\0")
+            if not self.pending:
+                if self.started:
+                    self.done = True
+                    return
+                self._bad("empty compressed stream")
+            while len(self.pending) < len(self.magic):
+                c = self.f.read(CHUNK)
+                if not c:
+                    break
+                self.pending += c
+            if not self.pending.startswith(self.magic):
+                self._bad("unrecognised data after the end of a compressed stream")
+            self.d, self.started = self._new(), True
+            return
+        if self.kind == "gzip":
+            data = d.unconsumed_tail or self.pending or self.f.read(CHUNK)
+            self.pending = b""
+            if not data and not d.eof:
+                self._bad("truncated compressed stream")
+            self.out = d.decompress(data, CHUNK) if data else b""
+        else:
+            if d.needs_input:
+                data = self.pending or self.f.read(CHUNK)
+                self.pending = b""
+                if not data and not d.eof:
+                    self._bad("truncated compressed stream")
+            else:
+                data = b""
+            self.out = d.decompress(data, CHUNK)
+        if d.eof:
+            self.pending, self.d = d.unused_data, None
+
+    def readinto(self, b):
+        while not self.out and not self.done:
+            try:
+                self._step()
+            except (EOFError, lzma.LZMAError, zlib.error, OSError) as e:
+                if isinstance(e, HossfabError):
+                    raise
+                self._bad(f"corrupt compressed stream ({type(e).__name__})")
+        n = min(len(b), len(self.out))
+        b[:n] = self.out[:n]
+        self.out = self.out[n:]
+        return n
 
 
 def _scan_cpio_gz(path, where, canaries, tmp):
