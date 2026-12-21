@@ -92,6 +92,11 @@ jobs:
         run: echo "::add-matcher::${HHFAB_MATCHER_PATH}"
       - name: Bootstrap tools (best-effort)
         run: bash scripts/tool-bootstrap.sh
+      - name: Test validator failure handling and tool bootstrap
+        run: |
+          set -Eeuo pipefail
+          bash tests/hhfab-container-launch-failure.sh
+          bash tests/tool-bootstrap.sh
       - name: Run local hhfab validator
         id: run
         uses: ./.github/actions/hhfab-validate-fixed
