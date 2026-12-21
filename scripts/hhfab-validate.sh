@@ -5,6 +5,18 @@
 
 set -euo pipefail
 
+# === Dependency preflight ===
+# jq is required to build every result/summary. Never continue (and never look
+# like success) without it: leave an explicit error summary using plain printf.
+if ! command -v jq >/dev/null 2>&1; then
+  echo "::error::hhfab-validate: required dependency 'jq' not found in PATH" >&2
+  mkdir -p "${PWD}/.artifacts/review-kit" 2>/dev/null || true
+  printf '{"status":"error","strict":%s,"counts":{"validated":0,"failures":1,"warnings":0},"skipReason":"missing dependency: jq"}\n' \
+    "$([[ "${STRICT:-false}" == "true" || "${STRICT:-}" == "1" ]] && echo true || echo false)" \
+    > "${PWD}/.artifacts/review-kit/summary.json" 2>/dev/null || true
+  exit 127
+fi
+
 # === Configuration ===
 ARTIFACT_DIR="${PWD}/.artifacts/review-kit"
 mkdir -p "${ARTIFACT_DIR}" 2>/dev/null || true
@@ -229,6 +241,11 @@ jq -n \
     validated: ($targets | map(.validated // 0) | add // 0),
     warnings: ($targets | map(.warnings // 0) | add // 0),
     failures: ($targets | map(.failures // 0) | add // 0),
+    counts: {
+      validated: ($targets | map(.validated // 0) | add // 0),
+      warnings: ($targets | map(.warnings // 0) | add // 0),
+      failures: ($targets | map(.failures // 0) | add // 0)
+    },
     strict: (env.STRICT == "true"),
     tool: $tool_metadata,
     matrix: {
