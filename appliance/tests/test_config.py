@@ -268,6 +268,39 @@ class CredentialUrls(unittest.TestCase):
                 self.assertNotIn(self.TOKEN, out + err)
                 self.assertNotIn(tok, out + err)
 
+    def _deep(self, rounds):
+        enc = self._enc(self.TOKEN)
+        for _ in range(rounds):
+            enc = enc.replace("%", "%25")
+        return enc
+
+    def test_over_deep_percent_encoding_fails_closed_validate_and_build(self):
+        for rounds in (3, 4, 6):     # at and above the decode limit: never accepted unscanned
+            for where in ("source", "sig"):
+                doc = example_doc()
+                tok = self._deep(rounds)
+                if where == "source":
+                    a = self._art(doc, "k3s-binary")
+                    a["source"] = a["source"].rsplit("/", 1)[0] + "/" + tok + "/k3s"
+                else:
+                    self._art(doc, "flatcar-image")["signature"]["source"] = "https://keys.example/" + tok + "/x.sig"
+                code, out, err = check(doc)
+                self.assertEqual(code, 4, (rounds, where))
+                self.assertNotIn(self.TOKEN, out + err)
+                self.assertNotIn(tok, out + err)
+                self.assertNotIn("Traceback", out + err)
+
+    def test_malformed_percent_escape_in_url_rejected_without_echo(self):
+        from hossfab import lint
+        for bad in ("https://x.example/a%zz/k3s", "https://x.example/a%/k3s", "https://x.example/a%2/k3s"):
+            self.assertEqual(lint.url_encoding_problem(bad), "malformed-percent-encoding")
+            self.assertEqual([r for _, r in lint.lint_config({"source": bad})], ["malformed-percent-encoding"])
+
+    def test_legit_pinned_url_encoding_still_passes(self):
+        from hossfab import lint
+        self.assertIsNone(lint.url_encoding_problem("https://github.com/k3s-io/k3s/releases/download/v1.37.3%2Bk3s1/k3s"))
+        self.assertEqual(lint.lint_config({"source": "https://github.com/k3s-io/k3s/releases/download/v1.37.3%2Bk3s1/k3s"}), [])
+
     def test_malformed_percent_encoding_does_not_crash_and_safe_urls_pass(self):
         doc = example_doc()
         a = self._art(doc, "k3s-binary")

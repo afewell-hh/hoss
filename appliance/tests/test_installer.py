@@ -164,6 +164,23 @@ class StateBinding(InstallerTrust):
         self.assertNotIn(self.media, open(os.path.join(inst, "img.path")).read())
         self.assertIn("media not read again", log)
 
+    def test_symlink_created_in_stage_during_copy_fails_before_chmod_and_sink(self):
+        """Source changes between the type check and cp: cp creates a SYMLINK in the stage. Must fail before chmod/hash/use."""
+        target = os.path.join(self.t, "referent")
+        open(target, "w").write("untouched")
+        os.chmod(target, 0o644)
+        chlog = os.path.join(self.t, "chmod.log")
+        fake(os.path.join(self.bin, "cp"), f'if [ "$1" = --no-dereference ]; then ln -s {target} "$3"; exit 0; fi; exec /bin/cp "$@"\n')
+        fake(os.path.join(self.bin, "chmod"), f'echo "$*" >> {chlog}; exec /bin/chmod "$@"\n')
+        rc, log, guid, ign = self.full_run()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("not a regular file", log)
+        self.assertIsNone(ign)
+        self.assertIsNone(guid)     # no sgdisk/partition write
+        self.assertFalse(os.path.exists(chlog) and "stage" in open(chlog).read())
+        self.assertEqual(oct(os.stat(target).st_mode & 0o777), "0o644")   # referent permissions untouched
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "hoss-install", "stage")))
+
     def test_staging_is_cleaned_on_success_and_failure(self):
         self.full_run()
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "hoss-install", "stage")))

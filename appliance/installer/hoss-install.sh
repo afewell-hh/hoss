@@ -54,6 +54,10 @@ while IFS=$'\t' read -r name path sha; do
   avail=$(df -Pk "$STAGE" | awk 'NR==2{print $4}'); need=$(( $(stat -c %s "$MEDIA/$path") / 1024 + 1 ))
   [ "$need" -lt "$avail" ] || fail "not enough live storage to stage payload: $name"
   cp --no-dereference "$MEDIA/$path" "$dst" || fail "cannot stage payload: $name"
+  # Media metadata is untrusted: the source can change between the check above and the copy, and cp --no-dereference
+  # would then create a SYMLINK. Revalidate the COPY (private 0700 parent, known name) before chmod/hash/use.
+  [ -d "$STAGE" ] && [ ! -L "$STAGE" ] || fail "staging directory is not a plain directory"
+  [ -f "$dst" ] && [ ! -L "$dst" ] || fail "staged payload is not a regular file (media changed during copy): $name"
   chmod 0600 "$dst"
   got=$(sha256sum "$dst" | cut -d' ' -f1)
   [ "$got" = "$sha" ] || fail "payload digest mismatch: $name (media does not match the booted installer)"

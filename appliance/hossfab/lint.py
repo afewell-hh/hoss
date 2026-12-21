@@ -72,6 +72,28 @@ def decoded_forms(text, rounds=3):
     return forms
 
 
+URL_RE = re.compile(r"^(https?|file)://", re.I)
+VALID_PCT_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+DECODE_ROUNDS = 3
+
+
+def url_encoding_problem(text):
+    """Fail-closed canonicalization check for URL values. Returns a rule id, or None when the value fully
+    canonicalizes within DECODE_ROUNDS rounds. Over-deep nesting or a malformed '%' escape is ambiguous, so it is
+    rejected rather than accepted unscanned. Never echoes the value."""
+    cur = text
+    for _ in range(DECODE_ROUNDS):
+        if cur.count("%") != len(VALID_PCT_RE.findall(cur)):
+            return "malformed-percent-encoding"
+        nxt = unquote(cur, errors="replace")
+        if nxt == cur:
+            return None
+        cur = nxt
+    if "%" in cur:
+        return "percent-encoding-too-deep" if VALID_PCT_RE.search(cur) else "malformed-percent-encoding"
+    return None
+
+
 def lint_config(node, path=""):
     """Walk a parsed config. Returns list of (path, rule_id)."""
     out = []
@@ -90,6 +112,11 @@ def lint_config(node, path=""):
     elif isinstance(node, str):
         if path.endswith(".sha256"):
             return out  # shape is enforced by config.validate (exit 3); a digest is never treated as a secret
+        if URL_RE.match(node):
+            prob = url_encoding_problem(node)
+            if prob:
+                out.append((path, prob))
+                return out
         for form in decoded_forms(node):
             rule = value_rule(form)
             if rule:
