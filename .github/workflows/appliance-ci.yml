@@ -1,0 +1,44 @@
+name: Appliance CI
+
+on:
+  pull_request:
+    paths:
+      - 'appliance/**'
+      - '.github/workflows/appliance-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'appliance/**'
+      - '.github/workflows/appliance-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: appliance-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  appliance-tests:
+    name: appliance tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install build and validation tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-yaml xorriso grub-efi-amd64-bin mtools dosfstools gnupg zstd shellcheck
+          for tool in xorriso grub-mkstandalone mkfs.vfat mmd mcopy gpg zstd shellcheck; do
+            command -v "$tool"
+          done
+          python3 --version
+          python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
+      - name: Validate config, build fixtures, installer and guest cleanup
+        run: |
+          set -Eeuo pipefail
+          make -C appliance test PY=python3
