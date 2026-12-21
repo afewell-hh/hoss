@@ -125,11 +125,11 @@ SEED = ('admin:\n  password_hash: "$6$salt$' + "a" * 86 + '"\n  ssh_authorized_k
 class StateBinding(InstallerTrust):
     """Full installer run with fake disk tools: state binding to a generated partition GUID + k3s digest check."""
 
-    def full_run(self, partuuid_reply=None):
+    def full_run(self, partuuid_reply=None, seed_text=SEED, typed=None):
         inst = os.path.join(self.t, "inst%d" % len(os.listdir(self.t)))
         os.makedirs(inst)
         seedf = os.path.join(inst, "seed.yaml")
-        open(seedf, "w").write(SEED)
+        open(seedf, "w").write(seed_text)
         guidf, ignf = os.path.join(inst, "guid"), os.path.join(inst, "config.ign")
         fake(os.path.join(self.bin, "blkid"),
              f'case "$*" in *HOSS-ISO*) echo /dev/sr0;; *HOSS-SEED*) echo /dev/sdz;; *PARTUUID*) cat {guidf};; esac; exit 0\n'
@@ -147,7 +147,7 @@ class StateBinding(InstallerTrust):
             fake(os.path.join(self.bin, c), "exit 0\n")
         env = {"PATH": self.bin + ":" + os.environ["PATH"], "HOSS_MEDIA": self.media, "HOSS_TRUST": self.trust,
                "HOSS_RUN": self.run_dir, "HOSS_CONSOLE": "none"}
-        digest = sha(SEED.encode())
+        digest = typed if typed is not None else sha(SEED.encode())
         r = subprocess.run(["bash", INSTALLER], env=env, capture_output=True, text=True, timeout=60, input=digest + "\n")
         log = open(os.path.join(self.run_dir, "hoss-install.log")).read()
         guid = open(guidf).read().strip() if os.path.exists(guidf) else None
@@ -178,6 +178,32 @@ class StateBinding(InstallerTrust):
         self.assertNotEqual(rc, 0)
         self.assertIn("state partition GUID does not match", log)
         self.assertNotIn("COMPLETE", log)
+
+    # --- seed authentication boundary (#79 ADR: the operator types the digest from the preparation machine) ---
+    EVIL = SEED.replace("AAAAC3Nza test", "AAAAC3Nza attacker")
+
+    def test_substituted_seed_with_genuine_digest_refused_before_any_write(self):
+        """Seed swapped on the media but the operator types the digest from the trusted preparation machine."""
+        rc, log, guid, ign = self.full_run(seed_text=self.EVIL)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("seed digest mismatch", log)
+        self.assertIsNone(ign, "no Ignition/disk write may happen")
+        self.assertIsNone(guid)
+
+    def test_console_typed_digest_is_the_trust_input_documented_boundary(self):
+        """BOUNDARY, not a fix: whoever types on the install console supplies the trust input. A console
+        attacker who types the digest of their own seed is accepted. The contract treats the console as the
+        operator channel; see BUILD-AND-TEST.md 'Seed authentication boundary'. Pins current behavior so a
+        change (e.g. an operator-held key outside the console) must update this test deliberately."""
+        rc, log, guid, ign = self.full_run(seed_text=self.EVIL, typed=sha(self.EVIL.encode()))
+        self.assertEqual(rc, 0, log)
+        self.assertIn("attacker", json.dumps(ign))
+
+    def test_malformed_or_empty_typed_digest_refused_before_any_write(self):
+        for typed in ("", "   ", "deadbeef", "g" * 64):
+            rc, log, guid, ign = self.full_run(typed=typed)
+            self.assertNotEqual(rc, 0, typed)
+            self.assertIsNone(ign)
 
     def test_service_verifies_k3s_digest_and_altered_binary_fails(self):
         rc, log, guid, ign = self.full_run()
