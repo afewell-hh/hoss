@@ -7,7 +7,7 @@ Owner: issue #89 (parent epic #78, one-node Flatcar/k3s). Applies to stories #79
 - There is **one shared GitHub account**. No second-account approvals, no `APPROVED` review state, no CODEOWNER approval, no approval counts.
 - **No new mandatory GitHub gates.** No required Codex status, no required reviews, no branch-protection changes are needed or proposed.
 - Oversight = actual Codex review of the current head + findings resolved + existing required CI + lead CI/evidence acceptance + merge before Done.
-- Everything under `docs/process/proposed-workflows/`, `scripts/ci/codex-review-gate.sh` and `tests/ci/test-codex-review-gate.sh` is an **uninstalled, non-authoritative prototype**. It is not part of the process, is not required by anything, and may be removed in a later change. Its 👍-reaction logic in particular is superseded by §3.
+- Everything under `docs/process/proposed-workflows/`, `scripts/ci/codex-review-gate.sh` and `tests/ci/test-codex-review-gate.sh` is an **uninstalled, non-authoritative prototype**. It is not part of the process, is not required by anything, and may be removed in a later change. The helper script now implements the §3 definition (reactions and request markers removed); it is still informational only.
 
 ## 1. Findings from inspecting the current integrations (2026-12-21)
 
@@ -55,7 +55,13 @@ Not sufficient on their own:
 
 Then: actionable findings are fixed (new push → new head → new `@codex review`) or answered with justification, and threads are resolved. The lead verifies this evidence and the required CI before merging. Nothing is enforced by GitHub, and nobody clicks Approve.
 
-The prototype `scripts/ci/codex-review-gate.sh` does **not** implement this definition (it accepts timestamp-correlated reactions and misses actual summary comments). Do not rely on it.
+The retained prototype `scripts/ci/codex-review-gate.sh` (uninstalled, non-authoritative, informational) follows this definition when read or run:
+- Evidence must be authored by exactly `chatgpt-codex-connector[bot]` and tied to the head (a full or ≥7-hex abbreviated SHA prefix). Recognized: a "Codex Review: … **Reviewed commit:** `<sha>`" comment (Security Review comments are not code-review completion), a summary table whose Code Review row is Completed with commit `<sha>`, or a bot review with `commit_id` = head whose state is not `DISMISSED`/`PENDING`.
+- Reactions are ignored entirely, as are human comments (including any marker text), running summaries, other-head receipts and dismissed reviews. No private request marker is needed: a plain standalone `@codex review` is the request.
+- Review threads are fetched with cursor pagination; if pagination is incomplete or malformed it fails closed (`INCOMPLETE`). Unresolved Codex threads fail it.
+- Its exit status is a convenience for the lead, never an acceptance decision. The hidden `codex-review-state:v1` / `codex-review-receipt:v1` formats seen on PR #90 are not parsed because their exact schema was not verified here; only the visible formats above (observed on PR #92) are.
+
+The prototype fork-event workflow (`proposed-workflows/codex-review-gate.yml`) is a non-executable illustration. It only uses triggers that run in the base repository context with a write-capable token (`pull_request_target`, `issue_comment`, `workflow_dispatch`), checks the script out from the default branch, and never checks out or executes PR code. `pull_request_review`/`pull_request_review_comment` triggers were removed because fork PRs get a read-only token for them.
 
 ### Applying GitHub settings
 None. This PR requests no branch-protection, ruleset, secret or workflow changes. Codex per-repo settings live in ChatGPT Codex settings and are unchanged.
@@ -93,4 +99,4 @@ Applies to any story that uses a disposable GCP VM as a test runner. This is a p
 7. **Cleanup evidence** goes in the PR (template section "Cloud test-runner cleanup evidence") and the issue; the lead checks it during evidence acceptance before merge.
 
 ## 6. Validation status
-See the PR description. The prototype gate's fixture tests were not re-run in this documentation-only change. Unrun: review-kit emitted-name validation on representative PRs (§1.2), live installation of any workflow, and any cloud resource command in §5.1 (documentation only; none executed).
+See the PR description. The helper's offline fixture suite (`./tests/ci/test-codex-review-gate.sh`, 25 cases) and `shellcheck` on the helper and test passed locally; the commit is recorded in the PR comment. Live-API mode (`gh api` REST/GraphQL pagination loop) was **not** exercised. Unrun: review-kit emitted-name validation on representative PRs (§1.2), live installation of any workflow, and any cloud resource command in §5.1 (documentation only; none executed).

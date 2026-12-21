@@ -1,5 +1,7 @@
-# PROPOSED — install as .github/workflows/codex-review-request.yml (needs a token with `workflow` scope;
-# the Claude GitHub App cannot push to .github/workflows). See docs/process/delivery-control.md.
+# UNINSTALLED, NON-AUTHORITATIVE PROTOTYPE, NOT REQUIRED (issue #89). Nothing installs it; a lead/owner
+# decision is needed (the Claude GitHub App cannot push to .github/workflows). See docs/process/delivery-control.md.
+# The posted comment is a plain standalone "@codex review"; the hidden marker below is only this
+# prototype's own dedupe key. Neither Codex nor any review decision depends on it.
 #
 # Why: the installed Codex integration reviews only on open / draft->ready / "@codex review" comment.
 # It does NOT re-review on new pushes. This posts one "@codex review" per head SHA.
