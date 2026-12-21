@@ -502,8 +502,6 @@ class RedactionTests(Base):
         self.assertNotIn(pw, open(os.path.join(self.out, "evidence.json")).read())
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 def ident_answers(n="a", **over):
@@ -564,3 +562,55 @@ class IdentityProbeTests(Base):
         lab = gate.Lab("u.iso", tempfile.mkdtemp(), kvm=False)
         with self.assertRaises(gate.InstrumentationError):
             gate.check_distinct(lab, {"machine_id": "", "instance_id": "x"}, {"machine_id": "", "instance_id": "y"})
+
+
+def _pairs(args, flag):
+    return [args[i + 1] for i, a in enumerate(args) if a == flag and i + 1 < len(args)]
+
+
+class BootOrderTests(Base):
+    """QEMU argument controls: deterministic firmware boot order. Source-level only; real firmware needs the KVM run."""
+
+    def _check(self, args):
+        drives = [d for d in _pairs(args, "-drive") if "id=osdisk" in d]
+        self.assertEqual(len(drives), 1)
+        self.assertIn("if=none", drives[0])
+        # no implicit second attachment of the same image
+        self.assertEqual(sum(1 for d in _pairs(args, "-drive") if "d.qcow2" in d), 1)
+        devs = [d for d in _pairs(args, "-device") if "drive=osdisk" in d]
+        self.assertEqual(len(devs), 1)
+        return devs[0]
+
+    def test_install_boots_iso_first_then_disk(self):
+        vm = self.lab.vm("i", "d.qcow2", "v.fd", iso="x.iso", seed="s.img")
+        disk = self._check(vm.args)
+        cd = [d for d in _pairs(vm.args, "-device") if "drive=cd0" in d][0]
+        self.assertIn("bootindex=0", cd)
+        self.assertIn("bootindex=1", disk)
+        self.assertFalse([d for d in _pairs(vm.args, "-device") if "drive=seed" in d and "bootindex" in d])
+
+    def test_disk_only_boot_has_priority_zero_and_no_media(self):
+        vm = self.lab.vm("b", "d.qcow2", "v.fd")
+        disk = self._check(vm.args)
+        self.assertIn("bootindex=0", disk)
+        self.assertFalse([a for a in vm.args if "media=cdrom" in a])
+        self.assertIn("user,id=n0,restrict=on", vm.args)
+
+    def test_uefi_shell_fails_fast(self):
+        vm = self.lab.vm("s", "d.qcow2", "v.fd")
+        vm.args = [sys.executable, "-c",
+                   "import socket,sys,time\n"
+                   "s=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);s.listen(1);c,_=s.accept()\n"
+                   "c.sendall(b'starting Boot0002\\nShell> ');time.sleep(30)", vm.sock_path]
+        orig = self.lab.vm
+        self.lab.vm = lambda *a, **k: vm
+        t0 = time.time()
+        with self.assertRaises(RuntimeError) as cm:
+            gate.boot_installed(self.lab, "s", "d.qcow2", "v.fd", "pw", login_timeout=20)
+        self.assertLess(time.time() - t0, 15)
+        self.assertIn("UEFI shell", str(cm.exception))
+        self.lab.vm = orig
+
+
+if __name__ == "__main__":
+    unittest.main()

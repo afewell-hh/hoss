@@ -50,7 +50,10 @@ class VM:
                      "-smp", str(cpus), "-m", str(mem), "-display", "none", "-no-reboot",
                      "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
                      "-drive", f"if=pflash,format=raw,file={vars_fd}",
-                     "-drive", f"file={disk},if=virtio,format=qcow2",
+                     # Explicit device wiring so firmware boot order is deterministic (via fw_cfg bootorder):
+                     # installing: ISO (bootindex 0) then OS disk (1); disk-only: OS disk is bootindex 0.
+                     "-drive", f"file={disk},if=none,id=osdisk,format=qcow2",
+                     "-device", f"virtio-blk-pci,drive=osdisk,bootindex={1 if iso else 0}",
                      "-netdev", "user,id=n0,restrict=on", "-device", "virtio-net-pci,netdev=n0",
                      "-chardev", f"socket,id=ser,path={self.sock_path},server=on,wait=off,logfile={self.logfile}",
                      "-serial", "chardev:ser"]
@@ -393,7 +396,9 @@ def boot_installed(lab, name, disk, vars_fd, password, login_timeout=600):
     vm = lab.vm(name, disk, vars_fd)
     vm.start()
     t0 = time.time()
-    vm.expect(r"login: ", login_timeout, "login prompt")
+    got = vm.expect(r"login: |Shell> ", login_timeout, "login prompt (or UEFI shell)")
+    if got.endswith("Shell> "):   # firmware found no bootable entry: fail fast instead of waiting out the timeout
+        raise RuntimeError(f"{name}: firmware dropped to the UEFI shell; installed OS disk was not booted")
     t_login = time.time() - t0
     vm.send("root")
     vm.expect(r"[Pp]assword: ", 30)
