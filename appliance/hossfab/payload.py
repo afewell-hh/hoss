@@ -110,9 +110,45 @@ label hoss-vga
 """.encode()
 
 
+def boot_signing(workdir, files):
+    """Ephemeral per-build GPG key (GRUB's established pgp/verify mechanism, no custom crypto).
+
+    Signs each file in `files` {iso_path: local_path} with a detached binary signature (<local>.sig) and returns
+    (pubkey_bytes, fingerprint, {iso_path: sig_local_path}). The private key lives only in a temp GNUPGHOME that
+    is deleted before returning, so nothing outside this build can produce a valid signature for the embedded key.
+    """
+    require_tools("gpg")
+    home = tempfile.mkdtemp(prefix=".bootkey-", dir=workdir)
+    os.chmod(home, 0o700)
+    env = {**os.environ, "GNUPGHOME": home}
+
+    def g(*a):
+        r = subprocess.run(["gpg", "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase", "", *a],
+                           env=env, capture_output=True)
+        if r.returncode != 0:
+            raise HossfabError(ASSEMBLY, "boot signing failed at: gpg " + a[0])
+        return r.stdout
+    try:
+        g("--quick-generate-key", "hoss-boot-ephemeral", "rsa3072", "sign", "never")
+        fpr = [l.split(":")[9] for l in g("--with-colons", "--list-keys").decode().splitlines() if l.startswith("fpr:")][0]
+        pub = g("--export")
+        sigs = {}
+        for iso_path, local in files.items():
+            sig = local + ".sig"
+            g("--digest-algo", "SHA256", "--detach-sign", "-o", sig, local)
+            sigs[iso_path] = sig
+        return pub, fpr, sigs
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def grub_cfg():
     base = "search --no-floppy --label HOSS-ISO --set=root\n    linux /flatcar/vmlinuz {args} hoss.console={con}\n    initrd /flatcar/cpio.gz /hoss/oem.cpio.gz\n"
-    return f"""set timeout=3
+    return f"""# Fail closed: every file read by linux/initrd must carry a valid detached signature (<file>.sig) from the
+# key embedded in this EFI binary. Unsigned or modified boot files (e.g. on a second HOSS-ISO volume) are refused.
+set check_signatures=enforce
+export check_signatures
+set timeout=3
 set default=0
 serial --unit=0 --speed=115200
 terminal_input serial console
@@ -124,7 +160,7 @@ menuentry "HOSS appliance installer (digest entry on VGA console tty1)" {{
 """.encode()
 
 
-def efi_image(workdir, epoch):
+def efi_image(workdir, epoch, pubkey):
     """FAT ESP image holding a standalone GRUB EFI binary (embedded config). Returns path."""
     require_tools("grub-mkstandalone", "mkfs.vfat", "mmd", "mcopy")
     cfg = os.path.join(workdir, "grub.cfg")
@@ -133,7 +169,8 @@ def efi_image(workdir, epoch):
     efi = os.path.join(workdir, "BOOTX64.EFI")
     env = {**os.environ, "SOURCE_DATE_EPOCH": str(epoch)}
     r = subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi", "--compress=xz",
-                        "--modules=part_gpt part_msdos iso9660 search search_label linux serial terminal normal configfile echo",
+                        "--modules=part_gpt part_msdos iso9660 search search_label linux serial terminal normal configfile echo pgp gcry_rsa gcry_sha256",
+                        "--pubkey=" + pubkey,
                         "-o", efi, f"boot/grub/grub.cfg={cfg}"], env=env, capture_output=True, text=True)
     if r.returncode != 0:
         raise HossfabError(ASSEMBLY, "grub-mkstandalone failed: " + r.stderr.strip()[-300:])

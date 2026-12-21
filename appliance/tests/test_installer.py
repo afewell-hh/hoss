@@ -118,5 +118,98 @@ class InstallerTrust(unittest.TestCase):
         self.assertNotEqual(rc, 0)
 
 
+SEED = ('admin:\n  password_hash: "$6$salt$' + "a" * 86 + '"\n  ssh_authorized_keys:\n    - "ssh-ed25519 AAAAC3Nza test"\n')
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "jq required")
+class StateBinding(InstallerTrust):
+    """Full installer run with fake disk tools: state binding to a generated partition GUID + k3s digest check."""
+
+    def full_run(self, partuuid_reply=None):
+        inst = os.path.join(self.t, "inst%d" % len(os.listdir(self.t)))
+        os.makedirs(inst)
+        seedf = os.path.join(inst, "seed.yaml")
+        open(seedf, "w").write(SEED)
+        guidf, ignf = os.path.join(inst, "guid"), os.path.join(inst, "config.ign")
+        fake(os.path.join(self.bin, "blkid"),
+             f'case "$*" in *HOSS-ISO*) echo /dev/sr0;; *HOSS-SEED*) echo /dev/sdz;; *PARTUUID*) cat {guidf};; esac; exit 0\n'
+             if partuuid_reply is None else
+             f'case "$*" in *HOSS-ISO*) echo /dev/sr0;; *HOSS-SEED*) echo /dev/sdz;; *PARTUUID*) echo {partuuid_reply};; esac; exit 0\n')
+        fake(os.path.join(self.bin, "mount"), f'[ "$1" = -o ] && cp {seedf} "$4/seed.yaml"; exit 0\n')
+        fake(os.path.join(self.bin, "umount"), "exit 0\n")
+        fake(os.path.join(self.bin, "mountpoint"), "exit 0\n")
+        fake(os.path.join(self.bin, "sleep"), "exit 0\n")
+        fake(os.path.join(self.bin, "lsblk"), 'case "$*" in *NAME,TYPE*) echo "vda disk";; esac; exit 0\n')
+        fake(os.path.join(self.bin, "blockdev"), "echo 107374182400\n")
+        fake(os.path.join(self.bin, "flatcar-install"), f'while [ $# -gt 0 ]; do [ "$1" = -i ] && cp "$2" {ignf}; shift; done; exit 0\n')
+        fake(os.path.join(self.bin, "sgdisk"), f'while [ $# -gt 0 ]; do [ "$1" = -u ] && {{ shift; echo "${{1#10:}}" > {guidf}; }}; shift; done; exit 0\n')
+        for c in ("systemctl", "mkfs.ext4", "partprobe", "udevadm", "sync"):
+            fake(os.path.join(self.bin, c), "exit 0\n")
+        env = {"PATH": self.bin + ":" + os.environ["PATH"], "HOSS_MEDIA": self.media, "HOSS_TRUST": self.trust,
+               "HOSS_RUN": self.run_dir, "HOSS_CONSOLE": "none"}
+        digest = sha(SEED.encode())
+        r = subprocess.run(["bash", INSTALLER], env=env, capture_output=True, text=True, timeout=60, input=digest + "\n")
+        log = open(os.path.join(self.run_dir, "hoss-install.log")).read()
+        guid = open(guidf).read().strip() if os.path.exists(guidf) else None
+        ign = json.load(open(ignf)) if os.path.exists(ignf) else None
+        return r.returncode, log + r.stdout, guid, ign
+
+    def units(self, ign):
+        return {u["name"]: u["contents"] for u in ign["systemd"]["units"]}
+
+    def test_mount_is_bound_to_generated_partuuid_not_label(self):
+        rc, log, guid, ign = self.full_run()
+        self.assertEqual(rc, 0, log)
+        mount = self.units(ign)["var-lib-hoss.mount"]
+        self.assertIn(f"What=/dev/disk/by-partuuid/{guid}\n", mount)
+        self.assertNotIn("by-label", mount)
+        self.assertNotIn("HOSS-STATE", mount)
+
+    def test_binding_is_unique_per_install(self):
+        guids = set()
+        for _ in range(3):
+            rc, log, guid, ign = self.full_run()
+            self.assertEqual(rc, 0, log)
+            guids.add(guid)
+        self.assertEqual(len(guids), 3)
+
+    def test_partition_guid_mismatch_refuses_before_k3s_staging(self):
+        rc, log, guid, ign = self.full_run(partuuid_reply="deadbeef-0000-0000-0000-000000000000")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("state partition GUID does not match", log)
+        self.assertNotIn("COMPLETE", log)
+
+    def test_service_verifies_k3s_digest_and_altered_binary_fails(self):
+        rc, log, guid, ign = self.full_run()
+        self.assertEqual(rc, 0, log)
+        svc = self.units(ign)["hoss-k3s.service"]
+        pre = [l for l in svc.splitlines() if l.startswith("ExecStartPre=")]
+        self.assertEqual(len(pre), 1)
+        self.assertLess(svc.index("ExecStartPre="), svc.index("ExecStart=/var/lib/hoss/bin/k3s"))
+        files = {f["path"]: f for f in ign["storage"]["files"]}
+        from urllib.parse import unquote
+        sumline = unquote(files["/etc/hoss/k3s.sha256"]["contents"]["source"][len("data:,"):])
+        self.assertEqual(sumline.split()[0], sha(self.payload["k3s-binary"]))   # digest comes from the trust anchor
+        k3s = os.path.join(self.t, "k3s-installed")
+        sumf = os.path.join(self.t, "k3s.sha256")
+        open(sumf, "w").write(sumline.replace("/var/lib/hoss/bin/k3s", k3s))
+        cmd = ["sha256sum", "--check", "--status", sumf]
+        open(k3s, "wb").write(self.payload["k3s-binary"])
+        self.assertEqual(subprocess.run(cmd).returncode, 0)          # genuine binary passes
+        open(k3s, "wb").write(b"lookalike state volume binary")
+        self.assertNotEqual(subprocess.run(cmd).returncode, 0)       # altered binary refused
+
+
+class GrubConfig(unittest.TestCase):
+    def test_signature_enforcement_precedes_any_boot_file_load(self):
+        import sys
+        sys.path.insert(0, os.path.dirname(HERE))
+        from hossfab import payload
+        cfg = payload.grub_cfg().decode()
+        self.assertIn("set check_signatures=enforce", cfg)
+        self.assertLess(cfg.index("check_signatures=enforce"), cfg.index("linux "))
+        self.assertLess(cfg.index("check_signatures=enforce"), cfg.index("search "))
+
+
 if __name__ == "__main__":
     unittest.main()

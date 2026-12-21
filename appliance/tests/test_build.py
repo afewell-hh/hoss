@@ -120,6 +120,50 @@ class Build(unittest.TestCase):
         self.assertEqual(man["built_from"]["built_at"], "2023-11-14T22:13:20Z")
         self.assertNotIn("password", json.dumps(man).lower().replace("password_hash", ""))
 
+    def _extract(self, iso, path, dest):
+        r = subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", path, dest], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def _gpg_verify(self, home, blob, sig):
+        return subprocess.run(["gpg", "--batch", "--status-fd", "1", "--verify", sig, blob],
+                              env={**os.environ, "GNUPGHOME": home}, capture_output=True, text=True).returncode
+
+    def test_boot_files_are_signed_and_modification_fails_verification(self):
+        """UEFI GRUB enforces <file>.sig against the embedded key; here the same detached sigs are checked with gpg."""
+        fx = Fixture(self.tmp)
+        code, out, err = self.build(fx, {"SOURCE_DATE_EPOCH": "1700000000"})
+        self.assertEqual(code, 0, out + err)
+        iso = os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.iso")
+        man = json.load(open(os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.manifest.json")))
+        self.assertEqual(sorted(man["boot_auth"]["signed"]), ["/flatcar/cpio.gz", "/flatcar/vmlinuz", "/hoss/oem.cpio.gz"])
+        work = tempfile.mkdtemp(dir=self.tmp)
+        home = os.path.join(work, "gh"); os.mkdir(home, 0o700)
+        pub = os.path.join(work, "pub.gpg")
+        self._extract(iso, "/hoss/boot-pubkey.gpg", pub)
+        subprocess.run(["gpg", "--batch", "--import", pub], env={**os.environ, "GNUPGHOME": home}, capture_output=True, check=True)
+        for p in man["boot_auth"]["signed"]:
+            blob, sig = os.path.join(work, "b" + p.replace("/", "_")), os.path.join(work, "s" + p.replace("/", "_"))
+            self._extract(iso, p, blob); self._extract(iso, p + ".sig", sig)
+            self.assertEqual(self._gpg_verify(home, blob, sig), 0, p)
+            with open(blob, "ab") as f:
+                f.write(b"x")                       # modified boot file
+            self.assertNotEqual(self._gpg_verify(home, blob, sig), 0, p)
+        # a signature from a different (attacker) key must not verify against the embedded key
+        evil = os.path.join(work, "eh"); os.mkdir(evil, 0o700)
+        e = {**os.environ, "GNUPGHOME": evil}
+        subprocess.run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "", "--quick-generate-key", "evil", "rsa3072", "sign", "never"], env=e, capture_output=True, check=True)
+        blob = os.path.join(work, "k"); open(blob, "wb").write(b"kernel")
+        subprocess.run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "", "--detach-sign", "-o", blob + ".sig", blob], env=e, capture_output=True, check=True)
+        self.assertNotEqual(self._gpg_verify(home, blob, blob + ".sig"), 0)
+
+    def test_private_boot_key_not_in_iso_or_output(self):
+        fx = Fixture(self.tmp)
+        code, out, err = self.build(fx, {"SOURCE_DATE_EPOCH": "1700000000"})
+        self.assertEqual(code, 0, out + err)
+        iso = open(os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.iso"), "rb").read()
+        self.assertNotIn(b"BEGIN PGP PRIVATE KEY", iso)
+        self.assertEqual([f for f in os.listdir(fx.out_dir()) if "bootkey" in f], [])
+
     def test_rebuild_is_content_identical(self):
         fx = Fixture(self.tmp)
         env = {"SOURCE_DATE_EPOCH": "1700000000"}

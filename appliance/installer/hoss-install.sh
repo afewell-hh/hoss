@@ -60,6 +60,8 @@ HOST_DEFAULT=$(jq -r '.params.hostname_default' "$TRUST")
 [[ $HOST_DEFAULT =~ ^[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$ ]] || fail "trust anchor default hostname malformed"
 IMG=$(jq -r '.artifacts[] | select(.name=="flatcar-image") | .path_in_iso' "$TRUST")
 K3S=$(jq -r '.artifacts[] | select(.name=="k3s-binary") | .path_in_iso' "$TRUST")
+K3S_SHA=$(jq -r '.artifacts[] | select(.name=="k3s-binary") | .sha256' "$TRUST")
+[[ $K3S_SHA =~ ^[0-9a-f]{64}$ ]] || fail "trust anchor k3s digest malformed"
 AIR=$(jq -r '.artifacts[] | select(.name=="k3s-airgap-images") | .path_in_iso' "$TRUST")
 AIR_BASE=$(basename "$AIR")
 
@@ -124,17 +126,24 @@ need=$(( (STATE_MIN_GIB + 8) * 1073741824 ))
 say "target disk $DISK ($((bytes/1073741824)) GiB)"
 
 # ---- 5. per-node Ignition (identity generated/injected here, never in the ISO) ----
+# State is bound to a partition GUID generated now (never a public label): written to the GPT below and
+# into the installed Ignition mount unit. The k3s digest from the trust anchor is recorded in the installed
+# OS and re-checked by the service before every start, so a lookalike state volume cannot supply root code.
+STATE_GUID=$(cat /proc/sys/kernel/random/uuid)
+[[ $STATE_GUID =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || fail "cannot generate state partition GUID"
+K3S_SUM_SRC="data:,${K3S_SHA}%20%20%2Fvar%2Flib%2Fhoss%2Fbin%2Fk3s%0A"
 KEYS_JSON=$(printf '%s\n' "${KEYS[@]}" | jq -R . | jq -s .)
-jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg label "$STATE_LABEL" '
+jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg guid "$STATE_GUID" --arg ksum "$K3S_SUM_SRC" '
 { ignition:{version:"3.3.0"},
   passwd:{users:[ {name:"root",passwordHash:$hash}, {name:"core",sshAuthorizedKeys:$keys} ]},
   storage:{files:[
     {path:"/etc/hostname",mode:420,overwrite:true,contents:{source:("data:,"+$host)}},
+    {path:"/etc/hoss/k3s.sha256",mode:292,overwrite:true,contents:{source:$ksum}},
     {path:"/etc/profile.d/hoss.sh",mode:420,overwrite:true,contents:{source:"data:,export%20PATH%3D%24PATH%3A%2Fvar%2Flib%2Fhoss%2Fbin%0A"}}
   ]},
   systemd:{units:[
-    {name:"var-lib-hoss.mount",enabled:true,contents:("[Unit]\nDescription=HOSS state\n[Mount]\nWhat=/dev/disk/by-label/"+$label+"\nWhere=/var/lib/hoss\nType=ext4\nOptions=noatime\n[Install]\nWantedBy=local-fs.target\n")},
-    {name:"hoss-k3s.service",enabled:true,contents:("[Unit]\nDescription=HOSS single-node k3s\nAfter=network-online.target var-lib-hoss.mount\nRequires=var-lib-hoss.mount\nWants=network-online.target\nConditionPathExists=/var/lib/hoss/bin/k3s\n[Service]\nType=notify\nKillMode=process\nDelegate=yes\nLimitNOFILE=1048576\nRestart=always\nRestartSec=5\nExecStart=/var/lib/hoss/bin/k3s server --data-dir=/var/lib/hoss/k3s --disable=servicelb --disable=traefik --node-name="+$host+"\n[Install]\nWantedBy=multi-user.target\n")}
+    {name:"var-lib-hoss.mount",enabled:true,contents:("[Unit]\nDescription=HOSS state\n[Mount]\nWhat=/dev/disk/by-partuuid/"+$guid+"\nWhere=/var/lib/hoss\nType=ext4\nOptions=noatime\n[Install]\nWantedBy=local-fs.target\n")},
+    {name:"hoss-k3s.service",enabled:true,contents:("[Unit]\nDescription=HOSS single-node k3s\nAfter=network-online.target var-lib-hoss.mount\nRequires=var-lib-hoss.mount\nWants=network-online.target\nConditionPathExists=/var/lib/hoss/bin/k3s\n[Service]\nType=notify\nExecStartPre=/usr/bin/sha256sum --check --status /etc/hoss/k3s.sha256\nKillMode=process\nDelegate=yes\nLimitNOFILE=1048576\nRestart=always\nRestartSec=5\nExecStart=/var/lib/hoss/bin/k3s server --data-dir=/var/lib/hoss/k3s --disable=servicelb --disable=traefik --node-name="+$host+"\n[Install]\nWantedBy=multi-user.target\n")}
   ]}
 }' > "$WORK/config.ign"
 chmod 600 "$WORK/config.ign"
@@ -143,13 +152,15 @@ chmod 600 "$WORK/config.ign"
 say "installing Flatcar image to $DISK"
 flatcar-install -d "$DISK" -i "$WORK/config.ign" -f "$MEDIA/$IMG" >>"$LOG" 2>&1 || fail "flatcar-install failed (see serial log)"
 sgdisk -e "$DISK" >>"$LOG" 2>&1
-sgdisk -n 10:0:0 -t 10:8300 -c "10:$STATE_LABEL" "$DISK" >>"$LOG" 2>&1 || fail "cannot create state partition"
+sgdisk -n 10:0:0 -t 10:8300 -c "10:$STATE_LABEL" -u "10:$STATE_GUID" "$DISK" >>"$LOG" 2>&1 || fail "cannot create state partition"
 partprobe "$DISK"; udevadm settle
 case "$DISK" in *[0-9]) PART="${DISK}p10";; *) PART="${DISK}10";; esac
+[ "$(blkid -s PARTUUID -o value "$PART" 2>/dev/null | tr 'A-F' 'a-f')" = "$STATE_GUID" ] || fail "state partition GUID does not match the generated binding"
 mkfs.ext4 -q -F -L "$STATE_LABEL" "$PART"
 mkdir -p "$WORK/state"; mount "$PART" "$WORK/state"
 mkdir -p "$WORK/state/bin" "$WORK/state/k3s/agent/images"
 cp "$MEDIA/$K3S" "$WORK/state/bin/k3s"; chmod 755 "$WORK/state/bin/k3s"
+echo "$K3S_SHA  $WORK/state/bin/k3s" | sha256sum --check --status || fail "staged k3s does not match the trust anchor digest"
 cp "$MEDIA/$AIR" "$WORK/state/k3s/agent/images/$AIR_BASE"
 printf '%s\n' "$INSTANCE_ID" > "$WORK/state/instance-id"
 sync; umount "$WORK/state"

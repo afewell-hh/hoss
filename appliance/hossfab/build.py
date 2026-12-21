@@ -113,18 +113,24 @@ def build(cfg_path, out, repo_root):
         for rel, data in files.items():
             with open(os.path.join(stage, rel), "wb") as f:
                 f.write(data)
-        shutil.copyfile(payload.efi_image(tmp, epoch), os.path.join(stage, "boot", "efiboot.img"))
-
-        # --- base ISO (pinned upstream live ISO) ---
+        # --- base ISO (pinned upstream live ISO): extract boot files, sign every file GRUB executes ---
         base_iso = resolved["flatcar-live-iso"]["path"]
-        base_sha = {}
+        base_sha, to_sign = {}, {}
+        os.makedirs(os.path.join(tmp, "bootsrc"))
         for p in BASE_REQUIRED:
-            t = os.path.join(tmp, "probe")
+            t = os.path.join(tmp, "bootsrc", p.strip("/").replace("/", "_"))
             r = subprocess.run(["xorriso", "-osirrox", "on", "-indev", base_iso, "-extract", p, t], capture_output=True, text=True)
             if r.returncode != 0:
                 raise HossfabError(ASSEMBLY, f"base ISO lacks {p}")
             base_sha[p] = artifacts.sha256_file(t)
-            os.unlink(t)
+            to_sign[p] = t
+        to_sign["/hoss/oem.cpio.gz"] = os.path.join(stage, "hoss", "oem.cpio.gz")
+        pubkey, boot_fpr, boot_sigs = payload.boot_signing(tmp, to_sign)
+        pub_path = os.path.join(tmp, "boot-pubkey.gpg")
+        with open(pub_path, "wb") as f:
+            f.write(pubkey)
+        shutil.copyfile(pub_path, os.path.join(stage, "hoss", "boot-pubkey.gpg"))
+        shutil.copyfile(payload.efi_image(tmp, epoch, pub_path), os.path.join(stage, "boot", "efiboot.img"))
 
         manifest = {
             "schema": "hossfab.hoss.dev/manifest/v1alpha1",
@@ -143,6 +149,9 @@ def build(cfg_path, out, repo_root):
             "base_iso": {"name": "flatcar-live-iso", "source": resolved["flatcar-live-iso"]["source"],
                          "sha256": resolved["flatcar-live-iso"]["sha256"],
                          "signature_verified": resolved["flatcar-live-iso"]["signature_verified"]},
+            "boot_auth": {"scheme": "grub-pgp-ephemeral-rsa3072", "key_fingerprint": boot_fpr, "enforced_in": "uefi-grub",
+                          "signed": {k: base_sha.get(k) or hashlib.sha256(files["hoss/oem.cpio.gz"]).hexdigest() for k in sorted(boot_sigs)},
+                          "bios_syslinux_authenticated": False},
             "hoss_files": {rel: hashlib.sha256(d).hexdigest() for rel, d in sorted(files.items())},
             "scan": {"rules_version": "1", "result": "pending"},
             "secrets_in_iso": False,
@@ -160,8 +169,11 @@ def build(cfg_path, out, repo_root):
                "-map", os.path.join(stage, "hoss", "install-params.json"), "/hoss/install-params.json",
                "-map", os.path.join(stage, "hoss", "hossfab.yaml"), "/hoss/hossfab.yaml",
                "-map", os.path.join(stage, "hoss", "install", "hoss-install.sh"), "/hoss/install/hoss-install.sh",
+               "-map", os.path.join(stage, "hoss", "boot-pubkey.gpg"), "/hoss/boot-pubkey.gpg",
                "-map", os.path.join(stage, "syslinux", "syslinux.cfg"), "/syslinux/syslinux.cfg",
                "-map", os.path.join(stage, "boot", "efiboot.img"), "/boot/efiboot.img"]
+        for ip, sg in boot_sigs.items():
+            cmd += ["-map", sg, ip + ".sig"]
         for n, p in ART_PATH.items():
             cmd += ["-map", resolved[n]["path"], "/" + p]
         cmd += ["-boot_image", "any", "next", "-boot_image", "any", "efi_path=/boot/efiboot.img",
