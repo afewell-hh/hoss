@@ -167,6 +167,65 @@ class TeardownTests(Base):
         self.assertTrue(ev["cleanup_errors"])
 
 
+class TeardownVerdictTests(Base):
+    def run_failing(self, body):
+        return gate.guarded(self.lab, body)
+
+    def _bad_guest(self, kill_raises, alive):
+        class Bad(gate.VM):
+            def kill(s):
+                if kill_raises:
+                    raise OSError("kill failed")
+            def alive(s):
+                return alive
+        self.lab.vms.append(Bad("bad", self.lab.tmp, "d", vars_fd="v", kvm=False))
+
+    def test_success_with_teardown_error_or_survivor_fails_and_persists(self):
+        for kill_raises, alive in ((True, False), (False, True)):
+            self.setUp()
+            self._bad_guest(kill_raises, alive)
+            rc = self.run_failing(lambda: None)
+            self.assertEqual(rc, 1)
+            ev = self.evidence()
+            self.assertEqual(ev["result"], "FAIL")
+            self.assertTrue(ev["teardown_failed"])
+            self.assertIn("teardown", ev["failure"])
+
+    def test_original_failure_preserved_when_teardown_also_fails(self):
+        self._bad_guest(True, True)
+        def body():
+            raise ValueError("original")
+        self.assertEqual(self.run_failing(body), 1)
+        ev = self.evidence()
+        self.assertEqual(ev["failure"], "ValueError: original")
+        self.assertTrue(ev["teardown_failed"])
+
+    def test_clean_success_still_passes(self):
+        self.assertEqual(self.run_failing(lambda: None), 0)
+        self.assertEqual(self.evidence()["result"], "PASS")
+
+
+class PreexistingHistoryTests(unittest.TestCase):
+    def test_history_off_keeps_existing_file_visible_to_t8_style_search(self):
+        import subprocess, tempfile, shutil
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
+        hist = os.path.join(d, ".bash_history")
+        secret = "PRE-EXISTING-SEED-HASH-LEAK-1234"
+        with open(hist, "w") as f:
+            f.write("echo " + secret + "\n")
+        pat = os.path.join(d, "pat")
+        with open(pat, "w") as f:
+            f.write(secret + "\n")
+        env = {"HOME": d, "HISTFILE": hist, "PATH": os.environ["PATH"]}
+        r = subprocess.run(["bash", "-c", gate.HISTORY_OFF_CMD + "; true"], env=env, capture_output=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn("rm ", gate.HISTORY_OFF_CMD)
+        with open(hist) as f:
+            self.assertIn(secret, f.read())   # not deleted, not truncated
+        g = subprocess.run(["grep", "-lF", "-f", pat, hist], capture_output=True, text=True)
+        self.assertEqual(g.returncode, 0)     # the T8 search primitive still finds the leak
+
+
 FRAG = r"""
 import json, socket, sys, time
 srv = socket.socket(socket.AF_UNIX); srv.bind(sys.argv[1]); srv.listen(1)

@@ -162,20 +162,43 @@ def _scan_decompressed(stream, where, canaries, depth, tmp, pat=True):
 def _scan_tar(path, where, canaries, depth, tmp, pat=True):
     try:
         with tarfile.open(path) as t:
-            for m in t:
-                if not m.isreg():
-                    continue
-                fd, spool = tempfile.mkstemp(dir=tmp, prefix="member-")
-                try:
-                    with os.fdopen(fd, "wb") as out:
-                        shutil.copyfileobj(t.extractfile(m), out, CHUNK)
-                    _scan_file(spool, f"{where}:{m.name}", canaries, depth + 1, tmp, pat)
-                finally:
-                    os.unlink(spool)
+            with open(path, "rb") as raw:
+                prev_end = 0
+                for m in t:
+                    # Complete header bytes incl. GNU longname/longlink and PAX extension blocks (names, link targets,
+                    # metadata) are searched under the same canary/pattern policy as contents. Bounded: header blocks only,
+                    # read in chunks.
+                    # The span starts at the previous member's end (not m.offset) so PAX *global* headers, which
+                    # tarfile consumes without yielding, are covered too.
+                    raw.seek(prev_end)
+                    left = m.offset_data - prev_end
+                    prev_end = t.offset
+                    where_h = f"{where}:<tar-header>"
+                    tail = b""
+                    while left > 0:
+                        c = raw.read(min(CHUNK, left))
+                        if not c:
+                            raise HossfabError(SCAN, f"{where}: truncated tar header (cannot inspect)")
+                        left -= len(c)
+                        _check_bytes(tail + c, where_h, canaries, pat)
+                        tail = c[-OVERLAP:]
+                    if not m.isreg():
+                        continue
+                    _scan_tar_member(t, m, where, canaries, depth, tmp, pat)
             end = t.offset   # start of the end-of-archive marker
         _scan_tar_trailer(path, end, where, canaries, depth, tmp, pat)
     except tarfile.TarError as e:
         raise HossfabError(SCAN, f"{where}: cannot unpack tar ({type(e).__name__})")
+
+
+def _scan_tar_member(t, m, where, canaries, depth, tmp, pat):
+    fd, spool = tempfile.mkstemp(dir=tmp, prefix="member-")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            shutil.copyfileobj(t.extractfile(m), out, CHUNK)
+        _scan_file(spool, f"{where}:{m.name}", canaries, depth + 1, tmp, pat)
+    finally:
+        os.unlink(spool)
 
 
 def _scan_tar_trailer(path, end, where, canaries, depth, tmp, pat):

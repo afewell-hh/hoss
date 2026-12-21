@@ -346,6 +346,12 @@ class Lab:
         self.ev["guests_surviving_cleanup"] = survivors
         if errs:
             self.ev["cleanup_errors"] = errs
+        clean = not errs and not survivors
+        if not clean:
+            # Teardown problems fail the run, persisted in evidence; an earlier failure stays the primary one.
+            self.ev["result"] = "FAIL"
+            self.ev.setdefault("failure", "teardown: " + (f"errors={errs} " if errs else "") + (f"surviving_guests={survivors}" if survivors else ""))
+            self.ev["teardown_failed"] = True
         self.ev["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         try:
             with open(os.path.join(self.out, "evidence.json"), "w") as f:
@@ -353,6 +359,7 @@ class Lab:
         except OSError:
             pass
         shutil.rmtree(self.tmp, ignore_errors=True)
+        return clean
 
 
 class Interrupted(BaseException):
@@ -372,7 +379,10 @@ def guarded(lab, body):
         print("FAILED:", lab.ev["failure"], file=sys.stderr)
         rc = 130 if isinstance(e, (Interrupted, KeyboardInterrupt)) else 1
     finally:
-        lab.finish()
+        clean = lab.finish()
+    if rc == 0 and clean is False:
+        print("FAILED:", lab.redact(lab.ev.get("failure", "teardown failed")), file=sys.stderr)
+        rc = 1
     if rc == 0:
         print("ALL PASS")
     return rc
@@ -443,7 +453,9 @@ QUIET_CMD = "dmesg -n 1"
 
 # Shell history would persist credential-bearing probe commands into ~/.bash_history and fail T8 on the harness's own
 # traffic. Disable it in EVERY console session (each boot logs in afresh); T8 does not exempt history files.
-HISTORY_OFF_CMD = "set +o history; unset HISTFILE; HISTSIZE=0; HISTFILESIZE=0; rm -f ~/.bash_history"
+# Existing history is NEVER deleted or truncated (it is evidence T8 must see): HISTFILE is unset first so the
+# HISTFILESIZE=0 assignment has no file to truncate, and nothing is written at exit.
+HISTORY_OFF_CMD = "set +o history; unset HISTFILE; HISTSIZE=0; HISTFILESIZE=0"
 
 
 def disable_history(vm):

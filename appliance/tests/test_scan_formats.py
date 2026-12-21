@@ -252,5 +252,40 @@ class Ext(Base):
             self.assertFalse(any(r.fullmatch(l) for r in diskscan._DEBUGFS_BENIGN), l)
 
 
+
+class TarMetadata(Base):
+    def _tar(self, fmt, name="m", linkname="", pax=None, typ=None):
+        import tarfile
+        b = io.BytesIO()
+        with tarfile.open(fileobj=b, mode="w", format=fmt, pax_headers=pax or {}) as t:
+            ti = tarfile.TarInfo(name)
+            if typ:
+                ti.type = typ; ti.linkname = linkname
+            else:
+                ti.size = 5
+            t.addfile(ti, None if typ else io.BytesIO(b"clean"))
+        return b.getvalue()
+
+    def test_clean_archives_pass_all_formats(self):
+        import tarfile
+        for fmt in (tarfile.USTAR_FORMAT, tarfile.GNU_FORMAT, tarfile.PAX_FORMAT):
+            self.clean(self._tar(fmt))
+            self.clean(gzip.compress(self._tar(fmt)))
+
+    def test_canary_in_metadata_rejected_plain_and_compressed(self):
+        import tarfile
+        cn = C.decode()
+        cases = [self._tar(tarfile.USTAR_FORMAT, name=cn),
+                 self._tar(tarfile.USTAR_FORMAT, name="l", linkname=cn, typ=tarfile.SYMTYPE),
+                 self._tar(tarfile.GNU_FORMAT, name=cn + "x" * 120),
+                 self._tar(tarfile.GNU_FORMAT, name="l", linkname=cn + "y" * 120, typ=tarfile.SYMTYPE),
+                 self._tar(tarfile.PAX_FORMAT, pax={"comment": cn}),
+                 self._tar(tarfile.PAX_FORMAT, name="p" + cn)]
+        for t in cases:
+            for wrap in (lambda x: x, gzip.compress):
+                with self.assertRaises(scan.Finding):
+                    self.run_scan(wrap(t))
+
+
 if __name__ == "__main__":
     unittest.main()
