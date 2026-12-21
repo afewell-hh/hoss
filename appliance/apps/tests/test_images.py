@@ -1,0 +1,149 @@
+"""Image-cache integrity: every cached OCI archive must be verified against the inventory pin, never against its own contents.
+
+Archives here are small synthetic OCI layouts (no network, no skopeo). The cache is treated as attacker-writable.
+"""
+import hashlib
+import io
+import json
+import os
+import shutil
+import tarfile
+import tempfile
+import unittest
+
+import helpers as h  # noqa: F401  (puts apps/ on sys.path)
+from hossapps import bundle
+from hossapps.errors import AppsError
+
+
+def sha(b):
+    return "sha256:" + hashlib.sha256(b).hexdigest()
+
+
+def make_image(tag=b"a", with_arm=True):
+    """Return (index_raw, platform_digest, {blob_digest: bytes}) for a tiny image."""
+    layer, config = b"layer-" + tag, json.dumps({"os": "linux", "architecture": "amd64", "t": tag.decode()}).encode()
+    manifest = json.dumps({"schemaVersion": 2, "config": {"digest": sha(config), "size": len(config)},
+                           "layers": [{"digest": sha(layer), "size": len(layer)}]}).encode()
+    ms = [{"digest": sha(manifest), "size": len(manifest), "platform": {"os": "linux", "architecture": "amd64"}}]
+    if with_arm:
+        ms.append({"digest": "sha256:" + "ab" * 32, "size": 1, "platform": {"os": "linux", "architecture": "arm64"}})
+    index = json.dumps({"schemaVersion": 2, "manifests": ms}).encode()
+    return index, sha(manifest), {sha(manifest): manifest, sha(config): config, sha(layer): layer}
+
+
+def write_archive(path, plat, blobs, index_digest=None):
+    with tarfile.open(path, "w") as t:
+        def add(name, data):
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            t.addfile(ti, io.BytesIO(data))
+        add("index.json", json.dumps({"schemaVersion": 2, "manifests": [{"digest": index_digest or plat}]}).encode())
+        for d, data in blobs.items():
+            add("blobs/sha256/" + d.split(":")[1], data)
+
+
+class ImageCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.cache = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.cache, True)
+        os.makedirs(os.path.join(self.cache, "images"))
+        self.index, self.plat, self.blobs = make_image(b"good")
+        self.pin = sha(self.index)
+        self.im = {"name": "x", "ref": "example.invalid/x:1.0", "digest": self.pin}
+        self.hexd = self.pin.split(":")[1]
+        self.tar = os.path.join(self.cache, "images", self.hexd + ".tar")
+        self.idx = os.path.join(self.cache, "images", self.hexd + ".index.json")
+
+    def put(self, index=None, plat=None, blobs=None, index_digest=None):
+        write_archive(self.tar, plat or self.plat, blobs or self.blobs, index_digest)
+        if index is not False:
+            with open(self.idx, "wb") as f:
+                f.write(index or self.index)
+
+    def fetch(self):
+        return bundle.fetch_image(self.im, ["gitea"], self.cache, offline=True)
+
+    # ---- valid ----
+    def test_valid_cache_is_accepted_and_platform_digest_comes_from_the_pinned_index(self):
+        self.put()
+        path, plat, raw = self.fetch()
+        self.assertEqual((path, plat, raw), (self.tar, self.plat, self.index))
+
+    def test_single_manifest_pin_is_accepted(self):
+        manifest = next(v for d, v in self.blobs.items() if d == self.plat)
+        self.im["digest"] = sha(manifest)
+        self.hexd = self.im["digest"].split(":")[1]
+        self.tar = os.path.join(self.cache, "images", self.hexd + ".tar")
+        self.idx = os.path.join(self.cache, "images", self.hexd + ".index.json")
+        self.put(index=manifest)
+        self.assertEqual(self.fetch()[1], self.plat)
+
+    # ---- poisoned cache: all must be refused offline, naming the service ----
+    def test_poisoned_archive_with_unrelated_manifest_is_refused(self):
+        _, evil_plat, evil_blobs = make_image(b"evil")
+        self.put(plat=evil_plat, blobs=evil_blobs)   # internally consistent, but not the pinned image
+        with self.assertRaises(AppsError) as c:
+            self.fetch()
+        self.assertIn("does not match pin", str(c.exception))
+        self.assertIn("[gitea]", str(c.exception))
+
+    def test_poisoned_layer_content_is_refused(self):
+        blobs = dict(self.blobs)
+        layer = next(d for d, v in blobs.items() if v.startswith(b"layer-"))
+        blobs[layer] = b"layer-EVIL"                 # same digest name, different bytes
+        self.put(blobs=blobs)
+        with self.assertRaises(AppsError) as c:
+            self.fetch()
+        self.assertIn("content hash mismatch", str(c.exception))
+
+    def test_missing_layer_blob_is_refused(self):
+        blobs = {d: v for d, v in self.blobs.items() if not v.startswith(b"layer-")}
+        self.put(blobs=blobs)
+        with self.assertRaises(AppsError) as c:
+            self.fetch()
+        self.assertIn("missing", str(c.exception))
+
+    def test_archive_index_pointing_elsewhere_is_refused(self):
+        self.put(index_digest="sha256:" + "11" * 32)
+        with self.assertRaises(AppsError):
+            self.fetch()
+
+    def test_poisoned_archive_and_attacker_index_sidecar_is_refused(self):
+        # The attacker controls both files, but the sidecar must hash to the inventory pin, which they cannot forge.
+        evil_index, evil_plat, evil_blobs = make_image(b"evil")
+        self.put(index=evil_index, plat=evil_plat, blobs=evil_blobs)
+        with self.assertRaises(AppsError) as c:
+            self.fetch()
+        self.assertIn("no verifiable pinned index", str(c.exception))
+
+    def test_archive_without_index_sidecar_is_refused_offline(self):
+        self.put(index=False)
+        with self.assertRaises(AppsError) as c:
+            self.fetch()
+        self.assertIn("no verifiable pinned index", str(c.exception))
+
+    def test_garbage_archive_is_refused(self):
+        self.put()
+        with open(self.tar, "wb") as f:
+            f.write(b"not a tar")
+        with self.assertRaises(AppsError):
+            self.fetch()
+
+    def test_absent_image_offline_still_names_service(self):
+        with self.assertRaises(AppsError) as c:
+            self.fetch()
+        self.assertIn("absent from cache and offline mode forbids", str(c.exception))
+
+    def test_index_without_unique_linux_amd64_entry_is_refused(self):
+        idx = json.dumps({"manifests": [{"digest": self.plat, "platform": {"os": "linux", "architecture": "arm64"}}]}).encode()
+        with self.assertRaises(AppsError):
+            bundle.trusted_platform_digest(idx, sha(idx))
+
+    def test_index_not_matching_pin_is_refused(self):
+        with self.assertRaises(AppsError):
+            bundle.trusted_platform_digest(self.index, "sha256:" + "00" * 32)
+
+
+if __name__ == "__main__":
+    unittest.main()

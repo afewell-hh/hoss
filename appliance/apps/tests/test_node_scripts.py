@@ -70,7 +70,7 @@ class Bundle:
                          "app_version": "1.0", "manifest": f"manifests/{name}.yaml", "images": [name],
                          "readiness": {"name": f"{name}-ready", "url": "http://127.0.0.1:1/", "expect": "ok"}, "required_secrets": []})
         self.w("manifests/00-namespaces.yaml", b"kind: Namespace\n")
-        self.w("inventory.json", json.dumps({"schema": 1, "services": svcs, "images": images}).encode())
+        self.w("inventory.json", json.dumps({"schema": 1, "static_manifests": ["manifests/00-namespaces.yaml"], "services": svcs, "images": images}).encode())
         for s in ("hoss-apps-health.sh",):
             self.w("bin/" + s, b"#!/bin/bash\necho HEALTH-STUB-RAN\n")
             os.chmod(os.path.join(self.apps, "bin", s), 0o755)
@@ -133,6 +133,51 @@ class InstallScriptTests(unittest.TestCase):
         r = self.b.run()
         self.assertEqual(r.returncode, 1)
         self.assertIn("integrity check failed", r.stderr)
+
+    def test_unlisted_manifest_is_refused_and_never_applied(self):
+        self.b.preload_images()
+        self.b.w("manifests/99-unlisted.yaml", b"kind: ClusterRoleBinding\n")   # SHA256SUMS unchanged
+        r = self.b.run()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not covered by SHA256SUMS", r.stderr)
+        self.assertIn("99-unlisted.yaml", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.b.state, "calls")), "must refuse before touching the cluster")
+
+    def test_unlisted_file_anywhere_in_bundle_is_refused(self):
+        self.b.preload_images()
+        self.b.w("bin/extra.sh", b"#!/bin/bash\n")
+        r = self.b.run()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not covered by SHA256SUMS", r.stderr)
+
+    def test_symlink_in_bundle_is_refused(self):
+        self.b.preload_images()
+        os.symlink("/etc/passwd", os.path.join(self.b.apps, "manifests", "98-link.yaml"))
+        r = self.b.run()
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(os.path.exists(os.path.join(self.b.state, "calls")))
+
+    def test_checksummed_but_uninventoried_manifest_is_not_applied(self):
+        # Even a manifest that is sealed into SHA256SUMS is applied only if the verified inventory names it.
+        self.b.preload_images()
+        self.b.w("manifests/99-extra.yaml", b"kind: ClusterRoleBinding\n")
+        self.b.seal()
+        r = self.b.run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = h.slurp(os.path.join(self.b.state, "calls"))
+        self.assertNotIn("99-extra.yaml", calls)
+        self.assertEqual(calls.count("apply --server-side"), 6)
+
+    def test_inventory_manifest_path_traversal_is_refused(self):
+        self.b.preload_images()
+        with open(os.path.join(self.b.apps, "inventory.json")) as fh:
+            inv = json.load(fh)
+        inv["services"][0]["manifest"] = "manifests/../../outside.yaml"
+        self.b.w("inventory.json", json.dumps(inv).encode())
+        self.b.seal()
+        r = self.b.run()
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("outside.yaml", h.slurp(os.path.join(self.b.state, "calls")) if os.path.exists(os.path.join(self.b.state, "calls")) else "")
 
     def test_digest_mismatch_after_import_refused(self):
         r = self.b.run()  # stub import records nothing -> digest never matches

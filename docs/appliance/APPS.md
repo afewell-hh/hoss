@@ -89,6 +89,20 @@ enabled in #84 (no dashboards are in scope; enabling it adds an image and is a f
 The builder (`hossapps bundle`) likewise refuses per service: chart hash mismatch, offline + cold cache
 (`[argocd] chart argo-cd-10.20.12 absent from cache and offline mode forbids fetching it`), an image not in the
 inventory, or an inventoried image the chart no longer renders. A failed build leaves no partial bundle.
+
+**Integrity boundaries (review threads 5009508667, 5009508676, 5009555139).**
+- *Image cache is untrusted.* The only trust root is the inventory's index digest. Next to each cached archive the builder
+  keeps the raw index (`<hex>.index.json`, from `skopeo inspect --raw`); on every use it re-hashes that index against the
+  pin, derives the linux/amd64 platform digest from it, and requires the archive's single manifest to be exactly that
+  digest, with the manifest blob and every config/layer blob present and hashing to the digests the manifest names. The
+  `platform_manifest_digest` written to the bundle comes from the pin-verified index, never from the archive, and the
+  archive is re-verified after it is copied into the bundle. Poisoned, truncated, index-less or sidecar-forged entries are
+  refused offline (`[svc] image archive ... does not match pin ...`) and discarded and refetched online.
+- *Installer applies only verified paths.* After `sha256sum --check`, the bundle tree must equal `SHA256SUMS` exactly
+  (unlisted files and symlinks are refused before the cluster is touched; only `.applied-*` markers are exempt). Manifests
+  are applied from explicit paths in the verified `inventory.json` (`static_manifests` + each service's `manifest`), each
+  matched against `^manifests/[A-Za-z0-9._-]+\.yaml$` and required to be listed in `SHA256SUMS`; no directory glob.
+  Residual: `SHA256SUMS` itself is trusted by the node only once #83 pins its hash in `trust.json` (§8.3).
 `hoss-apps.service` retries every 30 s (`Restart=on-failure`), so a late-starting k3s is tolerated.
 
 ## 6. Storage and restore inputs
@@ -150,7 +164,7 @@ No edit was made to `hossfab/config.py`, `build.py`, `payload.py` or `installer/
 ## 9. Test commands (for lead-owned `appliance/Makefile` / CI wiring)
 
 ```
-cd appliance/apps && python3 -m unittest discover -s tests -p 'test_*.py'      # 37 tests; needs python3+PyYAML, helm, jq, curl
+cd appliance/apps && python3 -m unittest discover -s tests -p 'test_*.py'      # 37 tests before #84 fix round; image-cache and unlisted-manifest regressions added after; needs python3+PyYAML, helm, jq, curl
 python3 -m hossapps validate                                                    # inventory only, no network
 python3 -m hossapps --cache .hossapps-cache render                              # real hash-pinned chart render (network or warm cache)
 python3 -m hossapps --cache .hossapps-cache bundle /tmp/apps-bundle             # full offline bundle (needs skopeo + registry access)

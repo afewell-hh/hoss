@@ -29,6 +29,15 @@ while read -r svc img archive; do
 done < <(jq -r '. as $r | .services[] | .name as $s | .images[] | . as $i | "\($s) \($r.images[$i].ref) \($r.images[$i].archive // "")"' "$INV")
 [ "$missing" -eq 0 ] || fail "bundle incomplete; nothing was installed"
 (cd "$APPS" && sha256sum --check --quiet SHA256SUMS) >/dev/null 2>&1 || fail "bundle integrity check failed (SHA256SUMS); nothing was installed"
+# `sha256sum --check` ignores files that are not listed, so also require the bundle tree to equal the checksum list exactly
+# (no unlisted file anywhere, no symlinks). Only the installer's own .applied-* markers are allowed to be extra.
+listed=$(sed -n 's/^[0-9a-f]\{64\}  //p' "$APPS/SHA256SUMS" | LC_ALL=C sort)
+present=$(cd "$APPS" && find . \( -type f -o -type l \) ! -name 'SHA256SUMS' ! -name '.applied-*' | sed 's|^\./||' | LC_ALL=C sort)
+[ -z "$(find "$APPS/" -type l)" ] || fail "bundle contains symlinks; nothing was installed"
+if [ "$listed" != "$present" ]; then
+  unlisted=$(comm -13 <(printf '%s\n' "$listed") <(printf '%s\n' "$present") | head -n 5 | tr '\n' ' ')
+  fail "bundle has files not covered by SHA256SUMS (${unlisted:-checksum entries absent from the bundle}); nothing was installed"
+fi
 say "bundle verified"
 
 # ---- 2. wait for the k3s API ----
@@ -63,6 +72,7 @@ ensure_secret() {  # namespace secret-name username username-key password-key
     || fail "cannot create Secret $ns/$name"
   say "created per-install Secret $ns/$name"
 }
+grep -qxF 'manifests/00-namespaces.yaml' <<<"$listed" || fail "manifests/00-namespaces.yaml is not covered by SHA256SUMS"
 k apply -f "$APPS/manifests/00-namespaces.yaml" >/dev/null || fail "cannot create namespaces"
 ensure_secret gitea gitea-admin hoss-admin username password
 ensure_secret monitoring grafana-admin hoss-admin admin-user admin-password
@@ -70,9 +80,12 @@ ensure_secret monitoring grafana-admin hoss-admin admin-user admin-password
 # ---- 5. apply the pinned, pre-rendered manifests once per bundle (reboots just restart the persisted workloads) ----
 marker="$APPS/.applied-$(sha256sum "$APPS/SHA256SUMS" | cut -c1-16)"
 if [ ! -e "$marker" ]; then
-  for f in "$APPS"/manifests/*.yaml; do
-    k apply --server-side --force-conflicts -f "$f" >/dev/null || fail "applying $(basename "$f") failed"
-  done
+  # Apply ONLY the explicit paths named by the (checksum-verified) inventory.json, never a directory glob.
+  while read -r rel; do
+    [[ "$rel" =~ ^manifests/[A-Za-z0-9._-]+\.yaml$ ]] || fail "manifest path '$rel' in the inventory is not an allowed bundle path"
+    grep -qxF -- "$rel" <<<"$listed" || fail "manifest $rel is not covered by SHA256SUMS"
+    k apply --server-side --force-conflicts -f "$APPS/$rel" >/dev/null || fail "applying $(basename "$rel") failed"
+  done < <(jq -r '(.static_manifests[]?), (.services[].manifest)' "$INV")
   : > "$marker"
   say "manifests applied"
 fi
