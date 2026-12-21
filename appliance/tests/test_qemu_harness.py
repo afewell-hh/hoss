@@ -1,0 +1,1252 @@
+"""Fault-injection tests for the QEMU runner's teardown and evidence integrity. No real QEMU/KVM is used:
+guests are replaced by tiny fake processes through the Lab.cmd_override seam. This does NOT test a boot."""
+import importlib.util
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("qemu_gate", os.path.join(os.path.dirname(HERE), "scripts", "qemu_offline_boot_test.py"))
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+
+# Fake guest: opens the serial socket given as argv[1], prints a banner (never a login prompt), then idles.
+FAKE = r"""
+import socket, sys, time
+srv = socket.socket(socket.AF_UNIX); srv.bind(sys.argv[1]); srv.listen(1)
+c, _ = srv.accept(); c.sendall(b"booting\n"); time.sleep(600)
+"""
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:  # zombies count as gone
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._o = tempfile.TemporaryDirectory()
+        self.out = os.path.join(self._o.name, "evidence")
+        self.lab = gate.Lab("unused.iso", self.out, kvm=False)
+        self.addCleanup(self._o.cleanup)
+        self.addCleanup(lambda: [gate.VM.kill(vm) for vm in self.lab.vms])
+
+    def fake_guest(self, name="g"):
+        vm = self.lab.vm(name, "d.qcow2", "v.fd")
+        sock = vm.sock_path
+        vm.args = [sys.executable, "-c", FAKE, sock]
+        return vm
+
+    def evidence(self):
+        with open(os.path.join(self.out, "evidence.json")) as f:
+            return json.load(f)
+
+
+class TeardownTests(Base):
+    def run_failing(self, body):
+        return gate.guarded(self.lab, body)
+
+    def test_login_timeout_kills_guest_keeps_original_error_and_removes_tmp(self):
+        pids = []
+
+        def body():
+            self.lab.cmd_override = None
+            vm = self.fake_guest("login")
+            vm.start()
+            pids.append(vm.proc.pid)
+            vm.expect(r"login: ", 1, "login prompt")   # never appears
+
+        tmp = self.lab.tmp
+        rc = self.run_failing(body)
+        self.assertEqual(rc, 1)
+        ev = self.evidence()
+        self.assertIn("TimeoutError", ev["failure"])
+        self.assertIn("login prompt", ev["failure"])
+        self.assertEqual(ev["guests_surviving_cleanup"], [])
+        self.assertFalse(pid_alive(pids[0]))
+        self.assertFalse(os.path.exists(tmp))
+
+    def test_assertion_failure_after_start_kills_guest(self):
+        pids = []
+
+        def body():
+            vm = self.fake_guest("assert")
+            vm.start()
+            pids.append(vm.proc.pid)
+            self.lab.step("deliberate failure", False)
+
+        self.assertEqual(self.run_failing(body), 1)
+        self.assertEqual(self.evidence()["failure"], "AssertionError: deliberate failure")
+        self.assertFalse(pid_alive(pids[0]))
+
+    def test_start_failure_before_socket_connection_kills_guest(self):
+        pids = []
+
+        def body():
+            vm = self.lab.vm("nosock", "d", "v")
+            vm.args = [sys.executable, "-c", "import time; time.sleep(600)"]   # never creates the socket
+            vm.start_wait = 0.5
+            try:
+                vm.start()
+            finally:
+                pids.append(vm.proc.pid)
+
+        self.assertEqual(self.run_failing(body), 1)
+        self.assertIn("FileNotFoundError", self.evidence()["failure"])
+        self.assertEqual(self.evidence()["guests_started"], ["nosock"])
+        self.assertFalse(pid_alive(pids[0]))
+
+    def test_qemu_exiting_at_start_reports_start_error(self):
+        def body():
+            vm = self.lab.vm("dies", "d", "v")
+            vm.args = [sys.executable, "-c", "import sys; sys.stderr.write('boom'); sys.exit(3)"]
+            vm.start()
+
+        self.assertEqual(self.run_failing(body), 1)
+        self.assertIn("qemu failed to start", self.evidence()["failure"])
+
+    def test_interrupt_and_watchdog_signals_tear_down(self):
+        pids = []
+
+        def body():
+            vm = self.fake_guest("sig")
+            vm.start()
+            pids.append(vm.proc.pid)
+            raise gate.Interrupted("signal 15")
+
+        self.assertEqual(self.run_failing(body), 130)
+        self.assertFalse(pid_alive(pids[0]))
+        with self.assertRaises(gate.Interrupted):
+            gate._raise_interrupt(14, None)
+
+    def test_success_path_also_tears_down_and_logs_sanitized(self):
+        pids = []
+
+        def body():
+            vm = self.fake_guest("ok")
+            vm.start()
+            pids.append(vm.proc.pid)
+            self.lab.secrets_.append("s3cr3t-pw")
+            vm.expect(r"booting", 5)
+            with open(vm.logfile, "wb") as f:   # stand-in for qemu's chardev logfile
+                f.write(b"login ok s3cr3t-pw $6$abc$" + b"A" * 30 + b"\n")
+
+        self.assertEqual(self.run_failing(body), 0)
+        self.assertEqual(self.evidence()["result"], "PASS")
+        self.assertFalse(pid_alive(pids[0]))
+        with open(os.path.join(self.out, "ok.serial.sanitized.log"), "rb") as f:
+            data = f.read()
+        self.assertNotIn(b"s3cr3t-pw", data)
+        self.assertNotIn(b"$6$abc", data)
+
+    def test_cleanup_error_does_not_mask_failure(self):
+        class Bad(gate.VM):
+            def kill(self):
+                raise OSError("kill failed")
+
+        def body():
+            self.lab.vms.append(Bad("bad", self.lab.tmp, "d", vars_fd="v", kvm=False))
+            raise ValueError("original")
+
+        self.assertEqual(self.run_failing(body), 1)
+        ev = self.evidence()
+        self.assertEqual(ev["failure"], "ValueError: original")
+        self.assertTrue(ev["cleanup_errors"])
+
+
+class TeardownVerdictTests(Base):
+    def run_failing(self, body):
+        return gate.guarded(self.lab, body)
+
+    def _bad_guest(self, kill_raises, alive):
+        class Bad(gate.VM):
+            def kill(s):
+                if kill_raises:
+                    raise OSError("kill failed")
+            def alive(s):
+                return alive
+        self.lab.vms.append(Bad("bad", self.lab.tmp, "d", vars_fd="v", kvm=False))
+
+    def test_success_with_teardown_error_or_survivor_fails_and_persists(self):
+        for kill_raises, alive in ((True, False), (False, True)):
+            self.setUp()
+            self._bad_guest(kill_raises, alive)
+            rc = self.run_failing(lambda: None)
+            self.assertEqual(rc, 1)
+            ev = self.evidence()
+            self.assertEqual(ev["result"], "FAIL")
+            self.assertTrue(ev["teardown_failed"])
+            self.assertIn("teardown", ev["failure"])
+
+    def test_original_failure_preserved_when_teardown_also_fails(self):
+        self._bad_guest(True, True)
+        def body():
+            raise ValueError("original")
+        self.assertEqual(self.run_failing(body), 1)
+        ev = self.evidence()
+        self.assertEqual(ev["failure"], "ValueError: original")
+        self.assertTrue(ev["teardown_failed"])
+
+    def test_evidence_write_failure_fails_run_and_cleans_up(self):
+        os.makedirs(os.path.join(self.lab.out, "evidence.json"))   # directory at the evidence path
+        tmp = self.lab.tmp
+        self._bad_guest(False, False)
+        self.assertEqual(self.run_failing(lambda: None), 1)
+        self.assertFalse(os.path.exists(tmp))
+
+    def test_evidence_write_failure_keeps_primary_failure(self):
+        os.makedirs(os.path.join(self.lab.out, "evidence.json"))
+        def body():
+            raise ValueError("original")
+        self.assertEqual(self.run_failing(body), 1)
+        self.assertEqual(self.lab.ev["failure"], "ValueError: original")
+
+    def test_clean_success_still_passes(self):
+        self.assertEqual(self.run_failing(lambda: None), 0)
+        self.assertEqual(self.evidence()["result"], "PASS")
+
+
+class PreexistingHistoryTests(unittest.TestCase):
+    def test_history_off_keeps_existing_file_visible_to_t8_style_search(self):
+        import subprocess, tempfile, shutil
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
+        hist = os.path.join(d, ".bash_history")
+        secret = "PRE-EXISTING-SEED-HASH-LEAK-1234"
+        with open(hist, "w") as f:
+            f.write("echo " + secret + "\n")
+        pat = os.path.join(d, "pat")
+        with open(pat, "w") as f:
+            f.write(secret + "\n")
+        env = {"HOME": d, "HISTFILE": hist, "PATH": os.environ["PATH"]}
+        r = subprocess.run(["bash", "-c", gate.HISTORY_OFF_CMD + "; true"], env=env, capture_output=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn("rm ", gate.HISTORY_OFF_CMD)
+        with open(hist) as f:
+            self.assertIn(secret, f.read())   # not deleted, not truncated
+        g = subprocess.run(["grep", "-lF", "-f", pat, hist], capture_output=True, text=True)
+        self.assertEqual(g.returncode, 0)     # the T8 search primitive still finds the leak
+
+
+FRAG = r"""
+import json, socket, sys, time
+srv = socket.socket(socket.AF_UNIX); srv.bind(sys.argv[1]); srv.listen(1)
+c, _ = srv.accept()
+for chunk in json.loads(sys.argv[2]):
+    time.sleep(0.8); c.sendall(chunk.encode())
+time.sleep(600)
+"""
+
+
+FLOOD = r"""
+import socket, sys, time
+srv = socket.socket(socket.AF_UNIX); srv.bind(sys.argv[1]); srv.listen(1)
+c, _ = srv.accept()
+c.sendall(b"HOSS-INSTALL: COMPLETE\n")
+c.sendall(b"x" * int(sys.argv[2]) + b"\nFINAL-LINE\n")   # blocks until the peer reads
+"""
+
+
+class WaitExitDrainTests(Base):
+    def guest(self, script, *extra, name="flood"):
+        vm = self.lab.vm(name, "d.qcow2", "v.fd")
+        vm.args = [sys.executable, "-c", script, vm.sock_path, *extra]
+        vm.start()
+        return vm
+
+    def test_wait_exit_drains_output_larger_than_socket_buffer(self):
+        vm = self.guest(FLOOD, str(8 * 1024 * 1024))   # far above any unix socket buffer
+        vm.expect(r"HOSS-INSTALL: COMPLETE", 20)
+        vm.wait_exit(60)
+        self.assertFalse(vm.alive())
+        self.assertIn(b"FINAL-LINE", vm.buf)   # final output preserved
+
+    def test_wait_exit_times_out_when_guest_never_exits_and_cleanup_kills(self):
+        vm = self.guest(FRAG, "[]", name="idle")
+        with self.assertRaises(TimeoutError):
+            vm.wait_exit(2)
+        pid = vm.proc.pid
+        vm.kill()
+        self.assertFalse(pid_alive(pid))
+
+    def test_wait_exit_handles_eof_before_exit(self):
+        eof = "import socket,sys,time\nsrv=socket.socket(socket.AF_UNIX);srv.bind(sys.argv[1]);srv.listen(1)\nc,_=srv.accept();c.close();time.sleep(1.5)\n"
+        vm = self.guest(eof, name="eof")
+        t0 = time.time()
+        vm.wait_exit(30)
+        self.assertFalse(vm.alive())
+        self.assertLess(time.time() - t0, 10)
+
+
+class RefusalFragmentationTests(Base):
+    """The refusal line can arrive split anywhere; only a complete nonempty line is a diagnostic."""
+    def guest(self, chunks, name="frag"):
+        vm = self.lab.vm(name, "d.qcow2", "v.fd")
+        vm.args = [sys.executable, "-c", FRAG, vm.sock_path, json.dumps(chunks)]
+        vm.start()
+        return vm
+
+    def test_split_at_prefix_reason_and_newline_returns_full_reason(self):
+        vm = self.guest(["boot noise\nHOSS-INSTALL: REFUSED: ", "no seed volume (lab", "el HOSS-SEED) attached", "\nlater\n"])
+        self.assertEqual(gate.expect_refusal(vm, 20), "no seed volume (label HOSS-SEED) attached")
+
+    def test_prefix_only_is_not_a_refusal(self):
+        vm = self.guest(["HOSS-INSTALL: REFUSED: "])
+        with self.assertRaises(TimeoutError):
+            gate.expect_refusal(vm, 3)
+
+    def test_reason_without_newline_is_not_complete(self):
+        vm = self.guest(["HOSS-INSTALL: REFUSED: seed digest mis"])
+        with self.assertRaises(TimeoutError):
+            gate.expect_refusal(vm, 3)
+
+    def test_boot_prefix_is_not_in_returned_diagnostic(self):
+        vm = self.guest(["[  1.0] kernel noise\r\nHOSS-INSTALL: REFUSED: seed digest mismatch (x)\r\n"])
+        self.assertEqual(gate.expect_refusal(vm, 10), "seed digest mismatch (x)")
+
+    def test_positive_mode_is_selectable(self):
+        src = open(os.path.join(os.path.dirname(HERE), "scripts", "qemu_offline_boot_test.py")).read()
+        self.assertIn('"positive"', src)
+        self.assertIn('if a.tests in ("full", "negatives"):', src)   # negatives never run for positive
+
+
+class DiskHashTests(Base):
+    def fake_img(self, script):
+        p = os.path.join(self._o.name, "fake-qemu-img")
+        with open(p, "w") as f:
+            f.write("#!/bin/sh\n" + script + "\n")
+        os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
+        self.lab.qemu_img = p
+
+    def test_success_control_returns_digest_of_stream(self):
+        self.fake_img('for a; do o=$a; done; printf abc > "$o"')
+        self.assertEqual(self.lab.disk_hash("x"), gate.hashlib.sha256(b"abc").hexdigest())
+        self.assertEqual([f for f in os.listdir(self.lab.tmp) if f.startswith("diskhash-")], [])
+
+    def test_empty_failed_conversion_raises(self):
+        self.fake_img("echo 'qemu-img: could not open' >&2; exit 1")
+        with self.assertRaisesRegex(RuntimeError, "convert failed"):
+            self.lab.disk_hash("x")
+
+    def test_partial_then_failed_conversion_raises(self):
+        self.fake_img('for a; do o=$a; done; printf partial > "$o"; exit 1')
+        with self.assertRaisesRegex(RuntimeError, "exit 1"):
+            self.lab.disk_hash("x")
+
+    def test_empty_successful_output_raises_and_cleans_up(self):
+        self.fake_img("exit 0")
+        with self.assertRaisesRegex(RuntimeError, "empty"):
+            self.lab.disk_hash("x")
+        self.assertEqual([f for f in os.listdir(self.lab.tmp) if f.startswith("diskhash-")], [])
+
+    def test_two_failures_never_compare_equal_as_unchanged(self):
+        self.fake_img("exit 2")
+        with self.assertRaises(RuntimeError):
+            self.lab.disk_hash("x") == self.lab.disk_hash("x")
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img (qemu-utils) not installed")
+class RealQemuImgTests(Base):
+    """Real qemu-img, tiny disk, no VM/KVM. Catches interoperability the fakes cannot (e.g. non-seekable output)."""
+    def mk(self, name, content=None):
+        d = os.path.join(self.lab.tmp, name)
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", d, "1M"], check=True)
+        if content:
+            subprocess.run(["qemu-io", "-c", f"write -P {content} 0 4096", "-f", "qcow2", d], check=True, capture_output=True)
+        return d
+
+    def test_real_control_is_stable_and_detects_change(self):
+        d = self.mk("a.qcow2")
+        h1 = self.lab.disk_hash(d)
+        self.assertRegex(h1, r"^[0-9a-f]{64}$")
+        self.assertEqual(h1, self.lab.disk_hash(d))
+        self.assertNotEqual(h1, self.lab.disk_hash(self.mk("b.qcow2", "0x5a")))
+        self.assertEqual([f for f in os.listdir(self.lab.tmp) if f.startswith("diskhash-")], [])
+
+    def test_real_missing_and_garbage_disk_raise(self):
+        with self.assertRaises(RuntimeError):
+            self.lab.disk_hash(os.path.join(self.lab.tmp, "missing.qcow2"))
+        g = os.path.join(self.lab.tmp, "garbage.qcow2")
+        with open(g, "wb") as f:
+            f.write(b"\0" * 100)
+        # raw-probed garbage converts fine as raw; a truncated qcow2 header must not
+        good = self.mk("t.qcow2")
+        with open(good, "r+b") as f:
+            f.truncate(20)
+        with self.assertRaises(RuntimeError):
+            self.lab.disk_hash(good)
+        self.assertEqual([f for f in os.listdir(self.lab.tmp) if f.startswith("diskhash-")], [])
+
+
+class FakeVM:
+    """Scripted serial answers: [(substring, (rc, output))]; first match wins."""
+    def __init__(self, answers):
+        self.answers = answers
+
+    def run(self, cmd, timeout=60):
+        for key, ans in self.answers:
+            if key in cmd:
+                return ans
+        return (0, "")
+
+
+GOOD_PODS = "kube-system  coredns-1  1/1  Running  0  5m\nkube-system  helper-x  0/1  Completed  0  5m"
+READY = ("get nodes", (0, "hoss-1   Ready   control-plane   2m"))
+
+
+GOOD_IMGS = json.dumps({"images": [{"id": "sha256:a", "repoTags": ["docker.io/rancher/mirrored-pause:3.10.2"]},
+                                   {"id": "sha256:b", "repoTags": ["docker.io/rancher/mirrored-coredns-coredns:1.15.0"]}]})
+
+
+def probe(answers, tag="t"):
+    lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+    try:
+        gate.verify_node(lab, FakeVM(answers), tag)
+        return lab, None
+    except AssertionError as e:
+        return lab, str(e)
+    finally:
+        lab.finish()
+
+
+class FailedUnitTests(Base):
+    def run_check(self, ans):
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        try:
+            gate.check_no_failed_units(lab, FakeVM([("systemctl --failed", ans)]), "t")
+            return lab
+        finally:
+            lab.finish()
+
+    def test_empty_listing_with_rc0_passes(self):
+        self.run_check((0, ""))
+
+    def test_nonzero_rc_is_instrumentation_error_even_with_empty_output(self):
+        with self.assertRaises(gate.InstrumentationError):
+            self.run_check((1, ""))
+        with self.assertRaises(gate.InstrumentationError):
+            self.run_check((1, "Failed to connect to bus"))
+
+    def test_listed_unit_fails(self):
+        with self.assertRaises(AssertionError):
+            self.run_check((0, "hoss-state.service loaded failed failed HOSS state"))
+
+    def test_command_has_no_pipe_masking_rc(self):
+        cmd = [c for _, c in [(0, "systemctl --failed --no-legend --plain --no-pager")]][0]
+        import inspect
+        src = inspect.getsource(gate.check_no_failed_units)
+        self.assertNotIn("grep", src)
+        self.assertNotIn("| ", cmd)
+
+
+class ProbeIntegrityTests(Base):
+    def test_check_pods_control_healthy(self):
+        self.assertEqual(gate.check_pods(0, GOOD_PODS), (2, 0))
+
+    def test_check_pods_counts_bad_rows(self):
+        self.assertEqual(gate.check_pods(0, GOOD_PODS + "\nkube-system  x  0/1  CrashLoopBackOff  3  1m"), (3, 1))
+
+    def test_check_pods_rejects_failed_empty_short_and_foreign_output(self):
+        for rc, text in ((1, GOOD_PODS), (0, ""), (0, "   \n"), (0, "kube-system a 1/1"), (0, "error: connection refused"),
+                         (0, "default  p  1/1  Running  0  1m")):
+            with self.assertRaises(gate.InstrumentationError, msg=repr((rc, text))):
+                gate.check_pods(rc, text)
+
+    def test_verify_node_control_passes(self):
+        lab, err = probe([READY, ("is-active", (0, "active")), ("get pods", (0, GOOD_PODS)), ("command -v curl", (0, "")),
+                          ("CURLRC", (0, "CURLRC=28")), ("crictl", (0, GOOD_IMGS))])
+        self.assertIsNone(err)
+
+    def _fails_at(self, **over):
+        base = dict([READY, ("is-active", (0, "active")), ("get pods", (0, GOOD_PODS)), ("command -v curl", (0, "")),
+                     ("CURLRC", (0, "CURLRC=28")), ("crictl", (0, GOOD_IMGS))])
+        base.update(over)
+        answers = [(k, v) for k, v in base.items()]
+        orig, gate.time.sleep = gate.time.sleep, lambda s: None
+        try:
+            return probe(answers)[1]
+        finally:
+            gate.time.sleep = orig
+
+    def test_empty_is_active_output_is_a_failed_step_not_indexerror(self):
+        self.assertEqual(self._fails_at(**{"is-active": (0, "")}), "t: hoss-k3s active")
+
+    def test_missing_curl_is_not_counted_as_no_egress(self):
+        self.assertEqual(self._fails_at(**{"command -v curl": (1, "")}), "t: curl present (egress probe is valid)")
+
+    def test_wrong_curl_exit_is_not_isolation_evidence(self):
+        self.assertEqual(self._fails_at(**{"CURLRC": (0, "CURLRC=127")}), "t: guest egress blocked")
+        self.assertEqual(self._fails_at(**{"CURLRC": (0, "")}), "t: guest egress blocked")
+        self.assertEqual(self._fails_at(**{"CURLRC": (0, "CURLRC=0")}), "t: guest egress blocked")
+
+    def test_failed_crictl_is_not_image_evidence(self):
+        self.assertEqual(self._fails_at(crictl=(1, "rancher not found: rancher")), "t: images imported from airgap tarball")
+
+    def test_bad_image_inventories_fail(self):
+        for rc, out in ((0, ""), (0, "rancher"), (0, "{}"), (0, '{"images": []}'), (0, '{"images": [{"repoTags": []}]}'),
+                        (0, '{"images": [{"repoTags": ["docker.io/rancher/mirrored-pause:3.10.2"]}]}'), (0, "[1]"), (1, GOOD_IMGS)):
+            with self.assertRaises(gate.InstrumentationError, msg=repr((rc, out))):
+                gate.check_images(rc, out)
+        self.assertEqual(gate.check_images(0, GOOD_IMGS), 2)
+
+    def test_crictl_uses_hoss_data_dir_not_default(self):
+        self.assertIn("K3S_DATA_DIR=/var/lib/hoss/k3s", gate.CRICTL_CMD)
+        self.assertNotIn("/var/lib/rancher", gate.CRICTL_CMD)
+        self.assertIn("-o json", gate.CRICTL_CMD)
+        self.assertNotIn("2>&1", gate.CRICTL_CMD)   # stderr must not contaminate the JSON
+        self.assertIn("2>/run/hoss-crictl.err", gate.CRICTL_CMD)
+
+    def test_malformed_shapes_and_lookalikes_rejected(self):
+        def inv(tags):
+            return json.dumps({"images": [{"repoTags": tags}]})
+        P, C = "docker.io/rancher/mirrored-pause:3.10.2", "docker.io/rancher/mirrored-coredns-coredns:1.15.0"
+        bad = [inv([["mirrored-pause"], ["mirrored-coredns"]]), inv([1, 2]), inv("mirrored-pause"),
+               json.dumps({"images": ["x"]}), json.dumps({"images": {}}), json.dumps([]), json.dumps({"images": [{"repoTags": None}]}),
+               inv([P]), inv([C]),
+               inv([P, "docker.io/rancher/mirrored-coredns-coredns:1.14.0"]),
+               inv(["docker.io/rancher/mirrored-pause:3.10.20", C]),
+               inv(["evil.io/rancher/mirrored-pause:3.10.2", C]),
+               inv(["docker.io/evil/rancher/mirrored-pause:3.10.2", C]),
+               inv(["x-mirrored-pause-mirrored-coredns", P + "x", C + "x"])]
+        for out in bad:
+            with self.assertRaises(gate.InstrumentationError, msg=out):
+                gate.check_images(0, out)
+        self.assertEqual(gate.check_images(0, inv([P, C])), 1)
+        self.assertEqual(gate.check_images(0, inv(["rancher/mirrored-pause:3.10.2", C])), 1)
+
+    def test_failure_includes_bounded_redacted_client_stderr(self):
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        lab.secrets_.append("s3cretpw")
+        answers = [READY, ("is-active", (0, "active")), ("get pods", (0, GOOD_PODS)), ("command -v curl", (0, "")),
+                   ("CURLRC", (0, "CURLRC=28")), ("images -o json", (1, "")), ("head -c", (0, "stat x: no such file s3cretpw"))]
+        try:
+            with self.assertRaises(AssertionError):
+                gate.verify_node(lab, FakeVM(answers), "t")
+            err = lab.ev["steps"][-1]["error"]
+        finally:
+            lab.finish()
+        self.assertIn("no such file", err)
+        self.assertNotIn("s3cretpw", err)
+
+    def test_persistent_bad_pod_query_fails_after_bounded_wait(self):
+        clock = [1000.0]
+        orig = gate.time.time, gate.time.sleep
+        gate.time.time = lambda: clock[0]
+        gate.time.sleep = lambda s: clock.__setitem__(0, clock[0] + 100)
+        try:
+            lab, err = probe([READY, ("is-active", (0, "active")), ("get pods", (1, "")), ("command -v curl", (0, ""))])
+        finally:
+            gate.time.time, gate.time.sleep = orig
+        self.assertEqual(err, "t: system pods Running/Completed")
+
+    def test_transient_pending_pod_retries_then_passes(self):
+        class Seq(FakeVM):
+            n = 0
+            def run(self, cmd, timeout=60):
+                if "get pods" in cmd:
+                    Seq.n += 1
+                    return (0, GOOD_PODS + "\nkube-system  svc-x  0/1  ContainerCreating  0  1s") if Seq.n < 3 else (0, GOOD_PODS)
+                return super().run(cmd, timeout)
+        answers = [READY, ("is-active", (0, "active")), ("command -v curl", (0, "")), ("CURLRC", (0, "CURLRC=28")), ("crictl", (0, GOOD_IMGS))]
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        orig, gate.time.sleep = gate.time.sleep, lambda s: None
+        try:
+            gate.verify_node(lab, Seq(answers), "t")
+        finally:
+            gate.time.sleep = orig
+            lab.finish()
+        self.assertGreaterEqual(Seq.n, 3)
+
+    def test_persistent_pending_pod_fails_after_bounded_wait(self):
+        clock = [1000.0]
+        orig = gate.time.time, gate.time.sleep
+        gate.time.time = lambda: clock[0]
+        gate.time.sleep = lambda s: clock.__setitem__(0, clock[0] + 100)
+        try:
+            lab, err = probe([READY, ("is-active", (0, "active")),
+                              ("get pods", (0, GOOD_PODS + "\nkube-system  svc-x  0/1  Pending  0  1s"))])
+        finally:
+            gate.time.time, gate.time.sleep = orig
+        self.assertEqual(err, "t: system pods Running/Completed")
+
+
+class RestartPodHealthTests(Base):
+    def run_pods(self, answer, fast=True):
+        clock = [1000.0]
+        orig = gate.time.time, gate.time.sleep
+        gate.time.time = lambda: clock[0]
+        gate.time.sleep = lambda s: clock.__setitem__(0, clock[0] + 100)
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        try:
+            gate.wait_system_pods(lab, FakeVM([("get pods", answer)]), "T6 vmA after reboot")
+            return None
+        except AssertionError as e:
+            return str(e)
+        finally:
+            gate.time.time, gate.time.sleep = orig
+            lab.finish()
+
+    def test_healthy_recovery_passes(self):
+        self.assertIsNone(self.run_pods((0, GOOD_PODS)))
+
+    def test_unhealthy_empty_or_failed_pods_fail(self):
+        self.assertIsNotNone(self.run_pods((0, GOOD_PODS + "\nkube-system  coredns-x  0/1  CrashLoopBackOff  5  1m")))
+        self.assertIsNotNone(self.run_pods((0, "")))
+        self.assertIsNotNone(self.run_pods((1, "")))
+
+    def test_both_restart_paths_and_both_vms_check_pods(self):
+        src = open(gate.__file__).read()
+        self.assertIn('wait_system_pods(lab, vm, f"T6 {name} after reboot")', src)
+        self.assertIn('wait_system_pods(lab, vm, f"T6 {name} after hard power-off")', src)
+        self.assertEqual(src.count("wait_system_pods(lab, vm,"), 4)  # definition + verify_node + 2 restart sites (in the vmA/vmB loop)
+
+
+class SecretLeakTests(Base):
+    H = "$6$saltsalt$" + "A" * 86
+    PW = "pw-Zq9Xk2Lm4Np6Rs8Tv0"
+    DONE = "T8LOG jr=0 dr=0 g=1\nT8SCAN-DONE"
+
+    def seed(self):
+        return {"hash": self.H, "password": self.PW}
+
+    def run_check(self, scan, shadow=(0, "640 root"), ign=(0, "600 root")):
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        lab.secrets_.extend([self.H, self.PW])
+        vm = FakeVM([("T8SCAN-DONE", scan), ("stat -c '%a %U' /etc/shadow", shadow), ("config.ign", ign)])
+        try:
+            gate.check_no_secret_leaks(lab, vm, "t", self.seed())
+            return lab, None
+        except (AssertionError, gate.InstrumentationError) as e:
+            return lab, type(e).__name__
+        finally:
+            lab.finish()
+
+    def test_clean_control_passes(self):
+        self.assertIsNone(self.run_check((0, self.DONE))[1])
+
+    def test_leak_in_any_location_fails(self):
+        for out in ("/var/lib/hoss/k3s/x\n" + self.DONE, "/var/log/y\n" + self.DONE, "/etc/world-readable\n" + self.DONE,
+                    "T8LOG jr=0 dr=0 g=0\nT8SCAN-DONE"):
+            self.assertEqual(self.run_check((0, out))[1], "AssertionError", out)
+
+    def test_probe_failures_fail_closed(self):
+        for scan in ((1, self.DONE), (0, ""), (0, "T8GREPERR\n" + self.DONE), (0, "T8LOG jr=1 dr=0 g=1\nT8SCAN-DONE"),
+                     (0, "T8LOG jr=0 dr=0 g=2\nT8SCAN-DONE"), (0, "T8LOG jr=0 dr=0 g=1"), (0, "garbage\n" + self.DONE),
+                     (0, "T8SCAN-DONE")):
+            self.assertEqual(self.run_check(scan)[1], "InstrumentationError", scan)
+
+    def test_permitted_file_modes(self):
+        self.assertEqual(self.run_check((0, self.DONE), shadow=(0, "644 root"))[1], "AssertionError")
+        self.assertEqual(self.run_check((0, self.DONE), ign=(0, "644 root"))[1], "AssertionError")
+        self.assertIsNone(self.run_check((0, self.DONE), shadow=(0, "600 root"), ign=(0, ""))[1])
+        self.assertEqual(self.run_check((0, self.DONE), shadow=(0, ""))[1], "InstrumentationError")
+        self.assertEqual(self.run_check((0, self.DONE), shadow=(1, "x"))[1], "InstrumentationError")
+        self.assertEqual(self.run_check((0, self.DONE), ign=(0, "600 core"))[1], "InstrumentationError")
+
+    def test_evidence_and_output_never_contain_secrets(self):
+        lab, _ = self.run_check((0, "/etc/" + self.PW + "\n" + self.DONE))
+        ev = open(os.path.join(lab.out, "evidence.json")).read()
+        self.assertNotIn(self.PW, ev)
+        self.assertNotIn(self.H, ev)
+
+    def test_command_scans_contract_locations_and_excludes_only_permitted_files(self):
+        cmd = gate.t8_scan_cmd(self.H, self.PW)
+        for d in ("/var/lib/hoss", "/var/log", "/etc", "/run", "/usr/share/oem", "journalctl", "dmesg"):
+            self.assertIn(d, cmd)
+        self.assertNotIn("--exclude", cmd)
+        self.assertIn("-e /etc/shadow -e /usr/share/oem/config.ign", cmd)
+        with self.assertRaises(gate.InstrumentationError):
+            gate.t8_scan_cmd("x'; rm -rf /; '", self.PW)
+
+    def test_secrets_only_in_builtin_printf_never_in_other_argv(self):
+        cmd = gate.t8_scan_cmd(self.H, self.PW)
+        self.assertEqual(cmd.count(self.PW), 1)
+        self.assertEqual(cmd.count(self.H), 1)
+        self.assertIn("printf", cmd.split(self.H)[0].split(";")[-1])
+        # scratch (pattern file, journal dump) is outside every scanned directory
+        for f in (gate.T8_PATFILE, gate.T8_LOGTMP, gate.T8_LISTTMP):
+            for d in gate.T8_DIRS.split():
+                self.assertFalse(f.startswith(d + "/"), (f, d))
+
+    def test_nested_journal_roots_are_scanned_despite_xdev(self):
+        dirs = gate.T8_DIRS.split()
+        for d in ("/var/log/journal", "/run/log/journal", "/var/lib/hoss", "/etc", "/root", "/home", "/tmp"):
+            self.assertIn(d, dirs)
+
+    def _real(self, files, extra=None, journal=None):
+        import subprocess
+        root = tempfile.mkdtemp()
+        for d in ("etc", "var/lib/hoss", "var/log", "root", "home", "tmp", "run", "usr/share/oem", "scratch"):
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+        for rel, data in files.items():
+            os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+            with open(os.path.join(root, rel), "w") as fh:
+                fh.write(data)
+        if extra:
+            extra(root)
+        cmd = gate.t8_scan_cmd(self.H, self.PW)
+        for a in ("/etc/shadow", "/usr/share/oem/config.ign"):
+            cmd = cmd.replace(" " + a, " " + root + a)
+        for d in gate.T8_DIRS.split():
+            cmd = cmd.replace(" " + d + ";", " " + root + d + ";").replace(" " + d + " ", " " + root + d + " ")
+        for c in (gate.T8_PATFILE, gate.T8_LOGTMP, gate.T8_LISTTMP):
+            cmd = cmd.replace(c, root + "/scratch/" + os.path.basename(c))
+        jsrc = "true"
+        if journal is not None:
+            jf = os.path.join(root, "scratch", "journal.export")
+            with open(jf, "wb") as fh:
+                fh.write(journal)
+            jsrc = "cat " + jf
+        cmd = cmd.replace("journalctl --no-pager -a --output=export >", jsrc + " >").replace("dmesg >>", "true >>")
+        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+        return root, r.stdout.split(), r.stdout
+
+    def test_same_basename_files_elsewhere_are_scanned_on_a_real_tree(self):
+        root, out, _ = self._real({"etc/shadow": self.PW, "var/lib/hoss/config.ign": self.PW,
+                                   "var/lib/hoss/shadow": self.PW, "tmp/shadow": self.PW})
+        self.assertNotIn(root + "/etc/shadow", out)
+        for rel in ("var/lib/hoss/config.ign", "var/lib/hoss/shadow", "tmp/shadow"):
+            self.assertIn(os.path.join(root, rel), out)
+
+    def test_unexpected_credential_copies_are_found(self):
+        # the three observed locations: shadow backup, Ignition runtime copy, a log (journal files are binary logs)
+        root, out, text = self._real({"etc/shadow": self.H, "etc/shadow-": self.H, "run/ignition.json": self.H,
+                                      "var/log/journal/x/system.journal": "xx" + self.PW})
+        for rel in ("etc/shadow-", "run/ignition.json", "var/log/journal/x/system.journal"):
+            self.assertIn(os.path.join(root, rel), out)
+        self.assertNotIn("T8GREPERR", text)
+        self.assertNotIn(root + "/etc/shadow", out)
+
+    def test_clean_tree_with_special_run_entries_has_no_error(self):
+        import socket
+        def extra(root):
+            os.mkfifo(root + "/run/some.fifo")
+            sk = socket.socket(socket.AF_UNIX); sk.bind(root + "/run/some.sock"); self._sk = sk
+            os.symlink("/nonexistent/target", root + "/run/dangling")
+            os.makedirs(root + "/run/netns")   # directory that on a node holds nsfs bind mounts
+        root, out, text = self._real({"etc/shadow": self.H}, extra)
+        self._sk.close()
+        self.assertEqual([o for o in out if o.startswith("/")], [])
+        self.assertNotIn("T8GREPERR", text)
+        self.assertIn("T8SCAN-DONE", text)
+
+    def test_unreadable_regular_file_fails_closed(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read mode-000 files")
+        def extra(root):
+            os.chmod(root + "/var/lib/hoss/locked", 0)
+        root, out, text = self._real({"var/lib/hoss/locked": "data"}, extra)
+        self.assertIn("T8GREPERR", text)
+        with self.assertRaises(gate.InstrumentationError):
+            gate.evaluate_leak_scan(0, text)
+
+    def _export_entry(self, cmdline):
+        # journalctl --output=export: text fields as NAME=value, binary/multiline fields as NAME\n<le64 len>data\n
+        import struct
+        data = cmdline.encode()
+        return (b"__CURSOR=s=abc\nSYSLOG_IDENTIFIER=sudo\nMESSAGE=ok\n_CMDLINE\n" + struct.pack("<Q", len(data)) + data + b"\n\n")
+
+    def test_credential_in_decoded_cmdline_field_is_found(self):
+        # the short/-a output omits _CMDLINE; the export format carries every decoded field
+        entry = self._export_entry("useradd -p " + self.H + " x")
+        root, out, text = self._real({"etc/shadow": self.H}, journal=entry)
+        self.assertIn("T8LOG jr=0 dr=0 g=0", text)
+        self.assertNotIn(self.H, text)
+        leaks = gate.evaluate_leak_scan(0, text)
+        self.assertTrue(any(l.startswith("journal/dmesg") for l in leaks))
+
+    def test_text_cmdline_field_is_attributed_by_name_only(self):
+        entry = b"_CMDLINE=login " + self.PW.encode() + b"\nMESSAGE=x\n\n"
+        root, out, text = self._real({"etc/shadow": self.H}, journal=entry)
+        self.assertIn("T8SRC _CMDLINE", text)
+        self.assertNotIn(self.PW, text)
+
+    def test_clean_export_journal_passes(self):
+        root, out, text = self._real({"etc/shadow": self.H}, journal=self._export_entry("ls -l /etc"))
+        self.assertIn("T8LOG jr=0 dr=0 g=1", text)
+        self.assertEqual(gate.evaluate_leak_scan(0, text), [])
+
+    def test_journal_match_is_attributed_to_identifier_not_value(self):
+        out = "T8SRC SYSLOG_IDENTIFIER\nT8LOG jr=0 dr=0 g=0\nT8SCAN-DONE"
+        leaks = gate.evaluate_leak_scan(0, out)
+        self.assertEqual(len(leaks), 1)
+        self.assertTrue(leaks[0].startswith("journal/dmesg via SYSLOG_IDENTIFIER"))
+
+    def test_wired_into_positive_path(self):
+        src = open(gate.__file__).read()
+        self.assertEqual(src.count("check_no_secret_leaks(lab, vm,"), 3)  # definition + 2 call sites
+
+
+class PersistenceTests(Base):
+    def lab_run(self, rc, out):
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        try:
+            gate.check_persistence(lab, FakeVM([("cmp ", (rc, out))]), "t")
+            return None
+        except AssertionError as e:
+            return str(e)
+        finally:
+            lab.finish()
+
+    def test_control_passes(self):
+        self.assertIsNone(self.lab_run(0, "b"))
+
+    def test_changed_or_missing_marker_fails(self):
+        self.assertIsNotNone(self.lab_run(1, "cmp: /var/lib/hoss/marker: No such file or directory"))
+        self.assertIsNotNone(self.lab_run(1, "/var/lib/hoss/marker /var/lib/hoss/marker.ref differ: byte 8"))
+
+    def test_missing_configmap_fails(self):
+        self.assertIsNotNone(self.lab_run(1, 'Error from server (NotFound): configmaps "hoss-marker" not found'))
+
+    def test_wrong_configmap_value_fails(self):
+        self.assertIsNotNone(self.lab_run(0, "x"))
+        self.assertIsNotNone(self.lab_run(0, "wrongb"))
+        self.assertIsNotNone(self.lab_run(0, "bb"))
+
+    def test_extra_output_fails(self):
+        self.assertIsNotNone(self.lab_run(0, "b\nError from server"))
+        self.assertIsNotNone(self.lab_run(0, "warning: x\nb"))
+        self.assertIsNotNone(self.lab_run(0, ""))
+
+    def test_probe_runs_for_both_restart_paths(self):
+        src = open(gate.__file__).read()
+        self.assertIn('check_persistence(lab, vm, f"T6 {name} after reboot")', src)
+        self.assertIn('check_persistence(lab, vm, f"T6 {name} after hard power-off")', src)
+        self.assertEqual(src.count("check_persistence(lab, vm,"), 3)  # definition + 2 call sites
+
+    def test_command_checks_file_contents_and_object(self):
+        self.assertIn("cmp /var/lib/hoss/marker /var/lib/hoss/marker.ref", gate.PERSIST_CMD)
+        self.assertIn("configmap hoss-marker", gate.PERSIST_CMD)
+
+
+class RedactionTests(Base):
+    def test_timed_out_command_with_secret_never_reaches_stderr_or_evidence(self):
+        import contextlib, io
+        pw = "Syn7hetic-Passw0rd_canary"
+        self.lab.secrets_.append(pw)
+
+        def body():
+            vm = self.fake_guest("cmd")
+            vm.start()
+            vm.send = lambda line: None
+            vm.run(f"grep -r {pw} /var/lib", timeout=1)
+            self.lab.step(f"leaky step {pw}", False, detail=pw)
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = gate.guarded(self.lab, body)
+        self.assertEqual(rc, 1)
+        ev_text = open(os.path.join(self.out, "evidence.json")).read()
+        self.assertNotIn(pw, err.getvalue())
+        self.assertNotIn(pw, ev_text)
+        self.assertIn("TimeoutError", ev_text)
+
+    def test_every_evidence_field_is_sanitized(self):
+        pw = "Syn7hetic-Passw0rd_canary"
+        self.lab.secrets_.append(pw)
+        self.lab.ev["note"] = f"x {pw} y"
+        self.lab.ev["steps"].append({"step": pw, "ok": True})
+        self.lab.finish()
+        self.assertNotIn(pw, open(os.path.join(self.out, "evidence.json")).read())
+
+
+
+
+def ident_answers(n="a", **over):
+    mid = ("%032x" % (0xa if n == "a" else 0xb))
+    uu = lambda k: "%08x-0000-4000-8000-%012x" % (k, k)
+    ca = ("%064x" % (0xca if n == "a" else 0xcb))
+    base = {"machine-id": (0, mid), "instance-id": (0, uu(1 if n == "a" else 2)), "kubectl": (0, uu(3 if n == "a" else 4)),
+            "sha256sum": (0, f"{ca}  {gate.CA_PATH}"), "hostname": (0, "hoss-" + n)}
+    base.update(over)
+    return list(base.items())
+
+
+class IdentityProbeTests(Base):
+    def test_valid_control(self):
+        d = gate.identity(FakeVM(ident_answers("a")))
+        self.assertEqual(set(d), {"machine_id", "instance_id", "node_uid", "cluster_ca_sha256", "hostname"})
+        self.assertEqual(d["hostname"], "hoss-a")
+        self.assertEqual(len(d["cluster_ca_sha256"]), 64)
+
+    def test_each_field_rejects_nonzero_empty_malformed_and_extra(self):
+        good = dict(ident_answers("a"))
+        for key in good:
+            bad = [(1, good[key][1]), (0, ""), (0, "   "), (0, "garbage!"), (0, good[key][1] + " extra"),
+                   (0, "cat: x: No such file or directory"), (0, good[key][1] + "\nsecond")]
+            for ans in bad:
+                with self.assertRaises(gate.InstrumentationError, msg=f"{key} {ans!r}"):
+                    gate.identity(FakeVM(ident_answers("a", **{key: ans})))
+
+    def test_ca_hash_failure_text_with_exit0_is_rejected(self):
+        with self.assertRaises(gate.InstrumentationError):
+            gate.identity(FakeVM(ident_answers("a", sha256sum=(0, "sha256sum: " + gate.CA_PATH + ": No such file or directory"))))
+        with self.assertRaises(gate.InstrumentationError):  # right hash, wrong file
+            gate.identity(FakeVM(ident_answers("a", sha256sum=(0, "%064x  /etc/passwd" % 1))))
+
+    def test_command_has_no_pipeline_that_masks_hash_failure(self):
+        seen = []
+        class Rec(FakeVM):
+            def run(self, cmd, timeout=60):
+                seen.append(cmd)
+                return super().run(cmd, timeout)
+        gate.identity(Rec(ident_answers("a")))
+        self.assertFalse([c for c in seen if "sha256sum" in c and "|" in c])
+
+    def test_distinct_vms_pass(self):
+        gate.check_distinct(gate.Lab("u.iso", tempfile.mkdtemp(), kvm=False), gate.identity(FakeVM(ident_answers("a"))), gate.identity(FakeVM(ident_answers("b"))))
+
+    def test_identical_identity_fails_uniqueness(self):
+        a = gate.identity(FakeVM(ident_answers("a")))
+        with self.assertRaises(AssertionError):
+            gate.check_distinct(gate.Lab("u.iso", tempfile.mkdtemp(), kvm=False), a, dict(a))
+
+    def test_distinct_failure_messages_never_pass_uniqueness(self):
+        # every probe fails with a VM-specific message: identity() must raise, so no pair is ever compared
+        for n in ("a", "b"):
+            fail = {k: (1, f"probe failed on vm{n.upper()}") for k, _ in ident_answers(n)}
+            with self.assertRaises(gate.InstrumentationError):
+                gate.identity(FakeVM(list(fail.items())))
+        lab = gate.Lab("u.iso", tempfile.mkdtemp(), kvm=False)
+        with self.assertRaises(gate.InstrumentationError):
+            gate.check_distinct(lab, {"machine_id": "", "instance_id": "x"}, {"machine_id": "", "instance_id": "y"})
+
+
+def _pairs(args, flag):
+    return [args[i + 1] for i, a in enumerate(args) if a == flag and i + 1 < len(args)]
+
+
+class BootOrderTests(Base):
+    """QEMU argument controls: deterministic firmware boot order. Source-level only; real firmware needs the KVM run."""
+
+    def _check(self, args):
+        drives = [d for d in _pairs(args, "-drive") if "id=osdisk" in d]
+        self.assertEqual(len(drives), 1)
+        self.assertIn("if=none", drives[0])
+        # no implicit second attachment of the same image
+        self.assertEqual(sum(1 for d in _pairs(args, "-drive") if "d.qcow2" in d), 1)
+        devs = [d for d in _pairs(args, "-device") if "drive=osdisk" in d]
+        self.assertEqual(len(devs), 1)
+        return devs[0]
+
+    def test_install_boots_iso_first_then_disk(self):
+        vm = self.lab.vm("i", "d.qcow2", "v.fd", iso="x.iso", seed="s.img")
+        disk = self._check(vm.args)
+        cd = [d for d in _pairs(vm.args, "-device") if "drive=cd0" in d][0]
+        self.assertIn("bootindex=0", cd)
+        self.assertIn("bootindex=1", disk)
+        self.assertFalse([d for d in _pairs(vm.args, "-device") if "drive=seed" in d and "bootindex" in d])
+
+    def test_disk_only_boot_has_priority_zero_and_no_media(self):
+        vm = self.lab.vm("b", "d.qcow2", "v.fd")
+        disk = self._check(vm.args)
+        self.assertIn("bootindex=0", disk)
+        self.assertFalse([a for a in vm.args if "media=cdrom" in a])
+        self.assertIn("user,id=n0,restrict=on", vm.args)
+
+    def test_uefi_shell_fails_fast(self):
+        vm = self.lab.vm("s", "d.qcow2", "v.fd")
+        vm.args = [sys.executable, "-c",
+                   "import socket,sys,time\n"
+                   "s=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);s.listen(1);c,_=s.accept()\n"
+                   "c.sendall(b'starting Boot0002\\nShell> ');time.sleep(30)", vm.sock_path]
+        orig = self.lab.vm
+        self.lab.vm = lambda *a, **k: vm
+        t0 = time.time()
+        with self.assertRaises(RuntimeError) as cm:
+            gate.boot_installed(self.lab, "s", "d.qcow2", "v.fd", "pw", login_timeout=20)
+        self.assertLess(time.time() - t0, 15)
+        self.assertIn("UEFI shell", str(cm.exception))
+        self.lab.vm = orig
+
+
+class StateStartupTests(Base):
+    PW = "S3cretPw-canary"
+
+    def run_check(self, answers, wait=90, ticks=100):
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        lab.secrets_.append(self.PW)
+        clock = [1000.0]
+        orig = gate.time.time, gate.time.sleep
+        gate.time.time = lambda: clock[0]
+        gate.time.sleep = lambda s: clock.__setitem__(0, clock[0] + ticks)
+        try:
+            gate.check_state_mount(lab, FakeVM(answers), "t", wait=wait)
+            return lab, None
+        except gate.StateStartupError as e:
+            return lab, str(e)
+        finally:
+            gate.time.time, gate.time.sleep = orig
+
+    OK = [("ActiveState", (0, "ActiveState=active\nResult=success")), ("mountpoint", (0, "")), ("test -x", (0, ""))]
+
+    def test_valid_startup_passes_without_diagnostics(self):
+        lab, err = self.run_check(self.OK)
+        self.assertIsNone(err)
+        self.assertNotIn("diagnostics", lab.ev)
+
+    def test_failed_unit_collects_diagnostics_and_raises(self):
+        lab, err = self.run_check([("ActiveState", (0, "ActiveState=failed\nResult=exit-code")),
+                                   ("journalctl", (0, "refusing: partition mismatch")), ("lsblk", (0, "vda disk"))])
+        self.assertEqual(err, "t: hoss-state.service failed")
+        d = lab.ev["diagnostics"]["t"]
+        self.assertIn("partition mismatch", d["journal_hoss_state"]["output"])
+        self.assertEqual(set(d), {k for k, _ in gate.DIAG_CMDS})
+
+    def test_missing_binary_with_active_unit_fails(self):
+        lab, err = self.run_check([("ActiveState", (0, "ActiveState=active\nResult=success")), ("mountpoint", (0, "")), ("test -x", (1, ""))])
+        self.assertEqual(err, "t: state unit active but k3s binary missing")
+        self.assertIn("t", lab.ev["diagnostics"])
+
+    def test_active_missing_or_bad_result_never_passes(self):
+        for out, msg in (("ActiveState=active", "Result property missing"),
+                         ("ActiveState=active\nResult=", "Result is not success"),
+                         ("ActiveState=active\nResult=exit-code", "Result is not success"),
+                         ("ActiveState=active\nResult=Success", "Result is not success")):
+            lab, err = self.run_check([("ActiveState", (0, out)), ("mountpoint", (0, "")), ("test -x", (0, ""))])
+            self.assertIsNotNone(err, out)
+            self.assertIn(msg, err)
+            self.assertIn("t", lab.ev["diagnostics"])
+
+    def test_findmnt_commands_are_independent_target_lookups(self):
+        cmds = dict(gate.DIAG_CMDS)
+        self.assertNotIn("findmnt_root_state", cmds)
+        self.assertEqual(cmds["findmnt_root"], "findmnt -n -o TARGET,SOURCE,MAJ:MIN --target /")
+        self.assertEqual(cmds["findmnt_state"], "findmnt -n -o TARGET,SOURCE,MAJ:MIN --target /var/lib/hoss")
+
+    @unittest.skipUnless(shutil.which("findmnt"), "findmnt not installed")
+    def test_findmnt_forms_run_on_real_linux(self):
+        # Benign: real findmnt, syntax/selection check. A path that is not itself a mountpoint resolves to its
+        # containing filesystem, so /var/lib/hoss (absent on a CI host) still yields that backing fs, not an error.
+        for key in ("findmnt_root", "findmnt_state"):
+            cmd = dict(gate.DIAG_CMDS)[key].replace("/var/lib/hoss", "/tmp")
+            r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(r.stdout.strip().splitlines()), 1, r.stdout)
+            self.assertRegex(r.stdout.split()[-1], r"^\d+:\d+$")
+
+    def test_unmounted_fails(self):
+        _, err = self.run_check([("ActiveState", (0, "ActiveState=active\nResult=success")), ("mountpoint", (1, ""))])
+        self.assertIn("not mounted", err)
+
+    def test_malformed_query_is_bounded_failure_not_pass(self):
+        _, err = self.run_check([("ActiveState", (1, "")), ])
+        self.assertEqual(err, "t: state unit query failed or malformed")
+
+    def test_activating_then_active_passes(self):
+        class Seq(FakeVM):
+            n = 0
+            def run(self, cmd, timeout=60):
+                if "-p ActiveState" in cmd:
+                    Seq.n += 1
+                    return (0, "ActiveState=activating") if Seq.n < 3 else (0, "ActiveState=active\nResult=success")
+                return super().run(cmd, timeout)
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        orig = gate.time.sleep
+        gate.time.sleep = lambda s: None
+        try:
+            gate.check_state_mount(lab, Seq([]), "t")
+        finally:
+            gate.time.sleep = orig
+        self.assertGreaterEqual(Seq.n, 3)
+
+    def test_diagnostics_redacted_bounded_and_failures_do_not_mask(self):
+        class Boom(FakeVM):
+            def run(self, cmd, timeout=60):
+                if "lsblk" in cmd:
+                    raise TimeoutError("x")
+                if "journalctl" in cmd:
+                    return (0, "pw=" + StateStartupTests.PW + " " + "A" * 10000)
+                return super().run(cmd, timeout)
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        lab.secrets_.append(self.PW)
+        d = gate.collect_state_diagnostics(lab, Boom([]), "t")
+        self.assertNotIn(self.PW, json.dumps(lab.ev))
+        self.assertLessEqual(len(d["journal_hoss_state"]["output"]), gate.DIAG_MAX)
+        self.assertIn("error", d["lsblk"])
+
+    def test_commands_are_fixed_and_exclude_secrets(self):
+        joined = " ".join(c for _, c in gate.DIAG_CMDS)
+        for bad in ("kubeconfig", "shadow", "token", "seed", "k3s.service", "-u hoss-k3s"):
+            self.assertNotIn(bad, joined.replace("hoss-k3s.service -p", ""))
+
+
+class TerminalControlTests(Base):
+    """Captured Flatcar OSC 3008 tags must not contaminate command output; plain text and rc are preserved."""
+    OSC = b"\x1b]3008;boot_id=abc;user=root;comm=systemctl;type=command\x1b\\"
+    OSC_END = b"\x1b]3008;boot_id=abc;type=command;exit=0\x07"
+
+    def vm(self):
+        return gate.VM("t", "/tmp", "d", vars_fd="v", kvm=False)
+
+    def feed(self, chunks):
+        vm = self.vm()
+        for c in chunks:
+            vm.ingest(c)
+        return vm
+
+    def run_framed(self, chunks, tag="abcd"):
+        vm = self.feed(chunks)
+        out = vm.expect(rf"__END{tag}__\d+\s", 1, "x")
+        return gate.VM.frame(out, tag)
+
+    def test_repainted_prompt_and_command_echo_removed(self):
+        for n in (1, 2, 3):
+            echo = b"root@hoss ~ # systemctl show; echo __ENDabcd__$?\n"
+            raw = echo * n + self.OSC + b"ActiveState=active\nResult=success\n__ENDabcd__0\n"
+            rc, body = self.run_framed([raw])
+            self.assertEqual((rc, self.props(body)), (0, {"ActiveState": "active", "Result": "success"}), n)
+            self.assertNotIn("root@hoss", body)
+            for cut in range(0, len(raw), 7):
+                self.assertEqual(self.run_framed([raw[:cut], raw[cut:]]), (rc, body))
+
+    def test_repaint_keeps_warnings_nonzero_rc_and_wrongb(self):
+        echo = b"root@hoss ~ # c; echo __ENDabcd__$?\n"
+        rc, body = self.run_framed([echo * 2 + b"warning: x\nb\n__ENDabcd__3\n"])
+        self.assertEqual((rc, body), (3, "warning: x\nb"))
+        _, body = self.run_framed([echo * 2 + b"wrongb\n__ENDabcd__0\n"])
+        self.assertNotEqual(body, "b")
+
+    def props(self, body):
+        return dict(l.split("=", 1) for l in body.splitlines() if "=" in l)
+
+    def test_osc_between_echo_and_output_is_removed(self):
+        raw = b"systemctl show; echo __ENDabcd__$?\n" + self.OSC + b"ActiveState=active\nResult=success\n__ENDabcd__0\n"
+        rc, body = self.run_framed([raw])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.props(body), {"ActiveState": "active", "Result": "success"})
+        self.assertNotIn("\x1b", body)
+
+    def test_bel_and_st_terminators_and_csi(self):
+        raw = b"\x1b[0m" + self.OSC_END + self.OSC + b"ok\r\n" + self.OSC_END
+        self.assertEqual(self.feed([raw]).buf, b"ok\n")
+
+    def test_sequence_split_across_reads(self):
+        raw = b"echo __ENDabcd__$?\n" + self.OSC + b"ActiveState=active\n__ENDabcd__0\n"
+        for cut in range(len(raw)):
+            rc, body = self.run_framed([raw[:cut], raw[cut:]])
+            self.assertEqual((rc, body), (0, "ActiveState=active"), cut)
+
+    def test_byte_at_a_time(self):
+        raw = b"echo __ENDabcd__$?\n" + self.OSC + b"b\n" + self.OSC_END + b"__ENDabcd__0\n"
+        self.assertEqual(self.run_framed([raw[i:i + 1] for i in range(len(raw))]), (0, "b"))
+
+    def test_valid_identity_and_persistence_values_after_cleanup(self):
+        u = b"123e4567-e89b-12d3-a456-426614174000"
+        _, body = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + u + b"\n__ENDabcd__0\n"])
+        self.assertTrue(gate.UUID_RE.fullmatch(body))
+        _, body = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + b"b\n__ENDabcd__0\n"])
+        self.assertEqual(body, "b")
+
+    def test_warnings_and_wrong_values_are_preserved(self):
+        _, body = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + b"warning: x\nb\n__ENDabcd__0\n"])
+        self.assertEqual(body, "warning: x\nb")
+        _, body = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + b"wrongb\n__ENDabcd__0\n"])
+        self.assertNotEqual(body, "b")
+        _, body = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + b"ActiveState\nResult=\n__ENDabcd__0\n"])
+        self.assertNotIn("ActiveState", self.props(body))
+        rc, _ = self.run_framed([b"echo __ENDabcd__$?\n" + self.OSC + b"err\n__ENDabcd__3\n"])
+        self.assertEqual(rc, 3)
+
+    # Captured interleaving: kernel printk inside stdout of `systemctl is-active` (rc 0, service active).
+    PRINTK = (b"echo __ENDabcd__$?\n[   34.605130] cni0: port 4(veth) entered blocking state\n"
+              b"active[   34.613641] veth: entered promiscuous mode\n\n__ENDabcd__0\n")
+
+    def test_captured_printk_interleave_is_not_silently_accepted(self):
+        # Without console quieting the body is corrupted; exact checks must NOT treat it as 'active'.
+        rc, body = self.run_framed([self.PRINTK])
+        self.assertEqual(rc, 0)
+        self.assertNotEqual(body.split()[-1], "active")
+        self.assertNotEqual(body, "active")
+
+    def test_quiet_console_command_and_clean_frame(self):
+        self.assertEqual(gate.QUIET_CMD, "dmesg -n 1")
+        rc, body = self.run_framed([b"echo __ENDabcd__$?\nactive\n__ENDabcd__0\n"])
+        self.assertEqual((rc, body), (0, "active"))
+
+    def test_quiet_console_setup_failure_is_fatal(self):
+        class V(FakeVM):
+            def __init__(s, rc):
+                super().__init__([]); s.rc = rc; s.cmds = []
+            def run(s, cmd, timeout=60):
+                s.cmds.append(cmd); return (s.rc, "")
+        v = V(0); gate.quiet_console(v); self.assertEqual(v.cmds, [gate.QUIET_CMD])
+        with self.assertRaises(gate.InstrumentationError):
+            gate.quiet_console(V(1))
+
+    def test_inactive_and_nonzero_rc_still_fail(self):
+        _, body = self.run_framed([b"echo __ENDabcd__$?\ninactive\n__ENDabcd__3\n"])
+        self.assertNotEqual(body, "active")
+        rc, _ = self.run_framed([b"echo __ENDabcd__$?\ninactive\n__ENDabcd__3\n"])
+        self.assertEqual(rc, 3)
+
+    def test_unterminated_sequence_is_bounded(self):
+        vm = self.feed([b"\x1b]3008;" + b"x" * (gate.PENDING_MAX + 10), b"visible\n"])
+        self.assertIn(b"visible", vm.buf)
+
+
+class HistoryAndDeadlineTests(Base):
+    def test_history_disabled_command_and_failure_fatal(self):
+        for frag in ("set +o history", "unset HISTFILE", "HISTSIZE=0"):
+            self.assertIn(frag, gate.HISTORY_OFF_CMD)
+        class V(FakeVM):
+            def __init__(s, rc):
+                super().__init__([]); s.rc = rc; s.cmds = []
+            def run(s, cmd, timeout=60):
+                s.cmds.append(cmd); return (s.rc, "")
+        v = V(0); gate.disable_history(v); self.assertEqual(v.cmds, [gate.HISTORY_OFF_CMD])
+        with self.assertRaises(gate.InstrumentationError):
+            gate.disable_history(V(1))
+
+    def test_history_disabled_before_quiet_and_every_probe_in_boot_installed(self):
+        import inspect
+        src = inspect.getsource(gate.boot_installed)
+        self.assertLess(src.index("disable_history(vm)"), src.index("quiet_console(vm)"))
+        self.assertNotIn("bash_history", gate.t8_scan_cmd("$6$abcdefgh$" + "A" * 20, "pwpwpwpwpw") .replace("rm -f", ""))
+
+    class V:
+        name = "vm"
+        def __init__(s, age): s.t0 = time.time() - age
+
+    def test_restart_deadline_counts_time_since_vm_start(self):
+        calls = []
+        orig = gate.wait_ready
+        gate.wait_ready = lambda vm, timeout=600: (calls.append(timeout), (1.0, "Ready"))[1]
+        try:
+            t, _ = gate.wait_ready_after_restart(self.V(100))
+            self.assertLessEqual(calls[0], 201); self.assertGreater(calls[0], 195)  # not the 600s default
+            with self.assertRaises(TimeoutError):
+                gate.wait_ready_after_restart(self.V(301))   # login/mount already consumed the budget
+            self.assertEqual(len(calls), 1)
+        finally:
+            gate.wait_ready = orig
+
+    def test_late_success_and_probe_timeout_both_fail(self):
+        orig = gate.wait_ready
+        try:
+            gate.wait_ready = lambda vm, timeout=600: (_ for _ in ()).throw(TimeoutError("x"))
+            with self.assertRaises(TimeoutError):
+                gate.wait_ready_after_restart(self.V(10))
+            def late(vm, timeout=600):
+                vm.t0 -= 1000; return (1.0, "Ready")
+            gate.wait_ready = late
+            with self.assertRaises(TimeoutError):
+                gate.wait_ready_after_restart(self.V(10))
+        finally:
+            gate.wait_ready = orig
+
+
+if __name__ == "__main__":
+    unittest.main()

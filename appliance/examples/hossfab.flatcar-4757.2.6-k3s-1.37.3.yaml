@@ -1,0 +1,51 @@
+# Reviewed, pinned build config for the first offline HOSS appliance ISO (#82).
+# Contains NO secrets: identity arrives at install time via the HOSS-SEED volume.
+# Digests were computed from the upstream release assets (see docs/appliance/BUILD-AND-TEST.md §Pins).
+apiVersion: hossfab.hoss.dev/v1alpha1
+kind: ApplianceBuild
+metadata:
+  name: hoss-appliance
+build:
+  output_dir: ./out
+  cache_dir: ./.hossfab-cache
+  offline: false                    # set true to forbid any network fetch (cache must be warm)
+versions:
+  hoss_appliance: "0.1.0-dev"
+  flatcar: "v4757.2.6"
+  k3s: "v1.37.3+k3s1"
+app_pack:
+  mode: none
+artifacts:
+  - name: flatcar-live-iso
+    source: "https://stable.release.flatcar-linux.net/amd64-usr/4757.2.6/flatcar_production_iso_image.iso"
+    sha256: "d0c5ffd8b9da070db593478d04bf7a02d89f81e3ef493a493f708d589de4ecf4"
+    signature:
+      source: "https://stable.release.flatcar-linux.net/amd64-usr/4757.2.6/flatcar_production_iso_image.iso.sig"
+      key_fingerprint: "F88CFEDEFF29A5B4D9523864E25D9AED0593B34A"
+  - name: flatcar-image
+    source: "https://stable.release.flatcar-linux.net/amd64-usr/4757.2.6/flatcar_production_image.bin.bz2"
+    sha256: "e4006c3b3e44a371c214110a0a250519aef04505ae3d3d5417d8dab30293ee25"
+    signature:
+      source: "https://stable.release.flatcar-linux.net/amd64-usr/4757.2.6/flatcar_production_image.bin.bz2.sig"
+      key_fingerprint: "F88CFEDEFF29A5B4D9523864E25D9AED0593B34A"
+  - name: k3s-binary
+    source: "https://github.com/k3s-io/k3s/releases/download/v1.37.3%2Bk3s1/k3s"
+    sha256: "08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec3c"
+  - name: k3s-airgap-images
+    source: "https://github.com/k3s-io/k3s/releases/download/v1.37.3%2Bk3s1/k3s-airgap-images-amd64.tar.zst"
+    sha256: "0dc2fb9892e27f19c72ef640310afa20ee418b653a0049b44dce21bafbd8a308"
+node:
+  hostname_default: hoss-appliance
+  disk: {target: auto, state_partition_label: HOSS-STATE, state_min_gib: 40}
+  network: {mode: dhcp}
+identity:
+  seed:
+    label: HOSS-SEED
+    required_keys: [admin.password_hash, admin.ssh_authorized_keys]
+    optional_keys: [hostname]
+  secrets_in_iso: forbidden
+jumpbox:
+  mode: none
+services:
+  gitops: {mode: none}
+  telemetry: {mode: none}

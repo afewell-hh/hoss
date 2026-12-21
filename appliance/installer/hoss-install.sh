@@ -1,0 +1,246 @@
+#!/bin/bash
+# HOSS appliance installer (runs inside the Flatcar live ISO environment).
+# Public, secret-free. Identity arrives only via the operator-held HOSS-SEED volume (#79 ADR §7).
+# Contract: nothing is written to any disk before the seed digest is verified on the console.
+set -euo pipefail
+umask 077
+
+# HOSS_* path overrides exist for the fixture tests; the systemd unit runs with a clean environment.
+MEDIA=${HOSS_MEDIA:-/run/hoss-media}
+# Trust anchor: written by the live Ignition into the booted initrd (RAM). It is NOT read from the media volume.
+TRUST=${HOSS_TRUST:-/opt/hoss/trust.json}
+CON=${HOSS_CONSOLE:-ttyS0}
+for a in $(cat /proc/cmdline); do case "$a" in hoss.console=*) CON=${a#hoss.console=};; esac; done
+RUN=${HOSS_RUN:-/run}
+LOG=$RUN/hoss-install.log
+WORK=$RUN/hoss-install
+SEED_MAX=65536
+
+# Take over the console so the digest prompt is not raced by a getty.
+systemctl stop "serial-getty@${CON}.service" "getty@${CON}.service" 2>/dev/null || true
+if [ -c "/dev/${CON}" ]; then exec <"/dev/${CON}" >"/dev/${CON}" 2>&1; fi
+
+say()  { printf 'HOSS-INSTALL: %s\n' "$*" | tee -a "$LOG"; }
+fail() { printf 'HOSS-INSTALL: REFUSED: %s\n' "$*" | tee -a "$LOG"; rm -rf "$WORK"; exit 1; }
+cleanup() { umount "$WORK/seedmnt" 2>/dev/null || true; rm -rf "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/state-mount.sh" "$WORK/scrub.sh" "$WORK/stage"; }
+trap cleanup EXIT
+mkdir -p "$WORK/seedmnt"
+# Verified payloads are COPIED here (private, root-only, RAM-backed live storage) and only these staged bytes are
+# consumed. The media is never reopened after verification, so a later change on the media cannot reach any sink.
+STAGE=$WORK/stage
+rm -rf "$STAGE"; mkdir -m 0700 "$STAGE"
+
+# ---- 1. media + payload verification against the trust anchor carried by the booted initrd ----
+# The media volume is untrusted bytes: its manifest is informational only. Every payload file must match
+# a digest from $TRUST, so a replacement manifest + replacement payload on another volume cannot pass.
+[ -s "$TRUST" ] || fail "trust anchor missing from the booted installer environment"
+jq -e '.schema=="hossfab.hoss.dev/trust/v1"' "$TRUST" >/dev/null 2>&1 || fail "trust anchor malformed"
+for _ in $(seq 1 60); do
+  devs=$(blkid -t LABEL=HOSS-ISO -o device 2>/dev/null || true)
+  [ -n "$devs" ] && break; sleep 1
+done
+[ -n "${devs:-}" ] || fail "install media (label HOSS-ISO) not found"
+[ "$(printf '%s\n' "$devs" | wc -l)" -eq 1 ] || fail "more than one HOSS-ISO volume attached; refusing to choose"
+dev=$devs
+mkdir -p "$MEDIA"; mountpoint -q "$MEDIA" || mount -o ro "$dev" "$MEDIA"
+say "verifying payload digests against the boot-time trust anchor (reads the whole payload once)"
+n=0
+while IFS=$'\t' read -r name path sha; do
+  [[ $sha =~ ^[0-9a-f]{64}$ ]] || fail "trust anchor digest malformed: $name"
+  case "$path" in hoss/artifacts/*) ;; *) fail "trust anchor path out of bounds: $name";; esac
+  case "$path" in *..*) fail "trust anchor path out of bounds: $name";; esac
+  [ -f "$MEDIA/$path" ] && [ ! -L "$MEDIA/$path" ] || fail "payload file missing or not a regular file: $name"
+  dst="$STAGE/$name"
+  # flatcar-install decompresses ONLY when the -f filename ends in .bz2 (else it writes the bytes raw to disk), so the
+  # staged Flatcar image must keep that suffix. The trust anchor path must already be a .bz2 file.
+  if [ "$name" = flatcar-image ]; then
+    case "$path" in *.bz2) dst="$STAGE/flatcar-image.bz2";; *) fail "flatcar image path must end in .bz2: $name";; esac
+  fi
+  avail=$(df -Pk "$STAGE" | awk 'NR==2{print $4}'); need=$(( $(stat -c %s "$MEDIA/$path") / 1024 + 1 ))
+  [ "$need" -lt "$avail" ] || fail "not enough live storage to stage payload: $name"
+  cp --no-dereference "$MEDIA/$path" "$dst" || fail "cannot stage payload: $name"
+  # Media metadata is untrusted: the source can change between the check above and the copy, and cp --no-dereference
+  # would then create a SYMLINK. Revalidate the COPY (private 0700 parent, known name) before chmod/hash/use.
+  [ -d "$STAGE" ] && [ ! -L "$STAGE" ] || fail "staging directory is not a plain directory"
+  [ -f "$dst" ] && [ ! -L "$dst" ] || fail "staged payload is not a regular file (media changed during copy): $name"
+  chmod 0600 "$dst"
+  got=$(sha256sum "$dst" | cut -d' ' -f1)
+  [ "$got" = "$sha" ] || fail "payload digest mismatch: $name (media does not match the booted installer)"
+  n=$((n+1))
+done < <(jq -r '.artifacts[] | [.name, .path_in_iso, .sha256] | @tsv' "$TRUST")
+[ "$n" -eq 3 ] || fail "trust anchor must list exactly the 3 payload artifacts"
+say "payload digests OK (staged $(du -sk "$STAGE" | cut -f1) KiB in live storage; media not read again)"
+umount "$MEDIA" 2>/dev/null || true
+STATE_MIN_GIB=$(jq -r '.params.state_min_gib' "$TRUST")
+STATE_LABEL=$(jq -r '.params.state_partition_label' "$TRUST")
+HOST_DEFAULT=$(jq -r '.params.hostname_default' "$TRUST")
+[[ $STATE_MIN_GIB =~ ^[0-9]+$ ]] || fail "trust anchor state_min_gib malformed"
+[[ $STATE_LABEL =~ ^[A-Za-z0-9_-]{1,16}$ ]] || fail "trust anchor state label malformed"
+[[ $HOST_DEFAULT =~ ^[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$ ]] || fail "trust anchor default hostname malformed"
+K3S_SHA=$(jq -r '.artifacts[] | select(.name=="k3s-binary") | .sha256' "$TRUST")
+[[ $K3S_SHA =~ ^[0-9a-f]{64}$ ]] || fail "trust anchor k3s digest malformed"
+AIR=$(jq -r '.artifacts[] | select(.name=="k3s-airgap-images") | .path_in_iso' "$TRUST")
+AIR_BASE=$(basename "$AIR")
+
+# ---- 2. seed: locate, bound, read ONCE, authenticate before any use ----
+seeds=$(blkid -t LABEL=HOSS-SEED -o device 2>/dev/null || true)
+[ -n "$seeds" ] || fail "no seed volume (label HOSS-SEED) attached; the installer never uses a default credential"
+[ "$(echo "$seeds" | wc -l)" -eq 1 ] || fail "more than one HOSS-SEED volume attached"
+mount -o ro "$seeds" "$WORK/seedmnt" || fail "cannot mount seed volume"
+[ -f "$WORK/seedmnt/seed.yaml" ] && [ ! -L "$WORK/seedmnt/seed.yaml" ] || fail "seed volume has no regular file named exactly seed.yaml"
+# Bound the ACTUAL copied stream (source may grow/be replaced after any stat): read at most SEED_MAX+1 bytes.
+head -c $((SEED_MAX + 1)) <"$WORK/seedmnt/seed.yaml" >"$WORK/seed.yaml" || fail "cannot read seed.yaml"
+umount "$WORK/seedmnt"
+size=$(stat -c %s "$WORK/seed.yaml")
+[ "$size" -gt 0 ] && [ "$size" -le "$SEED_MAX" ] || fail "seed.yaml empty or larger than $SEED_MAX bytes"
+got=$(sha256sum "$WORK/seed.yaml" | cut -d' ' -f1)
+say "seed read ($size bytes). Enter the expected sha256 of seed.yaml from your trusted preparation machine:"
+printf 'HOSS-INSTALL: EXPECTED-SEED-SHA256> '
+IFS= read -r expect || fail "no digest entered"
+expect=$(printf '%s' "$expect" | tr -d '[:space:]' | tr 'A-F' 'a-f')
+[ -n "$expect" ] || fail "empty digest"
+[ "$expect" = "$got" ] || fail "seed digest mismatch (seed not trusted; nothing was written)"
+say "seed digest verified"
+
+# ---- 3. parse the verified bytes (restricted YAML subset; values are never echoed) ----
+HASH=""; HOSTN=""; KEYS=()
+section=""; subsec=""; lineno=0
+while IFS= read -r line || [ -n "$line" ]; do
+  lineno=$((lineno+1)); line=${line%$'\r'}
+  case "$line" in ''|'#'*) continue;; esac
+  case "$line" in *$'\t'*) fail "seed.yaml line $lineno: tabs not allowed";; esac
+  unq() { local v=$1; v=${v#\"}; v=${v%\"}; v=${v#\'}; v=${v%\'}; printf '%s' "$v"; }
+  if   [[ $line =~ ^admin:[[:space:]]*$ ]]; then section="admin"; subsec=""
+  elif [[ $line =~ ^hostname:[[:space:]]*(.+)$ ]]; then section=""; HOSTN=$(unq "${BASH_REMATCH[1]}")
+  elif [[ $line =~ ^network: ]]; then fail "seed.yaml line $lineno: 'network' is not supported in this release"
+  elif [[ $section = admin && $line =~ ^[[:space:]]{2}password_hash:[[:space:]]*(.+)$ ]]; then subsec=""; HASH=$(unq "${BASH_REMATCH[1]}")
+  elif [[ $section = admin && $line =~ ^[[:space:]]{2}ssh_authorized_keys:[[:space:]]*$ ]]; then subsec=keys
+  elif [[ $section = admin && $subsec = keys && $line =~ ^[[:space:]]{4}-[[:space:]]+(.+)$ ]]; then KEYS+=("$(unq "${BASH_REMATCH[1]}")")
+  else fail "seed.yaml line $lineno: unsupported or malformed structure"; fi
+done < "$WORK/seed.yaml"
+[[ $HASH =~ ^\$6\$[A-Za-z0-9./]{1,16}\$[A-Za-z0-9./]{86}$ ]] || fail "admin.password_hash must be a \$6\$ (sha512-crypt) hash"
+[ "${#KEYS[@]}" -ge 1 ] || fail "admin.ssh_authorized_keys needs at least one key"
+for k in "${KEYS[@]}"; do
+  [[ $k =~ ^ssh-(ed25519|rsa)[[:space:]][A-Za-z0-9+/=]+([[:space:]][A-Za-z0-9@._-]+)?$ ]] || fail "an admin.ssh_authorized_keys entry is malformed"
+done
+INSTANCE_ID=$(cat /proc/sys/kernel/random/uuid)
+[ -n "$HOSTN" ] || HOSTN="${HOST_DEFAULT}-${INSTANCE_ID:0:8}"
+[[ $HOSTN =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || fail "hostname must be a lowercase RFC1123 label"
+say "seed accepted: ${#KEYS[@]} ssh key(s); hostname=$HOSTN; instance-id=$INSTANCE_ID"
+
+# ---- 4. target disk: the only non-removable, non-media disk, big enough ----
+cands=()
+while read -r name type; do
+  [ "$type" = disk ] || continue
+  lbls=$(lsblk -nr -o LABEL "/dev/$name" | tr '\n' ' ')
+  case "$lbls" in *HOSS-ISO*|*HOSS-SEED*) continue;; esac
+  [ "$(cat "/sys/block/$name/removable" 2>/dev/null || echo 0)" = 0 ] || continue
+  cands+=("/dev/$name")
+done < <(lsblk -dn -o NAME,TYPE)
+[ "${#cands[@]}" -eq 1 ] || fail "need exactly one install target disk, found ${#cands[@]}"
+DISK=${cands[0]}
+bytes=$(blockdev --getsize64 "$DISK")
+need=$(( (STATE_MIN_GIB + 8) * 1073741824 ))
+[ "$bytes" -ge "$need" ] || fail "target disk smaller than state_min_gib($STATE_MIN_GIB)+8 GiB"
+say "target disk $DISK ($((bytes/1073741824)) GiB)"
+
+# ---- 5. per-node Ignition (identity generated/injected here, never in the ISO) ----
+# State is bound to (a) the disk that backs the RUNNING installed OS and (b) a per-install partition GUID
+# generated now. A global /dev/disk/by-partuuid symlink or the public label is never used to pick the volume:
+# an attached disk with the same GUID cannot be mounted. The mount helper below runs at every boot of the
+# installed node, derives the OS backing disk from the running root mount, and mounts only that disk's
+# partition 10 after checking its GUID. k3s's digest (trust anchor) is also re-checked before each start.
+# Boundary: this stops attached separate media from substituting state; it does not defend against someone who
+# rewrites the installed OS disk itself. See docs/appliance/BUILD-AND-TEST.md.
+STATE_GUID=$(cat /proc/sys/kernel/random/uuid)
+[[ $STATE_GUID =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || fail "cannot generate state partition GUID"
+K3S_SUM_SRC="data:,${K3S_SHA}%20%20%2Fvar%2Flib%2Fhoss%2Fbin%2Fk3s%0A"
+cat > "$WORK/state-mount.sh" <<'MOUNTEOF'
+#!/bin/bash
+# Installed-node helper: mount /var/lib/hoss from the partition 10 of the disk that backs the running root.
+# Fails closed on any missing, ambiguous or unexpected topology. Never falls back to a label or global lookup.
+set -euo pipefail
+GUID=${1:-}
+die() { echo "hoss-state: REFUSED: $*" >&2; exit 1; }
+[[ $GUID =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || die "bad expected state GUID"
+src=$(findmnt -n -o SOURCE --target / 2>/dev/null) || die "cannot determine root source"
+[ "$(printf '%s\n' "$src" | wc -l)" -eq 1 ] && [ -n "$src" ] || die "ambiguous root source"
+# Authoritative identity of the mounted root is the kernel MAJ:MIN of the mount, not any /dev name or alias.
+rootmm=$(findmnt -n -o MAJ:MIN --target / 2>/dev/null) || die "cannot determine root device identity"
+rootmm=$(printf '%s' "$rootmm" | tr -d '[:space:]')
+[[ $rootmm =~ ^[0-9]+:[0-9]+$ ]] || die "root device identity missing, malformed or ambiguous"
+case "$src" in /dev/disk/*) src=$(readlink -f "$src") || die "cannot resolve root source";; esac
+[[ $src =~ ^/dev/[a-z0-9]+$ ]] || die "unexpected root device (device-mapper, overlay or odd name)"
+one() { local v; v=$(lsblk -dno "$1" "$2" 2>/dev/null) || return 1; v=$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); [ "$(printf '%s\n' "$v" | wc -l)" -eq 1 ] && [ -n "$v" ] || return 1; printf '%s' "$v"; }
+# A label/alias symlink must resolve to the very device that is mounted; a redirected alias is refused.
+[ "$(one MAJ:MIN "$src")" = "$rootmm" ] || die "root source does not match the mounted root device (redirected alias?)"
+[ "$(one TYPE "$src")" = part ] || die "root device is not a plain partition"
+[ "$(one PARTLABEL "$src")" = ROOT ] || die "root partition is not the Flatcar ROOT partition"
+disk=$(one PKNAME "$src") || die "cannot determine parent disk of root"
+[[ $disk =~ ^[a-z0-9]+$ ]] || die "unexpected parent disk name"
+case "$disk" in *[0-9]) st="${disk}p10";; *) st="${disk}10";; esac
+dev=/dev/$st
+[ "$(one TYPE "$dev")" = part ] || die "no state partition on the OS disk"
+[ "$(one PKNAME "$dev")" = "$disk" ] || die "state partition is not on the OS disk"
+got=$(one PARTUUID "$dev") || die "state partition has no GUID"
+[ "$(printf '%s' "$got" | tr 'A-F' 'a-f')" = "$GUID" ] || die "state partition GUID mismatch"
+mountpoint -q /var/lib/hoss && die "/var/lib/hoss is already mounted"
+# A oneshot unit (unlike a .mount unit) does not create its target. Create it here, fail closed if that fails.
+mkdir -p -m 0755 /var/lib/hoss || die "cannot create /var/lib/hoss mountpoint"
+[ -d /var/lib/hoss ] || die "/var/lib/hoss is not a directory"
+exec mount -t ext4 -o noatime "$dev" /var/lib/hoss
+MOUNTEOF
+MOUNT_SRC="data:,$(jq -rn --rawfile s "$WORK/state-mount.sh" '$s|@uri')"
+# First-boot scrub (T8, installer-contract §10): the seed password hash may live only in /etc/shadow and the root-only
+# /usr/share/oem/config.ign. First-boot provisioning leaves other copies: /etc/shadow- (shadow-utils backup of the previous
+# shadow), /run/ignition.json (Ignition's runtime copy of the config) and journal entries from the initrd. Remove them once,
+# after the journal flush. Fails closed (set -e): a failed scrub leaves the unit failed, which the gate reports.
+cat > "$WORK/scrub.sh" <<'SCRUBEOF'
+#!/bin/bash
+set -euo pipefail
+rm -f /etc/shadow- /etc/gshadow- /run/ignition.json
+journalctl --flush
+journalctl --rotate
+journalctl --vacuum-size=1 >/dev/null
+mkdir -p /etc/hoss
+: > /etc/hoss/scrubbed
+SCRUBEOF
+SCRUB_SRC="data:,$(jq -rn --rawfile s "$WORK/scrub.sh" '$s|@uri')"
+KEYS_JSON=$(printf '%s\n' "${KEYS[@]}" | jq -R . | jq -s .)
+jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg guid "$STATE_GUID" --arg ksum "$K3S_SUM_SRC" --arg msrc "$MOUNT_SRC" --arg ssrc "$SCRUB_SRC" '
+{ ignition:{version:"3.3.0"},
+  passwd:{users:[ {name:"root",passwordHash:$hash}, {name:"core",sshAuthorizedKeys:$keys} ]},
+  storage:{directories:[{path:"/var/lib/hoss",mode:493,overwrite:false}],files:[
+    {path:"/etc/hostname",mode:420,overwrite:true,contents:{source:("data:,"+$host)}},
+    {path:"/opt/bin/hoss-state-mount.sh",mode:493,overwrite:true,contents:{source:$msrc}},
+    {path:"/opt/bin/hoss-scrub.sh",mode:493,overwrite:true,contents:{source:$ssrc}},
+    {path:"/etc/hoss/k3s.sha256",mode:292,overwrite:true,contents:{source:$ksum}},
+    {path:"/etc/profile.d/hoss.sh",mode:420,overwrite:true,contents:{source:"data:,export%20PATH%3D%24PATH%3A%2Fvar%2Flib%2Fhoss%2Fbin%0A"}}
+  ]},
+  systemd:{units:[
+    {name:"hoss-scrub.service",enabled:true,contents:"[Unit]\nDescription=Remove credential copies left by first-boot provisioning\nConditionPathExists=!/etc/hoss/scrubbed\nAfter=local-fs.target systemd-journal-flush.service\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nExecStart=/opt/bin/hoss-scrub.sh\n[Install]\nWantedBy=multi-user.target\n"},
+    {name:"hoss-state.service",enabled:true,contents:("[Unit]\nDescription=HOSS state mount (bound to the OS disk)\nAfter=local-fs.target\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/opt/bin/hoss-state-mount.sh "+$guid+"\n[Install]\nWantedBy=multi-user.target\n")},
+    {name:"hoss-k3s.service",enabled:true,contents:("[Unit]\nDescription=HOSS single-node k3s\nAfter=network-online.target hoss-state.service hoss-scrub.service\nRequires=hoss-state.service hoss-scrub.service\nWants=network-online.target\nConditionPathExists=/var/lib/hoss/bin/k3s\n[Service]\nType=notify\nExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss\nExecStartPre=/usr/bin/sha256sum --check --status /etc/hoss/k3s.sha256\nKillMode=process\nDelegate=yes\nLimitNOFILE=1048576\nRestart=always\nRestartSec=5\nExecStart=/var/lib/hoss/bin/k3s server --data-dir=/var/lib/hoss/k3s --disable=servicelb --disable=traefik --node-name="+$host+"\n[Install]\nWantedBy=multi-user.target\n")}
+  ]}
+}' > "$WORK/config.ign"
+chmod 600 "$WORK/config.ign"
+
+# ---- 6. write disk: Flatcar image + per-node Ignition, then state partition ----
+say "installing Flatcar image to $DISK"
+flatcar-install -d "$DISK" -i "$WORK/config.ign" -f "$STAGE/flatcar-image.bz2" >>"$LOG" 2>&1 || fail "flatcar-install failed (see serial log)"
+sgdisk -e "$DISK" >>"$LOG" 2>&1
+sgdisk -n 10:0:0 -t 10:8300 -c "10:$STATE_LABEL" -u "10:$STATE_GUID" "$DISK" >>"$LOG" 2>&1 || fail "cannot create state partition"
+partprobe "$DISK"; udevadm settle
+case "$DISK" in *[0-9]) PART="${DISK}p10";; *) PART="${DISK}10";; esac
+[ "$(blkid -s PARTUUID -o value "$PART" 2>/dev/null | tr 'A-F' 'a-f')" = "$STATE_GUID" ] || fail "state partition GUID does not match the generated binding"
+mkfs.ext4 -q -F -L "$STATE_LABEL" "$PART"
+mkdir -p "$WORK/state"; mount "$PART" "$WORK/state"
+mkdir -p "$WORK/state/bin" "$WORK/state/k3s/agent/images"
+cp "$STAGE/k3s-binary" "$WORK/state/bin/k3s"; chmod 755 "$WORK/state/bin/k3s"
+echo "$K3S_SHA  $WORK/state/bin/k3s" | sha256sum --check --status || fail "staged k3s does not match the trust anchor digest"
+cp "$STAGE/k3s-airgap-images" "$WORK/state/k3s/agent/images/$AIR_BASE"
+printf '%s\n' "$INSTANCE_ID" > "$WORK/state/instance-id"
+sync; umount "$WORK/state"
+rm -rf "$WORK/seed.yaml" "$WORK/seed.env"
+say "COMPLETE: remove the install media and the seed volume, then boot from disk"
+sync; systemctl --no-block poweroff; exit 0
