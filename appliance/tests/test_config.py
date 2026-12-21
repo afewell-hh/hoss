@@ -165,6 +165,29 @@ class MalformedShapes(unittest.TestCase):
             self.assertNotIn("Traceback", out + err)
             self.assertNotIn(self.CANARY, out + err)
 
+    def test_offline_empty_cache_invalid_names_not_disclosed(self):
+        """offline: true + empty cache: diagnostics use indices, never caller-supplied names (validate AND build)."""
+        for bad in ([self.CANARY], {self.CANARY: 1}, 7, None, self.CANARY):
+            for cmd in ("validate", "build"):
+                doc = example_doc()
+                doc["artifacts"][0]["name"] = bad
+                doc["build"]["offline"] = True
+                with tempfile.TemporaryDirectory() as d:
+                    code, out, err = run_cli(cmd, "-f", write_cfg(d, doc))
+                    self.assertEqual(code, 3, (cmd, bad, out + err))
+                    self.assertNotIn("Traceback", out + err)
+                    self.assertNotIn(self.CANARY, out + err)
+                    self.assertFalse(os.path.exists(os.path.join(d, "out")), "no build output on invalid config")
+
+    def test_offline_empty_cache_valid_names_still_reported(self):
+        doc = example_doc()
+        doc["build"]["offline"] = True
+        with tempfile.TemporaryDirectory() as d:
+            code, out, _ = run_cli("validate", "-f", write_cfg(d, doc))
+        self.assertEqual(code, 3)
+        self.assertIn("not in cache_dir", out)
+        self.assertIn("artifacts[0]", out)
+
     def test_unsupported_mode_value_not_disclosed(self):
         doc = example_doc()
         doc["jumpbox"]["mode"] = self.CANARY

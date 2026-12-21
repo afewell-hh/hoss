@@ -305,12 +305,15 @@ def validate(doc, base_dir="."):
     # cache completeness when offline (existence only; build verifies digests)
     if b.get("offline") is True and isinstance(b.get("cache_dir"), str):
         cache = os.path.join(base_dir, b["cache_dir"])
-        for a in arts:
+        for i, a in enumerate(arts):
             if isinstance(a, dict) and isinstance(a.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", a["sha256"]):
+                # Diagnostic paths are structural (index) so caller-supplied invalid names are never echoed.
                 if not os.path.isfile(artifact_cache_path(cache, a["sha256"])):
-                    errors.append((f"artifacts.{a.get('name')}", "offline: true but artifact is not in cache_dir"))
-                if isinstance(a.get("signature"), dict) and not os.path.isfile(sig_cache_path(cache, a.get("name"), a["sha256"])):
-                    errors.append((f"artifacts.{a.get('name')}.signature", "offline: true but signature is not in cache_dir"))
+                    errors.append((f"artifacts[{i}]", "offline: true but artifact is not in cache_dir"))
+                # Signature cache is keyed by name; only a known-valid name can be looked up.
+                if (isinstance(a.get("signature"), dict) and a.get("name") in REQUIRED_ARTIFACTS
+                        and not os.path.isfile(sig_cache_path(cache, a["name"], a["sha256"]))):
+                    errors.append((f"artifacts[{i}].signature", "offline: true but signature is not in cache_dir"))
     return errors, secrets
 
 
