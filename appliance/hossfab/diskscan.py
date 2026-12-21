@@ -21,6 +21,7 @@ Documented limit: bytes in a partition outside its filesystem (slack, dm-verity 
 in gaps between partitions are scanned only as raw bytes (plain-text canaries), not unpacked.
 """
 import os
+import re
 import resource
 import shutil
 import signal
@@ -55,7 +56,13 @@ RAW_OK = {
     "e7bb33fb-06cf-4e81-8273-e543b413e2e2": "usr-x86-64-verity-sig",
 }
 
-_DEBUGFS_BENIGN = ("Operation not permitted while changing ownership of", "while changing ownership")
+# debugfs rdump as a non-root user cannot chown: each such file yields exactly one of these lines (plus a version banner).
+# Matching is exact (anchored); anything else on stderr is an unexpected diagnostic and fails closed even when rc == 0.
+_DEBUGFS_BENIGN = (re.compile(r"debugfs \d[\w.]* \([^)]*\)"),
+                   re.compile(r"rdump: Operation not permitted while changing ownership of .*"))
+MAX_STDERR_BYTES = 256 << 20   # spooled extractor stderr (on disk, not memory); exceeding it fails closed
+STDERR_LINE_MAX = 8192         # longer lines are not valid benign diagnostics
+STDERR_REPORT = 4096           # bytes of stderr tail retained for messages
 
 
 def _fail(where, msg):
@@ -249,10 +256,44 @@ def _kill_group(p):
     p.wait()
 
 
-def _run(argv, where, dest=None):
-    """Run an extractor in its own process group. While it runs, `dest` is polled and the group is killed the moment
-    the entry/byte budget is exceeded (enforced DURING extraction; overshoot is limited to what the extractor can write
-    in one poll interval). Killed and reaped on timeout, overflow or any error. -> (rc, stderr)."""
+def _validate_stderr(errf, benign):
+    """Validate the COMPLETE spooled stderr incrementally (constant memory, one bounded line at a time).
+    -> (unexpected_lines (first 5, truncated), tail_text). With benign=None nothing is validated, only the tail kept."""
+    size = os.fstat(errf.fileno()).st_size
+    bad = []
+    if benign is not None:
+        errf.seek(0)
+        while True:
+            line = errf.readline(STDERR_LINE_MAX + 1)
+            if not line:
+                break
+            complete = line.endswith(b"\n")
+            text = line.rstrip(b"\n").decode("utf-8", "replace")
+            if not complete and len(line) > STDERR_LINE_MAX:
+                bad.append("overlong diagnostic line")
+                while True:   # discard the remainder of the overlong line
+                    rest = errf.readline(STDERR_LINE_MAX)
+                    if not rest or rest.endswith(b"\n"):
+                        break
+            elif text.strip() and not any(rx.fullmatch(text) for rx in benign):
+                bad.append(text[:200])
+            if len(bad) >= 5:
+                break
+    errf.seek(max(0, size - STDERR_REPORT))
+    return bad, errf.read(STDERR_REPORT).decode("utf-8", "replace")
+
+
+def _run(argv, where, dest=None, benign=None):
+    """Run an extractor in its own process group. -> (rc, stderr_tail, unexpected_stderr_lines).
+
+    Best-effort resource containment, NOT a hard quota: while the extractor runs, `dest` is re-walked every POLL
+    seconds and the group is killed once the entry/byte budget is seen exceeded, so a fast writer can overshoot by
+    whatever it writes during one poll interval PLUS the time the directory walk itself takes (which grows with the
+    tree). RLIMIT_FSIZE bounds each single file (and the stderr spool) only. Isolation limits that remain: no
+    cgroup/quota/namespace, so disk, inode and CPU use are bounded by polling and the timeout, not enforced by the kernel.
+    stderr is spooled to an anonymous temp file whose size is polled against MAX_STDERR_BYTES (exceeding it fails
+    closed); with `benign` given, every stderr line is validated after exit, so a genuine error after any number of
+    permitted warnings is still seen. Killed and reaped on timeout, overflow or any error."""
     with tempfile.TemporaryFile() as errf:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errf, preexec_fn=_limits)
         try:
@@ -265,12 +306,16 @@ def _run(argv, where, dest=None):
                     pass
                 if time.monotonic() >= deadline:
                     _fail(where, f"{argv[0]} timed out after {EXTRACT_TIMEOUT}s (cannot inspect)")
+                if os.fstat(errf.fileno()).st_size > MAX_STDERR_BYTES:
+                    _fail(where, f"{argv[0]} diagnostics exceed {MAX_STDERR_BYTES >> 20} MiB (cannot inspect)")
                 if dest is not None:
                     _usage(dest, where)
             if dest is not None:
                 _usage(dest, where)
-            errf.seek(0)
-            return p.returncode, errf.read(65536).decode("utf-8", "replace")
+            if os.fstat(errf.fileno()).st_size > MAX_STDERR_BYTES:
+                _fail(where, f"{argv[0]} diagnostics exceed {MAX_STDERR_BYTES >> 20} MiB (cannot inspect)")
+            bad, tail = _validate_stderr(errf, benign)
+            return p.returncode, tail, bad
         finally:
             _kill_group(p)   # also reaps stragglers left in the group
 
@@ -279,29 +324,27 @@ def _extract(kind, img, dest, where):
     os.makedirs(dest)
     if kind == "ext":
         _need("debugfs", where)
-        rc, err = _run(["debugfs", "-R", f'rdump / "{dest}"', img], where, dest)
-        bad = [l for l in err.splitlines() if l.strip() and not l.startswith("debugfs ")
-               and not any(b in l for b in _DEBUGFS_BENIGN)]
+        rc, err, bad = _run(["debugfs", "-R", f'rdump / "{dest}"', img], where, dest, benign=_DEBUGFS_BENIGN)
         if rc != 0 or bad:
             _fail(where, "ext filesystem cannot be inspected: " + (bad[0][:120] if bad else f"debugfs exit {rc}"))
     elif kind == "squashfs":
         _need("unsquashfs", where)
-        rc, err = _run(["unsquashfs", "-no-progress", "-no-xattrs", "-f", "-d", os.path.join(dest, "fs"), img], where, dest)
+        rc, err, _ = _run(["unsquashfs", "-no-progress", "-no-xattrs", "-f", "-d", os.path.join(dest, "fs"), img], where, dest)
         if rc != 0:
             _fail(where, f"squashfs cannot be inspected (unsquashfs exit {rc}: {err.strip()[:120]})")
     elif kind == "vfat":
         _need("7z", where)
-        rc, err = _run(["7z", "x", "-y", "-snld", f"-o{dest}", img], where, dest)
+        rc, err, _ = _run(["7z", "x", "-y", "-snld", f"-o{dest}", img], where, dest)
         if rc != 0:
             _fail(where, f"vfat cannot be inspected (7z exit {rc})")
     elif kind == "btrfs":
         _need("btrfs", where)
-        rc, err = _run(["btrfs", "restore", "-S", img, dest], where, dest)
+        rc, err, _ = _run(["btrfs", "restore", "-S", img, dest], where, dest)
         if rc != 0:
             _fail(where, f"btrfs cannot be inspected (btrfs restore exit {rc}: {err.strip()[:120]})")
     elif kind == "erofs":
         _need("fsck.erofs", where)
-        rc, err = _run(["fsck.erofs", f"--extract={dest}", img], where, dest)
+        rc, err, _ = _run(["fsck.erofs", f"--extract={dest}", img], where, dest)
         if rc != 0:
             _fail(where, f"erofs cannot be inspected (fsck.erofs exit {rc})")
     else:  # pragma: no cover

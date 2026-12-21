@@ -360,6 +360,83 @@ class DiskScan(unittest.TestCase):
         self.assert_clean_tmp()
         self.scan(self.disk([(LINUX, rd(img))]))   # control: default budget accepts the same image
 
+    # ---- extractor diagnostics are validated in full, not just a prefix ----
+    BENIGN = "rdump: Operation not permitted while changing ownership of /f%d"
+
+    def _scan_with_stderr(self, body):
+        fs = self.ext4({"a": b"b"})
+        self._fake_extractor('mkdir -p "$d"\n' + body)
+        oldpath = os.environ["PATH"]
+        os.environ["PATH"] = self.d + os.pathsep + oldpath
+        try:
+            self.scan(self.disk([(LINUX, fs)]))
+        finally:
+            os.environ["PATH"] = oldpath
+
+    def _benign_loop(self, n=2500):
+        # >100 KiB of permitted ownership warnings (well beyond any 64 KiB prefix)
+        return "i=0\nwhile [ $i -lt %d ]; do echo 'rdump: Operation not permitted while changing ownership of /%s'$i >&2; i=$((i+1)); done\n" % (n, "x" * 40)
+
+    def test_late_real_error_after_long_benign_prefix_fails_even_with_rc0(self):
+        body = self._benign_loop() + "echo 'rdump: Attempt to read block from filesystem resulted in short read while reading block 77' >&2\nexit 0\n"
+        with self.assertRaises(HossfabError) as c:
+            self._scan_with_stderr(body)
+        self.assertIn("short read", str(c.exception))
+        self.assert_clean_tmp()
+
+    def test_large_benign_only_diagnostics_are_accepted(self):
+        self._scan_with_stderr("echo 'debugfs 1.47.0 (5-Feb-2023)' >&2\n" + self._benign_loop() + "exit 0\n")
+        self.assert_clean_tmp()
+
+    def test_lookalike_benign_text_is_not_accepted(self):
+        for bad in ("rdump: short read while changing ownership of /x extra: Attempt to read block",
+                    "xrdump: Operation not permitted while changing ownership of /x",
+                    "debugfs: whatever"):
+            with self.assertRaises(HossfabError, msg=bad):
+                self._scan_with_stderr("echo '%s' >&2\nexit 0\n" % bad)
+
+    def test_overlong_diagnostic_line_fails_closed(self):
+        with self.assertRaises(HossfabError) as c:
+            self._scan_with_stderr("head -c 20000 /dev/zero | tr '\\0' 'a' >&2; echo >&2\nexit 0\n")
+        self.assertIn("overlong", str(c.exception))
+
+    def test_stderr_spool_bound_fails_closed_and_kills(self):
+        old, diskscan.MAX_STDERR_BYTES = diskscan.MAX_STDERR_BYTES, 64 * 1024
+        marker = self.path("pid")
+        try:
+            with self.assertRaises(HossfabError) as c:
+                self._scan_with_stderr('echo $$ > "%s"\nwhile :; do echo \'rdump: Operation not permitted while changing ownership of /y\' >&2; done\n' % marker)
+        finally:
+            diskscan.MAX_STDERR_BYTES = old
+        self.assertIn("diagnostics exceed", str(c.exception))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(rd(marker)), 0)
+        self.assert_clean_tmp()
+
+    def test_real_debugfs_damaged_file_nonroot_fails_closed_and_clean_control_passes(self):
+        if os.getuid() == 0:
+            self.skipTest("needs a non-root user so ownership warnings occur")
+        src = self.path("dmg-src")
+        os.makedirs(src)
+        for i in range(300):   # many root-owned-in-image files: one benign ownership warning each
+            wr(os.path.join(src, "long-file-name-%0200d" % i), b"x")
+        wr(os.path.join(src, "zz-big"), os.urandom(3 * MB))
+        img = self.path("dmg.ext2")
+        with open(img, "wb") as f:
+            f.truncate(5 * MB)
+        subprocess.run(["mke2fs", "-q", "-t", "ext2", "-d", src, img], check=True)
+        good = rd(img)
+        self.scan(good, wrap=None, name="good.ext2")   # control: clean (benign warnings only if any)
+        self.assert_clean_tmp()
+        # damage: zero-length tail so the big file's later blocks read short
+        bad = good[:3 * MB]
+        try:
+            with self.assertRaises(HossfabError):
+                self.scan(bad, wrap=None, name="bad.ext2")
+        except AssertionError:
+            raise
+        self.assert_clean_tmp()
+
     def test_non_disk_opaque_payload_is_still_stream_scanned(self):
         self.scan(os.urandom(10000))
         with self.assertRaises(scan.Finding):
