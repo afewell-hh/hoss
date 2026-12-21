@@ -61,6 +61,74 @@ class Trailers(Base):
         self.bad(z(b"clean") + b"\0" * 8)
 
 
+def gz_meta(payload, name=None, comment=None, extra=None):
+    import struct, zlib
+    flg = (4 if extra is not None else 0) | (8 if name is not None else 0) | (16 if comment is not None else 0)
+    h = b"\x1f\x8b\x08" + bytes([flg]) + b"\0\0\0\0\0\xff"
+    if extra is not None:
+        h += struct.pack("<H", len(extra)) + extra
+    if name is not None:
+        h += name + b"\0"
+    if comment is not None:
+        h += comment + b"\0"
+    co = zlib.compressobj(9, zlib.DEFLATED, -15)
+    body = co.compress(payload) + co.flush()
+    return h + body + struct.pack("<II", zlib.crc32(payload) & 0xFFFFFFFF, len(payload))
+
+
+class SplitMembers(Base):
+    CODECS = (("gz", gzip.compress), ("bz2", bz2.compress), ("xz", lzma.compress))
+
+    def _tar(self, inner):
+        b = io.BytesIO()
+        import tarfile
+        with tarfile.open(fileobj=b, mode="w", format=tarfile.USTAR_FORMAT) as t:
+            ti = tarfile.TarInfo("m"); ti.size = len(inner); t.addfile(ti, io.BytesIO(inner))
+        return b.getvalue()
+
+    def test_split_tar_header(self):
+        for name, comp in self.CODECS:
+            for cut in (1, 100, 511, 512):
+                with self.subTest(name, cut=cut):
+                    t = self._tar(gzip.compress(C))
+                    self.bad(comp(t[:cut]) + comp(t[cut:]))
+                    ok = self._tar(gzip.compress(b"clean"))
+                    self.clean(comp(ok[:cut]) + comp(ok[cut:]))
+
+    def test_split_newc_header(self):
+        for name, comp in self.CODECS:
+            for cut in (1, 4, 6, 109):
+                with self.subTest(name, cut=cut):
+                    n = newc([("a", gzip.compress(C), 0o100644)])
+                    self.bad(comp(n[:cut]) + comp(n[cut:]))
+                    ok = newc([("a", gzip.compress(b"clean"), 0o100644)])
+                    self.clean(comp(ok[:cut]) + comp(ok[cut:]))
+
+    def test_short_eof_and_chunks(self):
+        for name, comp in self.CODECS:
+            self.clean(comp(b"x"))
+            self.clean(comp(b"ab") + comp(b"cd"))
+        # one-byte members, canary spread over tiny members, raw (non-archive) path
+        self.bad(b"".join(gzip.compress(bytes([c])) for c in C))
+
+
+class GzipMeta(Base):
+    def test_fname_fcomment_extra(self):
+        E = (Exception,)
+        self.bad(gz_meta(b"clean", name=C), E)
+        self.bad(gz_meta(b"clean", comment=C), E)
+        self.bad(gz_meta(b"clean", extra=C), E)
+        self.bad(gz_meta(b"clean") + gz_meta(b"clean", comment=C), E)
+        self.bad(gz_meta(b"clean", name=b"a" * 70000), (HossfabError,))
+        self.bad(gz_meta(b"clean", name=b"abc")[:12], (HossfabError,))
+        self.bad(gz_meta(b"clean", extra=b"x" * 10)[:14], (HossfabError,))
+
+    def test_clean_metadata(self):
+        self.clean(gz_meta(b"clean", name=b"file.txt", comment=b"hello", extra=b"xx"))
+        self.clean(gz_meta(b"clean", name=b"a") + gz_meta(b"more", comment=b"b"))
+        self.clean(gzip.compress(b"clean"))
+
+
 class Cpio(Base):
     def test_cpio(self):
         self.clean(newc([("a", b"clean", 0o100644)], pad=512))

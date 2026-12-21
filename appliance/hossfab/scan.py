@@ -76,7 +76,7 @@ def _scan_file(path, where, canaries, depth, tmp, pat=True):
                 raise HossfabError(SCAN, f"{where}: zstd stream is corrupt or has trailing data (cannot unpack)")
             return
         if kind:
-            with io.BufferedReader(_Decomp(path, kind, where), CHUNK) as g:
+            with io.BufferedReader(_Decomp(path, kind, where, canaries, pat), CHUNK) as g:
                 return _scan_decompressed(g, where, canaries, depth, tmp, pat)
     except (OSError, EOFError, lzma.LZMAError, zlib.error) as e:
         raise HossfabError(SCAN, f"{where}: cannot unpack ({type(e).__name__})")
@@ -140,15 +140,19 @@ def _looks_nested(head):
 def _scan_decompressed(stream, where, canaries, depth, tmp, pat=True):
     if not hasattr(stream, "peek"):
         stream = io.BufferedReader(stream)
-    if not _looks_nested(stream.peek(512)[:512]):
+    # Classify on a COMPLETE prefix (512 bytes or true EOF): a decompressor may return short reads at member
+    # boundaries, so peek() is not enough. The bytes are preserved and re-fed to whichever path is chosen.
+    head = diskscan.read_head(stream, 512)
+    if not _looks_nested(head):
         # not an archive: raw disk image / filesystem is inspected, other data is stream-scanned without spooling
-        _scan_raw(stream, where + "!", canaries, depth + 1, tmp, pat)
+        _scan_raw(diskscan._Chain(head, stream), where + "!", canaries, depth + 1, tmp, pat)
         while stream.read(CHUNK):   # force full consumption so trailing-data checks in the decompressor always run
             pass
         return
     fd, spool = tempfile.mkstemp(dir=tmp, prefix="spool-")
     try:
         with os.fdopen(fd, "wb") as out:
+            out.write(head)
             shutil.copyfileobj(stream, out, CHUNK)
         _scan_file(spool, where + "!", canaries, depth + 1, tmp, pat)
     finally:
@@ -311,9 +315,10 @@ class _Decomp(io.RawIOBase):
     handled; after a stream ends, only zero padding (gzip/xz) followed by end of input or another stream of the same
     codec is allowed, anything else is rejected. Output buffering is bounded (max_length) so a 32 GiB image streams."""
 
-    def __init__(self, path, kind, where):
+    def __init__(self, path, kind, where, canaries=(), pat=True):
         super().__init__()
         self.f, self.kind, self.where = open(path, "rb"), kind, where
+        self.canaries, self.pat = canaries, pat
         self.magic = {"bz2": b"BZh", "gzip": b"\x1f\x8b", "xz": b"\xfd7zXZ\x00"}[kind]
         self.d, self.pending, self.out, self.done, self.started = None, b"", b"", False, False
 
@@ -328,6 +333,50 @@ class _Decomp(io.RawIOBase):
 
     def _bad(self, why):
         raise HossfabError(SCAN, f"{self.where}: {why} (cannot unpack)")
+
+    GZ_META_MAX = 65536
+
+    def _more(self, n):
+        """Ensure len(pending) >= n (EOF first -> truncated)."""
+        while len(self.pending) < n:
+            c = self.f.read(CHUNK)
+            if not c:
+                self._bad("truncated gzip header")
+            self.pending += c
+
+    def _cstr_end(self, pos):
+        """Index of the NUL ending a zero-terminated header field starting at pos (bounded)."""
+        start = pos
+        while True:
+            i = self.pending.find(b"\0", pos)
+            if i >= 0:
+                if i - start > self.GZ_META_MAX:
+                    self._bad("gzip header field exceeds the inspection bound")
+                return i
+            if len(self.pending) - start > self.GZ_META_MAX:
+                self._bad("gzip header field exceeds the inspection bound")
+            pos = len(self.pending)
+            self._more(pos + 1)
+
+    def _scan_gzip_header(self):
+        """Canary/pattern-scan the encoded gzip header metadata (FEXTRA/FNAME/FCOMMENT), which zlib consumes without
+        ever surfacing it. Complete fields, bounded; an over-long or truncated header is rejected."""
+        self._more(10)
+        flg, pos = self.pending[3], 10
+        if flg & 4:
+            self._more(pos + 2)
+            xlen = int.from_bytes(self.pending[pos:pos + 2], "little")
+            self._more(pos + 2 + xlen)
+            pos += 2 + xlen
+        for bit in (8, 16):
+            if flg & bit:
+                pos = self._cstr_end(pos) + 1
+        if flg & 2:
+            pos += 2
+            self._more(pos)
+        if pos > 3 * self.GZ_META_MAX:
+            self._bad("gzip header exceeds the inspection bound")
+        _check_bytes(self.pending[:pos], self.where + ":<gzip-header>", self.canaries, self.pat)
 
     def _new(self):
         if self.kind == "bz2":
@@ -365,6 +414,8 @@ class _Decomp(io.RawIOBase):
                 self.pending += c
             if not self.pending.startswith(self.magic):
                 self._bad("unrecognised data after the end of a compressed stream")
+            if self.kind == "gzip":
+                self._scan_gzip_header()
             self.d, self.started = self._new(), True
             return
         if self.kind == "gzip":
