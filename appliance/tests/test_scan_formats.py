@@ -60,6 +60,25 @@ class Trailers(Base):
         self.bad(z(b"clean") + gzip.compress(C))
         self.bad(z(b"clean") + b"\0" * 8)
 
+    @unittest.skipUnless(shutil.which("zstd"), "zstd")
+    def test_zstd_skippable_frames(self):
+        import struct
+        z = lambda b: subprocess.run(["zstd", "-q", "-c"], input=b, capture_output=True).stdout
+        skip = lambda b, m=0x184D2A50: struct.pack("<II", m, len(b)) + b
+        # valid frames, benign skippable payload: clean positive controls (leading, trailing, both)
+        self.clean(z(b"clean") + skip(b"harmless"))
+        self.clean(skip(b"harmless") + z(b"clean"))
+        self.clean(skip(b"x", 0x184D2A5F) + z(b"clean") + skip(b"y"))
+        # canary only in a skippable payload (zstd -d discards it): must be found in the encoded bytes
+        self.bad(z(b"clean") + skip(C), scan.Finding)
+        self.bad(skip(C) + z(b"clean"), scan.Finding)
+        self.bad(z(b"clean") + skip(b"ok") + skip(C), scan.Finding)
+        # decoded-content controls still work, including behind a leading skippable frame
+        self.bad(z(C), scan.Finding)
+        self.bad(skip(b"ok") + z(C), scan.Finding)
+        # decoded archive classification behind a leading skippable frame
+        self.bad(skip(b"ok") + z(gzip.compress(C)), scan.Finding)
+
 
 def gz_meta(payload, name=None, comment=None, extra=None):
     import struct, zlib

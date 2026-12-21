@@ -231,6 +231,18 @@ class Build(unittest.TestCase):
         self.assertNotIn(canary.decode(), out + err)
         self.assertNoOutput(fx)
 
+    def test_t2b_canary_in_inherited_base_iso_member_outside_hoss_trees(self):
+        import gzip
+        for name, wrap in (("docs/readme.txt", lambda c: c), ("docs/blob.gz", gzip.compress)):
+            with self.subTest(name):
+                self.tearDown(); self.setUp()
+                self._scanner_control_run(lambda c: {"base_extra": {name: wrap(c)}})
+
+    def test_inherited_base_iso_member_clean_builds(self):
+        fx = Fixture(self.tmp, base_extra={"docs/readme.txt": b"harmless\n", "docs/PRIVATE-KEY-notes.txt": b"-----BEGIN PRIVATE KEY upstream test string"})
+        code, out, err = self.build(fx)
+        self.assertEqual(code, 0, err)   # canary-only policy for inherited upstream members
+
     def test_t2b_canary_in_tarball_layer_inside_zstd(self):
         self._scanner_control_run(lambda c: {"extra_airgap_tar_member": c})
 

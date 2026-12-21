@@ -65,6 +65,9 @@ def _scan_file(path, where, canaries, depth, tmp, pat=True):
     try:
         kind = _codec(magic)
         if kind == "zstd":
+            # zstd -d silently discards skippable-frame payloads, so also search the ENCODED container bytes
+            with open(path, "rb") as ef:
+                _scan_stream(ef, where + ":<zstd-encoded>", canaries, False)
             p = _zstd_stream(path)
             try:
                 _scan_decompressed(p.stdout, where, canaries, depth, tmp, pat)
@@ -134,7 +137,7 @@ def _is_tar_header(head):
 
 def _looks_nested(head):
     return (_is_tar_header(head) or head[:3] == b"BZh" or head[:2] == b"\x1f\x8b" or head[:4] == b"\x28\xb5\x2f\xfd"
-            or head[:6] == b"\xfd7zXZ\x00" or head[:6] in CPIO_MAGICS)
+            or _zstd_skippable(head) or head[:6] == b"\xfd7zXZ\x00" or head[:6] in CPIO_MAGICS)
 
 
 def _scan_decompressed(stream, where, canaries, depth, tmp, pat=True):
@@ -329,7 +332,13 @@ def _scan_cpio(path, where, canaries, depth, tmp, pat=True):
 _CODECS = ((b"BZh", "bz2"), (b"\x1f\x8b", "gzip"), (b"\x28\xb5\x2f\xfd", "zstd"), (b"\xfd7zXZ\x00", "xz"))
 
 
+def _zstd_skippable(head):
+    return len(head) >= 4 and 0x50 <= head[0] <= 0x5F and head[1:4] == b"\x2a\x4d\x18"
+
+
 def _codec(head):
+    if _zstd_skippable(head):
+        return "zstd"
     for m, k in _CODECS:
         if head.startswith(m):
             return k
@@ -500,8 +509,8 @@ def scan_iso(iso, base_files_sha, canaries, out_hint=""):
     with tempfile.TemporaryDirectory(prefix="hossfab-scan-") as tmp:
         ex = os.path.join(tmp, "x")
         os.makedirs(ex)
-        r = subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/hoss", os.path.join(ex, "hoss"),
-                            "-extract", "/boot", os.path.join(ex, "boot"), "-extract", "/syslinux", os.path.join(ex, "syslinux")],
+        # Extract the COMPLETE resulting ISO: inherited base-ISO members outside /hoss,/boot,/syslinux are published too.
+        r = subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/", os.path.join(ex, "iso")],
                            capture_output=True, text=True)
         if r.returncode != 0:
             raise HossfabError(SCAN, "cannot unpack ISO for scanning")
@@ -524,4 +533,9 @@ def scan_iso(iso, base_files_sha, canaries, out_hint=""):
                     _scan_cpio_gz(p, rel, canaries, tmp)
                 else:
                     # third-party pinned payload: integrity + canary only (patterns would hit upstream test strings)
-                    _scan_file(p, rel, canaries, 0, tmp, pat=not rel.startswith("hoss/artifacts/"))
+                    # Patterns apply to HOSS-authored trees and boot/syslinux config; third-party pinned payload and
+                    # inherited upstream base-ISO members (anything else) get the canary search only, because upstream
+                    # binaries legitimately contain strings such as "PRIVATE KEY".
+                    r0 = rel.split(os.sep, 1)[1] if os.sep in rel else rel
+                    own = r0.split(os.sep, 1)[0] in ("hoss", "boot", "syslinux") and not r0.startswith("hoss" + os.sep + "artifacts" + os.sep)
+                    _scan_file(p, rel, canaries, 0, tmp, pat=own)

@@ -52,7 +52,7 @@ def write_cfg(directory, doc, name="hossfab.yaml"):
 class Fixture:
     """A tiny, fully local build input set (file:// sources, fixture base ISO). Not a boot fixture."""
 
-    def __init__(self, tmp, extra_k3s=b"", extra_airgap_tar_member=None, offline=True):
+    def __init__(self, tmp, extra_k3s=b"", extra_airgap_tar_member=None, offline=True, base_extra=None):
         self.tmp = tmp
         self.dl = os.path.join(tmp, "dl")
         os.makedirs(self.dl)
@@ -62,6 +62,9 @@ class Fixture:
         open(os.path.join(base_tree, "flatcar", "vmlinuz"), "wb").write(b"fixture-kernel")
         open(os.path.join(base_tree, "flatcar", "cpio.gz"), "wb").write(b"fixture-initrd")
         open(os.path.join(base_tree, "syslinux", "syslinux.cfg"), "wb").write(b"default flatcar\n")
+        for rel, data in (base_extra or {}).items():   # inherited base-ISO members outside /hoss,/boot,/syslinux
+            os.makedirs(os.path.dirname(os.path.join(base_tree, rel)), exist_ok=True)
+            open(os.path.join(base_tree, rel), "wb").write(data)
         subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-V", "CDROM", "-o", os.path.join(self.dl, "base.iso"), base_tree],
                        check=True, capture_output=True)
         open(os.path.join(self.dl, "image.bin.bz2"), "wb").write(bz2.compress(b"fixture-flatcar-image" * 100))
