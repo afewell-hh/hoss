@@ -157,13 +157,27 @@ class StateBinding(InstallerTrust):
     def units(self, ign):
         return {u["name"]: u["contents"] for u in ign["systemd"]["units"]}
 
-    def test_mount_is_bound_to_generated_partuuid_not_label(self):
+    def mount_script(self, ign):
+        from urllib.parse import unquote
+        files = {f["path"]: f for f in ign["storage"]["files"]}
+        f = files["/etc/hoss/state-mount.sh"]
+        path = os.path.join(self.t, "state-mount-%d.sh" % len(os.listdir(self.t)))
+        open(path, "w").write(unquote(f["contents"]["source"][len("data:,"):]))
+        return path
+
+    def test_mount_is_helper_bound_to_guid_not_label_or_global_symlink(self):
         rc, log, guid, ign = self.full_run()
         self.assertEqual(rc, 0, log)
-        mount = self.units(ign)["var-lib-hoss.mount"]
-        self.assertIn(f"What=/dev/disk/by-partuuid/{guid}\n", mount)
-        self.assertNotIn("by-label", mount)
-        self.assertNotIn("HOSS-STATE", mount)
+        u = self.units(ign)
+        self.assertNotIn("var-lib-hoss.mount", u)
+        self.assertIn(f"ExecStart=/etc/hoss/state-mount.sh {guid}\n", u["hoss-state.service"])
+        self.assertIn("Requires=hoss-state.service", u["hoss-k3s.service"])
+        self.assertIn("ExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss", u["hoss-k3s.service"])
+        script = open(self.mount_script(ign)).read()
+        self.assertNotIn("by-label", json.dumps(ign))
+        self.assertNotIn("by-partuuid", json.dumps(ign))
+        self.assertNotIn("HOSS-STATE", script)
+        self.assertEqual(subprocess.run(["bash", "-n", self.mount_script(ign)]).returncode, 0)
 
     def test_binding_is_unique_per_install(self):
         guids = set()
@@ -210,7 +224,8 @@ class StateBinding(InstallerTrust):
         self.assertEqual(rc, 0, log)
         svc = self.units(ign)["hoss-k3s.service"]
         pre = [l for l in svc.splitlines() if l.startswith("ExecStartPre=")]
-        self.assertEqual(len(pre), 1)
+        self.assertEqual(len([l for l in pre if "sha256sum --check" in l]), 1)
+        self.assertEqual(len([l for l in pre if "mountpoint -q /var/lib/hoss" in l]), 1)
         self.assertLess(svc.index("ExecStartPre="), svc.index("ExecStart=/var/lib/hoss/bin/k3s"))
         files = {f["path"]: f for f in ign["storage"]["files"]}
         from urllib.parse import unquote
@@ -227,8 +242,8 @@ class StateBinding(InstallerTrust):
 
     def test_known_gap_authentic_binary_with_attacker_state_tree_passes_check(self):
         """Pins the REAL boundary (#82 finding r4997701395): the ExecStartPre check covers only bin/k3s.
-        A state volume carrying the genuine k3s binary plus an attacker manifest still passes it; k3s then
-        auto-deploys server/manifests as root. This test documents that gap; it is not a fix. If state
+        The digest check alone still passes a genuine binary beside an attacker manifest; the protection against that
+        is the OS-disk binding in StateMountTopology (an attacker disk is never mounted). This documents the digest-only limit. If state
         content ever becomes authenticated, this test must be changed deliberately."""
         rc, log, guid, ign = self.full_run()
         self.assertEqual(rc, 0, log)
@@ -245,6 +260,102 @@ class StateBinding(InstallerTrust):
         self.assertEqual(subprocess.run(["sha256sum", "--check", "--status", sumf]).returncode, 0)
         svc = self.units(ign)["hoss-k3s.service"]
         self.assertIn("--data-dir=/var/lib/hoss/k3s", svc)   # mutable, unauthenticated tree
+
+
+class StateMountTopology(StateBinding):
+    """Run the GENERATED installed-node mount helper against fake block topology (lsblk/findmnt/mount)."""
+    GUID = "11111111-2222-3333-4444-555555555555"
+
+    def run_helper(self, table, root="/dev/vda9", guid=None, readlink=None):
+        """table: rows (name type pkname partuuid partlabel; '-' = empty) or callable(installed_guid) -> rows.
+        guid: expected-GUID argument override (default: the GUID the installer generated)."""
+        rc, log, g, ign = self.full_run()
+        self.assertEqual(rc, 0, log)
+        if callable(table):
+            table = table(g)
+        script = self.mount_script(ign)
+        d = os.path.join(self.t, "topo%d" % len(os.listdir(self.t)))
+        os.makedirs(d)
+        tab, mlog = os.path.join(d, "table"), os.path.join(d, "mounts")
+        open(tab, "w").write("\n".join(" ".join(r) for r in table) + "\n")
+        fake(os.path.join(d, "findmnt"), f'echo "{root}"\n' if root is not None else "exit 1\n")
+        fake(os.path.join(d, "readlink"), f'echo "{readlink}"\n' if readlink else "exit 1\n")
+        fake(os.path.join(d, "mountpoint"), "exit 1\n")
+        fake(os.path.join(d, "mount"), f'echo "$@" >> {mlog}\n')
+        fake(os.path.join(d, "lsblk"),
+             'col=""; last=""; while [ $# -gt 0 ]; do case "$1" in -dno) shift; col=$1;; *) last=$1;; esac; shift; done\n'
+             'dev=${last#/dev/}\n'
+             f'awk -v d="$dev" -v c="$col" \'BEGIN{{m["TYPE"]=2;m["PKNAME"]=3;m["PARTUUID"]=4;m["PARTLABEL"]=5}} $1==d{{ if($m[c]!="-") print $m[c]; found=1}} END{{exit !found}}\' {tab}\n')
+        env = {"PATH": d + ":" + os.environ["PATH"]}
+        r = subprocess.run(["bash", script, guid or g], env=env, capture_output=True, text=True, timeout=30)
+        mounts = open(mlog).read() if os.path.exists(mlog) else ""
+        return r.returncode, r.stderr, mounts, g
+
+    def good(self, g):
+        return [("vda", "disk", "-", "-", "-"), ("vda9", "part", "vda", "aaaa", "ROOT"), ("vda10", "part", "vda", g, "HOSS-STATE")]
+
+    def evil(self, g):
+        return [("vdb", "disk", "-", "-", "-"), ("vdb1", "part", "vdb", g, "HOSS-STATE")]
+
+    def test_correct_topology_mounts_only_the_os_disk_state_partition(self):
+        rc, err, mounts, _ = self.run_helper(self.good)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(mounts.strip(), "-t ext4 -o noatime /dev/vda10 /var/lib/hoss")
+
+    def test_attacker_disk_with_same_partuuid_is_never_mounted(self):
+        """Genuine OS disk vda; attacker disk vdb carries the SAME PARTUUID (authentic k3s + evil manifest)."""
+        rc, err, mounts, _ = self.run_helper(lambda g: self.good(g) + self.evil(g))
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("vdb", mounts)
+        self.assertIn("/dev/vda10", mounts)
+        # genuine state partition gone: refuse, never fall back to the attacker disk
+        rc, err, mounts, _ = self.run_helper(lambda g: [r for r in self.good(g) if r[0] != "vda10"] + self.evil(g))
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(mounts, "")
+        self.assertIn("no state partition on the OS disk", err)
+        # genuine state partition has a different GUID: refuse
+        def wrong(g):
+            return [r for r in self.good(g) if r[0] != "vda10"] + [("vda10", "part", "vda", "99999999-0000-0000-0000-000000000000", "X")] + self.evil(g)
+        rc, err, mounts, _ = self.run_helper(wrong)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(mounts, "")
+        self.assertIn("GUID mismatch", err)
+
+    def test_attacker_disk_as_root_candidate_is_not_followed(self):
+        """Root resolves to the genuine disk even if the attacker disk is listed first."""
+        rc, err, mounts, _ = self.run_helper(lambda g: self.evil(g) + self.good(g))
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("vdb", mounts)
+
+    def test_malformed_or_ambiguous_topology_fails_closed(self):
+        cases = {
+            "root via device-mapper": dict(table=self.good, root="/dev/dm-0"),
+            "root is overlay/odd": dict(table=self.good, root="overlay"),
+            "no root source": dict(table=self.good, root=None),
+            "root not a partition": dict(table=lambda g: [("vda9", "disk", "vda", "a", "ROOT")] + self.good(g)[2:]),
+            "root not ROOT label": dict(table=lambda g: [self.good(g)[0], ("vda9", "part", "vda", "a", "OTHER"), self.good(g)[2]]),
+            "root has no parent": dict(table=lambda g: [self.good(g)[0], ("vda9", "part", "-", "a", "ROOT"), self.good(g)[2]]),
+            "state on other disk": dict(table=lambda g: self.good(g)[:2] + [("vda10", "part", "vdb", g, "X")]),
+            "state has no guid": dict(table=lambda g: self.good(g)[:2] + [("vda10", "part", "vda", "-", "X")]),
+            "bad expected guid": dict(table=self.good, guid="not-a-guid"),
+            "unresolvable by-label root": dict(table=self.good, root="/dev/disk/by-label/ROOT"),
+        }
+        for name, kw in cases.items():
+            rc, err, mounts, _ = self.run_helper(**kw)
+            self.assertNotEqual(rc, 0, name)
+            self.assertEqual(mounts, "", name)
+            self.assertIn("REFUSED", err, name)
+
+    def test_by_label_root_resolved_then_mounts_correct_disk(self):
+        rc, err, mounts, _ = self.run_helper(self.good, root="/dev/disk/by-label/ROOT", readlink="/dev/vda9")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("/dev/vda10", mounts)
+
+    def test_nvme_style_disk_uses_p10(self):
+        t = lambda g: [("nvme0n1", "disk", "-", "-", "-"), ("nvme0n1p9", "part", "nvme0n1", "a", "ROOT"), ("nvme0n1p10", "part", "nvme0n1", g, "X")]
+        rc, err, mounts, _ = self.run_helper(t, root="/dev/nvme0n1p9")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("/dev/nvme0n1p10", mounts)
 
 
 class GrubConfig(unittest.TestCase):

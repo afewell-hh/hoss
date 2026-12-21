@@ -504,6 +504,18 @@ def verify_node(lab, vm, tag):
     return out
 
 
+PERSIST_CMD = ("cmp /var/lib/hoss/marker /var/lib/hoss/marker.ref && test -s /var/lib/hoss/marker && "
+               "/var/lib/hoss/bin/k3s kubectl get configmap hoss-marker -o jsonpath='{.data.a}'")
+
+
+def check_persistence(lab, vm, tag):
+    """State + object persistence probe, used after BOTH the soft reboot and the hard power-off.
+    The marker file must exist, be nonempty and equal its reference copy; the hoss-marker ConfigMap must
+    exist with data a=b. Ready/identity alone never count as persistence."""
+    rc, out = vm.run(PERSIST_CMD)
+    lab.step(f"{tag}: state + object survived", rc == 0 and out.strip().endswith("b") and "Error" not in out)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--iso", required=True)
@@ -564,12 +576,13 @@ def main():
             vm, t_login = boot_installed(lab, f"{name}-boot2", disk, v, seed["password"])
             t, _ = wait_ready(vm)
             lab.step(f"T6 {name}: Ready after reboot", True, seconds=round(t, 1))
-            lab.step(f"T6 {name}: state + object survived", vm.run("cmp /var/lib/hoss/marker /var/lib/hoss/marker.ref && /var/lib/hoss/bin/k3s kubectl get configmap hoss-marker")[0] == 0)
+            check_persistence(lab, vm, f"T6 {name} after reboot")
             lab.step(f"T6 {name}: same identity after reboot", identity(vm) == ids[name])
             vm.kill(); lab.save_log(vm)
             vm, t_login = boot_installed(lab, f"{name}-boot3", disk, v, seed["password"])  # hard power-off == kill above
             t, _ = wait_ready(vm)
             lab.step(f"T6 {name}: Ready after hard power-off", True, seconds=round(t, 1))
+            check_persistence(lab, vm, f"T6 {name} after hard power-off")
             lab.step(f"T6 {name}: same identity after power-off", identity(vm) == ids[name])
             rc, _ = vm.run("systemctl --failed --no-legend | grep -q . ; test $? -ne 0")
             lab.step(f"T6 {name}: no failed units", rc == 0)

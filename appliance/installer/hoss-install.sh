@@ -22,7 +22,7 @@ if [ -c "/dev/${CON}" ]; then exec <"/dev/${CON}" >"/dev/${CON}" 2>&1; fi
 
 say()  { printf 'HOSS-INSTALL: %s\n' "$*" | tee -a "$LOG"; }
 fail() { printf 'HOSS-INSTALL: REFUSED: %s\n' "$*" | tee -a "$LOG"; rm -rf "$WORK"; exit 1; }
-cleanup() { umount "$WORK/seedmnt" 2>/dev/null || true; rm -rf "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign"; }
+cleanup() { umount "$WORK/seedmnt" 2>/dev/null || true; rm -rf "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/state-mount.sh"; }
 trap cleanup EXIT
 mkdir -p "$WORK/seedmnt"
 
@@ -126,25 +126,56 @@ need=$(( (STATE_MIN_GIB + 8) * 1073741824 ))
 say "target disk $DISK ($((bytes/1073741824)) GiB)"
 
 # ---- 5. per-node Ignition (identity generated/injected here, never in the ISO) ----
-# State is bound to a partition GUID generated now (never a public label): written to the GPT below and
-# into the installed Ignition mount unit. The k3s digest from the trust anchor is recorded in the installed
-# OS and re-checked by the service before every start. This covers ONLY bin/k3s: the rest of the state tree
-# (k3s data dir, auto-deployed manifests) is mutable and unauthenticated. See docs/appliance/BUILD-AND-TEST.md.
+# State is bound to (a) the disk that backs the RUNNING installed OS and (b) a per-install partition GUID
+# generated now. A global /dev/disk/by-partuuid symlink or the public label is never used to pick the volume:
+# an attached disk with the same GUID cannot be mounted. The mount helper below runs at every boot of the
+# installed node, derives the OS backing disk from the running root mount, and mounts only that disk's
+# partition 10 after checking its GUID. k3s's digest (trust anchor) is also re-checked before each start.
+# Boundary: this stops attached separate media from substituting state; it does not defend against someone who
+# rewrites the installed OS disk itself. See docs/appliance/BUILD-AND-TEST.md.
 STATE_GUID=$(cat /proc/sys/kernel/random/uuid)
 [[ $STATE_GUID =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || fail "cannot generate state partition GUID"
 K3S_SUM_SRC="data:,${K3S_SHA}%20%20%2Fvar%2Flib%2Fhoss%2Fbin%2Fk3s%0A"
+cat > "$WORK/state-mount.sh" <<'MOUNTEOF'
+#!/bin/bash
+# Installed-node helper: mount /var/lib/hoss from the partition 10 of the disk that backs the running root.
+# Fails closed on any missing, ambiguous or unexpected topology. Never falls back to a label or global lookup.
+set -euo pipefail
+GUID=${1:-}
+die() { echo "hoss-state: REFUSED: $*" >&2; exit 1; }
+[[ $GUID =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || die "bad expected state GUID"
+src=$(findmnt -n -o SOURCE --target / 2>/dev/null) || die "cannot determine root source"
+[ "$(printf '%s\n' "$src" | wc -l)" -eq 1 ] && [ -n "$src" ] || die "ambiguous root source"
+case "$src" in /dev/disk/*) src=$(readlink -f "$src") || die "cannot resolve root source";; esac
+[[ $src =~ ^/dev/[a-z0-9]+$ ]] || die "unexpected root device (device-mapper, overlay or odd name)"
+one() { local v; v=$(lsblk -dno "$1" "$2" 2>/dev/null) || return 1; [ "$(printf '%s\n' "$v" | wc -l)" -eq 1 ] && [ -n "$v" ] || return 1; printf '%s' "$v"; }
+[ "$(one TYPE "$src")" = part ] || die "root device is not a plain partition"
+[ "$(one PARTLABEL "$src")" = ROOT ] || die "root partition is not the Flatcar ROOT partition"
+disk=$(one PKNAME "$src") || die "cannot determine parent disk of root"
+[[ $disk =~ ^[a-z0-9]+$ ]] || die "unexpected parent disk name"
+case "$disk" in *[0-9]) st="${disk}p10";; *) st="${disk}10";; esac
+dev=/dev/$st
+[ "$(one TYPE "$dev")" = part ] || die "no state partition on the OS disk"
+[ "$(one PKNAME "$dev")" = "$disk" ] || die "state partition is not on the OS disk"
+got=$(one PARTUUID "$dev") || die "state partition has no GUID"
+[ "$(printf '%s' "$got" | tr 'A-F' 'a-f')" = "$GUID" ] || die "state partition GUID mismatch"
+mountpoint -q /var/lib/hoss && die "/var/lib/hoss is already mounted"
+exec mount -t ext4 -o noatime "$dev" /var/lib/hoss
+MOUNTEOF
+MOUNT_SRC="data:,$(jq -rn --rawfile s "$WORK/state-mount.sh" '$s|@uri')"
 KEYS_JSON=$(printf '%s\n' "${KEYS[@]}" | jq -R . | jq -s .)
-jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg guid "$STATE_GUID" --arg ksum "$K3S_SUM_SRC" '
+jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg guid "$STATE_GUID" --arg ksum "$K3S_SUM_SRC" --arg msrc "$MOUNT_SRC" '
 { ignition:{version:"3.3.0"},
   passwd:{users:[ {name:"root",passwordHash:$hash}, {name:"core",sshAuthorizedKeys:$keys} ]},
   storage:{files:[
     {path:"/etc/hostname",mode:420,overwrite:true,contents:{source:("data:,"+$host)}},
+    {path:"/etc/hoss/state-mount.sh",mode:493,overwrite:true,contents:{source:$msrc}},
     {path:"/etc/hoss/k3s.sha256",mode:292,overwrite:true,contents:{source:$ksum}},
     {path:"/etc/profile.d/hoss.sh",mode:420,overwrite:true,contents:{source:"data:,export%20PATH%3D%24PATH%3A%2Fvar%2Flib%2Fhoss%2Fbin%0A"}}
   ]},
   systemd:{units:[
-    {name:"var-lib-hoss.mount",enabled:true,contents:("[Unit]\nDescription=HOSS state\n[Mount]\nWhat=/dev/disk/by-partuuid/"+$guid+"\nWhere=/var/lib/hoss\nType=ext4\nOptions=noatime\n[Install]\nWantedBy=local-fs.target\n")},
-    {name:"hoss-k3s.service",enabled:true,contents:("[Unit]\nDescription=HOSS single-node k3s\nAfter=network-online.target var-lib-hoss.mount\nRequires=var-lib-hoss.mount\nWants=network-online.target\nConditionPathExists=/var/lib/hoss/bin/k3s\n[Service]\nType=notify\nExecStartPre=/usr/bin/sha256sum --check --status /etc/hoss/k3s.sha256\nKillMode=process\nDelegate=yes\nLimitNOFILE=1048576\nRestart=always\nRestartSec=5\nExecStart=/var/lib/hoss/bin/k3s server --data-dir=/var/lib/hoss/k3s --disable=servicelb --disable=traefik --node-name="+$host+"\n[Install]\nWantedBy=multi-user.target\n")}
+    {name:"hoss-state.service",enabled:true,contents:("[Unit]\nDescription=HOSS state mount (bound to the OS disk)\nAfter=local-fs.target\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/etc/hoss/state-mount.sh "+$guid+"\n[Install]\nWantedBy=multi-user.target\n")},
+    {name:"hoss-k3s.service",enabled:true,contents:("[Unit]\nDescription=HOSS single-node k3s\nAfter=network-online.target hoss-state.service\nRequires=hoss-state.service\nWants=network-online.target\nConditionPathExists=/var/lib/hoss/bin/k3s\n[Service]\nType=notify\nExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss\nExecStartPre=/usr/bin/sha256sum --check --status /etc/hoss/k3s.sha256\nKillMode=process\nDelegate=yes\nLimitNOFILE=1048576\nRestart=always\nRestartSec=5\nExecStart=/var/lib/hoss/bin/k3s server --data-dir=/var/lib/hoss/k3s --disable=servicelb --disable=traefik --node-name="+$host+"\n[Install]\nWantedBy=multi-user.target\n")}
   ]}
 }' > "$WORK/config.ign"
 chmod 600 "$WORK/config.ign"

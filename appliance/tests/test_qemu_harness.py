@@ -429,6 +429,41 @@ class ProbeIntegrityTests(Base):
         self.assertEqual(err, "t: system pods Running/Completed")
 
 
+class PersistenceTests(Base):
+    def lab_run(self, rc, out):
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        try:
+            gate.check_persistence(lab, FakeVM([("cmp ", (rc, out))]), "t")
+            return None
+        except AssertionError as e:
+            return str(e)
+        finally:
+            lab.finish()
+
+    def test_control_passes(self):
+        self.assertIsNone(self.lab_run(0, "b"))
+
+    def test_changed_or_missing_marker_fails(self):
+        self.assertIsNotNone(self.lab_run(1, "cmp: /var/lib/hoss/marker: No such file or directory"))
+        self.assertIsNotNone(self.lab_run(1, "/var/lib/hoss/marker /var/lib/hoss/marker.ref differ: byte 8"))
+
+    def test_missing_configmap_fails(self):
+        self.assertIsNotNone(self.lab_run(1, 'Error from server (NotFound): configmaps "hoss-marker" not found'))
+
+    def test_wrong_configmap_value_fails(self):
+        self.assertIsNotNone(self.lab_run(0, "x"))
+
+    def test_probe_runs_for_both_restart_paths(self):
+        src = open(gate.__file__).read()
+        self.assertIn('check_persistence(lab, vm, f"T6 {name} after reboot")', src)
+        self.assertIn('check_persistence(lab, vm, f"T6 {name} after hard power-off")', src)
+        self.assertEqual(src.count("check_persistence(lab, vm,"), 3)  # definition + 2 call sites
+
+    def test_command_checks_file_contents_and_object(self):
+        self.assertIn("cmp /var/lib/hoss/marker /var/lib/hoss/marker.ref", gate.PERSIST_CMD)
+        self.assertIn("configmap hoss-marker", gate.PERSIST_CMD)
+
+
 class RedactionTests(Base):
     def test_timed_out_command_with_secret_never_reaches_stderr_or_evidence(self):
         import contextlib, io
