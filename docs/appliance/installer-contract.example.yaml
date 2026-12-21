@@ -1,0 +1,76 @@
+# REDACTED EXAMPLE - PROPOSAL for #79. Not consumed by any shipped code.
+# Every value below is a placeholder. This file is build input and is copied
+# into the ISO manifest verbatim, so it MUST NOT contain secrets.
+# `hossfab validate` rejects keys that look like secrets (see installer-contract.md §6).
+apiVersion: hossfab.hoss.dev/v1alpha1
+kind: ApplianceBuild
+metadata:
+  name: hoss-appliance-example
+
+build:
+  output_dir: ./out                 # produces hoss-appliance-<version>.iso + manifest
+  cache_dir: ./.hossfab-cache       # offline artifact cache; build never needs the network if warm
+  offline: true                     # fail instead of fetching anything not already cached
+
+versions:                           # exact pins; floating tags are a validation error
+  hoss_appliance: "0.1.0-dev"
+  flatcar: "v4757.2.6"              # UNVERIFIED candidate: upstream pin at aa61846 (pkg/fab/versions.go:76); #82 verifies or reports blocked
+  k3s: "v1.37.3-k3s1"               # UNVERIFIED candidate: upstream pin at aa61846 (versions.go:53); #82 verifies or reports blocked
+  # hoss_app_pack intentionally absent: legacy Demon app pack is deferred (installer-contract.md §2.6)
+
+app_pack:
+  mode: none                        # only "none" is supported; "bundled" is rejected (exit 3). Legacy runtime deferred to a separate story
+
+artifacts:                          # every entry needs a digest; build fails on mismatch
+  - name: flatcar-image
+    source: "<flatcar-release-url-or-oci-ref>"
+    sha256: "<64-hex-redacted>"
+    # An OCI source may instead be digest-qualified; config lint exempts only this exact form (§6.2, T1b):
+    #   source: "registry.example/repo/img:tag@sha256:<64 lowercase hex>"
+  - name: k3s-binary
+    source: "<k3s-release-ref>"
+    sha256: "<64-hex-redacted>"
+  - name: k3s-airgap-images
+    source: "<k3s-airgap-ref>"
+    sha256: "<64-hex-redacted>"
+
+node:                               # non-secret node shape; identity comes from the seed at install
+  hostname_default: hoss-appliance
+  disk:
+    target: auto                    # single-disk only; "auto" = the only non-removable disk, else fail
+    state_partition_label: HOSS-STATE
+    state_min_gib: 40
+  network:
+    mode: dhcp                      # static addressing is supplied via the seed, not baked in
+
+identity:
+  seed:
+    label: HOSS-SEED                # second removable FAT volume, single file seed.yaml
+    required_keys: [admin.password_hash, admin.ssh_authorized_keys]
+    optional_keys: [hostname, network]
+    # The seed is authenticated by the operator-held SHA-256 of the whole raw seed.yaml, entered on the
+    # trusted installer console (§7). The expected digest is NOT a config or seed field and is never stored here.
+  secrets_in_iso: forbidden         # fixed policy field: exact-path exemption from secret lint (§6.2); any other value is exit 3
+
+jumpbox:                            # non-secret contract only (installer-contract.md §8a); delivered by #83, NOT #82
+  mode: none                        # none (#82 node-only build; console proof) | container (#83 isolated nonprivileged containerized jumpbox)
+  # "local_user" / shared static token jumpbox intentionally does not exist.
+  # container:                      # honored only once #83 lands; validate rejects it before then
+  #   image_ref: "<oci-ref>"         # digest-pinned, no secrets, carried in the ISO
+  #   ssh_port: 2222                 # distinct from host admin sshd
+  #   run_as_user: nonroot
+  #   egress: api-server-only
+  #   kube_context: hoss             # kubectl --context hoss get nodes
+  #   per_operator_identity: true    # keys/credentials supplied at runtime by onboarding, never in ISO/seed/this file
+  #   cluster_role_rules: [{resources: [nodes], verbs: [get, list, watch]}]
+
+# Release signing is NOT configured here: no key material or signing identity lives in this file.
+# Public releases are Cosign-signed by release CI (#87) and verified before boot (installer-contract.md §5).
+
+services:                           # later-selection hook; first slice supports "none" only
+  gitops:
+    mode: none                      # none | external (reserved)
+    # external: { url: "<https-url>", credential_seed_key: gitops.token }
+  telemetry:
+    mode: none                      # none | external (reserved)
+    # external: { remote_write_url: "<https-url>", credential_seed_key: telemetry.token }
