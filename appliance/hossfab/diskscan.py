@@ -92,6 +92,23 @@ _UNSUPPORTED_FS = ((0, b"XFSB", "xfs"), (3, b"NTFS    ", "ntfs"), (0x8001, b"CD0
 F2FS_MAGIC = 0xF2F52010   # little-endian u32 at superblock offset 1024 (include/uapi/linux/magic.h)
 
 
+_CONTAINER_MAGICS = (b"\x1f\x8b\x08", b"BZh", b"\x28\xb5\x2f\xfd", b"\xfd7zXZ\x00", b"070701", b"070702")
+
+
+def _starts_container(head):
+    if any(head.startswith(m) for m in _CONTAINER_MAGICS):
+        return True
+    if len(head) >= 4 and 0x50 <= head[0] <= 0x5F and head[1:4] == b"\x2a\x4d\x18":
+        return True
+    # checksum-valid tar header (same rule as scan._is_tar_header)
+    if len(head) >= 512 and head[:512] != b"\0" * 512:
+        try:
+            return int(head[148:156].split(b"\0")[0].strip() or b"x", 8) == sum(head[:148]) + 256 + sum(head[156:512])
+        except ValueError:
+            return False
+    return False
+
+
 def _unsupported_fs(head):
     for off, sig, name in _UNSUPPORTED_FS:
         if head[off:off + len(sig)] == sig:
@@ -643,7 +660,11 @@ def _scan_gpt(head, seq, raw, work, where, canaries, depth, tmp, pat, scan_file)
             t = fs_type(phead)
             if t is None:
                 if p.type_guid in RAW_OK and _unsupported_fs(phead) is None:
-                    continue  # raw boot code: raw-scanned, nothing to unpack
+                    if _starts_container(phead):
+                        # a recognised supported container at the START of the partition is inspected recursively
+                        # (or fails closed); arbitrary embedded/slack encodings are NOT searched for.
+                        scan_file(img, f"{where}:{p.label()}", canaries, depth + 1, tmp, pat)
+                    continue  # otherwise raw boot/hash bytes: raw-scanned only
                 u = _unsupported_fs(phead)
                 _fail(where, f"partition {p.label()} (type {p.type_guid}) holds "
                       f"{'an unsupported ' + u + ' filesystem' if u else 'unrecognised data'}; cannot inspect")

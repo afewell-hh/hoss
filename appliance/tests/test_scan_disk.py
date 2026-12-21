@@ -166,6 +166,21 @@ class DiskScan(unittest.TestCase):
         self.scan(self.disk([(BIOS, boot), (LINUX, fs), (LINUX, b"")]))
         self.assert_clean_tmp()
 
+    def test_raw_approved_partition_leading_container_is_inspected(self):
+        pad = b"\0" * 64
+        for name, wrap in (("gzip", gzip.compress), ("bz2", bz2.compress)):
+            with self.subTest(name):
+                with self.assertRaises(scan.Finding):
+                    self.scan(self.disk([(BIOS, wrap(b"x" * 64 + CANARY) + pad), (LINUX, self.ext4({"a": b"b"}))]))
+                self.assert_clean_tmp()
+                self.scan(self.disk([(BIOS, wrap(b"nothing here") + pad), (LINUX, self.ext4({"a": b"b"}))]))   # clean control
+                self.assert_clean_tmp()
+        with self.assertRaises(HossfabError):   # recognised but malformed stream fails closed
+            self.scan(self.disk([(BIOS, gzip.compress(b"abc" * 100)[:20]), (LINUX, self.ext4({"a": b"b"}))]))
+        self.assert_clean_tmp()
+        # plain bytes with a magic NOT at the start are not searched (documented boundary)
+        self.scan(self.disk([(BIOS, b"\x90" * 100 + gzip.compress(b"nothing")), (LINUX, self.ext4({"a": b"b"}))]))
+
     def test_canary_in_raw_boot_partition_is_found(self):
         with self.assertRaises(scan.Finding):
             self.scan(self.disk([(BIOS, b"\x90" * 100 + CANARY), (LINUX, self.ext4({"a": b"b"}))]))

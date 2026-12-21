@@ -80,6 +80,32 @@ class Trailers(Base):
         self.bad(skip(b"ok") + z(gzip.compress(C)), scan.Finding)
 
 
+class MalformedTar(Base):
+    @staticmethod
+    def _hdr(size_field):
+        h = bytearray(512)
+        h[0:1] = b"m"
+        h[100:108] = b"0000644\0"
+        h[124:136] = size_field
+        h[156:157] = b"0"
+        h[148:156] = b"        "
+        h[148:156] = b"%06o\0 " % sum(h)
+        return bytes(h)
+
+    def test_checksum_valid_but_unparseable_tar_fails_closed(self):
+        data = self._hdr(b"zzzzzzzzzzz\0") + gzip.compress(C) + b"\0" * 1024
+        for wrap in (lambda b: b, gzip.compress, bz2.compress):
+            with self.subTest(wrap=wrap):
+                self.bad(wrap(data), HossfabError)
+
+    def test_truncated_tar_fails_closed_and_clean_tar_passes(self):
+        data = self._hdr(b"00000010000\0") + b"short"   # declares 4096 bytes, has 5
+        self.bad(data, HossfabError)
+        EmptyTarLead._tar(self, b"x")
+        self.clean(EmptyTarLead._tar(self, b"clean"))
+        self.clean(b"opaque non-archive bytes" * 50)
+
+
 class EmptyTarLead(Base):
     def _tar(self, data):
         import tarfile

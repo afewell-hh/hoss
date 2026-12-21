@@ -87,10 +87,12 @@ seeds=$(blkid -t LABEL=HOSS-SEED -o device 2>/dev/null || true)
 [ -n "$seeds" ] || fail "no seed volume (label HOSS-SEED) attached; the installer never uses a default credential"
 [ "$(echo "$seeds" | wc -l)" -eq 1 ] || fail "more than one HOSS-SEED volume attached"
 mount -o ro "$seeds" "$WORK/seedmnt" || fail "cannot mount seed volume"
-[ -f "$WORK/seedmnt/seed.yaml" ] || fail "seed volume has no file named exactly seed.yaml"
-size=$(stat -c %s "$WORK/seedmnt/seed.yaml")
+[ -f "$WORK/seedmnt/seed.yaml" ] && [ ! -L "$WORK/seedmnt/seed.yaml" ] || fail "seed volume has no regular file named exactly seed.yaml"
+# Bound the ACTUAL copied stream (source may grow/be replaced after any stat): read at most SEED_MAX+1 bytes.
+head -c $((SEED_MAX + 1)) <"$WORK/seedmnt/seed.yaml" >"$WORK/seed.yaml" || fail "cannot read seed.yaml"
+umount "$WORK/seedmnt"
+size=$(stat -c %s "$WORK/seed.yaml")
 [ "$size" -gt 0 ] && [ "$size" -le "$SEED_MAX" ] || fail "seed.yaml empty or larger than $SEED_MAX bytes"
-cp "$WORK/seedmnt/seed.yaml" "$WORK/seed.yaml"; umount "$WORK/seedmnt"
 got=$(sha256sum "$WORK/seed.yaml" | cut -d' ' -f1)
 say "seed read ($size bytes). Enter the expected sha256 of seed.yaml from your trusted preparation machine:"
 printf 'HOSS-INSTALL: EXPECTED-SEED-SHA256> '

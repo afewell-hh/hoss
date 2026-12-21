@@ -142,7 +142,8 @@ def _scan_file(path, where, canaries, depth, tmp, pat=True):
         raise HossfabError(SCAN, f"{where}: cannot unpack ({type(e).__name__})")
     # plain file: tar? else opaque raw scan
     # An all-zero head is a valid *empty* tar to tarfile; require a real header so zero-led disk images are inspected.
-    if _is_tar_header(head512) and tarfile.is_tarfile(path):
+    if _is_tar_header(head512):
+        # a checksum-valid tar header identifies a tar: parse it or fail closed, never downgrade to opaque bytes
         _scan_tar(path, where, canaries, depth, tmp, pat)
         return
     if len(head512) == 512 and head512.count(0) == 512 and _zero_led_archive(path):
@@ -326,7 +327,7 @@ def _scan_tar(path, where, canaries, depth, tmp, pat=True):
                         raise HossfabError(SCAN, f"{where}: non-zero or truncated tar member padding (cannot inspect)")
             end = t.offset   # start of the end-of-archive marker
         _scan_tar_trailer(path, end, where, canaries, depth, tmp, pat)
-    except tarfile.TarError as e:
+    except (tarfile.TarError, EOFError, ValueError, OverflowError) as e:
         raise HossfabError(SCAN, f"{where}: cannot unpack tar ({type(e).__name__})")
 
 

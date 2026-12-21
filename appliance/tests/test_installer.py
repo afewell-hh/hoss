@@ -125,7 +125,7 @@ SEED = ('admin:\n  password_hash: "$6$salt$' + "a" * 86 + '"\n  ssh_authorized_k
 class StateBinding(InstallerTrust):
     """Full installer run with fake disk tools: state binding to a generated partition GUID + k3s digest check."""
 
-    def full_run(self, partuuid_reply=None, seed_text=SEED, typed=None, mutate_media=False):
+    def full_run(self, partuuid_reply=None, seed_text=SEED, typed=None, mutate_media=False, seed_cmd=None):
         inst = os.path.join(self.t, "inst%d" % len(os.listdir(self.t)))
         os.makedirs(inst)
         seedf = os.path.join(inst, "seed.yaml")
@@ -136,7 +136,8 @@ class StateBinding(InstallerTrust):
              if partuuid_reply is None else
              f'case "$*" in *HOSS-ISO*) echo /dev/sr0;; *HOSS-SEED*) echo /dev/sdz;; *PARTUUID*) echo {partuuid_reply};; esac; exit 0\n')
         mut = "".join(f'echo evil > "{self.media}/{pp}"; ' for pp in PATHS.values()) if mutate_media else ""
-        fake(os.path.join(self.bin, "mount"), f'[ "$1" = -o ] && {{ cp {seedf} "$4/seed.yaml"; {mut}}}; exit 0\n')
+        place = (seed_cmd or 'cp {seedf} "$4/seed.yaml"').format(seedf=seedf, inst=inst)
+        fake(os.path.join(self.bin, "mount"), f'[ "$1" = -o ] && {{ {place}; {mut}}}; exit 0\n')
         fake(os.path.join(self.bin, "umount"), "exit 0\n")
         fake(os.path.join(self.bin, "mountpoint"), "exit 0\n")
         fake(os.path.join(self.bin, "sleep"), "exit 0\n")
@@ -330,6 +331,33 @@ class StateBinding(InstallerTrust):
         rc, log, guid, ign = self.full_run(seed_text=self.EVIL, typed=sha(self.EVIL.encode()))
         self.assertEqual(rc, 0, log)
         self.assertIn("attacker", json.dumps(ign))
+
+    def test_seed_symlink_refused_before_copy_or_write(self):
+        big = '"$4/seed.yaml"'
+        for name, cmd in (("oversized-referent", 'head -c 300000 /dev/zero | tr "\\0" a > {inst}/big; ln -s {inst}/big "$4/seed.yaml"'),
+                          ("small-valid-referent", 'ln -s {seedf} "$4/seed.yaml"')):
+            with self.subTest(name):
+                rc, log, guid, ign = self.full_run(seed_cmd=cmd)
+                self.assertNotEqual(rc, 0, log)
+                self.assertIn("regular file", log)
+                self.assertIsNone(ign)
+                self.assertIsNone(guid)
+                self.assertFalse(os.path.exists(os.path.join(self.run_dir, "hoss-install", "seed.yaml")))
+
+    def test_seed_stream_is_bounded_and_limits(self):
+        over = 'head -c 70000 /dev/zero | tr "\\0" a > "$4/seed.yaml"'
+        rc, log, guid, ign = self.full_run(seed_cmd=over)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("larger than", log)
+        self.assertIsNone(ign)
+        rc, log, guid, ign = self.full_run(seed_cmd=': > "$4/seed.yaml"')
+        self.assertNotEqual(rc, 0)
+        self.assertIn("empty or larger", log)
+        rc, log, guid, ign = self.full_run(seed_cmd='mkdir "$4/seed.yaml"')
+        self.assertNotEqual(rc, 0)
+        self.assertIsNone(ign)
+        rc, log, guid, ign = self.full_run()   # normal valid seed: byte-identical copy accepted
+        self.assertEqual(rc, 0, log)
 
     def test_malformed_or_empty_typed_digest_refused_before_any_write(self):
         for typed in ("", "   ", "deadbeef", "g" * 64):
