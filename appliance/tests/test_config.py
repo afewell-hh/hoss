@@ -156,6 +156,15 @@ class MalformedShapes(unittest.TestCase):
         self.check_bad(lambda d: d["identity"]["seed"].__setitem__("required_keys", self.CANARY))
         self.check_bad(lambda d: d.__setitem__("artifacts", self.CANARY))
 
+    def test_invalid_artifact_name_list_or_map_exit3_no_traceback(self):
+        for bad in ([self.CANARY], {"k": self.CANARY}, 7, None):
+            doc = example_doc()
+            doc["artifacts"][0]["name"] = bad
+            code, out, err = check(doc)
+            self.assertEqual(code, 3, out + err)
+            self.assertNotIn("Traceback", out + err)
+            self.assertNotIn(self.CANARY, out + err)
+
     def test_unsupported_mode_value_not_disclosed(self):
         doc = example_doc()
         doc["jumpbox"]["mode"] = self.CANARY

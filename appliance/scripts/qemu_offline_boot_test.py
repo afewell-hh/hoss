@@ -659,6 +659,15 @@ def check_persistence(lab, vm, tag):
     lab.step(f"{tag}: state + object survived", rc == 0 and out.strip() == "b")
 
 
+def check_no_failed_units(lab, vm, tag):
+    """The listing itself must succeed (rc 0) before empty output counts as health; any listed unit fails."""
+    rc, out = vm.run("systemctl --failed --no-legend --plain --no-pager")
+    if rc != 0:
+        raise InstrumentationError(f"failed-unit query failed (exit {rc})")
+    units = [l for l in out.splitlines() if l.strip()]
+    lab.step(f"{tag}: no failed units", not units, failed=len(units))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--iso", required=True)
@@ -730,8 +739,7 @@ def main():
             lab.step(f"T6 {name}: Ready after hard power-off", True, seconds=round(t, 1))
             check_persistence(lab, vm, f"T6 {name} after hard power-off")
             lab.step(f"T6 {name}: same identity after power-off", identity(vm) == ids[name])
-            rc, _ = vm.run("systemctl --failed --no-legend | grep -q . ; test $? -ne 0")
-            lab.step(f"T6 {name}: no failed units", rc == 0)
+            check_no_failed_units(lab, vm, f"T6 {name}")
             vm.kill(); lab.save_log(vm)
         check_distinct(lab, ids["vmA"], ids["vmB"])
         lab.ev["identities_redacted"] = {n: {k: hashlib.sha256(v.encode()).hexdigest()[:12] for k, v in d.items()} for n, d in ids.items()}

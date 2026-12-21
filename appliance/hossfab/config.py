@@ -287,7 +287,7 @@ def validate(doc, base_dir="."):
             errors.append(("artifacts", f"missing required artifact {n}"))
 
     # pin <-> source consistency (fail closed on a pin that points at a different version)
-    byname = {a.get("name"): a for a in arts if isinstance(a, dict)}
+    byname = {a.get("name"): a for a in arts if isinstance(a, dict) and isinstance(a.get("name"), str)}
     fl = str(v.get("flatcar", ""))
     k3 = str(v.get("k3s", ""))
     for n in ("flatcar-live-iso", "flatcar-image"):

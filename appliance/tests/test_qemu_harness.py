@@ -348,6 +348,36 @@ def probe(answers, tag="t"):
         lab.finish()
 
 
+class FailedUnitTests(Base):
+    def run_check(self, ans):
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        try:
+            gate.check_no_failed_units(lab, FakeVM([("systemctl --failed", ans)]), "t")
+            return lab
+        finally:
+            lab.finish()
+
+    def test_empty_listing_with_rc0_passes(self):
+        self.run_check((0, ""))
+
+    def test_nonzero_rc_is_instrumentation_error_even_with_empty_output(self):
+        with self.assertRaises(gate.InstrumentationError):
+            self.run_check((1, ""))
+        with self.assertRaises(gate.InstrumentationError):
+            self.run_check((1, "Failed to connect to bus"))
+
+    def test_listed_unit_fails(self):
+        with self.assertRaises(AssertionError):
+            self.run_check((0, "hoss-state.service loaded failed failed HOSS state"))
+
+    def test_command_has_no_pipe_masking_rc(self):
+        cmd = [c for _, c in [(0, "systemctl --failed --no-legend --plain --no-pager")]][0]
+        import inspect
+        src = inspect.getsource(gate.check_no_failed_units)
+        self.assertNotIn("grep", src)
+        self.assertNotIn("| ", cmd)
+
+
 class ProbeIntegrityTests(Base):
     def test_check_pods_control_healthy(self):
         self.assertEqual(gate.check_pods(0, GOOD_PODS), (2, 0))
