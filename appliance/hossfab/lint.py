@@ -36,9 +36,12 @@ def entropy_hit(text):
         # or any other value can be a reusable bearer and is treated as a secret.
         if _entropy(tok) < 3.8 or not any(c.isdigit() for c in tok):
             continue
-        mixed_case = any(c.isupper() for c in tok) and any(c.islower() for c in tok)
+        has_upper = any(c.isupper() for c in tok)
         hex_only = re.fullmatch(r"[0-9a-f]+", tok) is not None
-        if mixed_case or hex_only:  # all-lowercase hyphenated words (URLs, names) are not secret-shaped
+        alnum_only = re.fullmatch(r"[A-Za-z0-9]+", tok) is not None
+        # Any uppercase, hex-only, or separator-free alphanumeric run (single-case lowercase/digit or uppercase/digit
+        # bearers included) is secret-shaped; only lowercase hyphen/underscore-separated words (names) are not.
+        if has_upper or hex_only or alnum_only:
             return True
     return False
 

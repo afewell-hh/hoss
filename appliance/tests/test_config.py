@@ -265,6 +265,25 @@ class CredentialUrls(unittest.TestCase):
             self.assertEqual(code, 4, bad)
             self.assertNotIn(self.CANARY, out + err)
 
+    def test_single_case_path_bearers_rejected_without_echo(self):
+        for tok in ("q7w3e9r5t1y6u2i8o4p0a7s3d9f5g1h6j2k8l4z0", "Q7W3E9R5T1Y6U2I8O4P0A7S3D9F5G1H6J2K8L4Z0",
+                    "q7w3e9r5t1y6u2i8o4p0a7s3d9f5g1h6" + "j2k8l4z0x6c1v7b3n9m5" ):
+            for field in ("source", "sig"):
+                doc = example_doc()
+                if field == "source":
+                    self._art(doc, "k3s-binary")["source"] = "https://registry.example/v1.37.3%2Bk3s1/" + tok + "/k3s"
+                else:
+                    self._art(doc, "flatcar-image")["signature"]["source"] = "https://keys.example/" + tok + "/x.sig"
+                code, out, err = check(doc)
+                self.assertEqual(code, 4, tok)
+                self.assertNotIn(tok, out + err)
+
+    def test_pinned_example_and_word_urls_still_valid(self):
+        from hossfab import lint
+        self.assertIsNone(lint.value_rule("https://example.org/k3s-airgap-images-amd64-release-notes-for-the-pinned-version.tar.zst"))
+        code, out, err = check(example_doc())
+        self.assertEqual(code, 0, out + err)
+
     TOKEN = "aB3dE5fG7hJ9kL2mN4pQ6rS8tU1vW3xY5zA7bC9"
 
     def _enc(self, t):

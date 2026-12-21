@@ -561,9 +561,28 @@ class SecretLeakTests(Base):
         cmd = gate.t8_scan_cmd(self.H, self.PW)
         for d in ("/var/lib/hoss", "/var/log", "/etc", "/run", "/usr/share/oem", "journalctl", "dmesg"):
             self.assertIn(d, cmd)
-        self.assertIn("--exclude=shadow --exclude=config.ign", cmd)
+        self.assertNotIn("--exclude", cmd)
+        self.assertIn("-e /etc/shadow -e /usr/share/oem/config.ign", cmd)
         with self.assertRaises(gate.InstrumentationError):
             gate.t8_scan_cmd("x'; rm -rf /; '", self.PW)
+
+    def test_same_basename_files_elsewhere_are_scanned_on_a_real_tree(self):
+        import subprocess
+        root = tempfile.mkdtemp()
+        os.makedirs(root + "/etc"); os.makedirs(root + "/var/lib/hoss"); os.makedirs(root + "/tmp")
+        for rel in ("etc/shadow", "var/lib/hoss/config.ign", "var/lib/hoss/shadow", "tmp/shadow"):
+            open(os.path.join(root, rel), "w").write(self.PW)
+        cmd = gate.t8_scan_cmd(self.H, self.PW)
+        for a in ("/etc/shadow", "/usr/share/oem/config.ign"):
+            cmd = cmd.replace(a, root + a)
+        cmd = cmd.split("journalctl")[0]
+        for d in ("/etc", "/var/lib/hoss", "/var/log", "/root", "/home", "/tmp", "/run", "/usr/share/oem"):
+            cmd = cmd.replace(" " + d + ";", " " + root + d + ";").replace(" " + d + " ", " " + root + d + " ")
+        cmd = cmd.replace(gate.T8_LISTTMP, root + "/list")
+        out = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True).stdout.split()
+        self.assertNotIn(root + "/etc/shadow", out)
+        for rel in ("var/lib/hoss/config.ign", "var/lib/hoss/shadow", "tmp/shadow"):
+            self.assertIn(os.path.join(root, rel), out)
 
     def test_wired_into_positive_path(self):
         src = open(gate.__file__).read()

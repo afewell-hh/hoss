@@ -690,6 +690,9 @@ def check_no_failed_units(lab, vm, tag):
 # verified separately. The seed carries no token in this release (keys: admin.password_hash, ssh keys, hostname).
 T8_DIRS = "/etc /var/lib/hoss /var/log /root /home /tmp /run /usr/share/oem"
 T8_LOGTMP = "/run/.hoss-t8.log"
+T8_LISTTMP = "/run/.hoss-t8.list"
+# Permitted credential files: exact ABSOLUTE paths only (same basename elsewhere is a leak).
+T8_PERMITTED = ("/etc/shadow", "/usr/share/oem/config.ign")
 T8_SECRET_RE = re.compile(r"[A-Za-z0-9./$_-]{8,300}")
 T8_MODE_RE = re.compile(r"([0-7]{3,4}) root")
 
@@ -699,8 +702,10 @@ def t8_scan_cmd(hsh, pw):
         if not T8_SECRET_RE.fullmatch(v):
             raise InstrumentationError("T8 pattern has unexpected characters; refusing to build the scan command")
     pat = f"-e '{hsh}' -e '{pw}'"
-    return (f"for d in {T8_DIRS}; do [ -d $d ] || continue; grep -rlF {pat} --exclude=shadow --exclude=config.ign $d; "
+    perm = " ".join(f"-e {p}" for p in T8_PERMITTED)
+    return (f"rm -f {T8_LISTTMP}; for d in {T8_DIRS}; do [ -d $d ] || continue; grep -rlF {pat} $d >>{T8_LISTTMP}; "
             f"r=$?; [ $r -le 1 ] || echo T8GREPERR; done; "
+            f"grep -vxF {perm} {T8_LISTTMP}; rm -f {T8_LISTTMP}; "
             f"journalctl --no-pager -a >{T8_LOGTMP} 2>&1; jr=$?; dmesg >>{T8_LOGTMP} 2>&1; dr=$?; "
             f"grep -qF {pat} {T8_LOGTMP}; g=$?; rm -f {T8_LOGTMP}; echo T8LOG jr=$jr dr=$dr g=$g; echo T8SCAN-DONE")
 
