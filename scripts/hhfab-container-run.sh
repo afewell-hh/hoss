@@ -96,7 +96,7 @@ docker run --rm \
   -v "$PWD/.artifacts:/workspace/.artifacts" \
   -w /workspace \
   "$IMG" \
-  'set -Eeuo pipefail; export PATH="/opt/hoss-tools:$PATH"; echo "[strict] id: $(id -u):$(id -g)"; echo "[strict] jq: $(jq --version 2>&1)"; echo "[strict] pwd: $(pwd)"; ls -la /workspace/.artifacts || true; if [ -z "${MATRIX:-}" ] && [ -f "${MATRIX_FILE}" ]; then echo "[strict] deriving MATRIX from ${MATRIX_FILE}"; MATRIX="$(cat "${MATRIX_FILE}")"; fi; export HHFAB_MATRIX="$MATRIX"; echo "[strict] MATRIX lines: $(printf "%s\n" "${MATRIX:-}" | wc -l)"; scripts/hhfab-validate.sh || true' \
+  'set -Eeuo pipefail; export PATH="/opt/hoss-tools:$PATH"; echo "[strict] id: $(id -u):$(id -g)"; echo "[strict] jq: $(jq --version 2>&1)"; echo "[strict] pwd: $(pwd)"; ls -la /workspace/.artifacts || true; if [ -z "${MATRIX:-}" ] && [ -f "${MATRIX_FILE}" ]; then echo "[strict] deriving MATRIX from ${MATRIX_FILE}"; MATRIX="$(cat "${MATRIX_FILE}")"; fi; export HHFAB_MATRIX="$MATRIX"; echo "[strict] MATRIX lines: $(printf "%s\n" "${MATRIX:-}" | wc -l)"; scripts/hhfab-validate.sh' \
   2>&1 | tee "$LOG"
 rc=${PIPESTATUS[0]}
 set -e

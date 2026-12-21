@@ -93,7 +93,6 @@ fi
 
 # === Parallel Validation Execution ===
 declare -a PIDS
-declare -a TARGET_RESULTS
 
 echo "[hoss-validate] Starting validation: ${#TOPOLOGIES[@]} topology/topologies, concurrency=$CONCURRENCY"
 
@@ -126,13 +125,31 @@ for i in "${!TOPOLOGIES[@]}"; do
         hhfab validate
       } >> "$validation_log" 2>&1 || validation_status=$?
     else
-      # Topology file mode
+      # Topology file mode: every counted success needs a real hhfab run (exit 0).
+      # The tool's contract is a workdir (fab.yaml + wiring includes); a single
+      # file is validated by including it as wiring in an isolated scratch dir.
       echo "[target-$i] Validating: $topology" >> "$validation_log"
-      echo "[target-$i] Note: Individual topology file validation not yet supported" >> "$validation_log"
-      echo "[target-$i] Assuming validation passed for demo purposes" >> "$validation_log"
-      # TODO: Implement actual topology file validation
-      # For now, treat as success to demonstrate the envelope structure
-      validation_status=0
+      if [[ ! -f "$topology" ]]; then
+        echo "[target-$i] ERROR: input file not found" >> "$validation_log"; validation_status=2
+      elif [[ "$topology" != *.yaml && "$topology" != *.yml ]]; then
+        echo "[target-$i] ERROR: unsupported input type (hhfab consumes YAML wiring/topology)" >> "$validation_log"; validation_status=2
+      elif ! grep -qvE '^[[:space:]]*(#|$)' "$topology"; then
+        echo "[target-$i] ERROR: input has no content (comments/blank only); refusing to count it as validated" >> "$validation_log"; validation_status=2
+      elif ! command -v hhfab >/dev/null 2>&1; then
+        echo "[target-$i] ERROR: hhfab not found in PATH" >> "$validation_log"; validation_status=127
+      else
+        scratch=$(mktemp -d "${TMPDIR:-/tmp}/hoss-target-$i-XXXXXX") || { echo "[target-$i] ERROR: cannot create scratch dir" >> "$validation_log"; exit 1; }
+        abs_topology="$(cd "$(dirname "$topology")" && pwd)/$(basename "$topology")"
+        (
+          cd "$scratch"
+          echo "[target-$i] + hhfab init --dev --wiring $abs_topology"
+          hhfab init --dev --wiring "$abs_topology"
+          echo "[target-$i] + hhfab validate"
+          hhfab validate
+        ) >> "$validation_log" 2>&1 || validation_status=$?
+        echo "[target-$i] hhfab exit status: $validation_status" >> "$validation_log"
+        rm -rf "$scratch"
+      fi
     fi
 
     target_end_ms=$(date +%s%3N 2>/dev/null || echo $(($(date +%s) * 1000)))
@@ -141,8 +158,12 @@ for i in "${!TOPOLOGIES[@]}"; do
     # Collect artifact paths
     artifact_paths="[]"
     if [[ -d "$target_dir" ]]; then
-      artifact_paths=$(find "$target_dir" -type f -printf "%P\n" 2>/dev/null | jq -R . | jq -s . || echo '[]')
+      artifact_paths=$(find "$target_dir" -type f | sed "s|^$target_dir/||" | jq -R . | jq -s . || echo "[]")
     fi
+
+    target_warnings=$(grep -ciE '(^|[^a-z])(warn|warning|wrn)([^a-z]|$)' "$validation_log" 2>/dev/null || true)
+    target_warnings=${target_warnings:-0}
+    [[ "$target_warnings" =~ ^[0-9]+$ ]] || target_warnings=0
 
     # Determine status
     target_status="ok"
@@ -157,11 +178,12 @@ for i in "${!TOPOLOGIES[@]}"; do
       --argjson exec_time "$target_execution_time" \
       --argjson artifact_paths "$artifact_paths" \
       --arg checksum "$topology_checksum" \
+      --argjson warn "$target_warnings" \
       '{
         path: $path,
         status: $status,
         validated: (if $status == "ok" then 1 else 0 end),
-        warnings: 0,
+        warnings: $warn,
         failures: (if $status == "failed" then 1 else 0 end),
         executionTimeMs: $exec_time,
         artifactPaths: $artifact_paths,
@@ -235,9 +257,11 @@ jq -n \
   --argjson matrix_enabled "$MATRIX_ENABLED" \
   --argjson concurrency "$CONCURRENCY" \
   --argjson total_time "$TOTAL_EXECUTION_TIME" \
+  --argjson expected "${#TOPOLOGIES[@]}" \
+  --argjson overall "$overall_exit" \
   '
   {
-    status: (if ($targets | all(.status == "ok")) then "ok" else "failed" end),
+    status: (if $overall == 0 and ($targets | length) == $expected and ($targets | all(.status == "ok")) then "ok" else "failed" end),
     validated: ($targets | map(.validated // 0) | add // 0),
     warnings: ($targets | map(.warnings // 0) | add // 0),
     failures: ($targets | map(.failures // 0) | add // 0),

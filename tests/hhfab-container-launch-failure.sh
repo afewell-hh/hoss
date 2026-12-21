@@ -96,10 +96,55 @@ check test "$rc" -eq 127
 check grep -q "required dependency 'jq'" v.log
 check jq -e '.status=="error" and .strict==true and .counts.validated==0 and (.skipReason|contains("jq"))' .artifacts/review-kit/summary.json >/dev/null
 
-# Real-validator control (jq present): produces a parsable summary with validated>0
-cd "$WORK/v" && rm -rf .artifacts && printf 'x: 1\n' > a.yaml
-rc=0; STRICT=true HHFAB_MATRIX="a.yaml" bash "$ROOT/scripts/hhfab-validate.sh" >v2.log 2>&1 || rc=$?
-echo "validator control rc=$rc"
-check jq -e '.status=="ok" and .strict==true and .counts.validated>0 and .counts.warnings==0 and .validated==.counts.validated' .artifacts/review-kit/summary.json >/dev/null
+# --- Validator target semantics (instrumented fake hhfab; NOT a pinned-image smoke) ---
+FH="$WORK/fakehhfab"; mkdir -p "$FH"
+cat > "$FH/hhfab" <<'FAKE'
+#!/usr/bin/env bash
+echo "hhfab $* (cwd=$PWD)" >> "$HHFAB_CALLS"
+[[ "${1:-}" == "--version" ]] && { echo "hhfab fake"; exit 0; }
+[[ "${1:-}" == "validate" && -n "${FAKE_VALIDATE_FAIL:-}" ]] && { echo "validation error" >&2; exit 3; }
+[[ "${1:-}" == "validate" && -n "${FAKE_VALIDATE_WARN:-}" ]] && echo "WRN something suspicious"
+exit 0
+FAKE
+chmod +x "$FH/hhfab"
+runv() { # matrix [extra env...]; fresh cwd each time
+  rm -rf "$WORK/v" && mkdir -p "$WORK/v/samples" && cd "$WORK/v"
+  printf 'apiVersion: wiring.githedgehog.com/v1beta1\nkind: Switch\n' > samples/good.yaml
+  printf '# only a comment\n' > samples/empty.yaml
+  printf '{}' > samples/c.json
+  : > calls.txt
+  rc=0; STRICT=true HHFAB_CALLS="$PWD/calls.txt" HHFAB_MATRIX="$1" bash "$ROOT/scripts/hhfab-validate.sh" >v.log 2>&1 || rc=$?
+}
+SUM=.artifacts/review-kit/summary.json
+
+# Positive: real (fake-instrumented) invocation, exit 0 counted, runs in a scratch dir
+PATH="$FH:$PATH" runv "samples/good.yaml"
+check test "$rc" -eq 0
+check jq -e '.status=="ok" and .counts.validated==1 and .counts.warnings==0' $SUM >/dev/null
+check grep -q 'hhfab init --dev --wiring' calls.txt
+check grep -q 'hhfab validate' calls.txt
+check bash -c "! grep -q \"cwd=$WORK/v\\$\" calls.txt"   # never validated in the repo workdir
+
+# Negatives: none may count as validated or status ok
+PATH="$FH:$PATH" runv "samples/empty.yaml"
+check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0' $SUM >/dev/null
+check bash -c '! grep -q "init" calls.txt'
+PATH="$FH:$PATH" runv "samples/missing.yaml"
+check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0' $SUM >/dev/null
+PATH="$FH:$PATH" runv "samples/c.json"
+check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0' $SUM >/dev/null
+check grep -q 'unsupported input type' .artifacts/review-kit/target-0/validation.log
+FAKE_VALIDATE_FAIL=1 PATH="$FH:$PATH" runv "samples/good.yaml"
+check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0 and .counts.failures==1' $SUM >/dev/null
+# hhfab missing (jq-only PATH extension, no fake)
+runv "samples/good.yaml"
+check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0' $SUM >/dev/null
+check grep -q 'hhfab not found' .artifacts/review-kit/target-0/validation.log
+# Mixed: one good + one bad => overall failed, only the good one counted
+PATH="$FH:$PATH" runv "$(printf 'samples/good.yaml\nsamples/empty.yaml')"
+check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==1 and .counts.failures==1' $SUM >/dev/null
+# Warnings are counted (strict gate requires zero)
+FAKE_VALIDATE_WARN=1 PATH="$FH:$PATH" runv "samples/good.yaml"
+check jq -e '.counts.warnings>=1' $SUM >/dev/null
 
 if (( fail == 0 )); then echo "PASS"; else echo "FAILED"; exit 1; fi
