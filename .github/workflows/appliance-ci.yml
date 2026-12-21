@@ -11,6 +11,12 @@ on:
       - 'appliance/**'
       - '.github/workflows/appliance-ci.yml'
   workflow_dispatch:
+    inputs:
+      real_flatcar_preflight:
+        description: Verify and scan the pinned real Flatcar disk image
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -45,3 +51,33 @@ jobs:
         run: |
           set -Eeuo pipefail
           make -C appliance test PY=python3
+      - name: Scan the verified pinned Flatcar image without root
+        if: github.event_name == 'workflow_dispatch' && inputs.real_flatcar_preflight
+        env:
+          PYTHONPATH: ${{ github.workspace }}/appliance
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, resource, subprocess, sys, tempfile, time
+          from hossfab import artifacts, config
+
+          assert os.geteuid() != 0, "real-image preflight must run without root"
+          source = pathlib.Path.cwd()
+          doc, _, _ = config.check(str(source / "appliance/examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml"), sys.stderr)
+          image = next(a for a in doc["artifacts"] if a["name"] == "flatcar-image")
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          with tempfile.TemporaryDirectory(prefix="hoss-real-flatcar-", dir=os.environ["RUNNER_TEMP"]) as tmp:
+              path = pathlib.Path(tmp) / "flatcar.bin.bz2"
+              artifacts._download(image["source"], str(path))
+              got = artifacts.sha256_file(str(path))
+              assert got == image["sha256"], "pinned Flatcar image digest mismatch"
+              scratch = pathlib.Path(tmp) / "scratch"
+              scratch.mkdir()
+              env = dict(os.environ, HOSSFAB_REAL_FLATCAR_IMAGE=str(path), TMPDIR=str(scratch))
+              print(json.dumps({"source_commit": commit, "uid": os.geteuid(), "flatcar": doc["versions"]["flatcar"], "sha256": got, "bytes": path.stat().st_size}), flush=True)
+              started = time.monotonic()
+              subprocess.run([sys.executable, "-m", "unittest", "test_scan_disk.DiskScan.test_real_flatcar_image_is_clean"], cwd=source / "appliance/tests", env=env, check=True)
+              assert not list(scratch.iterdir()), "scanner left temporary output behind"
+              print(json.dumps({"real_flatcar_scan": "PASS", "elapsed_seconds": round(time.monotonic() - started, 2), "max_child_rss_kib": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, "scanner_scratch_empty": True}), flush=True)
+          print("Pinned image and preflight temporary directory removed", flush=True)
+          PY
