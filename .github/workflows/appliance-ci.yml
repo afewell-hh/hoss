@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       real_flatcar_preflight:
-        description: Verify and scan the pinned real Flatcar disk image
+        description: Verify and scan the pinned real Flatcar disk image and complete base ISO
         required: false
         default: false
         type: boolean
@@ -115,7 +115,7 @@ jobs:
               results["cleanup_empty"] = True
           print(json.dumps(results, sort_keys=True))
           PYQUOTA
-      - name: Scan the verified pinned Flatcar image without root
+      - name: Scan the verified pinned Flatcar image and complete base ISO without root
         if: github.event_name == 'workflow_dispatch' && inputs.real_flatcar_preflight
         env:
           PYTHONPATH: ${{ github.workspace }}/appliance
@@ -143,7 +143,21 @@ jobs:
               subprocess.run([sys.executable, "-m", "unittest", "test_scan_disk.DiskScan.test_real_flatcar_image_is_clean"], cwd=source / "appliance/tests", env=env, check=True)
               assert not list(scratch.iterdir()), "scanner left temporary output behind"
               print(json.dumps({"real_flatcar_scan": "PASS", "elapsed_seconds": round(time.monotonic() - started, 2), "max_child_rss_kib": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, "scanner_scratch_empty": True}), flush=True)
-          print("Pinned image and preflight temporary directory removed", flush=True)
+              path.unlink()  # reclaim the compressed disk input before testing the base ISO
+              base = next(a for a in doc["artifacts"] if a["name"] == "flatcar-live-iso")
+              iso = pathlib.Path(tmp) / "flatcar-live.iso"
+              artifacts._download(base["source"], str(iso))
+              got = artifacts.sha256_file(str(iso))
+              assert got == base["sha256"], "pinned Flatcar base ISO digest mismatch"
+              print(json.dumps({"source_commit": commit, "uid": os.geteuid(), "flatcar_base_iso_sha256": got, "bytes": iso.stat().st_size}), flush=True)
+              started = time.monotonic()
+              # Exercise the same complete-tree scanner used by the final build; the base is digest-verified here.
+              # The build separately supplies and verifies the individual immutable boot-file digests.
+              code = "import sys; from hossfab import scan; scan.scan_iso(sys.argv[1], {}, [b'HOSS-PREFLIGHT-CANARY-NEVER-IN-UPSTREAM'])"
+              subprocess.run([sys.executable, "-c", code, str(iso)], env=env, check=True)
+              assert not list(scratch.iterdir()), "base ISO scanner left temporary output behind"
+              print(json.dumps({"real_flatcar_base_iso_scan": "PASS", "elapsed_seconds": round(time.monotonic() - started, 2), "max_child_rss_kib": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, "scanner_scratch_empty": True}), flush=True)
+          print("Pinned disk image, base ISO and preflight temporary directory removed", flush=True)
           PY
       - name: Remove kernel-limited extraction scratch
         if: always()
