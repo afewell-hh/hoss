@@ -201,6 +201,14 @@ for i in "${!TOPOLOGIES[@]}"; do
       target_status="failed"
     fi
 
+    # Surface a bounded tail of the target log for failed targets so real tool
+    # errors survive in CI output (hhfab output only; no env/credentials dumped).
+    if [[ "$target_status" == "failed" && -f "$validation_log" ]]; then
+      echo "::group::[target-$i] validation.log tail (failed: $topology)"
+      tail -n 40 "$validation_log" | cut -c1-500
+      echo "::endgroup::"
+    fi
+
     # Build per-target result JSON
     jq -n \
       --arg path "$topology" \

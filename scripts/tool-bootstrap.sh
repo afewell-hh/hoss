@@ -16,7 +16,6 @@ echo "Using BIN_DIR=$BIN_DIR"
 # sha256, with no API lookup. Overrides exist for fixtures only.
 ORAS_VERSION="${ORAS_VERSION:-1.3.0}"
 ORAS_BASE_URL="${ORAS_BASE_URL:-https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}}"
-HHFAB_INSTALLER_URL="${HHFAB_INSTALLER_URL:-https://i.hhdev.io/hhfab}"
 ATTEMPTS="${BOOTSTRAP_ATTEMPTS:-3}"
 RETRY_SLEEP="${BOOTSTRAP_RETRY_SLEEP:-2}"
 
@@ -64,24 +63,44 @@ install_oras() {
   echo "[bootstrap] oras ${ORAS_VERSION} installed into $BIN_DIR/oras"
 }
 
+# hhfab is pinned to the exact v0.41.3 binary shipped in the strict image
+# (identical sha256), pulled from the public digest-pinned upstream OCI artifact
+# with the checksum-pinned oras above. No floating installer, no sudo, no API.
+HHFAB_VERSION="${HHFAB_VERSION:-0.41.3}"
+hhfab_pinned() { # arch -> "repo manifest-digest blob-sha"
+  case "$1" in
+    amd64) echo "${HHFAB_REPO:-ghcr.io/githedgehog/fabricator/hhfab-linux-amd64} ${HHFAB_MANIFEST:-sha256:1c45eddc5ebbbc8d34fb66cf824d71f466daf606bfb094ee1e4827efa0761d24} ${HHFAB_BLOB_SHA256:-5917b3b10d1f5e96964faad0c9e6600cb29dcb319d931d4e93a294ba22a01f49}" ;;
+    arm64) echo "${HHFAB_REPO:-ghcr.io/githedgehog/fabricator/hhfab-linux-arm64} ${HHFAB_MANIFEST:-sha256:ee3a4bb1defd280d557110e9872c3a86c8f76a6bb5bbb3da0b6f0e85facf3bce} ${HHFAB_BLOB_SHA256:-0786b969b3e6b8c363960a476929375c58807cb48978ecca5c1b2f48881fcfb8}" ;;
+    *) return 1 ;;
+  esac
+}
+
 install_hhfab() {
-  # Upstream installer defaults to sudo + /usr/local/bin; force BIN_DIR, no sudo.
-  local tmp i ok=0
+  local os arch tmp i ok=0 repo manifest want f got found=""
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  [ "$os" = linux ] || die "no pinned hhfab ${HHFAB_VERSION} build for ${os}"
+  case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) arch="$(uname -m)" ;; esac
+  read -r repo manifest want < <(hhfab_pinned "$arch") || die "no pinned hhfab ${HHFAB_VERSION} build for linux_${arch}"
+  command -v oras >/dev/null 2>&1 || die "oras is required to fetch pinned hhfab"
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '$tmp'" RETURN
+  mkdir -p "$tmp/pull"
   for ((i = 1; i <= ATTEMPTS; i++)); do
-    echo "[bootstrap] installing hhfab via ${HHFAB_INSTALLER_URL} (attempt ${i}/${ATTEMPTS})"
-    if curl -fsSL -m 60 -o "$tmp/install.sh" "$HHFAB_INSTALLER_URL" 2>"$tmp/log" \
-      && INSTALL_DIR="$BIN_DIR" USE_SUDO=false bash "$tmp/install.sh" >"$tmp/log" 2>&1; then
-      ok=1; break
-    fi
+    echo "[bootstrap] pulling ${repo}@${manifest} (attempt ${i}/${ATTEMPTS})"
+    if (cd "$tmp/pull" && timeout 180 oras pull "${repo}@${manifest}" -o "$tmp/pull") >"$tmp/log" 2>&1; then ok=1; break; fi
     tail_log "$tmp/log"
     [ "$i" -lt "$ATTEMPTS" ] && sleep "$RETRY_SLEEP"
   done
-  [ "$ok" = 1 ] || { rate_limit_hint; die "failed to install hhfab after ${ATTEMPTS} attempts"; }
-  [ -x "$BIN_DIR/hhfab" ] || die "hhfab installer succeeded but $BIN_DIR/hhfab is missing"
-  tail_log "$tmp/log"
+  [ "$ok" = 1 ] || die "failed to pull pinned hhfab ${HHFAB_VERSION} after ${ATTEMPTS} attempts"
+  # Accept only a pulled file whose sha256 equals the pinned binary digest.
+  while IFS= read -r f; do
+    got="$(sha256sum "$f" | cut -d' ' -f1)"
+    if [ "$got" = "$want" ]; then found="$f"; break; fi
+  done < <(find "$tmp/pull" -type f)
+  [ -n "$found" ] || die "no pulled file matched pinned hhfab sha256 ${want}"
+  install -m 0755 "$found" "$BIN_DIR/hhfab"
+  echo "[bootstrap] hhfab ${HHFAB_VERSION} (sha256 ${want}) installed into $BIN_DIR/hhfab"
 }
 
 if ! command -v oras >/dev/null 2>&1; then
@@ -89,11 +108,26 @@ if ! command -v oras >/dev/null 2>&1; then
   install_oras
 fi
 
-if ! command -v hhfab >/dev/null 2>&1; then
+hhfab_ver() { hhfab --version 2>&1 | head -n 1 || true; }
+if command -v hhfab >/dev/null 2>&1; then
+  have="$(hhfab_ver)"
+  if [[ "$have" == *"${HHFAB_VERSION}"* ]]; then
+    echo "[bootstrap] existing hhfab matches pinned ${HHFAB_VERSION}: ${have}"
+  else
+    # Compat behaviour: never certify a different version as the pinned one.
+    # Install the pinned binary into BIN_DIR, which is first on PATH and so
+    # shadows the existing one.
+    echo "::warning::[bootstrap] existing hhfab ($(command -v hhfab)) reports '${have}', not pinned ${HHFAB_VERSION}; installing pinned binary into $BIN_DIR"
+    install_hhfab
+  fi
+else
   echo "[bootstrap] installing hhfab…"
   install_hhfab
 fi
 
 echo "[bootstrap] versions:"
 command -v oras  && oras version || true
-command -v hhfab && hhfab version || true
+if command -v hhfab >/dev/null 2>&1; then
+  echo "hhfab: $(hhfab_ver)"
+  [[ "$(hhfab_ver)" == *"${HHFAB_VERSION}"* ]] || echo "::warning::[bootstrap] active hhfab does not report ${HHFAB_VERSION}: $(command -v hhfab)"
+fi

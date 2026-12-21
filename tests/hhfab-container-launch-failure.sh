@@ -136,6 +136,8 @@ PATH="$FH:$PATH" runv "samples/c.json"
 check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0' $SUM >/dev/null
 check grep -q 'unsupported input type' .artifacts/review-kit/target-0/validation.log
 FAKE_VALIDATE_FAIL=1 PATH="$FH:$PATH" runv "samples/good.yaml"
+check grep -q 'validation.log tail' v.log          # failed-target log tail is surfaced
+check grep -q 'validation error' v.log              # real tool error survives in CI output
 check test "$rc" -ne 0; check jq -e '.status!="ok" and .counts.validated==0 and .counts.failures==1' $SUM >/dev/null
 # init fails but validate would succeed: must still be a failed target
 FAKE_INIT_FAIL=1 PATH="$FH:$PATH" runv "samples/good.yaml"
