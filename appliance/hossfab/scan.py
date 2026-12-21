@@ -59,7 +59,8 @@ def _scan_file(path, where, canaries, depth, tmp, pat=True):
     if depth > MAX_DEPTH:
         raise HossfabError(SCAN, f"{where}: nesting too deep (cannot unpack)")
     with open(path, "rb") as f:
-        magic = f.read(6)
+        head512 = f.read(512)
+    magic = head512[:6]
     try:
         if magic[:3] == b"BZh":
             with bz2.open(path, "rb") as g:
@@ -83,7 +84,8 @@ def _scan_file(path, where, canaries, depth, tmp, pat=True):
     except (OSError, EOFError, lzma.LZMAError) as e:
         raise HossfabError(SCAN, f"{where}: cannot unpack ({type(e).__name__})")
     # plain file: tar? else opaque raw scan
-    if tarfile.is_tarfile(path):
+    # An all-zero head is a valid *empty* tar to tarfile; require a real header so zero-led disk images are inspected.
+    if _is_tar_header(head512) and tarfile.is_tarfile(path):
         _scan_tar(path, where, canaries, depth, tmp, pat)
         return
     with open(path, "rb") as f:
@@ -160,8 +162,33 @@ def _scan_tar(path, where, canaries, depth, tmp, pat=True):
                     _scan_file(spool, f"{where}:{m.name}", canaries, depth + 1, tmp, pat)
                 finally:
                     os.unlink(spool)
+            end = t.offset   # start of the end-of-archive marker
+        _scan_tar_trailer(path, end, where, canaries, depth, tmp, pat)
     except tarfile.TarError as e:
         raise HossfabError(SCAN, f"{where}: cannot unpack tar ({type(e).__name__})")
+
+
+def _scan_tar_trailer(path, end, where, canaries, depth, tmp, pat):
+    """Bytes after the first end-of-archive marker are NOT padding unless all zero. Skip whole zero blocks, then
+    inspect whatever remains recursively (a further tar, a compressed stream or opaque bytes) instead of ignoring it."""
+    with open(path, "rb") as f:
+        f.seek(end)
+        pos = end
+        while True:
+            blk = f.read(512)
+            if not blk:
+                return   # only zero padding
+            if blk.count(0) != len(blk):
+                break
+            pos += len(blk)
+        fd, spool = tempfile.mkstemp(dir=tmp, prefix="trailer-")
+        try:
+            f.seek(pos)
+            with os.fdopen(fd, "wb") as out:
+                shutil.copyfileobj(f, out, CHUNK)
+            _scan_file(spool, where + ":<trailer>", canaries, depth + 1, tmp, pat)
+        finally:
+            os.unlink(spool)
 
 
 def _scan_cpio_gz(path, where, canaries, tmp):

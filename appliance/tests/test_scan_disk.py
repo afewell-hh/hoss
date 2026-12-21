@@ -291,6 +291,75 @@ class DiskScan(unittest.TestCase):
             diskscan.MAX_FILES = old
         self.assert_clean_tmp()
 
+    def test_f2fs_real_signature_raw_and_bzip2_fail_closed(self):
+        img = b"\0" * 1024 + struct.pack("<I", 0xF2F52010) + b"\0" * 8192
+        for wrap, name in ((None, "f.img"), (bz2.compress, "f.img.bz2")):
+            with self.assertRaises(HossfabError) as c:
+                self.scan(img, wrap=wrap, name=name)
+            self.assertIn("f2fs", str(c.exception))
+        self.assertEqual(diskscan.classify(img), "unsupported:f2fs")
+        self.scan(b"\0" * 1024 + struct.pack("<I", 0x12345678) + b"\0" * 8192)  # other bytes at that offset: clean control
+
+    def _fake_extractor(self, body):
+        wrap = self.path("debugfs")
+        wr(wrap, ("#!/bin/sh\n" + 'd="${2#*rdump / \\\"}"; d="${d%\\\"}"\n' + body).encode())
+        os.chmod(wrap, 0o755)
+
+    def _with_fake(self, body, **limits):
+        """Extractor that writes forever: it can only finish if the scanner stops it DURING extraction."""
+        fs = self.ext4({"a": b"b"})
+        self._fake_extractor(body)
+        old = {k: getattr(diskscan, k) for k in limits}
+        for k, v in limits.items():
+            setattr(diskscan, k, v)
+        oldpath = os.environ["PATH"]
+        os.environ["PATH"] = self.d + os.pathsep + oldpath
+        marker = self.path("pid")
+        try:
+            with self.assertRaises(HossfabError) as c:
+                self.scan(self.disk([(LINUX, fs)]))
+        finally:
+            for k, v in old.items():
+                setattr(diskscan, k, v)
+            os.environ["PATH"] = oldpath
+        self.assertIn("extraction bound", str(c.exception))
+        return marker
+
+    def test_byte_budget_enforced_during_extraction_kills_and_cleans(self):
+        body = 'echo $$ > "%s"\nmkdir -p "$d"; i=0\nwhile :; do dd if=/dev/zero of="$d/f$i" bs=64k count=4 2>/dev/null; i=$((i+1)); done\n' % self.path("pid")
+        marker = self._with_fake(body, MAX_EXTRACT_BYTES=1 * MB)
+        pid = int(rd(marker))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assert_clean_tmp()
+
+    def test_entry_budget_enforced_during_extraction_kills_and_cleans(self):
+        body = 'echo $$ > "%s"\nmkdir -p "$d"; i=0\nwhile :; do : > "$d/e$i"; i=$((i+1)); done\n' % self.path("pid")
+        marker = self._with_fake(body, MAX_FILES=50)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(rd(marker)), 0)
+        self.assert_clean_tmp()
+
+    def test_hardlink_expansion_is_bounded(self):
+        src = self.path("hl-src")
+        os.makedirs(src)
+        wr(os.path.join(src, "f0"), os.urandom(256 * 1024))
+        for i in range(1, 8):
+            os.link(os.path.join(src, "f0"), os.path.join(src, f"f{i}"))
+        img = self.path("hl.ext4")
+        with open(img, "wb") as f:
+            f.truncate(8 * MB)
+        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", src, img], check=True)
+        old, diskscan.MAX_EXTRACT_BYTES = diskscan.MAX_EXTRACT_BYTES, 1 * MB   # 8 x 256 KiB expanded > 1 MiB
+        try:
+            with self.assertRaises(HossfabError) as c:
+                self.scan(self.disk([(LINUX, rd(img))]))
+        finally:
+            diskscan.MAX_EXTRACT_BYTES = old
+        self.assertIn("extraction bound", str(c.exception))
+        self.assert_clean_tmp()
+        self.scan(self.disk([(LINUX, rd(img))]))   # control: default budget accepts the same image
+
     def test_non_disk_opaque_payload_is_still_stream_scanned(self):
         self.scan(os.urandom(10000))
         with self.assertRaises(scan.Finding):
@@ -304,3 +373,55 @@ class DiskScan(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _tar(files):
+    import io
+    import tarfile
+    b = io.BytesIO()
+    with tarfile.open(fileobj=b, mode="w") as t:
+        for n, d in files.items():
+            ti = tarfile.TarInfo(n)
+            ti.size = len(d)
+            t.addfile(ti, io.BytesIO(d))
+    return b.getvalue()
+
+
+class TarTrailer(unittest.TestCase):
+    """Data after the first end-of-archive marker is inspected (or rejected), never ignored."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="tt-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.tmp = os.path.join(self.d, "s")
+        os.makedirs(self.tmp)
+
+    def scan(self, data, wrap=None):
+        p = os.path.join(self.d, "x.tar" + (".gz" if wrap else ""))
+        wr(p, wrap(data) if wrap else data)
+        scan._scan_file(p, "t", [CANARY], 0, self.tmp, False)
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_clean_controls(self):
+        t1 = _tar({"a": b"fine"})
+        self.scan(t1)
+        self.scan(t1 + b"\0" * 4096)
+        self.scan(t1 + _tar({"b": b"also fine"}))
+        self.scan(t1 + _tar({"b": b"also fine"}), gzip.compress)
+
+    def test_plaintext_trailer_canary_is_found(self):
+        t1 = _tar({"a": b"fine"})
+        for wrap in (None, gzip.compress):
+            with self.assertRaises(scan.Finding):
+                self.scan(t1 + b"zz" + CANARY, wrap)
+            with self.assertRaises(scan.Finding):
+                self.scan(t1 + b"\0" * 1024 + CANARY, wrap)
+
+    def test_second_tar_with_compressed_canary_is_found(self):
+        t1 = _tar({"a": b"fine"})
+        t2 = _tar({"b.gz": gzip.compress(b"x" * 40 + CANARY)})
+        for wrap in (None, gzip.compress):
+            with self.assertRaises(scan.Finding):
+                self.scan(t1 + t2, wrap)
+        with self.assertRaises(scan.Finding):   # the contaminated archive alone (control that it is detectable)
+            self.scan(t2)

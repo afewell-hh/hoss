@@ -28,6 +28,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import time
 import uuid
 import zlib
 
@@ -79,13 +80,16 @@ def fs_type(head):
 
 
 _UNSUPPORTED_FS = ((0, b"XFSB", "xfs"), (3, b"NTFS    ", "ntfs"), (0x8001, b"CD001", "iso9660"),
-                   (0, b"\xe0\xf5\xe1\xe2", "erofs-be"), (0, b"F2FS", "f2fs"))
+                   (0, b"\xe0\xf5\xe1\xe2", "erofs-be"))
+F2FS_MAGIC = 0xF2F52010   # little-endian u32 at superblock offset 1024 (include/uapi/linux/magic.h)
 
 
 def _unsupported_fs(head):
     for off, sig, name in _UNSUPPORTED_FS:
         if head[off:off + len(sig)] == sig:
             return name
+    if len(head) >= 1028 and struct.unpack_from("<I", head, 1024)[0] == F2FS_MAGIC:
+        return "f2fs"
     return None
 
 
@@ -198,59 +202,106 @@ def _limits():
     os.setsid()
 
 
-def _run(argv, where):
-    """Run an extractor in its own process group; kill the group on timeout/error. -> (rc, stderr)."""
-    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                         preexec_fn=_limits)
-    try:
-        _out, err = p.communicate(timeout=EXTRACT_TIMEOUT)
-        return p.returncode, err.decode("utf-8", "replace")
-    except subprocess.TimeoutExpired:
-        _fail(where, f"{argv[0]} timed out after {EXTRACT_TIMEOUT}s (cannot inspect)")
-    finally:
-        if p.stderr:
-            p.stderr.close()
-        if p.poll() is None:
+POLL = 0.05
+
+
+def _usage(top, where):
+    """(entries, bytes) currently under `top`. Stops and fails as soon as either aggregate budget is exceeded, so one
+    pass is itself bounded. Bytes are max(apparent size, allocated blocks): hard links that an extractor expands into
+    separate files are each counted."""
+    entries = total = 0
+    stack = [top]
+    while stack:
+        d = stack.pop()
+        try:
+            it = os.scandir(d)
+        except PermissionError:
             try:
-                os.killpg(p.pid, signal.SIGKILL)
+                os.chmod(d, 0o700)
+                it = os.scandir(d)
             except OSError:
-                pass
-            p.kill()
-            p.wait()
-        else:
-            try:  # reap any stragglers left in the group
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
+                continue
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                entries += 1
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(e.path)
+                elif stat.S_ISREG(st.st_mode):
+                    total += max(st.st_size, st.st_blocks * 512)
+                if entries > MAX_FILES or total > MAX_EXTRACT_BYTES:
+                    _fail(where, "filesystem exceeds the extraction bound (cannot inspect)")
+    return entries, total
+
+
+def _kill_group(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    if p.poll() is None:
+        p.kill()
+    p.wait()
+
+
+def _run(argv, where, dest=None):
+    """Run an extractor in its own process group. While it runs, `dest` is polled and the group is killed the moment
+    the entry/byte budget is exceeded (enforced DURING extraction; overshoot is limited to what the extractor can write
+    in one poll interval). Killed and reaped on timeout, overflow or any error. -> (rc, stderr)."""
+    with tempfile.TemporaryFile() as errf:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errf, preexec_fn=_limits)
+        try:
+            deadline = time.monotonic() + EXTRACT_TIMEOUT
+            while True:
+                try:
+                    p.wait(timeout=POLL)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if time.monotonic() >= deadline:
+                    _fail(where, f"{argv[0]} timed out after {EXTRACT_TIMEOUT}s (cannot inspect)")
+                if dest is not None:
+                    _usage(dest, where)
+            if dest is not None:
+                _usage(dest, where)
+            errf.seek(0)
+            return p.returncode, errf.read(65536).decode("utf-8", "replace")
+        finally:
+            _kill_group(p)   # also reaps stragglers left in the group
 
 
 def _extract(kind, img, dest, where):
     os.makedirs(dest)
     if kind == "ext":
         _need("debugfs", where)
-        rc, err = _run(["debugfs", "-R", f'rdump / "{dest}"', img], where)
+        rc, err = _run(["debugfs", "-R", f'rdump / "{dest}"', img], where, dest)
         bad = [l for l in err.splitlines() if l.strip() and not l.startswith("debugfs ")
                and not any(b in l for b in _DEBUGFS_BENIGN)]
         if rc != 0 or bad:
             _fail(where, "ext filesystem cannot be inspected: " + (bad[0][:120] if bad else f"debugfs exit {rc}"))
     elif kind == "squashfs":
         _need("unsquashfs", where)
-        rc, err = _run(["unsquashfs", "-no-progress", "-no-xattrs", "-f", "-d", os.path.join(dest, "fs"), img], where)
+        rc, err = _run(["unsquashfs", "-no-progress", "-no-xattrs", "-f", "-d", os.path.join(dest, "fs"), img], where, dest)
         if rc != 0:
             _fail(where, f"squashfs cannot be inspected (unsquashfs exit {rc}: {err.strip()[:120]})")
     elif kind == "vfat":
         _need("7z", where)
-        rc, err = _run(["7z", "x", "-y", "-snld", f"-o{dest}", img], where)
+        rc, err = _run(["7z", "x", "-y", "-snld", f"-o{dest}", img], where, dest)
         if rc != 0:
             _fail(where, f"vfat cannot be inspected (7z exit {rc})")
     elif kind == "btrfs":
         _need("btrfs", where)
-        rc, err = _run(["btrfs", "restore", "-S", img, dest], where)
+        rc, err = _run(["btrfs", "restore", "-S", img, dest], where, dest)
         if rc != 0:
             _fail(where, f"btrfs cannot be inspected (btrfs restore exit {rc}: {err.strip()[:120]})")
     elif kind == "erofs":
         _need("fsck.erofs", where)
-        rc, err = _run(["fsck.erofs", f"--extract={dest}", img], where)
+        rc, err = _run(["fsck.erofs", f"--extract={dest}", img], where, dest)
         if rc != 0:
             _fail(where, f"erofs cannot be inspected (fsck.erofs exit {rc})")
     else:  # pragma: no cover
