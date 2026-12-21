@@ -22,7 +22,7 @@ if [ -c "/dev/${CON}" ]; then exec <"/dev/${CON}" >"/dev/${CON}" 2>&1; fi
 
 say()  { printf 'HOSS-INSTALL: %s\n' "$*" | tee -a "$LOG"; }
 fail() { printf 'HOSS-INSTALL: REFUSED: %s\n' "$*" | tee -a "$LOG"; rm -rf "$WORK"; exit 1; }
-cleanup() { umount "$WORK/seedmnt" 2>/dev/null || true; rm -rf "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/state-mount.sh" "$WORK/stage"; }
+cleanup() { umount "$WORK/seedmnt" 2>/dev/null || true; rm -rf "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/state-mount.sh" "$WORK/scrub.sh" "$WORK/stage"; }
 trap cleanup EXIT
 mkdir -p "$WORK/seedmnt"
 # Verified payloads are COPIED here (private, root-only, RAM-backed live storage) and only these staged bytes are
@@ -189,17 +189,34 @@ mkdir -p -m 0755 /var/lib/hoss || die "cannot create /var/lib/hoss mountpoint"
 exec mount -t ext4 -o noatime "$dev" /var/lib/hoss
 MOUNTEOF
 MOUNT_SRC="data:,$(jq -rn --rawfile s "$WORK/state-mount.sh" '$s|@uri')"
+# First-boot scrub (T8, installer-contract §10): the seed password hash may live only in /etc/shadow and the root-only
+# /usr/share/oem/config.ign. First-boot provisioning leaves other copies: /etc/shadow- (shadow-utils backup of the previous
+# shadow), /run/ignition.json (Ignition's runtime copy of the config) and journal entries from the initrd. Remove them once,
+# after the journal flush. Fails closed (set -e): a failed scrub leaves the unit failed, which the gate reports.
+cat > "$WORK/scrub.sh" <<'SCRUBEOF'
+#!/bin/bash
+set -euo pipefail
+rm -f /etc/shadow- /etc/gshadow- /run/ignition.json
+journalctl --flush
+journalctl --rotate
+journalctl --vacuum-size=1 >/dev/null
+mkdir -p /etc/hoss
+: > /etc/hoss/scrubbed
+SCRUBEOF
+SCRUB_SRC="data:,$(jq -rn --rawfile s "$WORK/scrub.sh" '$s|@uri')"
 KEYS_JSON=$(printf '%s\n' "${KEYS[@]}" | jq -R . | jq -s .)
-jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg guid "$STATE_GUID" --arg ksum "$K3S_SUM_SRC" --arg msrc "$MOUNT_SRC" '
+jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg guid "$STATE_GUID" --arg ksum "$K3S_SUM_SRC" --arg msrc "$MOUNT_SRC" --arg ssrc "$SCRUB_SRC" '
 { ignition:{version:"3.3.0"},
   passwd:{users:[ {name:"root",passwordHash:$hash}, {name:"core",sshAuthorizedKeys:$keys} ]},
   storage:{directories:[{path:"/var/lib/hoss",mode:493,overwrite:false}],files:[
     {path:"/etc/hostname",mode:420,overwrite:true,contents:{source:("data:,"+$host)}},
     {path:"/opt/bin/hoss-state-mount.sh",mode:493,overwrite:true,contents:{source:$msrc}},
+    {path:"/opt/bin/hoss-scrub.sh",mode:493,overwrite:true,contents:{source:$ssrc}},
     {path:"/etc/hoss/k3s.sha256",mode:292,overwrite:true,contents:{source:$ksum}},
     {path:"/etc/profile.d/hoss.sh",mode:420,overwrite:true,contents:{source:"data:,export%20PATH%3D%24PATH%3A%2Fvar%2Flib%2Fhoss%2Fbin%0A"}}
   ]},
   systemd:{units:[
+    {name:"hoss-scrub.service",enabled:true,contents:"[Unit]\nDescription=Remove credential copies left by first-boot provisioning\nConditionPathExists=!/etc/hoss/scrubbed\nAfter=local-fs.target systemd-journal-flush.service\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nExecStart=/opt/bin/hoss-scrub.sh\n[Install]\nWantedBy=multi-user.target\n"},
     {name:"hoss-state.service",enabled:true,contents:("[Unit]\nDescription=HOSS state mount (bound to the OS disk)\nAfter=local-fs.target\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/opt/bin/hoss-state-mount.sh "+$guid+"\n[Install]\nWantedBy=multi-user.target\n")},
     {name:"hoss-k3s.service",enabled:true,contents:("[Unit]\nDescription=HOSS single-node k3s\nAfter=network-online.target hoss-state.service\nRequires=hoss-state.service\nWants=network-online.target\nConditionPathExists=/var/lib/hoss/bin/k3s\n[Service]\nType=notify\nExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss\nExecStartPre=/usr/bin/sha256sum --check --status /etc/hoss/k3s.sha256\nKillMode=process\nDelegate=yes\nLimitNOFILE=1048576\nRestart=always\nRestartSec=5\nExecStart=/var/lib/hoss/bin/k3s server --data-dir=/var/lib/hoss/k3s --disable=servicelb --disable=traefik --node-name="+$host+"\n[Install]\nWantedBy=multi-user.target\n")}
   ]}

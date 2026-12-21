@@ -724,25 +724,38 @@ def check_no_failed_units(lab, vm, tag):
 # temp, home, other /etc files) is a leak. Excluded by file NAME only for those two permitted files; their modes are
 # verified separately. The seed carries no token in this release (keys: admin.password_hash, ssh keys, hostname).
 T8_DIRS = "/etc /var/lib/hoss /var/log /root /home /tmp /run /usr/share/oem"
-T8_LOGTMP = "/run/.hoss-t8.log"
-T8_LISTTMP = "/run/.hoss-t8.list"
+# Harness scratch lives in /dev/shm, which is NOT a scanned directory, so the pattern file (which holds the secrets) and
+# the journal dump can never match themselves. Created 0600 under umask 077 and removed at the end.
+T8_PATFILE = "/dev/shm/.hoss-t8.pat"
+T8_LOGTMP = "/dev/shm/.hoss-t8.log"
+T8_LISTTMP = "/dev/shm/.hoss-t8.list"
 # Permitted credential files: exact ABSOLUTE paths only (same basename elsewhere is a leak).
 T8_PERMITTED = ("/etc/shadow", "/usr/share/oem/config.ign")
 T8_SECRET_RE = re.compile(r"[A-Za-z0-9./$_-]{8,300}")
 T8_MODE_RE = re.compile(r"([0-7]{3,4}) root")
+# Regular files only; special objects (namespace bind mounts such as /run/netns/cni-*, proc, sysfs) are pruned: reading
+# them fails with EINVAL and they hold no data. -xdev also keeps the scan out of container overlay mounts. A grep exit of
+# 2 (real unreadable/IO error) or any find error is NOT ignored: it prints T8GREPERR and the verdict fails closed.
+T8_GREP_SH = 'grep -lF -f "$0" "$@"; [ $? -le 1 ]'
 
 
 def t8_scan_cmd(hsh, pw):
     for v in (hsh, pw):
         if not T8_SECRET_RE.fullmatch(v):
             raise InstrumentationError("T8 pattern has unexpected characters; refusing to build the scan command")
-    pat = f"-e '{hsh}' -e '{pw}'"
     perm = " ".join(f"-e {p}" for p in T8_PERMITTED)
-    return (f"rm -f {T8_LISTTMP}; for d in {T8_DIRS}; do [ -d $d ] || continue; grep -rlF {pat} $d >>{T8_LISTTMP}; "
-            f"r=$?; [ $r -le 1 ] || echo T8GREPERR; done; "
-            f"grep -vxF {perm} {T8_LISTTMP}; rm -f {T8_LISTTMP}; "
+    # The secrets appear ONLY in this shell-builtin printf (no execve, so no process audit record), never in the argv of
+    # find/grep/journalctl. Shell history is disabled by boot_installed() before this runs.
+    return (f"umask 077; rm -f {T8_PATFILE} {T8_LISTTMP}; printf '%s\\n%s\\n' '{hsh}' '{pw}' >{T8_PATFILE}; "
+            f"for d in {T8_DIRS}; do [ -d $d ] || continue; "
+            f"find $d -xdev \\( -fstype nsfs -o -fstype proc -o -fstype sysfs \\) -prune -o -type f "
+            f"-exec sh -c '{T8_GREP_SH}' {T8_PATFILE} {{}} + >>{T8_LISTTMP}; "
+            f"r=$?; [ $r -eq 0 ] || echo T8GREPERR; done; "
+            f"grep -vxF {perm} {T8_LISTTMP}; "
             f"journalctl --no-pager -a >{T8_LOGTMP} 2>&1; jr=$?; dmesg >>{T8_LOGTMP} 2>&1; dr=$?; "
-            f"grep -qF {pat} {T8_LOGTMP}; g=$?; rm -f {T8_LOGTMP}; echo T8LOG jr=$jr dr=$dr g=$g; echo T8SCAN-DONE")
+            f"grep -qF -f {T8_PATFILE} {T8_LOGTMP}; g=$?; "
+            f"[ $g -ne 0 ] || grep -F -f {T8_PATFILE} {T8_LOGTMP} | awk '{{print \"T8SRC \" $5}}' | sort -u | head -n 5; "
+            f"rm -f {T8_PATFILE} {T8_LOGTMP} {T8_LISTTMP}; echo T8LOG jr=$jr dr=$dr g=$g; echo T8SCAN-DONE")
 
 
 def evaluate_leak_scan(rc, out):
@@ -759,12 +772,14 @@ def evaluate_leak_scan(rc, out):
     m = re.fullmatch(r"T8LOG jr=(\d+) dr=(\d+) g=(\d+)", logl[0]) if len(logl) == 1 else None
     if not m or m.group(1) != "0" or m.group(2) != "0" or m.group(3) not in ("0", "1"):
         raise InstrumentationError("T8 scan: journal/dmesg collection or search failed")
-    leaks = [l for l in lines if not l.startswith("T8LOG ") and l != "T8SCAN-DONE"]
+    srcs = [l for l in lines if l.startswith("T8SRC ")]
+    leaks = [l for l in lines if not l.startswith("T8LOG ") and l != "T8SCAN-DONE" and not l.startswith("T8SRC ")]
     for l in leaks:
         if not l.startswith("/"):
             raise InstrumentationError("T8 scan: unexpected output line")
     if m.group(3) == "0":
-        leaks.append("journal/dmesg")
+        # attribute the journal match to the logging identifier(s) (field 5 of the short format), never the value
+        leaks.append("journal/dmesg" + (" via " + ",".join(sorted({l.split(None, 1)[1][:40] for l in srcs if len(l.split(None, 1)) > 1})) if srcs else ""))
     return leaks
 
 

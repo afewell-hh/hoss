@@ -551,7 +551,7 @@ class SecretLeakTests(Base):
     def run_check(self, scan, shadow=(0, "640 root"), ign=(0, "600 root")):
         lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
         lab.secrets_.extend([self.H, self.PW])
-        vm = FakeVM([("grep -rlF", scan), ("stat -c '%a %U' /etc/shadow", shadow), ("config.ign", ign)])
+        vm = FakeVM([("T8SCAN-DONE", scan), ("stat -c '%a %U' /etc/shadow", shadow), ("config.ign", ign)])
         try:
             gate.check_no_secret_leaks(lab, vm, "t", self.seed())
             return lab, None
@@ -597,23 +597,82 @@ class SecretLeakTests(Base):
         with self.assertRaises(gate.InstrumentationError):
             gate.t8_scan_cmd("x'; rm -rf /; '", self.PW)
 
-    def test_same_basename_files_elsewhere_are_scanned_on_a_real_tree(self):
+    def test_secrets_only_in_builtin_printf_never_in_other_argv(self):
+        cmd = gate.t8_scan_cmd(self.H, self.PW)
+        self.assertEqual(cmd.count(self.PW), 1)
+        self.assertEqual(cmd.count(self.H), 1)
+        self.assertIn("printf", cmd.split(self.H)[0].split(";")[-1])
+        # scratch (pattern file, journal dump) is outside every scanned directory
+        for f in (gate.T8_PATFILE, gate.T8_LOGTMP, gate.T8_LISTTMP):
+            for d in gate.T8_DIRS.split():
+                self.assertFalse(f.startswith(d + "/"), (f, d))
+
+    def _real(self, files, extra=None):
         import subprocess
         root = tempfile.mkdtemp()
-        os.makedirs(root + "/etc"); os.makedirs(root + "/var/lib/hoss"); os.makedirs(root + "/tmp")
-        for rel in ("etc/shadow", "var/lib/hoss/config.ign", "var/lib/hoss/shadow", "tmp/shadow"):
-            open(os.path.join(root, rel), "w").write(self.PW)
+        for d in ("etc", "var/lib/hoss", "var/log", "root", "home", "tmp", "run", "usr/share/oem", "scratch"):
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+        for rel, data in files.items():
+            os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+            with open(os.path.join(root, rel), "w") as fh:
+                fh.write(data)
+        if extra:
+            extra(root)
         cmd = gate.t8_scan_cmd(self.H, self.PW)
         for a in ("/etc/shadow", "/usr/share/oem/config.ign"):
-            cmd = cmd.replace(a, root + a)
-        cmd = cmd.split("journalctl")[0]
-        for d in ("/etc", "/var/lib/hoss", "/var/log", "/root", "/home", "/tmp", "/run", "/usr/share/oem"):
+            cmd = cmd.replace(" " + a, " " + root + a)
+        for d in gate.T8_DIRS.split():
             cmd = cmd.replace(" " + d + ";", " " + root + d + ";").replace(" " + d + " ", " " + root + d + " ")
-        cmd = cmd.replace(gate.T8_LISTTMP, root + "/list")
-        out = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True).stdout.split()
+        for c in (gate.T8_PATFILE, gate.T8_LOGTMP, gate.T8_LISTTMP):
+            cmd = cmd.replace(c, root + "/scratch/" + os.path.basename(c))
+        cmd = cmd.replace("journalctl --no-pager -a >", "true >").replace("dmesg >>", "true >>")
+        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+        return root, r.stdout.split(), r.stdout
+
+    def test_same_basename_files_elsewhere_are_scanned_on_a_real_tree(self):
+        root, out, _ = self._real({"etc/shadow": self.PW, "var/lib/hoss/config.ign": self.PW,
+                                   "var/lib/hoss/shadow": self.PW, "tmp/shadow": self.PW})
         self.assertNotIn(root + "/etc/shadow", out)
         for rel in ("var/lib/hoss/config.ign", "var/lib/hoss/shadow", "tmp/shadow"):
             self.assertIn(os.path.join(root, rel), out)
+
+    def test_unexpected_credential_copies_are_found(self):
+        # the three observed locations: shadow backup, Ignition runtime copy, a log (journal files are binary logs)
+        root, out, text = self._real({"etc/shadow": self.H, "etc/shadow-": self.H, "run/ignition.json": self.H,
+                                      "var/log/journal/x/system.journal": "xx" + self.PW})
+        for rel in ("etc/shadow-", "run/ignition.json", "var/log/journal/x/system.journal"):
+            self.assertIn(os.path.join(root, rel), out)
+        self.assertNotIn("T8GREPERR", text)
+        self.assertNotIn(root + "/etc/shadow", out)
+
+    def test_clean_tree_with_special_run_entries_has_no_error(self):
+        import socket
+        def extra(root):
+            os.mkfifo(root + "/run/some.fifo")
+            sk = socket.socket(socket.AF_UNIX); sk.bind(root + "/run/some.sock"); self._sk = sk
+            os.symlink("/nonexistent/target", root + "/run/dangling")
+            os.makedirs(root + "/run/netns")   # directory that on a node holds nsfs bind mounts
+        root, out, text = self._real({"etc/shadow": self.H}, extra)
+        self._sk.close()
+        self.assertEqual([o for o in out if o.startswith("/")], [])
+        self.assertNotIn("T8GREPERR", text)
+        self.assertIn("T8SCAN-DONE", text)
+
+    def test_unreadable_regular_file_fails_closed(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read mode-000 files")
+        def extra(root):
+            os.chmod(root + "/var/lib/hoss/locked", 0)
+        root, out, text = self._real({"var/lib/hoss/locked": "data"}, extra)
+        self.assertIn("T8GREPERR", text)
+        with self.assertRaises(gate.InstrumentationError):
+            gate.evaluate_leak_scan(0, text)
+
+    def test_journal_match_is_attributed_to_identifier_not_value(self):
+        out = "T8SRC ignition[412]:\nT8LOG jr=0 dr=0 g=0\nT8SCAN-DONE"
+        leaks = gate.evaluate_leak_scan(0, out)
+        self.assertEqual(len(leaks), 1)
+        self.assertTrue(leaks[0].startswith("journal/dmesg via ignition"))
 
     def test_wired_into_positive_path(self):
         src = open(gate.__file__).read()

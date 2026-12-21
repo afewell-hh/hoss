@@ -241,6 +241,25 @@ class StateBinding(InstallerTrust):
         self.assertNotIn("user", f)
         self.assertNotIn("/etc/", self.units(ign)["hoss-state.service"].split("ExecStart=")[1].split("\n")[0])
 
+    def test_first_boot_scrub_removes_credential_copies_before_k3s(self):
+        from urllib.parse import unquote
+        rc, log, guid, ign = self.full_run()
+        self.assertEqual(rc, 0, log)
+        files = {f["path"]: f for f in ign["storage"]["files"]}
+        f = files["/opt/bin/hoss-scrub.sh"]
+        self.assertEqual(f["mode"], 0o755)
+        script = unquote(f["contents"]["source"][len("data:,"):])
+        for needle in ("/etc/shadow-", "/run/ignition.json", "journalctl --flush", "journalctl --rotate"):
+            self.assertIn(needle, script)
+        u = self.units(ign)["hoss-scrub.service"]
+        self.assertIn("ConditionPathExists=!/etc/hoss/scrubbed", u)
+        self.assertIn("Before=hoss-k3s.service", u)
+        self.assertIn("systemd-journal-flush.service", u)
+        self.assertIn("ExecStart=/opt/bin/hoss-scrub.sh", u)
+        self.assertNotIn("/etc/", u.split("ExecStart=")[1].split("\n")[0])
+        # the scrub script never carries the seed secrets
+        self.assertNotIn("$6$", script)
+
     def test_mount_is_helper_bound_to_guid_not_label_or_global_symlink(self):
         rc, log, guid, ign = self.full_run()
         self.assertEqual(rc, 0, log)

@@ -136,3 +136,14 @@ Codex security finding (`discussion_r4997353294`): the installer asks on the ins
 ## Runtime probe integrity
 
 The QEMU runner fails (never passes) when a probe itself is faulty: pod queries must exit 0 with parseable rows including `kube-system` (bounded 300s wait for pods to settle), `curl` must exist and exit 7 or 28 for the egress-blocked claim, and `crictl images` must succeed. Covered by `tests/test_qemu_harness.py::ProbeIntegrityTests` with scripted fake serial answers; these are not boot evidence.
+
+## T8 secret-leak scan and first-boot scrub
+
+T8 requires the seed hash and console password to exist only in `/etc/shadow` and `/usr/share/oem/config.ign`.
+
+- **Enumeration:** `find -xdev` prunes `nsfs`, `proc` and `sysfs` mounts (for example `/run/netns/cni-*`, which fail on read with EINVAL), then `grep -lF -f` runs on regular files. Grep exit 2, a find error or an unreadable file prints `T8GREPERR` and fails the gate, so errors are never suppressed. Only the two absolute paths above are exempt.
+- **Secrets stay out of argv:** the patterns are written to a file under `/dev/shm` by the shell builtin `printf`. No external process carries them, so audit/execve logging cannot copy them into the journal. Probe shell history is disabled.
+- **Observed copies:** Ignition leaves `/etc/shadow-` (shadow-utils backup) and `/run/ignition.json`. `hoss-scrub.service` (one-shot, `/opt/bin/hoss-scrub.sh`, ordered before `hoss-k3s.service`) removes them, flushes, rotates and vacuums the journal, then writes `/etc/hoss/scrubbed`.
+- **Journal match:** on a match the gate prints only the syslog identifier (`T8SRC`), never values.
+
+Limitations: none of this has been run on real Flatcar. The true journal source was not observed (hypothesis: Ignition or process-argument logging), and the effect of `journalctl --vacuum-size=1` is unverified. The lead's cloud replay must confirm both.
