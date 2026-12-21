@@ -64,6 +64,18 @@ if [[ ! -s "$SUMMARY" ]]; then
   write_failure "container failed to start or produced no summary (docker exit ${rc})" "$rc"
   echo "::error::hhfab container failed (docker exit ${rc}); see summary skipReason/error.diagnostic" >&2
 elif (( rc != 0 )); then
-  echo "::warning::docker exited ${rc} but a summary was produced" >&2
+  # Nonzero docker exit is authoritative: never leave a container-written
+  # status=ok in place. Keep the validator's summary as non-authoritative evidence.
+  EVID="$(mktemp)"
+  mv "$SUMMARY" "$EVID"
+  write_failure "docker exited ${rc} despite producing a summary" "$rc"
+  if jq -e . "$EVID" >/dev/null 2>&1; then
+    jq --slurpfile v "$EVID" '.error.validatorSummary = $v[0]' "$SUMMARY" > "$SUMMARY.tmp"
+  else
+    jq --rawfile v "$EVID" '.error.validatorSummaryRaw = $v' "$SUMMARY" > "$SUMMARY.tmp"
+  fi
+  mv "$SUMMARY.tmp" "$SUMMARY"
+  rm -f "$EVID"
+  echo "::error::docker exited ${rc} although a summary was produced; summary overridden with status=error" >&2
 fi
 exit 0

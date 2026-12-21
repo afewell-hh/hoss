@@ -44,4 +44,16 @@ DOCKER
 PATH="$WORK/bin:$PATH" SUMMARY="$S" STRICT=true bash "$ROOT/scripts/hhfab-container-run.sh" "$IMG" >/dev/null 2>&1
 check jq -e '.status=="ok"' "$S" >/dev/null
 
+# Regression: valid ok summary but nonzero docker exit must NOT stay ok
+cat > "$WORK/bin/docker" <<'DOCKER'
+#!/usr/bin/env bash
+printf '{"status":"ok","strict":true,"counts":{"validated":1,"failures":0,"warnings":0}}' > "$PWD/.artifacts/review-kit/summary.json"
+exit 125
+DOCKER
+PATH="$WORK/bin:$PATH" SUMMARY="$S" STRICT=true bash "$ROOT/scripts/hhfab-container-run.sh" "$IMG" >out2.log 2>&1
+check jq -e '.status=="error" and .strict==true and .counts.validated==0 and .counts.failures==1' "$S" >/dev/null
+check jq -e '.error.exitCode==125 and .error.stage=="container-launch"' "$S" >/dev/null
+check jq -e '.error.validatorSummary.status=="ok"' "$S" >/dev/null  # evidence preserved, not authoritative
+check grep -q "docker exited 125" out2.log
+
 if (( fail == 0 )); then echo "PASS"; else echo "FAILED"; exit 1; fi
