@@ -14,6 +14,7 @@ Context: work is tracked under epic #78 (one-node Flatcar/k3s). Legacy releases,
 8. **Protect legacy and scope.** Do not alter or delete historical releases or tags. No release, cloud, course-image or production changes. `.github/workflows/**`, branch protection and tool permissions are changed by the lead/owner only; do not work around denials, report them.
 9. **Prototypes are non-authoritative.** Files under `docs/process/proposed-workflows/` and the `codex-review-gate` helper script/test are uninstalled prototypes, not process requirements.
 10. Before pushing: `make review-kit` where applicable and `shellcheck` on shell you changed.
+11. **Disposable GCP test-runner lifecycle (owner rule, #89).** Create a runner only just before it is needed, never speculatively; keep no standby resources. EVERY VM creation passes explicit `--max-run-duration=8h --instance-termination-action=STOP` and the scheduling is verified after creation (e.g. `gcloud compute instances describe` shows the max run duration and termination action). Proactively STOP the VM as soon as active work ends. DELETE the VM, its disks and any task-created temporary network, firewall rule and IP resources once the task no longer needs them. The 8h timer is only a safety net, never the normal cleanup. Cloud resources are created only by the lead/owner or a human-run session, never from GitHub Actions, and Actions/agents never receive cloud credentials. Record cleanup evidence (see ticket template).
 
 ## Ticket / dispatch template (every new ticket or `@claude` dispatch must include)
 - Epic (#78) and dependencies
@@ -23,4 +24,5 @@ Context: work is tracked under epic #78 (one-node Flatcar/k3s). Legacy releases,
 - Current-head Codex review (standalone `@codex review` comment after each push)
 - Fixes for actionable findings
 - Lead CI/evidence acceptance; merge before Done
+- If cloud test runners are used: creation flags, scheduling verification, stop time, and delete evidence for VM/disks/temporary network/firewall/IP (rule 11)
 - Single-account constraint (rule 3) and one-node Flatcar/k3s / legacy-preservation context

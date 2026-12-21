@@ -8,4 +8,5 @@ Claude-specific:
 - One shared account: no second-account approvals, no `APPROVED` state, no new mandatory GitHub gates. Lead does CI/evidence acceptance and merge; do not merge, approve, or close issues. Done only after merge.
 - You cannot modify `.github/workflows/**`, branch protection or tool permissions. Put proposed workflow changes under `docs/process/proposed-workflows/` (uninstalled prototypes) and say so in the PR. If an edit is denied, stop and report the exact denial; do not route around it.
 - Preserve legacy releases; no release/cloud/course-image/production changes.
+- Cloud test runners (AGENTS.md rule 11): create only just before needed; every VM creation uses `--max-run-duration=8h --instance-termination-action=STOP` with scheduling verified; stop as soon as active work ends; delete VM/disks and task-created temporary network/firewall/IP resources when no longer needed. The timer is only a safety net. No standby resources. Never create cloud resources from Actions or request cloud credentials.
 - Local checks: `make review-kit`, `shellcheck`.

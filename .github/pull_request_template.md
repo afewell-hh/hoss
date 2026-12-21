@@ -20,6 +20,12 @@
 <command> → <result>
 ```
 
+## Cloud test-runner cleanup evidence (N/A if no cloud resources were used)
+- [ ] Every VM created with explicit `--max-run-duration=8h --instance-termination-action=STOP`; scheduling verified (command + result):
+- [ ] VM stopped when active work ended (time):
+- [ ] VM, disks and task-created temporary network/firewall/IP resources deleted (list + verification command/result):
+- [ ] No standby resources retained; timer used only as a safety net
+
 ## Limitations / known gaps
 -
 

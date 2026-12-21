@@ -79,7 +79,18 @@ None. This PR requests no branch-protection, ruleset, secret or workflow changes
 
 ## 5. Ticket / dispatch template
 
-Every new ticket or `@claude` dispatch includes: epic (#78) and dependencies; bounded deliverable and owned files; appropriate commands and acceptance evidence; Claude dedicated branch and linked PR; current-head Codex review; fixes; lead CI/evidence acceptance; merge before Done; and the single-account constraint (§0) with the one-node Flatcar/k3s and legacy-preservation context. The same list is in [AGENTS.md](../../AGENTS.md).
+Every new ticket or `@claude` dispatch includes: epic (#78) and dependencies; bounded deliverable and owned files; appropriate commands and acceptance evidence; Claude dedicated branch and linked PR; current-head Codex review; fixes; lead CI/evidence acceptance; merge before Done; cloud test-runner creation flags, scheduling verification and cleanup evidence when cloud runners are used (§5.1); and the single-account constraint (§0) with the one-node Flatcar/k3s and legacy-preservation context. The same list is in [AGENTS.md](../../AGENTS.md).
+
+### 5.1 Disposable GCP test-runner lifecycle (owner rule)
+
+Applies to any story that uses a disposable GCP VM as a test runner. This is a process rule, not a GitHub gate.
+1. **Just in time.** Create a runner only just before it is needed. Keep no standby resources speculatively.
+2. **Explicit limits on EVERY VM creation:** `--max-run-duration=8h --instance-termination-action=STOP`. After creation, verify the scheduling (e.g. `gcloud compute instances describe <vm> --format='value(scheduling.maxRunDuration,scheduling.instanceTerminationAction)'`) and record the result.
+3. **Stop proactively** as soon as active work ends.
+4. **Delete** the VM, its disks, and task-created temporary network, firewall and IP resources when the task no longer needs them. Verify deletion (e.g. `gcloud compute instances list`, `disks list`, `firewall-rules list`, `networks list`, `addresses list` filtered to the task) and record it.
+5. The 8h timer is only a safety net, not the normal cleanup mechanism.
+6. Cloud resources are not created from GitHub Actions, and Actions/agents never receive cloud credentials; lead/owner or a human-run session performs cloud steps. Do not delete resources you did not create for the task.
+7. **Cleanup evidence** goes in the PR (template section "Cloud test-runner cleanup evidence") and the issue; the lead checks it during evidence acceptance before merge.
 
 ## 6. Validation status
-See the PR description. The prototype gate's fixture tests were not re-run in this documentation-only change. Unrun: review-kit emitted-name validation on representative PRs (§1.2), live installation of any workflow.
+See the PR description. The prototype gate's fixture tests were not re-run in this documentation-only change. Unrun: review-kit emitted-name validation on representative PRs (§1.2), live installation of any workflow, and any cloud resource command in §5.1 (documentation only; none executed).
