@@ -1,76 +1,64 @@
 # Delivery control (Claude implements, Codex reviews)
 
-Owner: issue #89 (parent #78). Applies to stories #79–#87. Short rules live in [AGENTS.md](../../AGENTS.md).
+Owner: issue #89 (parent epic #78, one-node Flatcar/k3s). Applies to stories #79–#87. Short rules live in [AGENTS.md](../../AGENTS.md). Legacy releases and tags are preserved; this process changes none of them.
+
+## 0. Operating model (one shared account)
+
+- There is **one shared GitHub account**. No second-account approvals, no `APPROVED` review state, no CODEOWNER approval, no approval counts.
+- **No new mandatory GitHub gates.** No required Codex status, no required reviews, no branch-protection changes are needed or proposed.
+- Oversight = actual Codex review of the current head + findings resolved + existing required CI + lead CI/evidence acceptance + merge before Done.
+- Everything under `docs/process/proposed-workflows/`, `scripts/ci/codex-review-gate.sh` and `tests/ci/test-codex-review-gate.sh` is an **uninstalled, non-authoritative prototype**. It is not part of the process, is not required by anything, and may be removed in a later change. Its 👍-reaction logic in particular is superseded by §3.
 
 ## 1. Findings from inspecting the current integrations (2026-12-21)
 
 | Item | Observed | Source |
 | --- | --- | --- |
-| Codex integration | Installed. `chatgpt-codex-connector[bot]` reviewed PR #75 (state `COMMENTED`, never `APPROVED`). Its own text: reviews trigger on **PR open, draft→ready, and `@codex review` comment**; "if Codex has suggestions it will comment; otherwise it will react with 👍". | `gh pr view 75 --json reviews` |
-| Codex on new pushes | **Not documented as automatic.** `synchronize` therefore needs an explicit `@codex review` per new head SHA (proposed workflow below). | same |
+| Codex integration | Installed. `chatgpt-codex-connector[bot]` reviews as `COMMENTED`, never `APPROVED`. Triggers: PR open, draft→ready, `@codex review` comment. It posts a "Codex Review Summary" comment and a review/receipt tied to a commit. | PR #75, #90, #92 |
+| Codex on new pushes | Not documented as automatic: request `@codex review` per new head SHA. | same |
 | Claude workflow | `Claude Code` (`claude.yml`) is `active`; triggered by `@claude`. | `gh api repos/.../actions/workflows` |
-| review-kit workflow | State `disabled_inactivity` (also `digest-drift-watcher`, `tag-drift-watcher`, `Nightly GA Validation`). | same |
-| `protection.json` (in Git, may differ from live) | required contexts: `review-kit (best-effort)`, `review-kit (strict)`, `actionlint`; no required reviews. | `protection.json` |
-| Live branch protection | **Not readable** with the workflow token (`403 Resource not accessible by integration`). Lead must confirm live values. | `gh api .../branches/main/protection` |
+| review-kit workflow (193808640) | Was `disabled_inactivity` (GitHub auto-disables after 60 days of repo inactivity). **Lead has since re-enabled it** and dispatched it on the three research branches. Emitted check names on representative docs and implementation PRs are still to be validated (§1.2). | lead comment on #92 |
+| Live `main` protection (read by lead with admin credentials) | Required contexts are exactly `review-kit (strict)`, `actionlint`, `smoke-local`. `required_pull_request_reviews` is null. | lead comment on #92 |
+| `protection.json` in Git | An **unapplied sample**; it lists `review-kit (best-effort)`, which is **not** a live required context. It is not authoritative. | `protection.json` |
 
-### Check-name matching (diagnosed from workflow YAML)
+### 1.1 Check names
 
-| Required context | Emitted by | Status |
+| Live required context | Emitted by | Note |
 | --- | --- | --- |
 | `actionlint` | job `actionlint` in `actionlint.yml` | matches |
-| `review-kit (strict)` | job `review_kit_strict` with `name: review-kit (strict)` | matches |
-| `review-kit (best-effort)` | **nothing.** Job `smoke-local` has no `name:`, so it emits `smoke-local`. | **mismatch** — a required context that never reports blocks every PR |
+| `review-kit (strict)` | job `review_kit_strict` (`name: review-kit (strict)`) in `review-kit.yml` | matches |
+| `smoke-local` | job `smoke-local` in `review-kit.yml` | matches. **Do not rename it** to match the unapplied `protection.json` sample. |
 
-Recommendation: do **not** rename blindly. Either (a) drop `review-kit (best-effort)` from required contexts (it is `continue-on-error`/informational per `docs/runbooks/review-kit.md`, so this does not weaken a real gate), or (b) add `name: review-kit (best-effort)` to `smoke-local` so the existing context becomes real. Option (b) keeps protection unchanged and is preferred; it is a one-line workflow change for the lead (the Claude App cannot edit workflow files).
+`review-kit (best-effort)` is not a live required context; nothing should be changed to produce it. No protection edits are authorized.
 
-### Why review-kit is `disabled_inactivity`
-GitHub auto-disables workflows (notably those with `schedule:` triggers) after 60 days without repository activity. While disabled, `pull_request` runs of that workflow do not start, so required contexts stay "Expected" forever. The workflow YAML is valid; no code fix is needed. **Re-enable** (needs `actions: write`, not available to the Claude token):
-```bash
-gh workflow enable review-kit.yml   # likewise digest-drift-watcher.yml, tag-drift-watcher.yml, nightly-ga-validation.yml if wanted
-```
-Then verify by a PR and confirm both emitted names (`gh api repos/afewell-hh/hoss/commits/<sha>/check-runs --jq '.check_runs[].name'`). To avoid recurrence, repository activity (any commit) within 60 days keeps schedules alive.
+### 1.2 review-kit repair (existing workflow, no check skipped)
 
-## 2. Codex review request (automatic, deduplicated)
+While the workflow was disabled, sprint PRs received no `review-kit (strict)` / `smoke-local` checks. Repair:
+1. Re-enable the existing workflow (**done by the lead**; `gh workflow enable review-kit.yml`, id 193808640).
+2. Validate that the exact names `review-kit (strict)` and `smoke-local` appear on one representative docs-only PR and one implementation PR: `gh api repos/afewell-hh/hoss/commits/<sha>/check-runs --jq '.check_runs[].name'`. **Not yet run by this PR; unrun integration test.**
+3. Diagnose any failure before accepting a PR. Never skip a required check silently.
+4. Recurrence: GitHub re-disables workflows after 60 days without repository activity; periodic commits or a lead-owned keep-alive prevent this. Workflow edits and installation are a **capability blocker for the Claude App** (it cannot write `.github/workflows/`); the lead/owner must install any workflow change.
 
-Preferred: the installed integration (no API key, no OpenAI dependency). It covers *opened* and *ready_for_review*. For *reopened* and *synchronize* a minimal workflow posts `@codex review` once per head SHA:
-[`proposed-workflows/codex-review-request.yml`](proposed-workflows/codex-review-request.yml).
-- Dedupe: comment contains `<!-- codex-review-request:sha=<head> -->`; skipped if already present.
-- Permissions: `contents: read`, `pull-requests: write`. Actions pinned by SHA. No PR code is checked out or executed.
-- Not installed by this PR (App cannot write `.github/workflows/`); lead installs. Until then, the implementer comments `@codex review` after each push.
-- **A posted request is not proof.** Proof is a `chatgpt-codex-connector[bot]` review/comment or 👍 reaction after the request (see §3).
+## 2. Codex review request
 
-## 3. Merge gates and recognizing a no-findings Codex result
+The installed integration covers *opened* and *ready_for_review*. After every push (new head SHA) the implementer posts a **standalone** `@codex review` comment. [`proposed-workflows/codex-review-request.yml`](proposed-workflows/codex-review-request.yml) is an **uninstalled prototype** showing how this could be automated and deduplicated per head SHA; the lead/owner would have to install it. It is not required.
 
-A PR may merge only when all hold for the **current head SHA**:
-1. Required checks pass (`actionlint`, `review-kit (strict)`, plus `review-kit (best-effort)` per §1 resolution).
-2. **Codex completed review of the current head**: either
-   - a review by `chatgpt-codex-connector[bot]` whose `commit_id` == head SHA (state is `COMMENTED`), or
-   - **no-findings:** a `+1` reaction by `chatgpt-codex-connector[bot]` on the PR created **after** the `@codex review` marker comment for that head SHA. (Codex reacts 👍 instead of reviewing when it has nothing to say. A human 👍, or one from before the request, does not count.)
-3. **Zero unresolved Codex review threads.** Actionable findings are fixed (new push → new head → new review) or answered with justification, then resolved.
-4. No human or agent substitutes approval: the gate never treats a Codex `COMMENTED` review as `APPROVED`, and nobody should click Approve on its behalf.
+## 3. Recognizing a completed Codex review (evidence, not a gate)
 
-Implemented by [`scripts/ci/codex-review-gate.sh`](../../scripts/ci/codex-review-gate.sh) (read-only, fixture-tested by `tests/ci/test-codex-review-gate.sh`) and published as commit status `codex-review-gate` by [`proposed-workflows/codex-review-gate.yml`](proposed-workflows/codex-review-gate.yml). The status is posted on the PR head SHA because `issue_comment`/`pull_request_target` runs attach checks to the base SHA. New push ⇒ new head ⇒ gate resets to pending.
+For the **current head SHA**, a completed review is an *actual `chatgpt-codex-connector[bot]` response tied to that head*:
+- a Codex review whose commit is the head SHA, or
+- a Codex "Codex Review Summary" comment/receipt showing status Completed for that commit (e.g. PR #90 for `f70e05c`, comment 7899204621).
 
-Known limitation: the 👍 recognition is inferred from Codex's documented behavior; if Codex changes it, only the script needs updating. Reaction events don't trigger workflows, so a gate run after a 👍 happens on the next comment/review event or manual re-run (`gh workflow run`/re-run). Adding a `schedule`/`workflow_dispatch` poller is an option if this proves annoying.
+Not sufficient on their own:
+- A reaction (👀 or 👍) alone; it does not establish a completed review.
+- A summary that still says running, or one for an older head SHA.
+- A human-authored comment containing marker text.
 
-### Proposed branch-protection change (for the lead to apply — not applied here)
-Sequence, so nothing is ever weakened or deadlocked:
-1. `gh workflow enable review-kit.yml`; confirm emitted names on a test PR.
-2. Resolve the `review-kit (best-effort)` mismatch (prefer adding `name:` to `smoke-local`).
-3. Install both proposed workflows; verify `codex-review-gate` posts a status on a real PR with a real Codex response.
-4. Then add `codex-review-gate` to required contexts, keeping existing ones:
-```json
-"required_status_checks": { "strict": true,
-  "contexts": ["review-kit (best-effort)", "review-kit (strict)", "actionlint", "codex-review-gate"] }
-```
-5. Also set (UI/API, not in Git): require conversation resolution before merge; keep "Do not allow bypassing" for admins as policy permits. Required approving human reviews are optional: Codex cannot approve, so requiring one approval means the lead's approval.
-`protection.json` should be updated in a lead-owned PR to match once applied.
+Then: actionable findings are fixed (new push → new head → new `@codex review`) or answered with justification, and threads are resolved. The lead verifies this evidence and the required CI before merging. Nothing is enforced by GitHub, and nobody clicks Approve.
 
-### External settings that cannot be configured in Git
-- Codex GitHub integration and its per-repo "Code review" / automatic review toggles: ChatGPT Codex settings (`chatgpt.com/codex/settings`). Confirm automatic reviews are on for `afewell-hh/hoss`.
-- Branch protection / rulesets, required conversation resolution (repo settings).
-- Re-enabling disabled workflows (needs `actions: write` or UI).
-- `CLAUDE_CODE_OAUTH_TOKEN` secret (already exists; nothing new needed). No new secrets are introduced.
+The prototype `scripts/ci/codex-review-gate.sh` does **not** implement this definition (it accepts timestamp-correlated reactions and misses actual summary comments). Do not rely on it.
+
+### Applying GitHub settings
+None. This PR requests no branch-protection, ruleset, secret or workflow changes. Codex per-repo settings live in ChatGPT Codex settings and are unchanged.
 
 ## 4. Supervisor lifecycle
 
@@ -78,16 +66,20 @@ Sequence, so nothing is ever weakened or deadlocked:
 
 | State | Enter when | Evidence required to leave |
 | --- | --- | --- |
-| Ready | Prerequisites accepted (research #79–#81 before #82–#87) | Lead dispatches `@claude` with scope, owned files, acceptance |
-| Dispatched | `@claude` comment posted | Claude run started / branch exists |
-| In progress | Branch has commits | PR opened using template, `@codex review` requested |
-| In review | PR open, head SHA recorded | Codex result for **that head** + checks |
-| Changes requested | Actionable Codex/human finding | New push addresses it → back to In review (new head SHA) |
-| Blocked | Missing permission/integration/prereq | Blocker stated in issue; owner named |
-| Ready to merge | All §3 gates pass on current head | Lead merges |
+| Ready | Prerequisites accepted (research #79–#81 before #82–#87) | Lead dispatches `@claude` using the ticket template in AGENTS.md |
+| Dispatched | `@claude` comment posted | Claude run started / dedicated branch exists |
+| In progress | Branch has commits | Linked PR opened using the template, `@codex review` requested |
+| In review | PR open, head SHA recorded | Actual Codex response for **that head** (§3) + checks |
+| Changes requested | Actionable Codex/lead finding | New push addresses it → back to In review (new head SHA) |
+| Blocked | Missing permission/integration/prereq | Blocker stated in issue; owner named; no workaround of a denial |
+| Ready to merge | Codex current-head evidence, findings resolved, required CI green, lead accepts evidence | Lead merges |
 | Done | **PR merged** and accepted evidence linked in the issue | — |
 
-"Done" is never an agent success message. Supervisor tracking record per story (issue comment or project note): `state | PR # | head SHA | checks | Codex status (pending/reviewed/no-findings) | open findings | blocker`. Any push resets Codex status to pending.
+"Done" is never an agent success message; merge comes before Done. Tracking record per story: `state | PR # | head SHA | checks | Codex status (pending/completed on head/old head) | open findings | blocker`. Any push resets Codex status to pending.
 
-## 5. Demonstration / validation status
-See the PR description: gate unit tests, shellcheck, and the live Codex response on this PR (or an explicit statement if not yet observed).
+## 5. Ticket / dispatch template
+
+Every new ticket or `@claude` dispatch includes: epic (#78) and dependencies; bounded deliverable and owned files; appropriate commands and acceptance evidence; Claude dedicated branch and linked PR; current-head Codex review; fixes; lead CI/evidence acceptance; merge before Done; and the single-account constraint (§0) with the one-node Flatcar/k3s and legacy-preservation context. The same list is in [AGENTS.md](../../AGENTS.md).
+
+## 6. Validation status
+See the PR description. The prototype gate's fixture tests were not re-run in this documentation-only change. Unrun: review-kit emitted-name validation on representative PRs (§1.2), live installation of any workflow.

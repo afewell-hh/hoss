@@ -29,11 +29,11 @@
 ## Sources (required for research/docs claims)
 - <URL> (accessed YYYY-MM-DD)
 
-## Review & merge gates (do not tick on behalf of Codex)
-- [ ] `@codex review` requested for the current head SHA
-- [ ] Codex reviewed the current head (review or 👍 reaction) — link:
+## Review & acceptance (informational checklist; one shared account, no new mandatory gates; do not tick on behalf of Codex)
+- [ ] `@codex review` requested in a standalone comment for the current head SHA
+- [ ] Actual Codex bot response tied to the current head (a reaction alone is not enough) — link:
 - [ ] Actionable findings fixed or answered, threads resolved
-- [ ] Required checks green on the current head
+- [ ] Required checks green on the current head (lead performs CI/evidence acceptance and merge; no second-account approval needed)
 
 ## Checklist
 - [ ] I ran strict locally (or confirmed the strict job ran in CI) for hhfab-sensitive paths and reviewed `.artifacts/review-kit/summary.json`.
