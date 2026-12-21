@@ -125,7 +125,23 @@ Example: operator adds `VPC demo-a` (`vpc.githedgehog.com/v1beta1`, ns `default`
   kubectl -n argocd get app fabric -o jsonpath='{.status.sync.status}{"\n"}'   # expect Synced
   ```
   Expected: ArgoCD reverts to the Git value (only with selfHeal); after a user-triggered plugin sync the NetBox mirror row shows `10.50.1.0/24`. Negative control: with `selfHeal` unset the value stays `10.50.2.0/24` while the app may remain `Synced`/not revert, confirming why §4 requires it.
-- B (RBAC, **not run**): `kubectl auth can-i create vpcs.vpc.githedgehog.com -n default --as=system:serviceaccount:<ns>:<netbox-sa>` → `no`; `... list namespaces --as=...` → `yes`; `... list vpcs.vpc.githedgehog.com -n default --as=...` → `yes`. Then, via the plugin, run Test Connection and Sync (expect success) and attempt `apply_crd` (e.g. from `nbshell`) expecting a Forbidden (403) `ApiException` and no object change. [U]: whether the plugin records this as `sync_error`.
+- B (RBAC, **not run**): `kubectl auth can-i create vpcs.vpc.githedgehog.com -n default --as=system:serviceaccount:<ns>:<netbox-sa>` → `no`; `... list namespaces --as=...` → `yes`; `... list vpcs.vpc.githedgehog.com -n default --as=...` → `yes`. Then, via the plugin, run Test Connection and Sync (expect success).
+  Then attempt a write from `nbshell` and assert on the **returned failure dict**, not a propagated exception. Source check [V] (plugin `88690f7`, `netbox_hedgehog/utils/kubernetes.py`, `KubernetesClient.apply_crd`): the inner `except ApiException` re-raises any status other than 404, and the outer `except Exception as e` logs, sets `crd_instance.kubernetes_status = ERROR` and `crd_instance.sync_error = str(e)`, calls `crd_instance.save()`, and returns `{'success': False, 'error': str(e), 'message': 'Failed to apply CRD: ...'}`. A 403 from the read-only account therefore never reaches the caller as an `ApiException` ([pinned source](https://github.com/afewell-hh/hh-netbox-plugin/blob/88690f76df4898fe2a91d820b62c2019a85924c5/netbox_hedgehog/utils/kubernetes.py)). Steps (**not run**; `<VPCModel>` and `<fabric>` are placeholders for the plugin's mirrored VPC model instance and its fabric, to be looked up on the disposable NetBox):
+  ```
+  # in nbshell, as the plugin would call it, using the fabric configured with the read-only SA
+  client = KubernetesClient(<fabric>)          # constructor/signature to be confirmed on the disposable NetBox [U]
+  obj = <VPCModel>.objects.get(name='demo-a')
+  result = client.apply_crd(obj)
+  obj.refresh_from_db()
+  ```
+  Assertions (expected results, unrun):
+  1. `result['success'] is False` and no exception propagated to the caller.
+  2. `'403' in result['error']` and `'Forbidden' in result['error']` (the `ApiException` string form includes the status and reason; exact text depends on the kubernetes client version [U]).
+  3. Persisted error state: `obj.kubernetes_status` equals the plugin's ERROR choice and `obj.sync_error` equals `result['error']` (non-empty, mentions 403/Forbidden).
+  4. Cluster unchanged: `kubectl -n default get vpc demo-a -o jsonpath='{.metadata.resourceVersion}{"\n"}'` is identical before and after the call, and `.spec` equals the Git value (compare with `kubectl get vpc demo-a -o json | jq .spec` before and after).
+  5. Repeat with `delete_crd`; do not assert its return shape without reading it (**[U]**, not read for this correction). The object must still exist afterwards.
+
+  Caveat: if `crd_instance.save()` itself fails inside the handler it would propagate; not expected here. These are test specifications only; nothing was executed, and no compatibility or runtime proof is implied (B1-B4 stand).
 - C: change in Git and simultaneously in NetBox: Git wins; NetBox row is overwritten by sync; no ArgoCD flapping (≥3 sync cycles, zero extra revisions).
 - Evidence status: everything in §2-§4 marked [V] is a source reading; **no command in this section has been run**. Tests A-C are specified for a later disposable fabric.
 - Pass = no writes other than ArgoCD succeed; no `OutOfSync` loop; resourceVersion churn bounded.
