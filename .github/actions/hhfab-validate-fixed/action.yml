@@ -52,32 +52,8 @@ runs:
 
         if [[ "${{ inputs.use-container }}" == "true" ]]; then
           IMG="${{ inputs.container-image }}"
-          if [[ -z "$IMG" || "$IMG" != *@sha256:* ]]; then
-            echo "Container image must be digest-pinned (@sha256…)" >&2
-            exit 2
-          fi
-
-          docker run --rm \
-            --network=none \
-            --user "$(id -u):$(id -g)" \
-            --security-opt=no-new-privileges \
-            --read-only \
-            --tmpfs /tmp:rw \
-            -e TMPDIR=/tmp \
-            -e HHFAB_CACHE_DIR=/tmp/.hhfab-cache \
-            -e MATRIX \
-            -e STRICT \
-            -e HHFAB_IMAGE \
-            -e HHFAB_IMAGE_DIGEST \
-            -e GITHUB_SHA \
-            -e GITHUB_REF \
-            -e CI=1 \
-            -e MATRIX_FILE=/workspace/.github/review-kit/matrix.txt \
-            -v "$PWD:/workspace:ro" \
-            -v "$PWD/.artifacts:/workspace/.artifacts" \
-            -w /workspace \
-            "$IMG" \
-            'set -Eeuo pipefail; echo "[strict] id: $(id -u):$(id -g)"; echo "[strict] pwd: $(pwd)"; ls -la /workspace/.artifacts || true; if [ -z "${MATRIX:-}" ] && [ -f "${MATRIX_FILE}" ]; then echo "[strict] deriving MATRIX from ${MATRIX_FILE}"; MATRIX="$(cat "${MATRIX_FILE}")"; fi; export HHFAB_MATRIX="$MATRIX"; echo "[strict] MATRIX lines: $(printf "%s\n" "${MATRIX:-}" | wc -l)"; scripts/hhfab-validate.sh || true'
+          # digest-pin check + failure summary handled inside the launcher
+          bash scripts/hhfab-container-run.sh "$IMG"
         else
           bash scripts/hhfab-validate.sh || true
         fi
@@ -88,6 +64,12 @@ runs:
 
     - name: Expose summary path
       id: set-output
+      if: always()
       shell: bash
       run: |
-        echo "summary_path=${SUMMARY:-.artifacts/review-kit/summary.json}" >> "$GITHUB_OUTPUT"
+        p="${SUMMARY:-.artifacts/review-kit/summary.json}"
+        if [[ ! -s "$p" ]]; then
+          mkdir -p "$(dirname "$p")"
+          echo '{"status":"error","strict":'"${{ inputs.strict == 'true' }}"',"counts":{"validated":0,"failures":1,"warnings":0},"skipReason":"validator step aborted before writing summary"}' > "$p"
+        fi
+        echo "summary_path=${p}" >> "$GITHUB_OUTPUT"
