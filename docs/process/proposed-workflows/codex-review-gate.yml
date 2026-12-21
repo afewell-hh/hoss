@@ -1,0 +1,47 @@
+# PROPOSED — install as .github/workflows/codex-review-gate.yml (see docs/process/delivery-control.md).
+# Publishes a COMMIT STATUS with context "codex-review-gate" on the PR head SHA.
+# Why a status and not the job's own check: runs triggered by issue_comment / pull_request_target
+# attach to the default-branch SHA, so their check would never gate the PR head. A status posted
+# to the head SHA from any trigger does. Read-only toward PR content; the gate script is checked
+# out from the trusted base branch, never from the PR head.
+name: codex-review-gate
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, synchronize]
+  issue_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request_review_comment:
+    types: [created]
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  statuses: write
+concurrency:
+  group: codex-review-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+jobs:
+  evaluate:
+    if: github.event_name != 'issue_comment' || github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@8ade135a41bc03ea155e62e844d188df1ea18608
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # trusted base, never PR head
+      - name: Evaluate and publish status on current head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          set -Eeuo pipefail
+          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)
+          set +e; out=$(bash scripts/ci/codex-review-gate.sh "$GITHUB_REPOSITORY" "$PR" 2>&1); rc=$?; set -e
+          echo "$out"
+          case $rc in 0) state=success ;; 1) state=pending ;; *) state=error ;; esac
+          if [[ $rc -eq 1 ]] && grep -q '^FAIL:' <<<"$out"; then state=failure; fi
+          desc=$(tail -n1 <<<"$out" | cut -c1-140)
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$head" \
+            -f state="$state" -f context="codex-review-gate" -f description="$desc" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

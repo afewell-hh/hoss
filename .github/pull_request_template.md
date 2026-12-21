@@ -1,8 +1,39 @@
 ## Summary
 -
 
-## Testing
+## Owning issue / scope
+- Owning issue: Refs #<n>
+- In scope:
+- Out of scope / files owned by other issues:
+
+## Acceptance → evidence
+| Acceptance criterion | Evidence (command + result / link / file) |
+| --- | --- |
+|  |  |
+
+## Tested version
+- Exact tested commit SHA: `<full sha>`
+- Tool versions (hhfab, shellcheck, etc.):
+
+## Commands run and results
+```
+<command> → <result>
+```
+
+## Limitations / known gaps
 -
+
+## Rollback
+-
+
+## Sources (required for research/docs claims)
+- <URL> (accessed YYYY-MM-DD)
+
+## Review & merge gates (do not tick on behalf of Codex)
+- [ ] `@codex review` requested for the current head SHA
+- [ ] Codex reviewed the current head (review or 👍 reaction) — link:
+- [ ] Actionable findings fixed or answered, threads resolved
+- [ ] Required checks green on the current head
 
 ## Checklist
 - [ ] I ran strict locally (or confirmed the strict job ran in CI) for hhfab-sensitive paths and reviewed `.artifacts/review-kit/summary.json`.
