@@ -381,13 +381,43 @@ def wait_ready(vm, timeout=600):
     raise TimeoutError("node did not become Ready")
 
 
+HEX32 = re.compile(r"[0-9a-f]{32}")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+HOST_RE = re.compile(r"(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
+CA_PATH = "/var/lib/hoss/k3s/server/tls/server-ca.crt"
+CA_LINE = re.compile(r"([0-9a-f]{64})  " + re.escape(CA_PATH))
+
+
+def _probe(vm, field, cmd, rx):
+    """Run one identity probe. Requires exit 0 and output that is EXACTLY one well-formed value
+    (no error text, prompts, extra tokens or extra lines). Never reads 'the last token' of arbitrary output."""
+    rc, out = vm.run(cmd)
+    if rc != 0:
+        raise InstrumentationError(f"identity probe {field} failed (exit {rc})")
+    val = out.strip()
+    if not val or "\n" in val or not rx.fullmatch(val):
+        raise InstrumentationError(f"identity probe {field} returned empty or malformed output")
+    return val
+
+
 def identity(vm):
-    _, mid = vm.run("cat /etc/machine-id")
-    _, iid = vm.run("cat /var/lib/hoss/instance-id")
-    _, uid = vm.run("/var/lib/hoss/bin/k3s kubectl get nodes -o jsonpath='{.items[0].metadata.uid}'")
-    _, ca = vm.run("sha256sum /var/lib/hoss/k3s/server/tls/server-ca.crt | cut -d' ' -f1")
-    _, host = vm.run("hostname")
-    return {"machine_id": mid.split()[-1], "instance_id": iid.split()[-1], "node_uid": uid.split()[-1], "cluster_ca_sha256": ca.split()[-1], "hostname": host.split()[-1]}
+    ident = {"machine_id": _probe(vm, "machine_id", "cat /etc/machine-id", HEX32),
+             "instance_id": _probe(vm, "instance_id", "cat /var/lib/hoss/instance-id", UUID_RE),
+             "node_uid": _probe(vm, "node_uid", "/var/lib/hoss/bin/k3s kubectl get nodes -o jsonpath='{.items[0].metadata.uid}'", UUID_RE)}
+    # No `| cut`: a pipeline would report cut's exit 0 even if sha256sum failed. Parse sha256sum's own line here.
+    ca_line = _probe(vm, "cluster_ca_sha256", f"sha256sum {CA_PATH}", CA_LINE)
+    ident["cluster_ca_sha256"] = CA_LINE.fullmatch(ca_line).group(1)
+    ident["hostname"] = _probe(vm, "hostname", "hostname", HOST_RE)
+    return ident
+
+
+def check_distinct(lab, a, b):
+    """Every identity field must differ between two independent installs. Fields must be present and well-formed."""
+    for k in ("machine_id", "instance_id", "node_uid", "cluster_ca_sha256", "hostname"):
+        if not a.get(k) or not b.get(k):
+            raise InstrumentationError(f"identity field {k} missing; cannot compare")
+        lab.step(f"identity differs between VMs: {k}", a[k] != b[k])
 
 
 class InstrumentationError(RuntimeError):
@@ -513,9 +543,7 @@ def main():
             rc, _ = vm.run("systemctl --failed --no-legend | grep -q . ; test $? -ne 0")
             lab.step(f"T6 {name}: no failed units", rc == 0)
             vm.kill(); lab.save_log(vm)
-        a_, b_ = ids["vmA"], ids["vmB"]
-        for k in a_:
-            lab.step(f"identity differs between VMs: {k}", a_[k] != b_[k] or k == "cluster_ca_sha256" and False)
+        check_distinct(lab, ids["vmA"], ids["vmB"])
         lab.ev["identities_redacted"] = {n: {k: hashlib.sha256(v.encode()).hexdigest()[:12] for k, v in d.items()} for n, d in ids.items()}
 
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM):

@@ -421,3 +421,63 @@ class RedactionTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def ident_answers(n="a", **over):
+    mid = ("%032x" % (0xa if n == "a" else 0xb))
+    uu = lambda k: "%08x-0000-4000-8000-%012x" % (k, k)
+    ca = ("%064x" % (0xca if n == "a" else 0xcb))
+    base = {"machine-id": (0, mid), "instance-id": (0, uu(1 if n == "a" else 2)), "kubectl": (0, uu(3 if n == "a" else 4)),
+            "sha256sum": (0, f"{ca}  {gate.CA_PATH}"), "hostname": (0, "hoss-" + n)}
+    base.update(over)
+    return list(base.items())
+
+
+class IdentityProbeTests(Base):
+    def test_valid_control(self):
+        d = gate.identity(FakeVM(ident_answers("a")))
+        self.assertEqual(set(d), {"machine_id", "instance_id", "node_uid", "cluster_ca_sha256", "hostname"})
+        self.assertEqual(d["hostname"], "hoss-a")
+        self.assertEqual(len(d["cluster_ca_sha256"]), 64)
+
+    def test_each_field_rejects_nonzero_empty_malformed_and_extra(self):
+        good = dict(ident_answers("a"))
+        for key in good:
+            bad = [(1, good[key][1]), (0, ""), (0, "   "), (0, "garbage!"), (0, good[key][1] + " extra"),
+                   (0, "cat: x: No such file or directory"), (0, good[key][1] + "\nsecond")]
+            for ans in bad:
+                with self.assertRaises(gate.InstrumentationError, msg=f"{key} {ans!r}"):
+                    gate.identity(FakeVM(ident_answers("a", **{key: ans})))
+
+    def test_ca_hash_failure_text_with_exit0_is_rejected(self):
+        with self.assertRaises(gate.InstrumentationError):
+            gate.identity(FakeVM(ident_answers("a", sha256sum=(0, "sha256sum: " + gate.CA_PATH + ": No such file or directory"))))
+        with self.assertRaises(gate.InstrumentationError):  # right hash, wrong file
+            gate.identity(FakeVM(ident_answers("a", sha256sum=(0, "%064x  /etc/passwd" % 1))))
+
+    def test_command_has_no_pipeline_that_masks_hash_failure(self):
+        seen = []
+        class Rec(FakeVM):
+            def run(self, cmd, timeout=60):
+                seen.append(cmd)
+                return super().run(cmd, timeout)
+        gate.identity(Rec(ident_answers("a")))
+        self.assertFalse([c for c in seen if "sha256sum" in c and "|" in c])
+
+    def test_distinct_vms_pass(self):
+        gate.check_distinct(gate.Lab("u.iso", tempfile.mkdtemp(), kvm=False), gate.identity(FakeVM(ident_answers("a"))), gate.identity(FakeVM(ident_answers("b"))))
+
+    def test_identical_identity_fails_uniqueness(self):
+        a = gate.identity(FakeVM(ident_answers("a")))
+        with self.assertRaises(AssertionError):
+            gate.check_distinct(gate.Lab("u.iso", tempfile.mkdtemp(), kvm=False), a, dict(a))
+
+    def test_distinct_failure_messages_never_pass_uniqueness(self):
+        # every probe fails with a VM-specific message: identity() must raise, so no pair is ever compared
+        for n in ("a", "b"):
+            fail = {k: (1, f"probe failed on vm{n.upper()}") for k, _ in ident_answers(n)}
+            with self.assertRaises(gate.InstrumentationError):
+                gate.identity(FakeVM(list(fail.items())))
+        lab = gate.Lab("u.iso", tempfile.mkdtemp(), kvm=False)
+        with self.assertRaises(gate.InstrumentationError):
+            gate.check_distinct(lab, {"machine_id": "", "instance_id": "x"}, {"machine_id": "", "instance_id": "y"})
