@@ -407,6 +407,64 @@ def boot_installed(lab, name, disk, vars_fd, password, login_timeout=600):
     return vm, t_login
 
 
+class StateStartupError(RuntimeError):
+    """hoss-state (state mount) failed or the k3s binary is absent: terminal, not worth waiting for Ready."""
+
+
+DIAG_MAX = 2000   # bytes kept per diagnostic command
+DIAG_CMDS = (
+    ("systemd_state_k3s", "systemctl show hoss-state.service hoss-k3s.service -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus --no-pager"),
+    ("journal_hoss_state", "journalctl -u hoss-state.service -n 40 --no-pager -o cat"),   # helper only; no credentials
+    ("findmnt_root_state", "findmnt -n -o TARGET,SOURCE,MAJ:MIN / /var/lib/hoss"),
+    ("lsblk", "lsblk -o NAME,TYPE,PKNAME,MAJ:MIN,PARTLABEL,PARTUUID,MOUNTPOINTS"),
+)
+
+
+def collect_state_diagnostics(lab, vm, tag):
+    """Fixed, read-only, bounded commands. Never raises and never changes the verdict: failures are recorded as data.
+    Deliberately excludes kubeconfigs, shadow, seed, k3s tokens and the k3s journal. Output is redacted."""
+    diag = {}
+    for key, cmd in DIAG_CMDS:
+        try:
+            rc, out = vm.run(cmd, 30)
+            diag[key] = {"rc": rc, "output": lab.redact(out)[-DIAG_MAX:]}
+        except Exception as e:  # noqa: BLE001 - diagnostics must not mask the primary failure
+            diag[key] = {"error": lab.redact(type(e).__name__)}
+    lab.ev.setdefault("diagnostics", {})[tag] = diag
+    print(lab.redact(f"STATE-DIAGNOSTICS {tag}: " + json.dumps(diag, sort_keys=True)), file=sys.stderr, flush=True)
+    return diag
+
+
+def check_state_mount(lab, vm, tag, wait=90, interval=5):
+    """Before the long Ready wait: hoss-state must be active/success, /var/lib/hoss mounted, k3s binary present.
+    Terminal failure or a bounded timeout collects diagnostics (guest still logged in) and raises."""
+    deadline = time.time() + wait
+    why = "state unit did not become active"
+    while True:
+        rc, out = vm.run("systemctl show hoss-state.service -p ActiveState -p Result --no-pager", 30)
+        props = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+        if rc != 0 or "ActiveState" not in props:
+            why = "state unit query failed or malformed"
+        elif props["ActiveState"] == "failed":
+            why = "hoss-state.service failed"
+            break
+        elif props["ActiveState"] == "active" and props.get("Result", "success") == "success":
+            rc1, _ = vm.run("mountpoint -q /var/lib/hoss", 30)
+            rc2, _ = vm.run("test -x /var/lib/hoss/bin/k3s", 30)
+            if rc1 == 0 and rc2 == 0:
+                lab.step(f"{tag}: state mounted and k3s binary present", True)
+                return
+            why = "state unit active but " + ("/var/lib/hoss is not mounted" if rc1 != 0 else "k3s binary missing")
+            break
+        else:
+            why = f"state unit ActiveState={props['ActiveState']}"
+        if time.time() > deadline:
+            break
+        time.sleep(interval)
+    collect_state_diagnostics(lab, vm, tag)
+    raise StateStartupError(f"{tag}: {why}")
+
+
 def wait_ready(vm, timeout=600):
     t0 = time.time()
     while time.time() - t0 < timeout:
@@ -568,6 +626,7 @@ def main():
             # boot from disk, WITHOUT iso and WITHOUT seed (T7)
             vm, t_login = boot_installed(lab, f"{name}-boot1", disk, v, seed["password"])
             lab.step(f"T7 {name}: boots without seed/ISO, root console login", True, seconds_to_login=round(t_login, 1))
+            check_state_mount(lab, vm, f"T5 {name}")
             verify_node(lab, vm, f"T5 {name}")
             ids[name] = identity(vm)
             vm.run("echo marker-$RANDOM > /var/lib/hoss/marker; cat /var/lib/hoss/marker > /var/lib/hoss/marker.ref; /var/lib/hoss/bin/k3s kubectl create configmap hoss-marker --from-literal=a=b")
@@ -579,12 +638,14 @@ def main():
             vm.wait_exit(120)  # -no-reboot makes qemu exit on guest reboot
             lab.save_log(vm)
             vm, t_login = boot_installed(lab, f"{name}-boot2", disk, v, seed["password"])
+            check_state_mount(lab, vm, f"T6 {name} reboot")
             t, _ = wait_ready(vm)
             lab.step(f"T6 {name}: Ready after reboot", True, seconds=round(t, 1))
             check_persistence(lab, vm, f"T6 {name} after reboot")
             lab.step(f"T6 {name}: same identity after reboot", identity(vm) == ids[name])
             vm.kill(); lab.save_log(vm)
             vm, t_login = boot_installed(lab, f"{name}-boot3", disk, v, seed["password"])  # hard power-off == kill above
+            check_state_mount(lab, vm, f"T6 {name} power-off")
             t, _ = wait_ready(vm)
             lab.step(f"T6 {name}: Ready after hard power-off", True, seconds=round(t, 1))
             check_persistence(lab, vm, f"T6 {name} after hard power-off")

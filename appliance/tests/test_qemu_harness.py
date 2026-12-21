@@ -612,5 +612,89 @@ class BootOrderTests(Base):
         self.lab.vm = orig
 
 
+class StateStartupTests(Base):
+    PW = "S3cretPw-canary"
+
+    def run_check(self, answers, wait=90, ticks=100):
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        lab.secrets_.append(self.PW)
+        clock = [1000.0]
+        orig = gate.time.time, gate.time.sleep
+        gate.time.time = lambda: clock[0]
+        gate.time.sleep = lambda s: clock.__setitem__(0, clock[0] + ticks)
+        try:
+            gate.check_state_mount(lab, FakeVM(answers), "t", wait=wait)
+            return lab, None
+        except gate.StateStartupError as e:
+            return lab, str(e)
+        finally:
+            gate.time.time, gate.time.sleep = orig
+
+    OK = [("ActiveState", (0, "ActiveState=active\nResult=success")), ("mountpoint", (0, "")), ("test -x", (0, ""))]
+
+    def test_valid_startup_passes_without_diagnostics(self):
+        lab, err = self.run_check(self.OK)
+        self.assertIsNone(err)
+        self.assertNotIn("diagnostics", lab.ev)
+
+    def test_failed_unit_collects_diagnostics_and_raises(self):
+        lab, err = self.run_check([("ActiveState", (0, "ActiveState=failed\nResult=exit-code")),
+                                   ("journalctl", (0, "refusing: partition mismatch")), ("lsblk", (0, "vda disk"))])
+        self.assertEqual(err, "t: hoss-state.service failed")
+        d = lab.ev["diagnostics"]["t"]
+        self.assertIn("partition mismatch", d["journal_hoss_state"]["output"])
+        self.assertEqual(set(d), {k for k, _ in gate.DIAG_CMDS})
+
+    def test_missing_binary_with_active_unit_fails(self):
+        lab, err = self.run_check([("ActiveState", (0, "ActiveState=active\nResult=success")), ("mountpoint", (0, "")), ("test -x", (1, ""))])
+        self.assertEqual(err, "t: state unit active but k3s binary missing")
+        self.assertIn("t", lab.ev["diagnostics"])
+
+    def test_unmounted_fails(self):
+        _, err = self.run_check([("ActiveState", (0, "ActiveState=active\nResult=success")), ("mountpoint", (1, ""))])
+        self.assertIn("not mounted", err)
+
+    def test_malformed_query_is_bounded_failure_not_pass(self):
+        _, err = self.run_check([("ActiveState", (1, "")), ])
+        self.assertEqual(err, "t: state unit query failed or malformed")
+
+    def test_activating_then_active_passes(self):
+        class Seq(FakeVM):
+            n = 0
+            def run(self, cmd, timeout=60):
+                if "-p ActiveState" in cmd:
+                    Seq.n += 1
+                    return (0, "ActiveState=activating") if Seq.n < 3 else (0, "ActiveState=active\nResult=success")
+                return super().run(cmd, timeout)
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        orig = gate.time.sleep
+        gate.time.sleep = lambda s: None
+        try:
+            gate.check_state_mount(lab, Seq([]), "t")
+        finally:
+            gate.time.sleep = orig
+        self.assertGreaterEqual(Seq.n, 3)
+
+    def test_diagnostics_redacted_bounded_and_failures_do_not_mask(self):
+        class Boom(FakeVM):
+            def run(self, cmd, timeout=60):
+                if "lsblk" in cmd:
+                    raise TimeoutError("x")
+                if "journalctl" in cmd:
+                    return (0, "pw=" + StateStartupTests.PW + " " + "A" * 10000)
+                return super().run(cmd, timeout)
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        lab.secrets_.append(self.PW)
+        d = gate.collect_state_diagnostics(lab, Boom([]), "t")
+        self.assertNotIn(self.PW, json.dumps(lab.ev))
+        self.assertLessEqual(len(d["journal_hoss_state"]["output"]), gate.DIAG_MAX)
+        self.assertIn("error", d["lsblk"])
+
+    def test_commands_are_fixed_and_exclude_secrets(self):
+        joined = " ".join(c for _, c in gate.DIAG_CMDS)
+        for bad in ("kubeconfig", "shadow", "token", "seed", "k3s.service", "-u hoss-k3s"):
+            self.assertNotIn(bad, joined.replace("hoss-k3s.service -p", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
