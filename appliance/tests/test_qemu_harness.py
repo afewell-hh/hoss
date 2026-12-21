@@ -333,6 +333,10 @@ GOOD_PODS = "kube-system  coredns-1  1/1  Running  0  5m\nkube-system  helper-x 
 READY = ("get nodes", (0, "hoss-1   Ready   control-plane   2m"))
 
 
+GOOD_IMGS = json.dumps({"images": [{"id": "sha256:a", "repoTags": ["docker.io/rancher/mirrored-pause:3.6"]},
+                                   {"id": "sha256:b", "repoTags": ["docker.io/rancher/mirrored-coredns-coredns:1.12"]}]})
+
+
 def probe(answers, tag="t"):
     lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
     try:
@@ -359,12 +363,12 @@ class ProbeIntegrityTests(Base):
 
     def test_verify_node_control_passes(self):
         lab, err = probe([READY, ("is-active", (0, "active")), ("get pods", (0, GOOD_PODS)), ("command -v curl", (0, "")),
-                          ("CURLRC", (0, "CURLRC=28")), ("crictl", (0, "docker.io/rancher/mirrored-pause 3.6"))])
+                          ("CURLRC", (0, "CURLRC=28")), ("crictl", (0, GOOD_IMGS))])
         self.assertIsNone(err)
 
     def _fails_at(self, **over):
         base = dict([READY, ("is-active", (0, "active")), ("get pods", (0, GOOD_PODS)), ("command -v curl", (0, "")),
-                     ("CURLRC", (0, "CURLRC=28")), ("crictl", (0, "rancher")) ])
+                     ("CURLRC", (0, "CURLRC=28")), ("crictl", (0, GOOD_IMGS))])
         base.update(over)
         answers = [(k, v) for k, v in base.items()]
         orig, gate.time.sleep = gate.time.sleep, lambda s: None
@@ -387,6 +391,19 @@ class ProbeIntegrityTests(Base):
     def test_failed_crictl_is_not_image_evidence(self):
         self.assertEqual(self._fails_at(crictl=(1, "rancher not found: rancher")), "t: images imported from airgap tarball")
 
+    def test_bad_image_inventories_fail(self):
+        for rc, out in ((0, ""), (0, "rancher"), (0, "{}"), (0, '{"images": []}'), (0, '{"images": [{"repoTags": []}]}'),
+                        (0, '{"images": [{"repoTags": ["docker.io/rancher/mirrored-pause:3.6"]}]}'), (0, "[1]"), (1, GOOD_IMGS)):
+            with self.assertRaises(gate.InstrumentationError, msg=repr((rc, out))):
+                gate.check_images(rc, out)
+        self.assertEqual(gate.check_images(0, GOOD_IMGS), 2)
+
+    def test_crictl_uses_hoss_data_dir_not_default(self):
+        self.assertIn("K3S_DATA_DIR=/var/lib/hoss/k3s", gate.CRICTL_CMD)
+        self.assertNotIn("/var/lib/rancher", gate.CRICTL_CMD)
+        self.assertIn("-o json", gate.CRICTL_CMD)
+        self.assertNotIn("2>&1", gate.CRICTL_CMD)   # stderr must not contaminate the JSON
+
     def test_persistent_bad_pod_query_fails_after_bounded_wait(self):
         clock = [1000.0]
         orig = gate.time.time, gate.time.sleep
@@ -406,7 +423,7 @@ class ProbeIntegrityTests(Base):
                     Seq.n += 1
                     return (0, GOOD_PODS + "\nkube-system  svc-x  0/1  ContainerCreating  0  1s") if Seq.n < 3 else (0, GOOD_PODS)
                 return super().run(cmd, timeout)
-        answers = [READY, ("is-active", (0, "active")), ("command -v curl", (0, "")), ("CURLRC", (0, "CURLRC=28")), ("crictl", (0, "rancher"))]
+        answers = [READY, ("is-active", (0, "active")), ("command -v curl", (0, "")), ("CURLRC", (0, "CURLRC=28")), ("crictl", (0, GOOD_IMGS))]
         lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
         orig, gate.time.sleep = gate.time.sleep, lambda s: None
         try:

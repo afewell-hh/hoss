@@ -563,6 +563,33 @@ def check_pods(rc, text):
     return len(rows), len(bad)
 
 
+# k3s runs with --data-dir=/var/lib/hoss/k3s. The `k3s crictl` wrapper locates its extracted crictl.yaml under the data
+# dir taken from K3S_DATA_DIR (default /var/lib/rancher/k3s, which does not exist here: observed failure
+# "stat /var/lib/rancher/k3s/data/<hash>/bin/crictl.yaml"). stderr is NOT merged so JSON stays parseable.
+CRICTL_CMD = "K3S_DATA_DIR=/var/lib/hoss/k3s /var/lib/hoss/bin/k3s crictl images -o json 2>/dev/null"
+REQUIRED_IMAGES = ("mirrored-pause", "mirrored-coredns")   # core images in the pinned k3s airgap tarball
+
+
+def check_images(rc, text):
+    """Validate `crictl images -o json` from the HOSS containerd. Returns image count; raises on any fault.
+    Proves: query succeeded against the HOSS runtime and the core pause/coredns images are present (offline,
+    so they were imported from the airgap tarball). Does not prove every tarball image was imported."""
+    if rc != 0:
+        raise InstrumentationError(f"crictl query failed (exit {rc})")
+    try:
+        doc = json.loads(text)
+        images = doc["images"]
+        tags = [t for i in images for t in i.get("repoTags", [])]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise InstrumentationError("crictl output is not a valid image inventory")
+    if not images or not tags:
+        raise InstrumentationError("crictl image inventory is empty")
+    for need in REQUIRED_IMAGES:
+        if not any(need in t for t in tags):
+            raise InstrumentationError(f"expected core image missing: {need}")
+    return len(images)
+
+
 EGRESS_BLOCKED_CURL_RC = (7, 28)   # couldn't connect / timed out; anything else is not isolation evidence
 
 
@@ -591,8 +618,13 @@ def verify_node(lab, vm, tag):
     rc, body = vm.run("curl -sS -m 8 -o /dev/null https://1.1.1.1/ >/dev/null 2>&1; echo CURLRC=$?")
     m = re.search(r"CURLRC=(\d+)", body)
     lab.step(f"{tag}: guest egress blocked", bool(m) and int(m.group(1)) in EGRESS_BLOCKED_CURL_RC, curl_rc=m.group(1) if m else None)
-    rc, imgs = vm.run("/var/lib/hoss/bin/k3s crictl images 2>&1")  # images came from the ISO payload
-    lab.step(f"{tag}: images imported from airgap tarball", rc == 0 and "rancher" in imgs)
+    rc, imgs = vm.run(CRICTL_CMD)  # HOSS k3s containerd inventory; images can only have come from the ISO payload (no egress)
+    try:
+        n_img = check_images(rc, imgs)
+        ok, err = True, None
+    except InstrumentationError as e:
+        n_img, ok, err = 0, False, str(e)
+    lab.step(f"{tag}: images imported from airgap tarball", ok, images=n_img, error=err)
     return out
 
 
