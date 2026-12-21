@@ -21,7 +21,8 @@ All external repositories were read only; nothing was built, run, or downloaded 
 2. **Do not call `hhfab build`.** It cannot produce a HOSS appliance and would violate the no-secrets-in-ISO rule (§4). HOSS owns its own small builder and re-uses *ideas* and a few Apache-2.0 patterns (§5).
 3. **Commands:** `hossfab init`, `hossfab validate`, `hossfab build` (+ `--version`) only [P]. Everything else is out of scope for the first slice.
 4. **One ISO, no secrets.** The ISO is a public, reproducible artifact. All identity (admin password hash, SSH keys, join/registry tokens, any external-service credentials) is supplied at install time through a separate **seed** volume (§7) or generated on the node at first boot. [P]
-5. **First slice:** one QEMU VM, one ISO, one jumpbox host; single disk; GitOps/telemetry services `none` (hooks reserved, §9). [P]
+5. **First slice (#78 smallest slice):** one QEMU appliance VM, one ISO, one nonprivileged jumpbox; single disk; GitOps/telemetry services `none` (hooks reserved, §9). The slice's proof is an **authenticated `kubectl --context hoss get nodes` run from the jumpbox as a non-root user** (§8a). [P]
+6. **Legacy Demon app pack is optional, not a prerequisite.** Legacy behavior is preserved (the released pack is consumed unchanged and read-only) but bundling it is controlled by `app_pack.mode: none | bundled`; the first-slice acceptance (T4-T6) passes with `none`. A `bundled` build adds its own checks (T10) that do not gate the first slice. [P]
 
 ## 3. Verified facts about upstream Fabricator (`hhfab build`)
 
@@ -64,7 +65,7 @@ All [V] at `aa61846`.
                   │                         ISO payload (all public):
                   │                          Flatcar live+image, base Ignition (no identity),
                   │                          hoss-install (installer), k3s + airgap imgs,
-                  │                          HOSS app-pack images/manifests (v0.2.0 unchanged)
+                  │                          [optional] HOSS app-pack images/manifests (v0.2.0 unchanged, app_pack.mode=bundled)
                   └───────────────────────────────┬────────────────────────────────┘
         install time (QEMU VM)                    ▼
    seed volume (HOSS-SEED FAT vol) ──► hoss-install ──► per-node Ignition ──► Flatcar on disk
@@ -135,10 +136,21 @@ Residual risks [U]: the installed Ignition on disk contains the password hash (a
 | Base OS | Flatcar Container Linux **stable `v4757.2.6`** | Upstream pin `versions.go:76`; **[U]** existence/signature of the release artifact is confirmed at build time in #82 |
 | Kubernetes | k3s **`v1.37.3-k3s1`**, single server, `--disable=servicelb,traefik` | Upstream pin `versions.go:53`, flags `control_install.go:213`. **[U]** I could not verify this tag exists; #82 must confirm or lower the pin. Pins live only in `hossfab.yaml`. |
 | Storage | Single disk. Flatcar root as shipped; partition 9 recreated as largest, label `HOSS-STATE`, ext4, mounted at `/var/lib/hoss` with k3s data dir and local-path provisioner on it. Min 40 GiB state. | Mirrors `os_install.go:193-199`. Multi-disk/Longhorn/ZFS out of scope. |
-| Airgap | ISO carries k3s binary, k3s airgap images tarball, HOSS app-pack images + manifests, all digest-listed in the manifest; node needs no network to reach Ready. Auto-import via k3s `agent/images/` and static manifests dir. | `control_install.go:140-170` pattern |
-| App pack | Released Demon app pack (`app-pack/`, v0.2.0) consumed unchanged, read-only. | Guardrail |
+| Airgap | ISO carries k3s binary, k3s airgap images tarball and, only when `app_pack.mode: bundled`, HOSS app-pack images + manifests, all digest-listed in the manifest; node needs no network to reach Ready. Auto-import via k3s `agent/images/` and static manifests dir. | `control_install.go:140-170` pattern |
+| App pack | Optional (`app_pack.mode: none` default for the first slice, `bundled` to preserve legacy behavior). When bundled, the released Demon app pack (`app-pack/`, v0.2.0) is consumed unchanged, read-only. Never a prerequisite for node Ready, jumpbox access or `kubectl get nodes`. | Guardrail; #78 smallest slice |
 | Network | DHCP default; static via seed. No Fabric mgmt/dummy/VIP networking. | §3 |
 | Arch / boot | x86_64, UEFI only (matches El Torito EFI-only upstream, `build.go:411-425` (EFI entry at :418-420)). | |
+
+## 8a. Minimal jumpbox, identity and `hoss` context contract [P]
+
+Defines only what the first slice needs; identity details remain subject to #80 synthesis.
+
+- **Jumpbox:** a separate Linux host or VM (not the appliance) with `kubectl` and `ssh` clients, reachable from the operator and with a network path to the appliance (SSH 22, API 6443). It is used by a **nonprivileged** user (no root, no sudo, not in a docker/k3s group). Provisioning of the jumpbox is manual in #82 and automated later (see ownership).
+- **Appliance-side identity:** a first-boot unit (after k3s is Ready) creates a ServiceAccount `hoss-jumpbox` in `kube-system`, a ClusterRole granting only `get,list,watch` on `nodes` (extendable later), the binding, and a long-lived token Secret. It writes a kubeconfig (cluster `hoss`, user `hoss-jumpbox`, context `hoss`, server `https://<node-address>:6443`, CA embedded) to the seeded admin user's home, mode 0600. The token is generated at runtime on the node; it is never in the ISO, the seed or `hossfab.yaml`. k3s's root-only admin kubeconfig is not handed to the jumpbox.
+- **Reachability / TLS:** the k3s serving cert must include the address used by the jumpbox, so the seed's `hostname`/`network` values (or an optional `api_san` seed key) feed `--tls-san`. **[U]** exact SAN mechanics, confirmed in #82.
+- **Jumpbox context:** the operator copies the kubeconfig with `scp` using the seed SSH key and merges it as context `hoss` (`KUBECONFIG=... kubectl config view --flatten`). Expected: `kubectl --context hoss get nodes` lists one node `Ready`; the same call without credentials (or with a wrong token) is rejected (`Unauthorized`/`Forbidden`), proving authentication is real.
+- **Ownership:** #79 (this ADR) defines the contract. **#82** proves it by hand (bootstrap proof below). **#83** owns the later automation: jumpbox provisioning, kubeconfig retrieval/merge, token rotation and any identity-provider integration; #80 may replace the static token with its identity model.
+- **Bootstrap proof required in #82 (first-slice gate):** T4, T5, T5b, T6 with `app_pack.mode: none`. Legacy app-pack checks (T10) are a separate, non-gating follow-up.
 
 ## 9. Selecting existing GitOps/telemetry services later [P]
 
@@ -146,7 +158,9 @@ Residual risks [U]: the installed Ignition on disk contains the password hash (a
 
 ## 10. Offline QEMU boot/reboot test plan (to be executed in #82; nothing run in #79)
 
-Host: Linux x86_64 with KVM, `qemu-system-x86_64`, OVMF, `mtools`. **No cloud, no live fabric.** Network: QEMU `-nic none` for the offline proof, and a variant with user-mode networking and `restrict=on`.
+Host: Linux x86_64 with KVM, `qemu-system-x86_64`, OVMF, `mtools`. **No cloud, no live fabric.** Two network variants: (a) **no-egress reachable network** for T5/T6: the appliance VM and a jumpbox VM (or a nonprivileged account on the host) share an isolated host-only path, e.g. `-netdev socket,listen=127.0.0.1:<port>` / `connect=` between two VMs, or a tap on a bridge with no uplink and no NAT/route; for a single-VM variant `-netdev user,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:6443-:6443`. Egress must be demonstrably absent (guest `curl` to an external address fails). (b) **`-nic none`** isolated boot, a separate check (T5b) that proves boot only.
+
+Nothing in this section has been executed. Known blockers for #82: local VM capacity (KVM host with the resources below) is not confirmed to exist, and Flatcar/k3s version availability is unverified [U]; #82 must report either as blocked rather than substitute silently.
 
 | # | Step | Pass criteria |
 |---|---|---|
@@ -154,11 +168,13 @@ Host: Linux x86_64 with KVM, `qemu-system-x86_64`, OVMF, `mtools`. **No cloud, n
 | T2 | `hossfab build` clean, then again with canary secrets planted in env, cache and app-pack input | clean run: manifest lists every artifact with matching digests, scan `clean`; canary run: exit 6 per canary, output deleted |
 | T3 | Boot ISO with **no seed**, and with a wrongly named/oversized seed file | install refuses with explicit message; target disk unmodified (hash before/after) |
 | T4 | Boot ISO + seed (`-drive` FAT labelled `HOSS-SEED`) onto blank 60 GiB qcow2 | installer completes; VM reboots from disk |
-| T5 | First boot, `-nic none` | SSH via console/serial login with seed key; k3s Ready ≤ 10 min; app-pack pods Running from imported images, zero image pulls |
-| T6 | Write a marker file in `/var/lib/hoss` and a k3s object; `reboot`, then hard `poweroff`/start | both survive; k3s Ready again ≤ 5 min |
+| T5 | First boot on the no-egress reachable network (variant a), `app_pack.mode: none`. From the jumpbox as a nonprivileged user (`id -u` ≠ 0): `ssh -i <seed-key> -o IdentitiesOnly=yes admin@<node> 'systemctl is-active k3s; sudo k3s kubectl get nodes'`; then `scp admin@<node>:<kubeconfig> .` and merge as context `hoss`; `kubectl --context hoss get nodes`; negative: `kubectl --context hoss --token=wrong get nodes` | SSH succeeds with the seed key (console login does not count); password login and unknown keys rejected; node `Ready` ≤ 10 min; `--context hoss get nodes` shows 1 node `Ready`; wrong token rejected; guest has no egress; no image pulls from outside (k3s images imported from ISO payload) |
+| T5b | Isolated boot, `-nic none` (separate variant) | Boots from disk, serial console login with the seed's credentials works, k3s reaches Ready (`k3s kubectl get nodes` locally on the console). **Proves boot only: it makes no SSH or jumpbox claim.** |
+| T6 | After T5: write a marker file in `/var/lib/hoss` and a k3s object; `reboot`, then hard `poweroff`/start. After **each**, repeat T5's SSH and `kubectl --context hoss get nodes` commands from the jumpbox | marker and object survive; SSH and authenticated `get nodes` work again with the same kubeconfig/token; node Ready ≤ 5 min |
 | T7 | Boot installed disk **without** seed attached | still boots and logs in (seed is not needed after install) |
 | T8 | `strings`/scan the ISO and the installed disk's non-state partitions for the seed's hash and token | hash absent from ISO; present only in on-disk Ignition |
 | T9 | Corrupt one artifact in cache | `build` exits 5 |
+| T10 | **Non-gating, legacy.** Build with `app_pack.mode: bundled`, repeat T4-T5 | app-pack pods Running from imported images, zero image pulls; first slice is unaffected if this fails |
 
 Evidence to attach in #82: commands, QEMU command lines, serial logs, ISO sha256, manifest, timings.
 
@@ -172,9 +188,9 @@ Kept: 3 commands, 1 config file, 1 seed file, 1 manifest. Cut from v1: USB/manua
 
 | Acceptance criterion | Evidence |
 |---|---|
-| Short ADR + one redacted example config specifying `init/validate/build`, ISO contents, runtime secret injection, persistent state, version pins, error behavior | This file §5 (commands, exit codes, errors), §4 diagram + §8 (ISO contents, state, airgap, pins), §7 (secret injection); [example](installer-contract.example.yaml) |
+| Short ADR + one redacted example config specifying `init/validate/build`, ISO contents, runtime secret injection, persistent state, version pins, error behavior | This file §5 (commands, exit codes, errors), §4 diagram + §8 (ISO contents, state, airgap, pins), §7 (secret injection), §8a (jumpbox/`hoss` context, #83 ownership); [example](installer-contract.example.yaml) |
 | Dependency diagram names reusable Fabricator ideas/code vs HOSS-owned; explicit answer on direct `hhfab build` with source evidence | §4 diagram and Apache-2.0 notes; §3 "Is direct use of `hhfab build` possible?" table with `file:line` at `aa61846` |
-| Offline QEMU boot/reboot test plan and resource estimate concrete; no cloud build/live fabric launched | §10 (T1-T9 plus estimate). Nothing was executed or launched in this story |
+| Offline QEMU boot/reboot test plan and resource estimate concrete; no cloud build/live fabric launched | §10 (T1-T10 plus estimate; T5/T5b/T6 gate the first slice). Nothing was executed or launched in this story. Blockers kept explicit: version availability and local VM capacity |
 | Independent source review challenges complexity and no-secrets-in-ISO | §13 |
 
 ## 13. Independent source review log
@@ -195,7 +211,7 @@ A separate reviewer agent (given only this document and upstream, not the author
 | 17 | low | "Reproducible" unsupported | Downgraded (§6.4) |
 | 1-3,6,7,10,16,18 | low | Path ambiguity, citation ranges, [V] over-claims, entropy false positives, public-key lint, T1 cases | Fixed in text/tests |
 
-Codex review of the PR head is requested separately and is not claimed here.
+Lead source review of `3bc112d` found two gaps, addressed in this revision: (1) legacy app pack was a first-slice prerequisite and the jumpbox/`hoss` context was undefined → §2.5-6, §8, §8a, T10; (2) T5 claimed SSH via console with `-nic none` → T5/T5b/T6 split with real SSH and authenticated kubectl, repeated after reboot. Current-head Codex review is requested separately and is not claimed here.
 
 ## 14. Open unknowns
 
@@ -204,4 +220,6 @@ Codex review of the PR head is requested separately and is not claimed here.
 3. Whether an unpatched `flatcar-install` hangs in a non-Hedgehog live image; upstream patches it (`os_install.go:163-177`) (#82).
 4. labapp license terms (owner decision) before copying any labapp code.
 5. Whether `$y$` (yescrypt) hashes are accepted by the pinned Flatcar's Ignition/shadow stack; `$6$` is the safe default (#82).
-6. Reconciliation with identity (#80) and course (#81) contracts: seed schema keys `admin.*`, `gitops.*`, `telemetry.*` are proposals pending the epic synthesis.
+6. Jumpbox kubeconfig/token mechanics, `--tls-san` source and whether a static ServiceAccount token is acceptable to #80 (§8a); automation is #83.
+7. Local KVM/VM capacity for #82 is unconfirmed; if absent, #82 is blocked, not substituted.
+8. Reconciliation with identity (#80) and course (#81) contracts: seed schema keys `admin.*`, `gitops.*`, `telemetry.*` are proposals pending the epic synthesis.

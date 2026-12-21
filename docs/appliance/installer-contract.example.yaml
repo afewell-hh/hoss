@@ -16,7 +16,10 @@ versions:                           # exact pins; floating tags are a validation
   hoss_appliance: "0.1.0-dev"
   flatcar: "v4757.2.6"              # upstream Fabricator pin at aa61846 (pkg/fab/versions.go:76); channel stable
   k3s: "v1.37.3-k3s1"               # upstream pin at aa61846 (versions.go:53); UNVERIFIED, confirm in #82
-  hoss_app_pack: "v0.2.0"           # released Demon app pack; consumed read-only
+  hoss_app_pack: "v0.2.0"           # released Demon app pack; consumed read-only; used only if app_pack.mode=bundled
+
+app_pack:
+  mode: none                        # none | bundled. Legacy Demon pack is optional; first slice uses none
 
 artifacts:                          # every entry needs a digest; build fails on mismatch
   - name: flatcar-image
@@ -28,7 +31,7 @@ artifacts:                          # every entry needs a digest; build fails on
   - name: k3s-airgap-images
     source: "<k3s-airgap-ref>"
     sha256: "<64-hex-redacted>"
-  - name: hoss-app-pack-images
+  - name: hoss-app-pack-images      # required only when app_pack.mode=bundled
     source: "<oci-ref-or-local-tar>"
     sha256: "<64-hex-redacted>"
 
@@ -45,8 +48,14 @@ identity:
   seed:
     label: HOSS-SEED                # second removable FAT volume, single file seed.yaml
     required_keys: [admin.password_hash, admin.ssh_authorized_keys]
-    optional_keys: [hostname, network]
+    optional_keys: [hostname, network, api_san]
   secrets_in_iso: forbidden         # not configurable; present only to make intent explicit
+
+jumpbox:                            # non-secret contract only (installer-contract.md §8a); automation is #83
+  kube_context: hoss                # context name the nonprivileged jumpbox user runs: kubectl --context hoss get nodes
+  service_account: hoss-jumpbox     # created on the node at first boot; token generated at runtime, never in ISO/seed/this file
+  cluster_role_rules: [{resources: [nodes], verbs: [get, list, watch]}]
+  api_port: 6443
 
 services:                           # later-selection hook; first slice supports "none" only
   gitops:
