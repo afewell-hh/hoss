@@ -1,0 +1,112 @@
+# NetBox + Hedgehog plugin: compatibility and object authority (research for #80)
+
+Status: **research / proposal, pending review**. Parent epic: #78. Guardrails: source review only; no live fabric changes, no NetBox in the first boot ISO slice, no downstream implementation (#86).
+
+Labels used below: **[V]** verified by reading pinned source (path + revision cited); **[P]** proposal; **[U]** unknown / not verified.
+
+## 1. Pinned sources (all read-only research)
+
+| Short name | Repo @ exact revision | Note |
+|---|---|---|
+| plugin | https://github.com/afewell-hh/hh-netbox-plugin @ `88690f76df4898fe2a91d820b62c2019a85924c5` (main, 2026-12-20; `git describe`: `release-2026-08-30-diet-rack-placement-234-g88690f7`) | Also tag `v0.2.0` = `f76c7cb3243484c81096ddc1ba0f6ac855c0b960` (not analysed in depth) |
+| netbox-docker | https://github.com/netbox-community/netbox-docker @ `7d6f00662c90c9294911182935d41a6e66f8896b` (tag `3.4.2`) | The plugin CI pins this same SHA |
+| netbox | https://github.com/netbox-community/netbox @ `970f2bd4edc9a49c774d7792c01ae3598466d24f` (tag `v4.4.8`) | |
+| fabricator | https://github.com/githedgehog/fabricator @ `aa61846da7f2ff87d9b0010792bef6de0dfda349` (HEAD at research time) | Pins Fabric `v0.148.2` |
+| fabric | https://github.com/githedgehog/fabric @ tag `v0.148.2` = `10e0eef0a7ae1ad85f1b05f2bd923268be3e349d` | API types read via fabricator `vendor/go.githedgehog.com/fabric/api/` |
+| helm chart (candidate) | https://github.com/bootc/netbox-chart @ `505d008de1c2228c624898be4f23b8e5dbfa794c` | `charts/netbox/Chart.yaml`: chart `8.5.0`, appVersion `v4.7.7` |
+
+## 2. Compatibility matrix
+
+| Component | Version | Status | Evidence |
+|---|---|---|---|
+| NetBox | **4.4.8** (image `netboxcommunity/netbox:v4.4-3.4.2`, netbox-docker 3.4.2) | **Supported (only pair the plugin's CI exercises)** [V] | plugin `.github/workflows/ci-diet-tests.yml` L27-37 ("Pin HNP's NetBox 4.4.8 / netbox-docker 3.4.2 baseline", `VERSION=v4.4-3.4.2`); `scripts/prove_reaper_lane.py` L26 pins `v4.4-3.4.2@sha256:14c2de3f...` |
+| NetBox | 4.3.x (`v4.3-3.3.0`) | **Untested by current CI** [V] | Only referenced in `Dockerfile.custom` L2 and older docs (`INSTALLATION.md`: "4.3+") |
+| NetBox | 4.0-4.2, 4.5+ (incl. 4.7.7) | **Untested / unsupported** [V]; plugin declares no `min_version`/`max_version` in `netbox_hedgehog/__init__.py` (`HedgehogPluginConfig`), so NetBox will not refuse a wrong pair; docs say "4.0+" without evidence | `docs/USER_GUIDE.md` L845 |
+| Plugin | `netbox-hedgehog` — `setup.py` says `0.1.0`, `PluginConfig.version` says `0.2.0` | Version metadata inconsistent [V] | `setup.py`; `netbox_hedgehog/__init__.py` |
+| Plugin packaging | No published wheel/PyPI/OCI artifact found; CI and compose **bind-mount the source dir** `netbox_hedgehog/` read-only into `/opt/netbox/netbox/netbox_hedgehog` and set `PLUGINS=['netbox_hedgehog']` | Appliance needs a pinned, built artifact — **gap** [V]/[P] | CI L40-60; `dev-setup/docker-compose.override.yml`; `Dockerfile.custom` (older: pip-installs `kubernetes==24.2.0` into NetBox venv; `setup.py` requires `kubernetes>=24.0.0`, `pyyaml>=6`, `jsonschema>=4`) |
+| Python | NetBox 4.4.8: `requires-python >=3.10`, classifiers 3.10/3.11/3.12; Django 5.2.9 | [V] | netbox `pyproject.toml` L7-20, `requirements.txt`; docs `installation/index.md` L30-32 (PostgreSQL 14+, Redis 4.0+) |
+| Python | Plugin: `python_requires>=3.8`, classifiers 3.8-3.11 (CI browser job uses 3.10) | Declared range is wider than, and partly outside, NetBox 4.4.8's; effective range = intersection **3.10-3.11 declared**; 3.12 untested by plugin metadata [V] | `setup.py`; `.github/workflows/browser-ux-tests.yml` L37 |
+| Python (image) | netbox-docker 3.4.2 builds on `docker.io/ubuntu:24.04` (default `DOCKER_FROM`) | Exact in-image Python **[U]** (24.04 normally ships 3.12; not verified by running the image) | netbox-docker `build.sh` L220 |
+| PostgreSQL | `postgres:17-alpine` | [V] (netbox-docker compose); NetBox requires 14+ | netbox-docker `docker-compose.yml` L37 |
+| Redis-compatible | `valkey/valkey:8.1-alpine` x2 (queue + cache) | [V]; NetBox requires Redis 4.0+ | same file L50, L65 |
+| Fabric API groups the plugin reads/writes | `vpc.githedgehog.com/v1beta1`, `wiring.githedgehog.com/v1beta1` | [V] | plugin `utils/kubernetes.py` L351-363 (`crd_types`), `utils/reconciliation.py` L28-41 |
+| Fabric release | Plugin pins **no** Fabric release; nearest signal: CI installs latest `hhfab` via `curl https://i.hhdev.io/hhfab` (unpinned) | **[U] — plugin-vs-Fabric version pair unproven** | CI L63-67, L237-243 |
+| Fabric (appliance target) | Fabricator pins Fabric `v0.148.2` (`FabricVersion`) | [V] for fabricator; **plugin compatibility with v0.148.2 untested** | fabricator `pkg/fab/versions.go` L23 |
+| Fabric API groups in v0.148.2 | `vpc`, `wiring`, `dhcp`, `agent` = `v1beta1`; `gateway` = `v1alpha1` | [V]; plugin has **no coverage** of `gateway`/`agent`/`dhcp` | fabricator `vendor/go.githedgehog.com/fabric/api/*/*/groupversion_info.go` |
+| Helm chart | bootc/netbox-chart `8.5.0` defaults to NetBox `v4.7.7` | **Blocker for the chart route** unless the image is overridden to 4.4.8 (itself **untested** with the plugin) [V] | chart `charts/netbox/Chart.yaml` |
+| hhfab in NetBox container | Plugin's `services/hhfab.py` shells out to `hhfab init --dev` / `hhfab validate`; CI copies host binary into the container | Not in stock NetBox image; appliance must pin/ship it or disable that feature [V] | `services/hhfab.py`; CI L99-105 |
+
+**Blockers (not silently substituted):**
+- **B1** Any NetBox other than 4.4.8 (including chart default 4.7.7) with this plugin revision is unsupported until the plugin's CI passes on it.
+- **B2** No plugin-vs-Fabric `v0.148.2` run exists. A pair test (read-only list of the vpc/wiring CRDs on a disposable fabric) is required before #86.
+- **B3** No built, versioned plugin artifact; bind-mounted source is not an offline-installable unit.
+- **B4** Plugin version metadata disagrees (`0.1.0` vs `0.2.0`) and no `min_version`/`max_version` guard exists.
+
+## 3. Actual sync / write paths in the plugin [V]
+
+Reading `netbox_hedgehog/urls.py` (imports at L1-45) at the pinned SHA:
+
+- **Routed sync** is `simple_sync.SimpleFabricSyncView` → `utils/kubernetes.py: KubernetesSync.sync_all_crds` (L368): **K8s → NetBox**, `list_namespaced_custom_object` for the 12 vpc/wiring kinds in one namespace (default `default`) and import into NetBox models. Read-only against the fabric. Triggered by a user POST; the plugin's `sync_interval`/`enable_webhooks` settings and model field exist but I found no scheduler/webhook wiring consuming them (**[U]**: not exhaustively confirmed; `reconciliation.schedule_reconciliation` only returns a dict, L375-387).
+- **Write-capable code that exists:** `KubernetesClient.apply_crd` (L106: get → `patch_namespaced_custom_object` else `create_namespaced_custom_object`) and `delete_crd` (L254); `ReconciliationManager` (`utils/reconciliation.py` L252/265: patch/create, stamps annotation `netbox.githedgehog.com/sync-time`). Callers: `views/vpc_views.py`, `views/wiring_views.py`, `views/fabric_views.py`, `views/sync_views.py`.
+- **These write callers are not imported by `urls.py`** (the `crd_views` routes are commented out at L45/L145-148), so they appear unreachable from the UI at this SHA. **[U]**: other entry points (management commands, API) were not found but not proven absent. They also look defective: `vpc_views.py` L374 does `success, message = k8s_client.apply_crd(manifest)` while `apply_crd` takes a model instance and returns a dict. Treat direct write as **unproven**.
+- **Credentials:** the fabric token is stored in a NetBox DB `TextField` (`models/fabric.py` L51), excluded from the changelog (L231) but present in DB backups; `get_kubernetes_config` (L239-261) disables TLS verification for `172.18.0.1` hosts. Backups of NetBox's DB are therefore secret-bearing.
+- **Other writers in NetBox:** topology planning generates devices/cables; `services/yaml_generator.py`, `export_wiring_yaml` and `interchange.py` emit wiring YAML (vpc/wiring/Fabric documents); `hhfab validate` is run in a temp dir. Export is file generation, not cluster apply.
+
+## 4. Proposed object authority [P]
+
+**Decision for the initial release: Git is the sole writer of Fabric CRs; NetBox is read-mostly inventory/design; the plugin's cluster write paths stay disabled.**
+
+| Data | Authoritative writer | Others |
+|---|---|---|
+| Fabric CRs (vpc/wiring/…) desired state | **Git (Gitea) via PR, applied by ArgoCD** | NetBox, operators: read-only on the cluster |
+| Fabric runtime/status | Fabric controller (cluster) | NetBox/Grafana read |
+| Physical inventory, racks, cabling plan, device metadata | **NetBox** | Git never edits it; Fabric never reads it |
+| Rendered wiring YAML | Generated from NetBox (plugin export) → **proposed as a PR** to Git by a human or a bot | Not applied by NetBox |
+
+Mechanics: ArgoCD Application for the fabric namespace uses automated sync; the NetBox service account on the fabric is a **read-only** ClusterRole (get/list/watch on vpc/wiring groups only), so a stray `apply_crd` is rejected by RBAC rather than relying on code paths being off. The Git-PR generator is a future story, not part of #80.
+
+**Conditions to later allow direct NetBox writes (all required):** (1) B1-B4 resolved with a passing pair test; (2) a single declared owner per object kind, with ArgoCD `ignoreDifferences`/exclusion or field-manager separation for that kind; (3) the conflict test below passes repeatedly; (4) `apply_crd`/`delete_crd` caller signatures fixed and covered by tests; (5) per-fabric opt-in and audit logging; (6) admin review. Until then no write RBAC is granted.
+
+## 5. Worked object flow and conflict test [P]
+
+Example: operator adds `VPC demo-a` (`vpc.githedgehog.com/v1beta1`, ns `default`).
+
+1. NetBox (writer: operator) holds rack/server inventory for the servers that will attach. No Fabric write.
+2. Operator (or generator bot) opens a Git PR adding `vpcs/demo-a.yaml`. **Writer of Git:** human/bot via PR; merge by reviewer.
+3. ArgoCD detects the new commit and **writes the VPC CR** to the Fabric Kubernetes API (`create`).
+4. Fabric controller reconciles and writes `status`.
+5. Plugin sync (user-triggered, read-only) lists VPCs from the API and **writes the NetBox mirror rows** (`KubernetesSync`, L368). NetBox does not write back to Git or the API.
+
+**Conflict test (to be executed later on a disposable fabric, not now):**
+- Setup: step 1-5 complete; ArgoCD app `Synced/Healthy`.
+- A: with the plugin's write path forced on in a throwaway NetBox (or with `kubectl apply` simulating it), change `spec.subnet` in the cluster out-of-band. Expect ArgoCD `OutOfSync` then self-heal to the Git value; NetBox mirror ends equal to Git after next sync.
+- B: with the proposed read-only RBAC, attempt `apply_crd` through the plugin: expect HTTP 403 from the API server, no object change, plugin `sync_error` set.
+- C: change in Git and simultaneously in NetBox: Git wins; NetBox row is overwritten by sync; no ArgoCD flapping (≥3 sync cycles, zero extra revisions).
+- Pass = no writes other than ArgoCD succeed; no `OutOfSync` loop; resourceVersion churn bounded.
+
+## 6. Install / upgrade / backup sketch [P unless marked]
+
+**Images/artifacts needed offline (all by digest in the implementation story):**
+- `docker.io/netboxcommunity/netbox:v4.4-3.4.2` (the plugin CI also pins `@sha256:14c2de3f179d8ed5b5722a76b6d7389c8c95bb8be46c600f3d7fe1f7698b4574` in `scripts/prove_reaper_lane.py` L26) [V]
+- `docker.io/postgres:17-alpine`, `docker.io/valkey/valkey:8.1-alpine` [V]
+- A derived image adding: the plugin built from a pinned revision, `kubernetes`, `pyyaml`, `jsonschema` wheels (pinned versions chosen at build time), and optionally an `hhfab` binary matching Fabric v0.148.2 [P]
+- Deployment form: netbox-docker compose is the only path verified against this plugin. For k3s, the bootc chart `8.5.0` (deps: bitnami `postgresql`, `valkey`, `common` OCI charts, `charts/netbox/Chart.yaml`) needs an image override to 4.4.8 and is **untested (B1)**; Bitnami chart image availability is **[U]**.
+- NetBox config: `PLUGINS=['netbox_hedgehog']`, `DATA_UPLOAD_MAX_MEMORY_SIZE >= 10 MiB` (`checks.py` raises `netbox_hedgehog.E001` otherwise) [V].
+
+**Persistent data:** PostgreSQL (all NetBox + plugin models, including the stored fabric token); NetBox volumes `netbox-media-files`, `netbox-reports-files`, `netbox-scripts-files`, and `netbox-postgres-data` (netbox-docker `docker-compose.yml` L17-19, L46, L76-82) [V]; Valkey volumes `netbox-redis-data`/`netbox-redis-cache-data` are queue/cache, rebuildable, not backed up; secrets (SECRET_KEY, DB/redis passwords) must be backed up separately.
+
+**Backup:** `pg_dump` (custom format) + media tarball + secret store export, taken together, with NetBox quiesced; restore into the same pinned image. Dump contains the fabric token, so encrypt it.
+
+**Upgrade:** pin both NetBox and plugin; upgrade only to a pair the plugin CI has passed; run `pg_dump` first; migrations run on start (plugin also runs `load_diet_reference_data` on every `post_migrate`, `__init__.py`); rollback = restore dump + previous image digest (NetBox migrations are not reversible in place).
+
+## 7. Acceptance mapping
+
+| Acceptance criterion | Evidence |
+|---|---|
+| Matrix names exact NetBox/plugin/Fabric/Python with supported/untested labels and source links | §1-§2 |
+| Worked object-flow showing writers of Git, ArgoCD, NetBox, Fabric API; conflict test specified | §4-§5 |
+| Install/upgrade + backup sketch listing images, charts, persistent data; unsupported pair is a blocker | §6, blockers B1-B4 in §2 |
+| Recommendation reviewed before the NetBox implementation story | **Open**: needs review on this PR before #86 starts |
+
+## 8. Explicit unknowns (not asserted)
+Plugin-vs-Fabric v0.148.2 behaviour; in-image Python version; whether any scheduler/webhook uses `sync_interval`; whether other entry points reach `apply_crd`; Bitnami chart image availability offline; full Valkey/volume layout beyond the compose lines cited; `v0.2.0` tag vs main differences.
