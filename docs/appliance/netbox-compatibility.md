@@ -161,13 +161,27 @@ Example: operator adds `VPC demo-a` (`vpc.githedgehog.com/v1beta1`, ns `default`
 1. `pg_dump` (custom format) of the NetBox database.
 2. Archive of the three writable file volumes, each separately: `netbox-media-files`, `netbox-reports-files`, `netbox-scripts-files`. The pinned compose file mounts them as distinct writable volumes (netbox-docker@`7d6f00662c90c9294911182935d41a6e66f8896b` `docker-compose.yml` L17-19), so neither the DB dump nor the media archive contains custom script or report code (Codex thread r4999390879). Restoring the same image does not recover them.
 3. Secret store export (SECRET_KEY, DB/Redis passwords).
-4. A manifest recording the NetBox image digest, plugin revision, and a `sha256sum` list of every file in the scripts and reports volumes, taken at backup time.
+4. A manifest recording the NetBox image digest, plugin revision, and a `sha256sum` list of every file in the scripts and reports volumes, taken at backup time, plus a detached signature over it (see Backup authentication below).
 
 Alternative to item 2 for scripts/reports only: require them to be reproducibly provisioned from another backed-up source (e.g. a pinned Git revision baked into the derived image or synced at start), and record that revision in the manifest. Either way the restore must be verified as below; an unverified path does not count.
 
 Encrypt the dump (it contains the fabric token) and the secret export. Do not put secrets in the manifest.
 
-**Restore and verification (later, on a disposable host; **not run**) [P]:** restore into the same pinned image digest: `pg_restore` the dump, unpack the three volume archives into empty volumes, restore secrets, start. Then verify custom content explicitly:
+**Backup authentication (Codex security thread PRRT_kwDOP5PR1M7G8iqm) [P]:** the scripts and reports volumes are executable Python that NetBox imports, so a checksum list stored next to the archives proves nothing: whoever can write backup storage can replace a file and recompute it. Authenticity therefore comes from a signature made with a key that backup-storage writers do not hold.
+- **Signed object.** Extend the manifest (item 4) to list the SHA-256 of *every* backup artifact as stored (encrypted dump, media/scripts/reports archives, encrypted secrets export; encrypt first, then hash and sign), plus image digest, plugin revision, a backup timestamp and a monotonically increasing backup sequence number. The detached signature `manifest.sig` covers the manifest, so it transitively covers the whole set, including the per-file scripts/reports lists.
+- **Keys and trust channel.** The signing private key lives off the NetBox host and off backup storage (operator workstation, HSM or offline token); the NetBox host and the backup target never hold it. The matching public key (or `allowed_signers` file) with its fingerprint is distributed through the install trust channel: baked into the appliance image/installer media and recorded in the release evidence, never fetched from backup storage. Rotation is a new image or a signed update of that trust anchor; a key found only in the backup set is not trusted.
+- **Verify before any use.** Restore starts with signature verification of the manifest, then hash verification of every artifact against that manifest, all **before** unpacking any archive, running `pg_restore`, mounting volumes into a container, or starting services. Any failure aborts the restore (fail closed); no `--force`/skip option is offered. Example tooling (OpenSSH signatures, one option among several such as minisign; **not run**):
+  ```
+  # on the restore host, trust anchor from the install media (path illustrative)
+  ssh-keygen -Y verify -f /etc/hoss/backup_allowed_signers -I backup-signer \
+    -n hoss-netbox-backup -s manifest.sig < manifest.txt      # must print "Good" and exit 0
+  sha256sum -c artifacts.sha256                                # taken from the verified manifest; expect all OK
+  ```
+- **Freshness.** Restore refuses a manifest whose sequence number is lower than the last accepted one recorded on the host (rollback/replay of an older but validly signed set) unless an operator explicitly overrides and logs it. [U] where the last-accepted value is stored.
+- **Negative controls (all must fail closed, with no volume or database modified and no service started; **not run**):** (a) `manifest.sig` missing; (b) `manifest.sig` from a different key; (c) manifest edited after signing; (d) a scripts or reports archive modified (for example one `.py` added or changed) with the adjacent plain `sha256sum` list recomputed to match, which a checksum-only design would pass; (e) an archive missing or an extra unlisted archive; (f) public key taken from backup storage instead of the trust anchor must be rejected as a configuration error. Expected: verification step exits non-zero in every case, and the volumes/DB are byte-identical to before the attempt.
+- **Limit.** Signing authenticates origin and integrity of the set; it does not make a malicious but correctly signed script safe. Compromise of the signing key or of the host before backup time is out of scope here.
+
+**Restore and verification (later, on a disposable host; **not run**) [P]:** first run the authentication step above and continue only if it succeeds. Then restore into the same pinned image digest: `pg_restore` the dump, unpack the three volume archives into empty volumes, restore secrets, start. Then verify custom content explicitly (this checks restore completeness against the now-authenticated manifest; it is not the authentication step):
 ```
 # files present and byte-identical to the backup-time manifest
 docker compose exec -T netbox sh -c 'cd /opt/netbox/netbox/scripts && sha256sum -c -' < scripts.sha256   # expect all OK
@@ -177,7 +191,7 @@ docker compose exec -T netbox sh -c 'cd /opt/netbox/netbox/reports && sha256sum 
 ```
 In-container paths and the discovery check are **[U]** until verified on the disposable host. Negative control: restore with the scripts/reports archives omitted and confirm the checksum step fails, proving the check detects the gap.
 
-**Upgrade:** pin both NetBox and plugin; upgrade only to a pair the plugin CI has passed; run `pg_dump` first; migrations run on start (plugin also runs `load_diet_reference_data` on every `post_migrate`, `__init__.py`); rollback = restore the full backup set above (dump **and** media, scripts and reports volumes, secrets) + previous image digest, then run the same restore verification (NetBox migrations are not reversible in place). Take the backup set immediately before upgrade and keep its manifest.
+**Upgrade:** pin both NetBox and plugin; upgrade only to a pair the plugin CI has passed; run `pg_dump` first; migrations run on start (plugin also runs `load_diet_reference_data` on every `post_migrate`, `__init__.py`); rollback = authenticate the backup set (signed manifest, before unpacking anything), restore the full backup set above (dump **and** media, scripts and reports volumes, secrets) + previous image digest, then run the same restore verification (NetBox migrations are not reversible in place). Take the backup set immediately before upgrade and keep its manifest.
 
 ## 7. Acceptance mapping
 
@@ -189,4 +203,4 @@ In-container paths and the discovery check are **[U]** until verified on the dis
 | Recommendation reviewed before the NetBox implementation story | **Open**: needs review on this PR before #86 starts |
 
 ## 8. Explicit unknowns (not asserted)
-Plugin-vs-Fabric v0.148.2 behaviour; in-container script/report paths for the restore check; in-image Python version; whether any scheduler/webhook uses `sync_interval`; whether other entry points reach `apply_crd`; Bitnami chart image availability offline; full Valkey/volume layout beyond the compose lines cited; `v0.2.0` tag vs main differences.
+Plugin-vs-Fabric v0.148.2 behaviour; in-container script/report paths for the restore check; signing tool choice, key custody and where the last-accepted backup sequence is stored; in-image Python version; whether any scheduler/webhook uses `sync_interval`; whether other entry points reach `apply_crd`; Bitnami chart image availability offline; full Valkey/volume layout beyond the compose lines cited; `v0.2.0` tag vs main differences.
