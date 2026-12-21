@@ -128,7 +128,8 @@ say "target disk $DISK ($((bytes/1073741824)) GiB)"
 # ---- 5. per-node Ignition (identity generated/injected here, never in the ISO) ----
 # State is bound to a partition GUID generated now (never a public label): written to the GPT below and
 # into the installed Ignition mount unit. The k3s digest from the trust anchor is recorded in the installed
-# OS and re-checked by the service before every start, so a lookalike state volume cannot supply root code.
+# OS and re-checked by the service before every start. This covers ONLY bin/k3s: the rest of the state tree
+# (k3s data dir, auto-deployed manifests) is mutable and unauthenticated. See docs/appliance/BUILD-AND-TEST.md.
 STATE_GUID=$(cat /proc/sys/kernel/random/uuid)
 [[ $STATE_GUID =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || fail "cannot generate state partition GUID"
 K3S_SUM_SRC="data:,${K3S_SHA}%20%20%2Fvar%2Flib%2Fhoss%2Fbin%2Fk3s%0A"

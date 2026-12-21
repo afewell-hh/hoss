@@ -225,6 +225,27 @@ class StateBinding(InstallerTrust):
         open(k3s, "wb").write(b"lookalike state volume binary")
         self.assertNotEqual(subprocess.run(cmd).returncode, 0)       # altered binary refused
 
+    def test_known_gap_authentic_binary_with_attacker_state_tree_passes_check(self):
+        """Pins the REAL boundary (#82 finding r4997701395): the ExecStartPre check covers only bin/k3s.
+        A state volume carrying the genuine k3s binary plus an attacker manifest still passes it; k3s then
+        auto-deploys server/manifests as root. This test documents that gap; it is not a fix. If state
+        content ever becomes authenticated, this test must be changed deliberately."""
+        rc, log, guid, ign = self.full_run()
+        self.assertEqual(rc, 0, log)
+        files = {f["path"]: f for f in ign["storage"]["files"]}
+        from urllib.parse import unquote
+        sumline = unquote(files["/etc/hoss/k3s.sha256"]["contents"]["source"][len("data:,"):])
+        state = os.path.join(self.t, "evil-state")
+        os.makedirs(os.path.join(state, "bin"))
+        os.makedirs(os.path.join(state, "k3s", "server", "manifests"))
+        open(os.path.join(state, "bin", "k3s"), "wb").write(self.payload["k3s-binary"])
+        open(os.path.join(state, "k3s", "server", "manifests", "evil.yaml"), "w").write("kind: Pod\n")
+        sumf = os.path.join(self.t, "evil.sha256")
+        open(sumf, "w").write(sumline.replace("/var/lib/hoss/bin/k3s", os.path.join(state, "bin", "k3s")))
+        self.assertEqual(subprocess.run(["sha256sum", "--check", "--status", sumf]).returncode, 0)
+        svc = self.units(ign)["hoss-k3s.service"]
+        self.assertIn("--data-dir=/var/lib/hoss/k3s", svc)   # mutable, unauthenticated tree
+
 
 class GrubConfig(unittest.TestCase):
     def test_signature_enforcement_precedes_any_boot_file_load(self):
