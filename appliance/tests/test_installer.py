@@ -210,6 +210,48 @@ class GrubConfig(unittest.TestCase):
         self.assertLess(cfg.index("check_signatures=enforce"), cfg.index("linux "))
         self.assertLess(cfg.index("check_signatures=enforce"), cfg.index("search "))
 
+    def _payload(self):
+        import sys
+        sys.path.insert(0, os.path.dirname(HERE))
+        from hossfab import payload
+        return payload
+
+    def test_console_and_editing_locked_before_menu(self):
+        import re
+        cfg = self._payload().grub_cfg().decode()
+        self.assertIn('set superusers="hossboot"', cfg)
+        m = re.search(r"^password_pbkdf2 hossboot (grub\.pbkdf2\.sha512\.\d+\.[0-9A-F]+\.[0-9A-F]+)$", cfg, re.M)
+        self.assertTrue(m, "pbkdf2 password line missing")
+        self.assertNotIn("password hossboot", cfg)          # never a plaintext password
+        self.assertLess(cfg.index("superusers"), cfg.index("menuentry"))
+        self.assertLess(cfg.index("password_pbkdf2"), cfg.index("menuentry"))
+
+    def test_every_menuentry_unrestricted_so_boot_stays_unattended(self):
+        cfg = self._payload().grub_cfg().decode()
+        entries = [l for l in cfg.splitlines() if l.startswith("menuentry")]
+        self.assertEqual(len(entries), 2)
+        for l in entries:
+            self.assertIn("--unrestricted", l)
+        self.assertIn("serial", cfg); self.assertIn("ttyS0", cfg); self.assertIn("tty1", cfg)
+        code = "\n".join(l for l in cfg.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("check_signatures=no", code)
+
+    def test_pbkdf2_hash_verifies_only_its_secret_and_is_per_build(self):
+        import hashlib
+        p = self._payload()
+        h = p.grub_pbkdf2_hash(b"s3cret", iterations=1000)
+        _, _, algo, it, salt, dk = h.split(".")
+        calc = lambda pw: hashlib.pbkdf2_hmac("sha512", pw, bytes.fromhex(salt), int(it), 64).hex().upper()
+        self.assertEqual(calc(b"s3cret"), dk)
+        self.assertNotEqual(calc(b"wrong"), dk)
+        self.assertNotEqual(p.grub_pbkdf2_hash(), p.grub_pbkdf2_hash())   # random secret and salt each time
+
+    def test_grub_modules_include_password_support(self):
+        import inspect
+        src = inspect.getsource(self._payload().efi_image)
+        for m in ("password_pbkdf2", "pbkdf2", "gcry_sha512"):
+            self.assertIn(m, src)
+
 
 if __name__ == "__main__":
     unittest.main()

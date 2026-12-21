@@ -142,20 +142,39 @@ def boot_signing(workdir, files):
         shutil.rmtree(home, ignore_errors=True)
 
 
-def grub_cfg():
+def grub_pbkdf2_hash(secret=None, iterations=100000):
+    """GRUB `password_pbkdf2` hash (grub.pbkdf2.sha512.<iter>.<salt>.<hash>) via stdlib PBKDF2-HMAC-SHA512.
+
+    The secret is random and discarded: nobody holds the password, so the GRUB console, menu editing and
+    `set check_signatures=no` are unreachable. Entries are `--unrestricted`, so unattended boot is preserved.
+    """
+    import hashlib
+    secret = secret if secret is not None else os.urandom(32).hex().encode()
+    salt = os.urandom(64)
+    dk = hashlib.pbkdf2_hmac("sha512", secret, salt, iterations, 64)
+    return f"grub.pbkdf2.sha512.{iterations}.{salt.hex().upper()}.{dk.hex().upper()}"
+
+
+def grub_cfg(pw_hash=None):
+    pw_hash = pw_hash or grub_pbkdf2_hash()
     base = "search --no-floppy --label HOSS-ISO --set=root\n    linux /flatcar/vmlinuz {args} hoss.console={con}\n    initrd /flatcar/cpio.gz /hoss/oem.cpio.gz\n"
     return f"""# Fail closed: every file read by linux/initrd must carry a valid detached signature (<file>.sig) from the
 # key embedded in this EFI binary. Unsigned or modified boot files (e.g. on a second HOSS-ISO volume) are refused.
 set check_signatures=enforce
 export check_signatures
+# Lock the GRUB CLI and menu editing (GRUB manual, "Authentication and authorisation"): a superuser exists whose
+# password nobody knows, so only the two --unrestricted entries below can run. Without this an unauthenticated
+# console user could `set check_signatures=no`.
+set superusers="hossboot"
+password_pbkdf2 hossboot {pw_hash}
 set timeout=3
 set default=0
 serial --unit=0 --speed=115200
 terminal_input serial console
 terminal_output serial console
-menuentry "HOSS appliance installer (digest entry on serial console ttyS0)" {{
+menuentry --unrestricted "HOSS appliance installer (digest entry on serial console ttyS0)" {{
     {base.format(args=KERNEL_ARGS, con="ttyS0")}}}
-menuentry "HOSS appliance installer (digest entry on VGA console tty1)" {{
+menuentry --unrestricted "HOSS appliance installer (digest entry on VGA console tty1)" {{
     {base.format(args=KERNEL_ARGS, con="tty1")}}}
 """.encode()
 
@@ -169,7 +188,7 @@ def efi_image(workdir, epoch, pubkey):
     efi = os.path.join(workdir, "BOOTX64.EFI")
     env = {**os.environ, "SOURCE_DATE_EPOCH": str(epoch)}
     r = subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi", "--compress=xz",
-                        "--modules=part_gpt part_msdos iso9660 search search_label linux serial terminal normal configfile echo pgp gcry_rsa gcry_sha256",
+                        "--modules=part_gpt part_msdos iso9660 search search_label linux serial terminal normal configfile echo pgp gcry_rsa gcry_sha256 gcry_sha512 pbkdf2 password_pbkdf2",
                         "--pubkey=" + pubkey,
                         "-o", efi, f"boot/grub/grub.cfg={cfg}"], env=env, capture_output=True, text=True)
     if r.returncode != 0:
