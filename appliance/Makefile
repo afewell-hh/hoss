@@ -2,8 +2,8 @@
 PY ?= python3
 EXAMPLE := examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml
 
-.PHONY: test test-scan-disk test-qemu-harness test-config test-build validate-example lint-installer
-test: test-config test-scan-disk test-qemu-harness test-installer test-build lint-installer validate-example
+.PHONY: test test-scan-disk test-extract-quota test-qemu-harness test-config test-build validate-example lint-installer
+test: test-config test-scan-disk test-extract-quota test-extract-quota test-qemu-harness test-installer test-build lint-installer validate-example
 
 test-config:
 	cd tests && $(PY) -m unittest test_config test_artifacts
@@ -27,3 +27,7 @@ lint-installer:
 
 validate-example:
 	$(PY) -m hossfab validate -f $(EXAMPLE)
+
+# Needs no privilege: real tmpfs is mounted in a private user+mount namespace (skips if the host forbids it).
+test-extract-quota:
+	cd tests && $(PY) -m unittest test_extract_quota

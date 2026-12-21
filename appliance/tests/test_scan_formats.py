@@ -150,6 +150,25 @@ class Cpio(Base):
     def _trailer_off(self, data):
         return data.index(b"TRAILER!!!") - 110
 
+    def test_header_metadata_is_scanned(self):
+        # 32-hex canary spanning valid devmajor/devminor/rdevmajor/rdevminor (header bytes 70..102)
+        K = b"0123456789abcdef0123456789ABCDEF"
+
+        def with_dev(data, at):
+            b = bytearray(data)
+            b[at + 70:at + 102] = K
+            return bytes(b)
+        plain = newc([("a", b"clean", 0o100644)])
+        poisoned = with_dev(plain, 0)
+        self.assertEqual(poisoned.count(K), 1)
+        p = os.path.join(self.d, "h")
+        open(p, "wb").write(plain)
+        scan._scan_file(p, "t", [K], 0, self.d, pat=False)        # clean control, same canary configured
+        for data in (poisoned, with_dev(plain, self._trailer_off(plain)), gzip.compress(poisoned)):
+            open(p, "wb").write(data)
+            with self.assertRaises(scan.Finding):
+                scan._scan_file(p, "t", [K], 0, self.d, pat=False)
+
     def test_strict_structure(self):
         E = (HossfabError, scan.Finding)
         g = gzip.compress(C)
@@ -203,6 +222,10 @@ class Cpio(Base):
 
 @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "e2fsprogs")
 class Ext(Base):
+    def setUp(self):
+        helpers.need_extract_root(self)
+        super().setUp()
+
     def img(self, files):
         src = os.path.join(self.d, "src")
         os.makedirs(src, exist_ok=True)

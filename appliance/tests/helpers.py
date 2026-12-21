@@ -98,3 +98,14 @@ class Fixture:
 
     def out_dir(self):
         return os.path.join(self.cfg_dir, "out")
+
+
+def need_extract_root(tc):
+    """Filesystem-extracting scanner tests need the admin-provisioned bounded tmpfs (HOSSFAB_EXTRACT_ROOT).
+    Without a VERIFIED one they are SKIPPED (never faked by a mock): the scanner itself refuses to extract."""
+    from hossfab import diskscan
+    from hossfab.errors import HossfabError
+    try:
+        diskscan.verify_extract_root()
+    except HossfabError as e:
+        tc.skipTest("no verified kernel-bounded extraction root: " + e.message[:120])

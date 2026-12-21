@@ -212,6 +212,88 @@ def _limits():
 
 POLL = 0.05
 
+# ---- kernel-enforced extraction destination ----------------------------------------------------------------------
+# Extractor output AND its diagnostic spool must live on an explicitly provisioned Linux tmpfs, so the KERNEL (not polling)
+# bounds aggregate bytes and inodes. The admin mounts it; the builder stays unprivileged and never mounts or uses sudo:
+#   mount -t tmpfs -o size=16g,nr_inodes=1000000,nodev,nosuid,noexec,mode=1777 tmpfs /path/to/extract-root
+#   export HOSSFAB_EXTRACT_ROOT=/path/to/extract-root
+# There is no default and no fallback: a missing/unsafe/unbounded root refuses BEFORE any extractor is launched (exit 6).
+EXTRACT_ROOT_ENV = "HOSSFAB_EXTRACT_ROOT"
+ROOT_MAX_BYTES = 16 << 30
+ROOT_MAX_INODES = 1_000_000
+_MOUNTINFO = "/proc/self/mountinfo"
+
+
+def _unesc(s):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def _mount_entry(path):
+    """(fstype, per-mount options, super options) of the LAST mountinfo entry whose mount point is exactly `path`."""
+    found = None
+    with open(_MOUNTINFO, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            left, sep, right = line.partition(" - ")
+            fl = left.split()
+            rt = right.split()
+            if not sep or len(fl) < 6 or len(rt) < 3:
+                continue
+            if _unesc(fl[4]) == path:
+                found = (rt[0], set(fl[5].split(",")), set(rt[2].split(",")))
+    return found
+
+
+def verify_extract_root():
+    """Return the verified extraction root, or raise HossfabError(SCAN) with a sanitized, actionable message.
+    Checks (all must hold): env set; absolute, no symlink components; is exactly a mount point; the mount's fstype is
+    tmpfs; per-mount options nosuid,nodev,noexec; explicit size= and nr_inodes= superblock options; statvfs capacity
+    <= ROOT_MAX_BYTES and inode count <= ROOT_MAX_INODES (an unlimited tmpfs reports far more); directory usable
+    by the unprivileged scanner."""
+    raw = os.environ.get(EXTRACT_ROOT_ENV, "")
+    hint = (f"set {EXTRACT_ROOT_ENV} to an admin-provisioned tmpfs mount point "
+            f"(mount -t tmpfs -o size=16g,nr_inodes={ROOT_MAX_INODES},nodev,nosuid,noexec tmpfs <dir>)")
+    if not raw:
+        _fail("extract-root", f"{EXTRACT_ROOT_ENV} is not set; filesystem extraction needs a kernel-bounded destination ({hint})")
+    if not os.path.isabs(raw) or "\0" in raw:
+        _fail("extract-root", f"{EXTRACT_ROOT_ENV} must be an absolute path ({hint})")
+    if os.path.realpath(raw) != os.path.normpath(raw):
+        _fail("extract-root", f"{EXTRACT_ROOT_ENV} must not contain symlinks or be non-normalised")
+    path = os.path.normpath(raw)
+    try:
+        st = os.lstat(path)
+        ent = _mount_entry(path)
+        vfs = os.statvfs(path)
+    except OSError as e:
+        _fail("extract-root", f"{EXTRACT_ROOT_ENV} cannot be inspected ({type(e).__name__})")
+    if not stat.S_ISDIR(st.st_mode):
+        _fail("extract-root", f"{EXTRACT_ROOT_ENV} is not a directory")
+    if ent is None:
+        _fail("extract-root", f"{EXTRACT_ROOT_ENV} is not itself a mount point ({hint})")
+    fstype, mopts, sopts = ent
+    if fstype != "tmpfs":
+        _fail("extract-root", f"{EXTRACT_ROOT_ENV} is a {fstype[:20]} mount, not tmpfs")
+    missing = [o for o in ("nosuid", "nodev", "noexec") if o not in mopts]
+    if missing:
+        _fail("extract-root", f"{EXTRACT_ROOT_ENV} mount lacks option(s): {','.join(missing)}")
+    names = {o.split("=", 1)[0] for o in sopts}
+    if "size" not in names or "nr_inodes" not in names:
+        _fail("extract-root", f"{EXTRACT_ROOT_ENV} tmpfs must set explicit size= and nr_inodes= ({hint})")
+    cap = vfs.f_blocks * vfs.f_frsize
+    if not 0 < cap <= ROOT_MAX_BYTES:
+        _fail("extract-root", f"{EXTRACT_ROOT_ENV} capacity {cap} bytes is not within 1..{ROOT_MAX_BYTES}")
+    if not 0 < vfs.f_files <= ROOT_MAX_INODES:
+        _fail("extract-root", f"{EXTRACT_ROOT_ENV} inode limit {vfs.f_files} is not within 1..{ROOT_MAX_INODES}")
+    if not os.access(path, os.W_OK | os.X_OK):
+        _fail("extract-root", f"{EXTRACT_ROOT_ENV} is not writable by the scanner user")
+    return path
+
+
+def _check_not_exhausted(private, where):
+    """A tmpfs that ran out of space/inodes may have silently truncated an extraction: treat exhaustion as failure."""
+    v = os.statvfs(private)
+    if v.f_bavail == 0 or v.f_ffree == 0:
+        _fail(where, "extraction destination was exhausted (byte or inode quota reached); cannot inspect completely")
+
 
 def _usage(top, where):
     """(entries, bytes) currently under `top`. Stops and fails as soon as either aggregate budget is exceeded, so one
@@ -284,18 +366,16 @@ def _validate_stderr(errf, benign):
     return bad, errf.read(STDERR_REPORT).decode("utf-8", "replace")
 
 
-def _run(argv, where, dest=None, benign=None):
+def _run(argv, where, dest=None, benign=None, spool=None):
     """Run an extractor in its own process group. -> (rc, stderr_tail, unexpected_stderr_lines).
 
-    Best-effort resource containment, NOT a hard quota: while the extractor runs, `dest` is re-walked every POLL
-    seconds and the group is killed once the entry/byte budget is seen exceeded, so a fast writer can overshoot by
-    whatever it writes during one poll interval PLUS the time the directory walk itself takes (which grows with the
-    tree). RLIMIT_FSIZE bounds each single file (and the stderr spool) only. Isolation limits that remain: no
-    cgroup/quota/namespace, so disk, inode and CPU use are bounded by polling and the timeout, not enforced by the kernel.
+    The hard bound on aggregate bytes and inodes is the kernel-enforced tmpfs that `dest` and `spool` live on
+    (verify_extract_root); the extractor gets ENOSPC at the limit. Polling `dest` every POLL seconds (early kill), the
+    per-file RLIMIT_FSIZE and the timeout are defense in depth only. CPU/memory are not bounded beyond the timeout.
     stderr is spooled to an anonymous temp file whose size is polled against MAX_STDERR_BYTES (exceeding it fails
     closed); with `benign` given, every stderr line is validated after exit, so a genuine error after any number of
     permitted warnings is still seen. Killed and reaped on timeout, overflow or any error."""
-    with tempfile.TemporaryFile() as errf:
+    with tempfile.TemporaryFile(dir=spool) as errf:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errf, preexec_fn=_limits)
         try:
             deadline = time.monotonic() + EXTRACT_TIMEOUT
@@ -321,31 +401,31 @@ def _run(argv, where, dest=None, benign=None):
             _kill_group(p)   # also reaps stragglers left in the group
 
 
-def _extract(kind, img, dest, where):
+def _extract(kind, img, dest, where, spool=None):
     os.makedirs(dest)
     if kind == "ext":
         _need("debugfs", where)
-        rc, err, bad = _run(["debugfs", "-R", f'rdump / "{dest}"', img], where, dest, benign=_DEBUGFS_BENIGN)
+        rc, err, bad = _run(["debugfs", "-R", f'rdump / "{dest}"', img], where, dest, benign=_DEBUGFS_BENIGN, spool=spool)
         if rc != 0 or bad:
             _fail(where, "ext filesystem cannot be inspected: " + (bad[0][:120] if bad else f"debugfs exit {rc}"))
     elif kind == "squashfs":
         _need("unsquashfs", where)
-        rc, err, _ = _run(["unsquashfs", "-no-progress", "-no-xattrs", "-f", "-d", os.path.join(dest, "fs"), img], where, dest)
+        rc, err, _ = _run(["unsquashfs", "-no-progress", "-no-xattrs", "-f", "-d", os.path.join(dest, "fs"), img], where, dest, spool=spool)
         if rc != 0:
             _fail(where, f"squashfs cannot be inspected (unsquashfs exit {rc}: {err.strip()[:120]})")
     elif kind == "vfat":
         _need("7z", where)
-        rc, err, _ = _run(["7z", "x", "-y", "-snld", f"-o{dest}", img], where, dest)
+        rc, err, _ = _run(["7z", "x", "-y", "-snld", f"-o{dest}", img], where, dest, spool=spool)
         if rc != 0:
             _fail(where, f"vfat cannot be inspected (7z exit {rc})")
     elif kind == "btrfs":
         _need("btrfs", where)
-        rc, err, _ = _run(["btrfs", "restore", "-S", img, dest], where, dest)
+        rc, err, _ = _run(["btrfs", "restore", "-S", img, dest], where, dest, spool=spool)
         if rc != 0:
             _fail(where, f"btrfs cannot be inspected (btrfs restore exit {rc}: {err.strip()[:120]})")
     elif kind == "erofs":
         _need("fsck.erofs", where)
-        rc, err, _ = _run(["fsck.erofs", f"--extract={dest}", img], where, dest)
+        rc, err, _ = _run(["fsck.erofs", f"--extract={dest}", img], where, dest, spool=spool)
         if rc != 0:
             _fail(where, f"erofs cannot be inspected (fsck.erofs exit {rc})")
     else:  # pragma: no cover
@@ -476,15 +556,18 @@ def _carve(seq, raw, out_path, size, where, counted):
 
 
 def _inspect_fs(kind, img, work, label, where, canaries, depth, tmp, pat, scan_file):
-    dest = os.path.join(work, "x-" + label.split("[")[0])
+    root = verify_extract_root()   # refuse BEFORE any extractor is launched
+    private = tempfile.mkdtemp(dir=root, prefix="x-")   # generated name, mode 0700, on the bounded tmpfs
+    dest = os.path.join(private, "out")
     try:
-        _extract(kind, img, dest, f"{where}:{label}")
+        _extract(kind, img, dest, f"{where}:{label}", spool=private)
+        _check_not_exhausted(private, f"{where}:{label}")
         _normalise(dest)
         for path, _st in _regular_files(dest, f"{where}:{label}"):
             rel = os.path.relpath(path, dest)
             scan_file(path, f"{where}:{label}:/{rel}", canaries, depth + 1, tmp, pat)
     finally:
-        _rmtree(dest)
+        _rmtree(private)
 
 
 def _scan_bare_fs(kind, seq, raw, work, where, canaries, depth, tmp, pat, scan_file):

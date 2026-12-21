@@ -162,3 +162,41 @@ T8 requires the seed hash and console password to exist only in `/etc/shadow` an
 Limitations: none of this has been run on real Flatcar. The true journal source was not observed (hypothesis: Ignition or process-argument logging), and the effect of `journalctl --vacuum-size=1` is unverified. The lead's cloud replay must confirm both.
 
 **Tar trailer policy.** Bytes after a tar's end-of-archive marker are never ignored. All-zero blocks are padding. The first non-zero block must begin a recognised archive or compressed header (tar, gzip, bzip2, zstd, xz), which is then inspected recursively; any other trailer (an unknown prefix such as one stray byte, plaintext, opaque bytes) is rejected with exit 6 (`unrecognised non-padding data after the tar end-of-archive marker`). The scanner does not search for magic past an unknown prefix. "Clean" therefore means the whole payload was inspected or is supported padding.
+
+## Scanner extraction root (kernel-enforced byte and inode bound)
+
+The post-build scan unpacks filesystems (ext, btrfs, squashfs, vfat, erofs) with user-space tools. Their output and their
+stderr spool go ONLY to an admin-provisioned Linux tmpfs, so the kernel bounds aggregate bytes and inodes (the extractor
+gets ENOSPC). Polling, per-file `RLIMIT_FSIZE` and the timeout remain as defense in depth. The builder is unprivileged: it
+never mounts, never uses sudo and has no default or fallback location.
+
+```
+sudo mkdir -p /srv/hossfab-extract
+sudo mount -t tmpfs -o size=16g,nr_inodes=1000000,nodev,nosuid,noexec,mode=1777 tmpfs /srv/hossfab-extract
+export HOSSFAB_EXTRACT_ROOT=/srv/hossfab-extract        # unmount after the build
+```
+
+Contract (`diskscan.verify_extract_root`, checked before every extractor launch; any failure is exit 6 with a sanitized message):
+
+| Requirement | Value |
+|---|---|
+| Env var | `HOSSFAB_EXTRACT_ROOT`, absolute, normalised, no symlink components |
+| Path | exactly a mount point (last matching `/proc/self/mountinfo` entry), a directory writable by the scanner user |
+| Filesystem | `tmpfs` |
+| Mount options | `nosuid`, `nodev`, `noexec`; superblock options include explicit `size=` and `nr_inodes=` |
+| Bytes | `statvfs` capacity 1 .. 16 GiB (`ROOT_MAX_BYTES`) |
+| Inodes | `statvfs` inode total 1 .. 1,000,000 (`ROOT_MAX_INODES`); an unlimited tmpfs reports more and is refused |
+
+Each extraction uses a private generated `0700` directory under the root, removed afterwards. If the destination ends
+fully used (bytes or inodes) the extraction is treated as possibly truncated and fails closed. Carved partition files and
+nested spools stay under the scanner's normal temp dir (not extractor output). Unextracted formats (tar, cpio, compressed
+streams) do not need the root.
+
+Tests: `tests/test_extract_quota.py` mounts real small tmpfs instances inside `unshare -Urm` (no root) and proves
+hard-link-expansion and inode exhaustion are refused with nothing left behind; it SKIPS if the host forbids unprivileged
+user namespaces (e.g. Ubuntu 24.04 AppArmor default). Extraction-dependent tests in `test_scan_disk`/`test_scan_formats`
+SKIP unless a verified `HOSSFAB_EXTRACT_ROOT` is exported, so a CI job must mount the tmpfs first. Mocked `statvfs` is not
+used to claim kernel enforcement.
+
+The strict newc/crc cpio walk also searches every validated 110-byte header (all numeric fields, trailer included) with the
+canary and pattern policy, not just member names and data.

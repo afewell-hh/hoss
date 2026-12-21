@@ -41,6 +41,7 @@ def have(*tools):
 @unittest.skipUnless(have("mke2fs", "debugfs", "sfdisk"), "needs e2fsprogs + sfdisk")
 class DiskScan(unittest.TestCase):
     def setUp(self):
+        helpers.need_extract_root(self)
         self.d = tempfile.mkdtemp(prefix="dsk-")
         self.addCleanup(shutil.rmtree, self.d, True)
         self.tmp = os.path.join(self.d, "scratch")

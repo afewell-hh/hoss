@@ -248,6 +248,9 @@ def _scan_cpio(path, where, canaries, depth, tmp, pat=True):
                 v = [int(hdr[6 + 8 * i:14 + 8 * i], 16) for i in range(13)]
             except ValueError:
                 raise HossfabError(SCAN, f"{where}: malformed cpio header field (cannot inspect)")
+            # The 13 numeric fields (incl. devmajor/devminor/rdevmajor/rdevminor) are valid hex but still arbitrary bytes:
+            # search the complete validated header (every entry, TRAILER!!! included) with the canary/pattern policy.
+            _check_bytes(hdr, f"{where}:<cpio header>", canaries, pat)
             mode, fsize, nsize, check = v[1], v[6], v[11], v[12]
             entries += 1
             if entries > CPIO_MAX_ENTRIES or not 1 <= nsize <= CPIO_MAX_NAME or fsize > CPIO_MAX_FILE:
