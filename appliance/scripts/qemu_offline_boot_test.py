@@ -656,13 +656,9 @@ def check_images(rc, text):
 EGRESS_BLOCKED_CURL_RC = (7, 28)   # couldn't connect / timed out; anything else is not isolation evidence
 
 
-def verify_node(lab, vm, tag):
-    t, out = wait_ready(vm)
-    lab.step(f"{tag}: node Ready", True, seconds=round(t, 1))
-    rc, active = vm.run("systemctl is-active hoss-k3s")
-    words = active.split()
-    lab.step(f"{tag}: hoss-k3s active", rc == 0 and bool(words) and words[-1] == "active")
-    deadline = time.time() + 300      # bounded wait for system pods; transient/empty results are not accepted as proof
+def wait_system_pods(lab, vm, tag, timeout=300, interval=10):
+    """Bounded wait for system pods Running/Completed. Empty, failed or malformed queries are never accepted as health."""
+    deadline = time.time() + timeout
     while True:
         rc, pods = vm.run("/var/lib/hoss/bin/k3s kubectl get pods -A --no-headers", 60)
         try:
@@ -674,8 +670,17 @@ def verify_node(lab, vm, tag):
             total, bad, err = 0, 0, str(e)
         if time.time() > deadline:
             lab.step(f"{tag}: system pods Running/Completed", False, pods=total, not_ready=bad, error=err)
-        time.sleep(10)
+        time.sleep(interval)
     lab.step(f"{tag}: system pods Running/Completed", True, pods=total, not_ready=bad)
+
+
+def verify_node(lab, vm, tag):
+    t, out = wait_ready(vm)
+    lab.step(f"{tag}: node Ready", True, seconds=round(t, 1))
+    rc, active = vm.run("systemctl is-active hoss-k3s")
+    words = active.split()
+    lab.step(f"{tag}: hoss-k3s active", rc == 0 and bool(words) and words[-1] == "active")
+    wait_system_pods(lab, vm, tag)
     rc, _ = vm.run("command -v curl >/dev/null")
     lab.step(f"{tag}: curl present (egress probe is valid)", rc == 0)
     rc, body = vm.run("curl -sS -m 8 -o /dev/null https://1.1.1.1/ >/dev/null 2>&1; echo CURLRC=$?")
@@ -853,6 +858,7 @@ def main():
             check_state_mount(lab, vm, f"T6 {name} reboot")
             t, _ = wait_ready_after_restart(vm)
             lab.step(f"T6 {name}: Ready after reboot", True, seconds=round(t, 1))
+            wait_system_pods(lab, vm, f"T6 {name} after reboot")
             check_persistence(lab, vm, f"T6 {name} after reboot")
             lab.step(f"T6 {name}: same identity after reboot", identity(vm) == ids[name])
             vm.kill(); lab.save_log(vm)
@@ -860,6 +866,7 @@ def main():
             check_state_mount(lab, vm, f"T6 {name} power-off")
             t, _ = wait_ready_after_restart(vm)
             lab.step(f"T6 {name}: Ready after hard power-off", True, seconds=round(t, 1))
+            wait_system_pods(lab, vm, f"T6 {name} after hard power-off")
             check_persistence(lab, vm, f"T6 {name} after hard power-off")
             lab.step(f"T6 {name}: same identity after power-off", identity(vm) == ids[name])
             check_no_secret_leaks(lab, vm, f"T8 {name} after power-off", seed)

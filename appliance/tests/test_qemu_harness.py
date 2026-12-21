@@ -509,6 +509,37 @@ class ProbeIntegrityTests(Base):
         self.assertEqual(err, "t: system pods Running/Completed")
 
 
+class RestartPodHealthTests(Base):
+    def run_pods(self, answer, fast=True):
+        clock = [1000.0]
+        orig = gate.time.time, gate.time.sleep
+        gate.time.time = lambda: clock[0]
+        gate.time.sleep = lambda s: clock.__setitem__(0, clock[0] + 100)
+        lab = gate.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        try:
+            gate.wait_system_pods(lab, FakeVM([("get pods", answer)]), "T6 vmA after reboot")
+            return None
+        except AssertionError as e:
+            return str(e)
+        finally:
+            gate.time.time, gate.time.sleep = orig
+            lab.finish()
+
+    def test_healthy_recovery_passes(self):
+        self.assertIsNone(self.run_pods((0, GOOD_PODS)))
+
+    def test_unhealthy_empty_or_failed_pods_fail(self):
+        self.assertIsNotNone(self.run_pods((0, GOOD_PODS + "\nkube-system  coredns-x  0/1  CrashLoopBackOff  5  1m")))
+        self.assertIsNotNone(self.run_pods((0, "")))
+        self.assertIsNotNone(self.run_pods((1, "")))
+
+    def test_both_restart_paths_and_both_vms_check_pods(self):
+        src = open(gate.__file__).read()
+        self.assertIn('wait_system_pods(lab, vm, f"T6 {name} after reboot")', src)
+        self.assertIn('wait_system_pods(lab, vm, f"T6 {name} after hard power-off")', src)
+        self.assertEqual(src.count("wait_system_pods(lab, vm,"), 4)  # definition + verify_node + 2 restart sites (in the vmA/vmB loop)
+
+
 class SecretLeakTests(Base):
     H = "$6$saltsalt$" + "A" * 86
     PW = "pw-Zq9Xk2Lm4Np6Rs8Tv0"
