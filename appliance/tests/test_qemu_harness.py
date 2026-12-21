@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -174,6 +175,46 @@ for chunk in json.loads(sys.argv[2]):
     time.sleep(0.8); c.sendall(chunk.encode())
 time.sleep(600)
 """
+
+
+FLOOD = r"""
+import socket, sys, time
+srv = socket.socket(socket.AF_UNIX); srv.bind(sys.argv[1]); srv.listen(1)
+c, _ = srv.accept()
+c.sendall(b"HOSS-INSTALL: COMPLETE\n")
+c.sendall(b"x" * int(sys.argv[2]) + b"\nFINAL-LINE\n")   # blocks until the peer reads
+"""
+
+
+class WaitExitDrainTests(Base):
+    def guest(self, script, *extra, name="flood"):
+        vm = self.lab.vm(name, "d.qcow2", "v.fd")
+        vm.args = [sys.executable, "-c", script, vm.sock_path, *extra]
+        vm.start()
+        return vm
+
+    def test_wait_exit_drains_output_larger_than_socket_buffer(self):
+        vm = self.guest(FLOOD, str(8 * 1024 * 1024))   # far above any unix socket buffer
+        vm.expect(r"HOSS-INSTALL: COMPLETE", 20)
+        vm.wait_exit(60)
+        self.assertFalse(vm.alive())
+        self.assertIn(b"FINAL-LINE", vm.buf)   # final output preserved
+
+    def test_wait_exit_times_out_when_guest_never_exits_and_cleanup_kills(self):
+        vm = self.guest(FRAG, "[]", name="idle")
+        with self.assertRaises(TimeoutError):
+            vm.wait_exit(2)
+        pid = vm.proc.pid
+        vm.kill()
+        self.assertFalse(pid_alive(pid))
+
+    def test_wait_exit_handles_eof_before_exit(self):
+        eof = "import socket,sys,time\nsrv=socket.socket(socket.AF_UNIX);srv.bind(sys.argv[1]);srv.listen(1)\nc,_=srv.accept();c.close();time.sleep(1.5)\n"
+        vm = self.guest(eof, name="eof")
+        t0 = time.time()
+        vm.wait_exit(30)
+        self.assertFalse(vm.alive())
+        self.assertLess(time.time() - t0, 10)
 
 
 class RefusalFragmentationTests(Base):

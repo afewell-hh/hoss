@@ -131,11 +131,42 @@ class VM:
         body = re.sub(rf"__END{tag}__\d+\s*$", "", body).strip()
         return int(m.group(1)), body
 
-    def wait_exit(self, timeout):
+    def _drain(self, timeout):
+        """Read serial output if available; tolerate EOF (peer closed) without spinning."""
+        import select
+        if self.s is None:
+            time.sleep(min(timeout, 0.2))
+            return
+        r, _, _ = select.select([self.s], [], [], timeout)
+        if not r:
+            return
         try:
-            self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            raise TimeoutError(f"{self.name}: qemu did not exit within {timeout}s")
+            d = self.s.recv(65536)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            d = b""
+        if d:
+            self.buf += ANSI.sub(b"", d)
+        else:  # EOF: stop selecting on the socket; the exit check below still bounds the wait
+            self.s.close()
+            self.s = None
+
+    def wait_exit(self, timeout):
+        """Wait for qemu to exit while KEEPING the serial socket drained: a guest that blocks writing
+        console output (full socket buffer) can never finish shutting down if nobody reads it."""
+        end = time.time() + timeout
+        while True:
+            if self.proc.poll() is not None:
+                break
+            if time.time() >= end:
+                raise TimeoutError(f"{self.name}: qemu did not exit within {timeout}s")
+            self._drain(min(0.5, max(0.0, end - time.time())))
+        for _ in range(20):   # collect whatever output remained buffered at exit
+            before = len(self.buf)
+            self._drain(0.05)
+            if len(self.buf) == before:
+                break
         self._rss()
 
     def kill(self):
