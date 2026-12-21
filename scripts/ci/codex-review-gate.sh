@@ -65,7 +65,7 @@ unresolved=$(jq --arg b "$bare" '[.[]|select(.author==$b and .isResolved==false)
 
 # a + b: completed code-review comments/summaries authored by the bot for this head.
 comment_hit=$(jq -r --arg b "$BOT" --arg h "$head" '
-  [ .[] | select(.user.login == $b) | .body // "" as $t
+  [ .[] | select(.user.login == $b) | (.body // "") as $t
     | ( ( if ($t | test("Security Review")) then []
           else [ $t | scan("Reviewed commit:\\*\\*\\s*`([0-9a-f]{7,40})`") | .[0] ] end )
         + [ $t | scan("Code Review[^\\n]*Completed[^\\n]*`([0-9a-f]{7,40})`") | .[0] ] )

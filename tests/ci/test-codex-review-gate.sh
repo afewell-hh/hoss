@@ -41,6 +41,10 @@ run summary-old-head          1 '[]' "[$(cm "$B" "$SUM_OLD")]" "$T_OK"
 run summary-running           1 '[]' "[$(cm "$B" "$SUM_RUN")]" "$T_OK"
 run security-only-not-code    1 '[]' "[$(cm "$B" "$SEC_HEAD")]" "$T_OK"
 run no-signal                 1 '[]' '[]' "$T_OK"
+# arbitrary bot text (no review evidence) never counts, even if it mentions the head sha
+run ordinary-bot-comment      1 '[]' "[$(cm "$B" 'Thanks for the ping! Working on it.')]" "$T_OK"
+run ordinary-bot-mentions-sha 1 '[]' "[$(cm "$B" 'Looking at commit `481dfce95e` now.')]" "$T_OK"
+run bot-comment-null-body     1 '[]' '[{"user":{"login":"chatgpt-codex-connector[bot]"},"body":null}]' "$T_OK"
 # --- forged authors: identical text from a human or look-alike bot never counts ---
 run forged-human-receipt      1 '[]' "[$(cm afewell-hh "$RECEIPT_HEAD")]" "$T_OK"
 run forged-human-summary      1 '[]' "[$(cm afewell-hh "$SUM_DONE")]" "$T_OK"
