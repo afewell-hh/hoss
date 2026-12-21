@@ -5,6 +5,18 @@
 
 set -euo pipefail
 
+# === Dependency preflight ===
+# jq is required to build every result/summary. Never continue (and never look
+# like success) without it: leave an explicit error summary using plain printf.
+if ! command -v jq >/dev/null 2>&1; then
+  echo "::error::hhfab-validate: required dependency 'jq' not found in PATH" >&2
+  mkdir -p "${PWD}/.artifacts/review-kit" 2>/dev/null || true
+  printf '{"status":"error","strict":%s,"counts":{"validated":0,"failures":1,"warnings":0},"skipReason":"missing dependency: jq"}\n' \
+    "$([[ "${STRICT:-false}" == "true" || "${STRICT:-}" == "1" ]] && echo true || echo false)" \
+    > "${PWD}/.artifacts/review-kit/summary.json" 2>/dev/null || true
+  exit 127
+fi
+
 # === Configuration ===
 ARTIFACT_DIR="${PWD}/.artifacts/review-kit"
 mkdir -p "${ARTIFACT_DIR}" 2>/dev/null || true
@@ -20,9 +32,33 @@ fi
 # Max topology limit (security: prevent resource exhaustion)
 MAX_TOPOLOGIES=100
 
+# === Portable time helpers (GNU date and Alpine/BusyBox date) ===
+# BusyBox date may exit 0 yet print a literal "%3N"; only accept numeric output
+# and otherwise fall back to whole-second resolution (documented, never NaN).
+now_ms() {
+  local v
+  v=$(date +%s%3N 2>/dev/null || true)
+  if [[ "$v" =~ ^[0-9]{13,}$ ]]; then
+    echo "$v"
+  else
+    v=$(date +%s 2>/dev/null || true)
+    [[ "$v" =~ ^[0-9]+$ ]] || v=0
+    echo $((v * 1000))
+  fi
+}
+now_iso() {
+  local v
+  v=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ" 2>/dev/null || true)
+  if [[ "$v" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$ ]]; then
+    echo "$v"
+  else
+    date -u +"%Y-%m-%dT%H:%M:%SZ"
+  fi
+}
+
 # === Execution Metadata Collection ===
-EXECUTION_START=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ" 2>/dev/null || date -u +"%Y-%m-%dT%H:%M:%SZ")
-EXECUTION_START_MS=$(date +%s%3N 2>/dev/null || echo $(($(date +%s) * 1000)))
+EXECUTION_START=$(now_iso)
+EXECUTION_START_MS=$(now_ms)
 EXECUTION_HOSTNAME=$(hostname 2>/dev/null || echo "unknown")
 EXECUTION_WORKSPACE=$(pwd)
 
@@ -81,7 +117,6 @@ fi
 
 # === Parallel Validation Execution ===
 declare -a PIDS
-declare -a TARGET_RESULTS
 
 echo "[hoss-validate] Starting validation: ${#TOPOLOGIES[@]} topology/topologies, concurrency=$CONCURRENCY"
 
@@ -89,12 +124,15 @@ for i in "${!TOPOLOGIES[@]}"; do
   topology="${TOPOLOGIES[$i]}"
 
   # Create per-target artifact directory
+  # Clear anything from a previous invocation so a stale result.json can never
+  # stand in for a crashed current worker.
   target_dir="${ARTIFACT_DIR}/target-$i"
+  rm -rf "$target_dir"
   mkdir -p "$target_dir"
 
   # Launch validation in background
   (
-    target_start_ms=$(date +%s%3N 2>/dev/null || echo $(($(date +%s) * 1000)))
+    target_start_ms=$(now_ms)
 
     # Compute topology checksum (if it's a file)
     topology_checksum=""
@@ -108,34 +146,69 @@ for i in "${!TOPOLOGIES[@]}"; do
 
     if [[ "$topology" == "." ]]; then
       # Current directory mode (fab.yaml in current dir)
-      {
-        hhfab init --dev
-        hhfab vlab gen
-        hhfab validate
-      } >> "$validation_log" 2>&1 || validation_status=$?
+      # Each required command must succeed: inside an `|| ...` list errexit is
+      # disabled, so propagate every failure explicitly.
+      (
+        hhfab init --dev || exit $?
+        hhfab vlab gen || exit $?
+        hhfab validate || exit $?
+      ) >> "$validation_log" 2>&1 || validation_status=$?
     else
-      # Topology file mode
+      # Topology file mode: every counted success needs a real hhfab run (exit 0).
+      # The tool's contract is a workdir (fab.yaml + wiring includes); a single
+      # file is validated by including it as wiring in an isolated scratch dir.
       echo "[target-$i] Validating: $topology" >> "$validation_log"
-      echo "[target-$i] Note: Individual topology file validation not yet supported" >> "$validation_log"
-      echo "[target-$i] Assuming validation passed for demo purposes" >> "$validation_log"
-      # TODO: Implement actual topology file validation
-      # For now, treat as success to demonstrate the envelope structure
-      validation_status=0
+      if [[ ! -f "$topology" ]]; then
+        echo "[target-$i] ERROR: input file not found" >> "$validation_log"; validation_status=2
+      elif [[ "$topology" != *.yaml && "$topology" != *.yml ]]; then
+        echo "[target-$i] ERROR: unsupported input type (hhfab consumes YAML wiring/topology)" >> "$validation_log"; validation_status=2
+      elif ! grep -qvE '^[[:space:]]*(#|$)' "$topology"; then
+        echo "[target-$i] ERROR: input has no content (comments/blank only); refusing to count it as validated" >> "$validation_log"; validation_status=2
+      elif ! command -v hhfab >/dev/null 2>&1; then
+        echo "[target-$i] ERROR: hhfab not found in PATH" >> "$validation_log"; validation_status=127
+      else
+        scratch=$(mktemp -d "${TMPDIR:-/tmp}/hoss-target-$i-XXXXXX") || { echo "[target-$i] ERROR: cannot create scratch dir" >> "$validation_log"; exit 1; }
+        abs_topology="$(cd "$(dirname "$topology")" && pwd)/$(basename "$topology")"
+        (
+          # errexit is ineffective in an `|| ...` list: check both commands explicitly.
+          cd "$scratch" || exit 1
+          echo "[target-$i] + hhfab init --dev --wiring $abs_topology"
+          hhfab init --dev --wiring "$abs_topology" || exit $?
+          echo "[target-$i] + hhfab validate"
+          hhfab validate || exit $?
+        ) >> "$validation_log" 2>&1 || validation_status=$?
+        echo "[target-$i] hhfab exit status: $validation_status" >> "$validation_log"
+        rm -rf "$scratch"
+      fi
     fi
 
-    target_end_ms=$(date +%s%3N 2>/dev/null || echo $(($(date +%s) * 1000)))
+    target_end_ms=$(now_ms)
     target_execution_time=$((target_end_ms - target_start_ms))
 
     # Collect artifact paths
     artifact_paths="[]"
     if [[ -d "$target_dir" ]]; then
-      artifact_paths=$(find "$target_dir" -type f -printf "%P\n" 2>/dev/null | jq -R . | jq -s . || echo '[]')
+      artifact_paths=$(find "$target_dir" -type f | sed "s|^$target_dir/||" | jq -R . | jq -s . || echo "[]")
     fi
+
+    # Count only tool-emitted warning levels (ConsoleWriter: optional HH:MM:SS then WRN/WARN
+    # at line start); wrapper lines start with '[target-N]' and INF text/paths never match.
+    target_warnings=$(grep -cE '^([0-9]{2}:[0-9]{2}:[0-9]{2}[[:space:]]+)?(WRN|WARN)([[:space:]]|$)' "$validation_log" 2>/dev/null || true)
+    target_warnings=${target_warnings:-0}
+    [[ "$target_warnings" =~ ^[0-9]+$ ]] || target_warnings=0
 
     # Determine status
     target_status="ok"
     if [[ $validation_status -ne 0 ]]; then
       target_status="failed"
+    fi
+
+    # Surface a bounded tail of the target log for failed targets so real tool
+    # errors survive in CI output (hhfab output only; no env/credentials dumped).
+    if [[ "$target_status" == "failed" && -f "$validation_log" ]]; then
+      echo "::group::[target-$i] validation.log tail (failed: $topology)"
+      tail -n 40 "$validation_log" | cut -c1-500
+      echo "::endgroup::"
     fi
 
     # Build per-target result JSON
@@ -145,11 +218,12 @@ for i in "${!TOPOLOGIES[@]}"; do
       --argjson exec_time "$target_execution_time" \
       --argjson artifact_paths "$artifact_paths" \
       --arg checksum "$topology_checksum" \
+      --argjson warn "$target_warnings" \
       '{
         path: $path,
         status: $status,
         validated: (if $status == "ok" then 1 else 0 end),
-        warnings: 0,
+        warnings: $warn,
         failures: (if $status == "failed" then 1 else 0 end),
         executionTimeMs: $exec_time,
         artifactPaths: $artifact_paths,
@@ -175,8 +249,8 @@ for pid in "${PIDS[@]}"; do
 done
 
 # === Execution End Timestamp ===
-EXECUTION_END=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ" 2>/dev/null || date -u +"%Y-%m-%dT%H:%M:%SZ")
-EXECUTION_END_MS=$(date +%s%3N 2>/dev/null || echo $(($(date +%s) * 1000)))
+EXECUTION_END=$(now_iso)
+EXECUTION_END_MS=$(now_ms)
 TOTAL_EXECUTION_TIME=$((EXECUTION_END_MS - EXECUTION_START_MS))
 
 # === Build Tool Metadata JSON ===
@@ -213,7 +287,16 @@ EXECUTION_METADATA=$(jq -n \
 echo "[hoss-validate] Aggregating results..."
 
 # Collect all per-target results
-target_results=$(find "${ARTIFACT_DIR}" -name "result.json" -path "*/target-*/result.json" 2>/dev/null | sort -V | xargs -r cat | jq -s . || echo '[]')
+# Numeric order without relying on sort -V / xargs / find -printf (BusyBox-safe).
+# A missing result.json (crashed worker) is simply absent and fails the count check.
+target_results='[]'
+result_files=()
+for i in "${!TOPOLOGIES[@]}"; do
+  [[ -f "${ARTIFACT_DIR}/target-$i/result.json" ]] && result_files+=("${ARTIFACT_DIR}/target-$i/result.json")
+done
+if [[ ${#result_files[@]} -gt 0 ]]; then
+  target_results=$(jq -s . "${result_files[@]}")
+fi
 
 # Build final aggregated result envelope
 jq -n \
@@ -223,12 +306,19 @@ jq -n \
   --argjson matrix_enabled "$MATRIX_ENABLED" \
   --argjson concurrency "$CONCURRENCY" \
   --argjson total_time "$TOTAL_EXECUTION_TIME" \
+  --argjson expected "${#TOPOLOGIES[@]}" \
+  --argjson overall "$overall_exit" \
   '
   {
-    status: (if ($targets | all(.status == "ok")) then "ok" else "failed" end),
+    status: (if $overall == 0 and ($targets | length) == $expected and ($targets | all(.status == "ok")) then "ok" else "failed" end),
     validated: ($targets | map(.validated // 0) | add // 0),
     warnings: ($targets | map(.warnings // 0) | add // 0),
     failures: ($targets | map(.failures // 0) | add // 0),
+    counts: {
+      validated: ($targets | map(.validated // 0) | add // 0),
+      warnings: ($targets | map(.warnings // 0) | add // 0),
+      failures: ($targets | map(.failures // 0) | add // 0)
+    },
     strict: (env.STRICT == "true"),
     tool: $tool_metadata,
     matrix: {
