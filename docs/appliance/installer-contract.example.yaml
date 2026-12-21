@@ -25,6 +25,8 @@ artifacts:                          # every entry needs a digest; build fails on
   - name: flatcar-image
     source: "<flatcar-release-url-or-oci-ref>"
     sha256: "<64-hex-redacted>"
+    # An OCI source may instead be digest-qualified; config lint exempts only this exact form (§6.2, T1b):
+    #   source: "registry.example/repo/img:tag@sha256:<64 lowercase hex>"
   - name: k3s-binary
     source: "<k3s-release-ref>"
     sha256: "<64-hex-redacted>"
@@ -46,6 +48,8 @@ identity:
     label: HOSS-SEED                # second removable FAT volume, single file seed.yaml
     required_keys: [admin.password_hash, admin.ssh_authorized_keys]
     optional_keys: [hostname, network]
+    # The seed is authenticated by the operator-held SHA-256 of the whole raw seed.yaml, entered on the
+    # trusted installer console (§7). The expected digest is NOT a config or seed field and is never stored here.
   secrets_in_iso: forbidden         # fixed policy field: exact-path exemption from secret lint (§6.2); any other value is exit 3
 
 jumpbox:                            # non-secret contract only (installer-contract.md §8a); delivered by #83, NOT #82
@@ -59,6 +63,9 @@ jumpbox:                            # non-secret contract only (installer-contra
   #   kube_context: hoss             # kubectl --context hoss get nodes
   #   per_operator_identity: true    # keys/credentials supplied at runtime by onboarding, never in ISO/seed/this file
   #   cluster_role_rules: [{resources: [nodes], verbs: [get, list, watch]}]
+
+# Release signing is NOT configured here: no key material or signing identity lives in this file.
+# Public releases are Cosign-signed by release CI (#87) and verified before boot (installer-contract.md §5).
 
 services:                           # later-selection hook; first slice supports "none" only
   gitops:
