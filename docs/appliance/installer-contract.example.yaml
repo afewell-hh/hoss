@@ -1,0 +1,57 @@
+# REDACTED EXAMPLE - PROPOSAL for #79. Not consumed by any shipped code.
+# Every value below is a placeholder. This file is build input and is copied
+# into the ISO manifest verbatim, so it MUST NOT contain secrets.
+# `hossfab validate` rejects keys that look like secrets (see installer-contract.md §6).
+apiVersion: hossfab.hoss.dev/v1alpha1
+kind: ApplianceBuild
+metadata:
+  name: hoss-appliance-example
+
+build:
+  output_dir: ./out                 # produces hoss-appliance-<version>.iso + manifest
+  cache_dir: ./.hossfab-cache       # offline artifact cache; build never needs the network if warm
+  offline: true                     # fail instead of fetching anything not already cached
+
+versions:                           # exact pins; floating tags are a validation error
+  hoss_appliance: "0.1.0-dev"
+  flatcar: "v4757.2.6"              # upstream Fabricator pin at aa61846 (pkg/fab/versions.go:76); channel stable
+  k3s: "v1.37.3-k3s1"               # upstream pin at aa61846 (versions.go:53); UNVERIFIED, confirm in #82
+  hoss_app_pack: "v0.2.0"           # released Demon app pack; consumed read-only
+
+artifacts:                          # every entry needs a digest; build fails on mismatch
+  - name: flatcar-image
+    source: "<flatcar-release-url-or-oci-ref>"
+    sha256: "<64-hex-redacted>"
+  - name: k3s-binary
+    source: "<k3s-release-ref>"
+    sha256: "<64-hex-redacted>"
+  - name: k3s-airgap-images
+    source: "<k3s-airgap-ref>"
+    sha256: "<64-hex-redacted>"
+  - name: hoss-app-pack-images
+    source: "<oci-ref-or-local-tar>"
+    sha256: "<64-hex-redacted>"
+
+node:                               # non-secret node shape; identity comes from the seed at install
+  hostname_default: hoss-appliance
+  disk:
+    target: auto                    # single-disk only; "auto" = the only non-removable disk, else fail
+    state_partition_label: HOSS-STATE
+    state_min_gib: 40
+  network:
+    mode: dhcp                      # static addressing is supplied via the seed, not baked in
+
+identity:
+  seed:
+    label: HOSS-SEED                # second removable FAT volume, single file seed.yaml
+    required_keys: [admin.password_hash, admin.ssh_authorized_keys]
+    optional_keys: [hostname, network]
+  secrets_in_iso: forbidden         # not configurable; present only to make intent explicit
+
+services:                           # later-selection hook; first slice supports "none" only
+  gitops:
+    mode: none                      # none | external (reserved)
+    # external: { url: "<https-url>", credential_seed_key: gitops.token }
+  telemetry:
+    mode: none                      # none | external (reserved)
+    # external: { remote_write_url: "<https-url>", credential_seed_key: telemetry.token }
