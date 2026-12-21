@@ -74,6 +74,59 @@ class Cpio(Base):
         self.bad(b"070707" + b"0" * 100)                            # odc unsupported
         self.bad(newc([("a", b"x", 0o100644)]) + gzip.compress(C))  # recognised trailer, inspected
 
+    def _fix(self, data, off, val):
+        b = bytearray(data)
+        b[off:off + 8] = b"%08X" % val
+        return bytes(b)
+
+    def _trailer_off(self, data):
+        return data.index(b"TRAILER!!!") - 110
+
+    def test_strict_structure(self):
+        E = (HossfabError, scan.Finding)
+        g = gzip.compress(C)
+        # TRAILER!!! declaring data (the reported fail-open #1): data size field is bytes 54:62 of the header
+        t = newc([])
+        t = self._fix(t, 54, len(g)) + g
+        self.bad(t, E)
+        # non-regular members carrying data (#2)
+        for mode in (0o040755, 0o020644, 0o060644, 0o010644, 0o140644):
+            self.bad(newc([("d", g, mode)]), E)
+        self.bad(newc([("x", b"y", 0o170000)]), E)                    # invalid type
+        self.clean(newc([("d", b"", 0o040755), ("f", b"clean", 0o100644)]))
+        # truncated alignment / header / name
+        full = newc([("a", b"xyz", 0o100644)])
+        self.bad(full[:full.index(b"xyz") + 3], E)                    # data alignment missing
+        self.bad(newc([("abc", b"", 0o100644)])[:110 + 2], E)         # truncated name
+        self.bad(newc([("a", b"x", 0o100644)])[:60], E)               # truncated header
+        n = newc([("a", b"", 0o100644)])
+        self.bad(n[:n.index(b"a\0") + 2], E)                          # name padding missing
+        # non-zero padding hides bytes
+        self.bad(full.replace(b"xyz\0", b"xyzQ", 1), E)
+        # truncated extent is not clamped
+        self.bad(self._fix(full, full.index(b"xyz") - 110 + 54, 4000), E)
+
+    def _crc(self, entries):
+        out = newc(entries)
+        out = out.replace(b"070701", b"070702")
+        for name, data, mode in entries:
+            off = out.index(name.encode() + b"\0") - 110 + 102
+            out = self._fix(out, off, sum(data) & 0xFFFFFFFF)
+        return out
+
+    def test_crc(self):
+        E = (HossfabError, scan.Finding)
+        self.clean(self._crc([("a", b"clean", 0o100644)]))
+        good = self._crc([("a", b"clean", 0o100644)])
+        off = good.index(b"a\0") - 110 + 102
+        self.bad(self._fix(good, off, 1), E)
+        self.bad(self._crc([("a", C, 0o100644)]), E)
+
+    def test_unsupported_after_decompression(self):
+        E = (HossfabError,)
+        self.bad(gzip.compress(b"070707" + b"0" * 100), E)
+        self.bad(gzip.compress(b"\xc7\x71" + b"0" * 100), E)
+
     def test_hoss_oem(self):
         from hossfab import payload
         raw = payload.oem_cpio_gz(0, b'{"a":1}\n')

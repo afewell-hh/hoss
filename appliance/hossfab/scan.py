@@ -110,6 +110,8 @@ def _scan_raw(stream, where, canaries, depth, tmp, pat):
     if depth > MAX_DEPTH:
         raise HossfabError(SCAN, f"{where}: nesting too deep (cannot unpack)")
     head = diskscan.read_head(stream)
+    if head[:6] == b"070707" or head[:2] in (b"\xc7\x71", b"\x71\xc7"):
+        raise HossfabError(SCAN, f"{where}: unsupported cpio variant (only newc 070701/070702 is inspected)")
     kind = diskscan.classify(head)
     if kind is None:
         _scan_stream(diskscan._Chain(head, stream), where, canaries, pat)
@@ -210,10 +212,26 @@ CPIO_MAX_FILE = 4 << 30
 CPIO_MAX_ENTRIES = 1_000_000
 
 
+CPIO_TYPES = (0o100000, 0o120000, 0o040000, 0o020000, 0o060000, 0o010000, 0o140000)   # reg lnk dir chr blk fifo sock
+
+
+def _cpio_zero(f, start, end, where, what):
+    """Alignment padding must exist completely and be all zero: non-zero padding would hide uninspected bytes."""
+    f.seek(start)
+    pad = f.read(end - start)
+    if len(pad) != end - start:
+        raise HossfabError(SCAN, f"{where}: truncated cpio {what} alignment (cannot inspect)")
+    if pad.count(0) != len(pad):
+        raise HossfabError(SCAN, f"{where}: non-zero cpio {what} padding (cannot inspect)")
+
+
 def _scan_cpio(path, where, canaries, depth, tmp, pat=True):
-    """newc/crc cpio: every regular member is copied to a private generated spool name (member names are never used as
-    paths) and scanned recursively. Truncation, bad fields, oversized names/members fail closed. Bytes after TRAILER!!!
-    are zero padding or a recognised archive/compressed header (inspected), else rejected."""
+    """Strict newc (070701) / crc (070702) walk. Fail-closed structural policy: complete 110-byte headers and
+    NUL-terminated names; name/data alignment present and all-zero; no extent is clamped (truncation rejects);
+    TRAILER!!! must have zero data; only reg/symlink members may carry data (any other type with data is rejected, since
+    it would be uninspected); invalid mode types reject; 070702 checksums are verified (sum of data bytes mod 2^32).
+    Every regular/symlink payload is streamed to a private generated spool name (member names are never paths) and
+    scanned recursively. Bytes after TRAILER!!! are zero padding or a recognised archive/compressed header (inspected)."""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         pos, entries = 0, 0
@@ -226,7 +244,7 @@ def _scan_cpio(path, where, canaries, depth, tmp, pat=True):
                 v = [int(hdr[6 + 8 * i:14 + 8 * i], 16) for i in range(13)]
             except ValueError:
                 raise HossfabError(SCAN, f"{where}: malformed cpio header field (cannot inspect)")
-            mode, fsize, nsize = v[1], v[6], v[11]
+            mode, fsize, nsize, check = v[1], v[6], v[11], v[12]
             entries += 1
             if entries > CPIO_MAX_ENTRIES or not 1 <= nsize <= CPIO_MAX_NAME or fsize > CPIO_MAX_FILE:
                 raise HossfabError(SCAN, f"{where}: cpio entry exceeds inspection bounds")
@@ -234,18 +252,27 @@ def _scan_cpio(path, where, canaries, depth, tmp, pat=True):
             if len(name) < nsize or name[-1:] != b"\0":
                 raise HossfabError(SCAN, f"{where}: truncated cpio name (cannot inspect)")
             name = name[:-1]
-            dpos = pos + 110 + nsize
-            dpos += (4 - dpos % 4) % 4
+            nend = pos + 110 + nsize
+            dpos = nend + (4 - nend % 4) % 4
+            _cpio_zero(f, nend, dpos, where, "name")
             nxt = dpos + fsize
             nxt += (4 - nxt % 4) % 4
             if name == b"TRAILER!!!":
-                _scan_trailer(path, min(nxt, size) if nxt <= size else size, where, canaries, depth, tmp, pat, "cpio")
+                if fsize:
+                    raise HossfabError(SCAN, f"{where}: cpio TRAILER!!! declares data (cannot inspect)")
+                _scan_trailer(path, dpos, where, canaries, depth, tmp, pat, "cpio")
                 return
             if dpos + fsize > size:
                 raise HossfabError(SCAN, f"{where}: truncated cpio member data (cannot inspect)")
             _check_bytes(name, where, canaries, False)
             label = name.decode("utf-8", "replace")[:200]
-            if mode & 0o170000 in (0o100000, 0o120000) and fsize:
+            ftype = mode & 0o170000
+            if ftype not in CPIO_TYPES:
+                raise HossfabError(SCAN, f"{where}: invalid cpio member type (cannot inspect)")
+            if fsize and ftype not in (0o100000, 0o120000):
+                raise HossfabError(SCAN, f"{where}: cpio non-regular member carries data (cannot inspect)")
+            csum = 0
+            if fsize:
                 fd, spool = tempfile.mkstemp(dir=tmp, prefix="cpio-")
                 try:
                     f.seek(dpos)
@@ -256,10 +283,16 @@ def _scan_cpio(path, where, canaries, depth, tmp, pat=True):
                             if not c:
                                 raise HossfabError(SCAN, f"{where}: truncated cpio member data (cannot inspect)")
                             out.write(c)
+                            csum = (csum + sum(c)) & 0xFFFFFFFF
                             left -= len(c)
+                    if hdr[:6] == b"070702" and csum != check:
+                        raise HossfabError(SCAN, f"{where}: cpio checksum mismatch (cannot inspect)")
                     _scan_file(spool, f"{where}:{label}", canaries, depth + 1, tmp, pat)
                 finally:
                     os.unlink(spool)
+            elif hdr[:6] == b"070702" and check != 0:
+                raise HossfabError(SCAN, f"{where}: cpio checksum mismatch (cannot inspect)")
+            _cpio_zero(f, dpos + fsize, nxt, where, "data")
             pos = nxt
 
 
