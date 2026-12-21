@@ -166,6 +166,48 @@ class TeardownTests(Base):
         self.assertTrue(ev["cleanup_errors"])
 
 
+FRAG = r"""
+import json, socket, sys, time
+srv = socket.socket(socket.AF_UNIX); srv.bind(sys.argv[1]); srv.listen(1)
+c, _ = srv.accept()
+for chunk in json.loads(sys.argv[2]):
+    time.sleep(0.8); c.sendall(chunk.encode())
+time.sleep(600)
+"""
+
+
+class RefusalFragmentationTests(Base):
+    """The refusal line can arrive split anywhere; only a complete nonempty line is a diagnostic."""
+    def guest(self, chunks, name="frag"):
+        vm = self.lab.vm(name, "d.qcow2", "v.fd")
+        vm.args = [sys.executable, "-c", FRAG, vm.sock_path, json.dumps(chunks)]
+        vm.start()
+        return vm
+
+    def test_split_at_prefix_reason_and_newline_returns_full_reason(self):
+        vm = self.guest(["boot noise\nHOSS-INSTALL: REFUSED: ", "no seed volume (lab", "el HOSS-SEED) attached", "\nlater\n"])
+        self.assertEqual(gate.expect_refusal(vm, 20), "no seed volume (label HOSS-SEED) attached")
+
+    def test_prefix_only_is_not_a_refusal(self):
+        vm = self.guest(["HOSS-INSTALL: REFUSED: "])
+        with self.assertRaises(TimeoutError):
+            gate.expect_refusal(vm, 3)
+
+    def test_reason_without_newline_is_not_complete(self):
+        vm = self.guest(["HOSS-INSTALL: REFUSED: seed digest mis"])
+        with self.assertRaises(TimeoutError):
+            gate.expect_refusal(vm, 3)
+
+    def test_boot_prefix_is_not_in_returned_diagnostic(self):
+        vm = self.guest(["[  1.0] kernel noise\r\nHOSS-INSTALL: REFUSED: seed digest mismatch (x)\r\n"])
+        self.assertEqual(gate.expect_refusal(vm, 10), "seed digest mismatch (x)")
+
+    def test_positive_mode_is_selectable(self):
+        src = open(os.path.join(os.path.dirname(HERE), "scripts", "qemu_offline_boot_test.py")).read()
+        self.assertIn('"positive"', src)
+        self.assertIn('if a.tests in ("full", "negatives"):', src)   # negatives never run for positive
+
+
 class DiskHashTests(Base):
     def fake_img(self, script):
         p = os.path.join(self._o.name, "fake-qemu-img")

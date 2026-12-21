@@ -5,7 +5,9 @@ Drives QEMU over a serial socket. Guest egress is blocked (`-netdev user,restric
 Writes sanitized logs + a JSON evidence summary to --out. No secret is written to disk
 outside a private temp dir: the console password is random per run and redacted from logs.
 
-Usage: qemu_offline_boot_test.py --iso hoss.iso --out evidence/ [--tests full|install-negatives|two-vm]
+Usage: qemu_offline_boot_test.py --iso hoss.iso --out evidence/ [--tests full|negatives|positive|quick-install]
+  full: negatives then positives; negatives: T3/T3b only; positive: two-VM install/Ready/reboot/poweroff/persistence/identity, no negatives.
+  Acceptance requires BOTH a positive run and a negatives run (separate --out dirs).
 """
 import argparse
 import hashlib
@@ -323,13 +325,24 @@ def _raise_interrupt(signum, _frame):
     raise Interrupted(f"signal {signum} (outer watchdog)" if signum == signal.SIGALRM else f"signal {signum}")
 
 
+REFUSAL_RE = rb"HOSS-INSTALL: REFUSED: ([^\n]+)\n"
+
+
+def expect_refusal(vm, timeout):
+    """Wait for a COMPLETE refusal line (prefix, nonempty reason, newline) and return only the diagnostic.
+    Matching the bare prefix races the serial stream: the reason may not have arrived yet."""
+    out = vm.expect(REFUSAL_RE, timeout, "refusal")
+    m = re.search(REFUSAL_RE, out.encode())
+    return m.group(1).decode(errors="replace").strip() if m else ""
+
+
 def install(lab, name, seed, disk, vars_fd, digest=None, expect="COMPLETE", timeout=900):
     vm = lab.vm(name, disk, vars_fd, iso=lab.iso, seed=seed["img"] if seed else None)
     vm.start()
     t0 = time.time()
     try:
         if seed is None:
-            out = vm.expect(r"HOSS-INSTALL: REFUSED: [^\n]*", 600, "refusal")
+            out = expect_refusal(vm, 600)
             return vm, out, time.time() - t0
         vm.expect(r"EXPECTED-SEED-SHA256> ", 600, "digest prompt")
         vm.send(digest if digest is not None else seed["digest"])
@@ -337,7 +350,7 @@ def install(lab, name, seed, disk, vars_fd, digest=None, expect="COMPLETE", time
             vm.expect(r"HOSS-INSTALL: COMPLETE", timeout, "install complete")
             vm.wait_exit(600)
             return vm, "", time.time() - t0
-        out = vm.expect(r"HOSS-INSTALL: REFUSED: [^\n]*", 300, "refusal")
+        out = expect_refusal(vm, 300)
         return vm, out, time.time() - t0
     except BaseException:
         vm.kill()
@@ -435,7 +448,7 @@ def main():
     ap.add_argument("--iso", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--no-kvm", action="store_true", help="TCG; only for smoke, far too slow for k3s Ready")
-    ap.add_argument("--tests", default="full", choices=["full", "negatives", "quick-install"])
+    ap.add_argument("--tests", default="full", choices=["full", "negatives", "positive", "quick-install"])
     ap.add_argument("--disk-gib", type=int, default=60)
     ap.add_argument("--mem", type=int, default=8192)
     ap.add_argument("--max-seconds", type=int, default=7200, help="outer watchdog: tear down all guests and fail after this long")
