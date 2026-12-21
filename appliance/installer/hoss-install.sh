@@ -178,12 +178,12 @@ jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg g
   passwd:{users:[ {name:"root",passwordHash:$hash}, {name:"core",sshAuthorizedKeys:$keys} ]},
   storage:{directories:[{path:"/var/lib/hoss",mode:493,overwrite:false}],files:[
     {path:"/etc/hostname",mode:420,overwrite:true,contents:{source:("data:,"+$host)}},
-    {path:"/etc/hoss/state-mount.sh",mode:493,overwrite:true,contents:{source:$msrc}},
+    {path:"/opt/bin/hoss-state-mount.sh",mode:493,overwrite:true,contents:{source:$msrc}},
     {path:"/etc/hoss/k3s.sha256",mode:292,overwrite:true,contents:{source:$ksum}},
     {path:"/etc/profile.d/hoss.sh",mode:420,overwrite:true,contents:{source:"data:,export%20PATH%3D%24PATH%3A%2Fvar%2Flib%2Fhoss%2Fbin%0A"}}
   ]},
   systemd:{units:[
-    {name:"hoss-state.service",enabled:true,contents:("[Unit]\nDescription=HOSS state mount (bound to the OS disk)\nAfter=local-fs.target\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/etc/hoss/state-mount.sh "+$guid+"\n[Install]\nWantedBy=multi-user.target\n")},
+    {name:"hoss-state.service",enabled:true,contents:("[Unit]\nDescription=HOSS state mount (bound to the OS disk)\nAfter=local-fs.target\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/opt/bin/hoss-state-mount.sh "+$guid+"\n[Install]\nWantedBy=multi-user.target\n")},
     {name:"hoss-k3s.service",enabled:true,contents:("[Unit]\nDescription=HOSS single-node k3s\nAfter=network-online.target hoss-state.service\nRequires=hoss-state.service\nWants=network-online.target\nConditionPathExists=/var/lib/hoss/bin/k3s\n[Service]\nType=notify\nExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss\nExecStartPre=/usr/bin/sha256sum --check --status /etc/hoss/k3s.sha256\nKillMode=process\nDelegate=yes\nLimitNOFILE=1048576\nRestart=always\nRestartSec=5\nExecStart=/var/lib/hoss/bin/k3s server --data-dir=/var/lib/hoss/k3s --disable=servicelb --disable=traefik --node-name="+$host+"\n[Install]\nWantedBy=multi-user.target\n")}
   ]}
 }' > "$WORK/config.ign"

@@ -160,17 +160,27 @@ class StateBinding(InstallerTrust):
     def mount_script(self, ign):
         from urllib.parse import unquote
         files = {f["path"]: f for f in ign["storage"]["files"]}
-        f = files["/etc/hoss/state-mount.sh"]
+        f = files["/opt/bin/hoss-state-mount.sh"]
         path = os.path.join(self.t, "state-mount-%d.sh" % len(os.listdir(self.t)))
         open(path, "w").write(unquote(f["contents"]["source"][len("data:,"):]))
         return path
+
+    def test_helper_lives_under_opt_bin_root_owned_executable(self):
+        rc, log, guid, ign = self.full_run()
+        self.assertEqual(rc, 0, log)
+        files = {f["path"]: f for f in ign["storage"]["files"]}
+        self.assertNotIn("/etc/hoss/state-mount.sh", files)
+        f = files["/opt/bin/hoss-state-mount.sh"]
+        self.assertEqual(f["mode"], 0o755)
+        self.assertNotIn("user", f)
+        self.assertNotIn("/etc/", self.units(ign)["hoss-state.service"].split("ExecStart=")[1].split("\n")[0])
 
     def test_mount_is_helper_bound_to_guid_not_label_or_global_symlink(self):
         rc, log, guid, ign = self.full_run()
         self.assertEqual(rc, 0, log)
         u = self.units(ign)
         self.assertNotIn("var-lib-hoss.mount", u)
-        self.assertIn(f"ExecStart=/etc/hoss/state-mount.sh {guid}\n", u["hoss-state.service"])
+        self.assertIn(f"ExecStart=/opt/bin/hoss-state-mount.sh {guid}\n", u["hoss-state.service"])
         self.assertIn("Requires=hoss-state.service", u["hoss-k3s.service"])
         self.assertIn("ExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss", u["hoss-k3s.service"])
         script = open(self.mount_script(ign)).read()

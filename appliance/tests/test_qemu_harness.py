@@ -740,10 +740,24 @@ class TerminalControlTests(Base):
     def run_framed(self, chunks, tag="abcd"):
         vm = self.feed(chunks)
         out = vm.expect(rf"__END{tag}__\d+\s", 1, "x")
-        m = gate.re.search(rf"__END{tag}__(\d+)", out)
-        body = out.split(f"echo __END{tag}__$?", 1)[-1]
-        body = gate.re.sub(rf"__END{tag}__\d+\s*$", "", body).strip()
-        return int(m.group(1)), body
+        return gate.VM.frame(out, tag)
+
+    def test_repainted_prompt_and_command_echo_removed(self):
+        for n in (1, 2, 3):
+            echo = b"root@hoss ~ # systemctl show; echo __ENDabcd__$?\n"
+            raw = echo * n + self.OSC + b"ActiveState=active\nResult=success\n__ENDabcd__0\n"
+            rc, body = self.run_framed([raw])
+            self.assertEqual((rc, self.props(body)), (0, {"ActiveState": "active", "Result": "success"}), n)
+            self.assertNotIn("root@hoss", body)
+            for cut in range(0, len(raw), 7):
+                self.assertEqual(self.run_framed([raw[:cut], raw[cut:]]), (rc, body))
+
+    def test_repaint_keeps_warnings_nonzero_rc_and_wrongb(self):
+        echo = b"root@hoss ~ # c; echo __ENDabcd__$?\n"
+        rc, body = self.run_framed([echo * 2 + b"warning: x\nb\n__ENDabcd__3\n"])
+        self.assertEqual((rc, body), (3, "warning: x\nb"))
+        _, body = self.run_framed([echo * 2 + b"wrongb\n__ENDabcd__0\n"])
+        self.assertNotEqual(body, "b")
 
     def props(self, body):
         return dict(l.split("=", 1) for l in body.splitlines() if "=" in l)

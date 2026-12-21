@@ -141,15 +141,21 @@ class VM:
         self.s.sendall(line.encode() + b"\n")
         self.s.setblocking(False)
 
+    @staticmethod
+    def frame(out, tag):
+        """Split a captured response into (rc, body). The tty may echo the command line more than once
+        (prompt repaint), so drop everything up to and including the LAST echo; output is otherwise untouched."""
+        m = re.search(rf"__END{tag}__(\d+)", out)
+        body = out.rsplit(f"echo __END{tag}__$?", 1)[-1]
+        body = re.sub(rf"__END{tag}__\d+\s*$", "", body).strip()
+        return int(m.group(1)), body
+
     def run(self, cmd, timeout=60):
         """Run a shell command at the root prompt; returns its output (without echo/prompt)."""
         tag = secrets.token_hex(4)
         self.send(f"{cmd}; echo __END{tag}__$?")
         out = self.expect(rf"__END{tag}__\d+\s", timeout, f"command {cmd.split()[0] if cmd.split() else ''} (arguments omitted)")
-        m = re.search(rf"__END{tag}__(\d+)", out)
-        body = out.split(f"echo __END{tag}__$?", 1)[-1]
-        body = re.sub(rf"__END{tag}__\d+\s*$", "", body).strip()
-        return int(m.group(1)), body
+        return VM.frame(out, tag)
 
     def _drain(self, timeout):
         """Read serial output if available; tolerate EOF (peer closed) without spinning."""
