@@ -163,6 +163,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: read
       issues: write
       security-events: write
     steps:
