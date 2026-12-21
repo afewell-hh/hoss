@@ -63,7 +63,29 @@ Reading `netbox_hedgehog/urls.py` (imports at L1-45) at the pinned SHA:
 | Physical inventory, racks, cabling plan, device metadata | **NetBox** | Git never edits it; Fabric never reads it |
 | Rendered wiring YAML | Generated from NetBox (plugin export) → **proposed as a PR** to Git by a human or a bot | Not applied by NetBox |
 
-Mechanics: ArgoCD Application for the fabric namespace uses automated sync; the NetBox service account on the fabric is a **read-only** ClusterRole (get/list/watch on vpc/wiring groups only), so a stray `apply_crd` is rejected by RBAC rather than relying on code paths being off. The Git-PR generator is a future story, not part of #80.
+Mechanics:
+
+- **ArgoCD must self-heal (Codex thread r4996277170).** The Application requires `spec.syncPolicy.automated.selfHeal: true` (plus `prune: true`). Automated sync alone does not react to live-cluster changes once the Git revision has synced; only `selfHeal` reverts out-of-band edits ([ArgoCD auto-sync docs, "Automatic Self-Healing"](https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/#automatic-self-healing)). Required fragment [P]:
+  ```yaml
+  spec:
+    syncPolicy:
+      automated:
+        prune: true
+        selfHeal: true
+  ```
+  Conflict test A below fails by design if this is absent.
+- **Read-only RBAC incl. namespace discovery (Codex thread r4996277183).** The NetBox service account on the fabric is a **read-only** ClusterRole, so a stray `apply_crd` is rejected by RBAC rather than relying on code paths being off. Source check [V]: at plugin `88690f7`, `utils/kubernetes.py` `KubernetesClient.test_connection` calls `VersionApi.get_code()` and then `CoreV1Api.list_namespace(limit=1)`, and `simple_sync.SimpleFabricSyncView.post` refuses to sync unless the fabric was marked connected by that probe. A role limited to vpc/wiring would therefore fail the probe and block sync. The role must include (all verbs `get`,`list`,`watch` only; no write verbs anywhere) [P]:
+  ```yaml
+  rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]          # required by test_connection list_namespace(limit=1)
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["vpc.githedgehog.com", "wiring.githedgehog.com"]
+    resources: ["*"]
+    verbs: ["get", "list", "watch"]
+  ```
+  `/version` is served by the default `system:public-info-viewer` binding to authenticated users; **[U]** not verified on a Fabric cluster. Alternative: change the probe to a namespaced CR list (plugin change, out of scope for #80; would be a prerequisite item in the #86 plan). Namespace listing exposes namespace names only; accepted for this design.
+- The Git-PR generator is a future story, not part of #80.
 
 **Conditions to later allow direct NetBox writes (all required):** (1) B1-B4 resolved with a passing pair test; (2) a single declared owner per object kind, with ArgoCD `ignoreDifferences`/exclusion or field-manager separation for that kind; (3) the conflict test below passes repeatedly; (4) `apply_crd`/`delete_crd` caller signatures fixed and covered by tests; (5) per-fabric opt-in and audit logging; (6) admin review. Until then no write RBAC is granted.
 
@@ -78,10 +100,34 @@ Example: operator adds `VPC demo-a` (`vpc.githedgehog.com/v1beta1`, ns `default`
 5. Plugin sync (user-triggered, read-only) lists VPCs from the API and **writes the NetBox mirror rows** (`KubernetesSync`, L368). NetBox does not write back to Git or the API.
 
 **Conflict test (to be executed later on a disposable fabric, not now):**
-- Setup: step 1-5 complete; ArgoCD app `Synced/Healthy`.
-- A: with the plugin's write path forced on in a throwaway NetBox (or with `kubectl apply` simulating it), change `spec.subnet` in the cluster out-of-band. Expect ArgoCD `OutOfSync` then self-heal to the Git value; NetBox mirror ends equal to Git after next sync.
-- B: with the proposed read-only RBAC, attempt `apply_crd` through the plugin: expect HTTP 403 from the API server, no object change, plugin `sync_error` set.
+- Setup: step 1-5 complete; ArgoCD app `Synced/Healthy` with `automated.selfHeal: true` (§4). Git `vpcs/demo-a.yaml` has (illustrative; adjust to the disposable fabric's IPv4Namespace/VLANNamespace [U]):
+  ```yaml
+  apiVersion: vpc.githedgehog.com/v1beta1
+  kind: VPC
+  metadata: {name: demo-a, namespace: default}
+  spec:
+    ipv4Namespace: default
+    vlanNamespace: default
+    subnets:
+      default:
+        subnet: 10.50.1.0/24
+        gateway: 10.50.1.1
+        vlan: 1050
+  ```
+  The field path is `spec.subnets.<name>.subnet` (here `spec.subnets.default.subnet`); there is no `spec.subnet` (Codex thread r4996277177). Source check [V]: fabric `v0.148.2` `api/vpc/v1beta1/vpc_types.go`: `VPCSpec.Subnets map[string]*VPCSubnet` (`json:"subnets"`), `VPCSubnet.Subnet` (`json:"subnet"`). Validation [V]: prefix ≤ /30, gateway must lie inside the subnet, must be inside the IPv4Namespace, no overlap with other VPCs, so the replacement must keep gateway consistent.
+- A (drift revert; **not run**): out-of-band edit of a valid field to a valid value, simulating a NetBox write with `kubectl` (requires an admin kubeconfig on the disposable fabric, not the read-only NetBox account):
+  ```
+  kubectl -n default patch vpc demo-a --type merge \
+    -p '{"spec":{"subnets":{"default":{"subnet":"10.50.2.0/24","gateway":"10.50.2.1"}}}}'
+  kubectl -n argocd get app fabric -o jsonpath='{.status.sync.status}{"\n"}'   # expect OutOfSync briefly
+  # wait ≤ ~3 min (default reconcile) then:
+  kubectl -n default get vpc demo-a -o jsonpath='{.spec.subnets.default.subnet}{"\n"}'  # expect 10.50.1.0/24
+  kubectl -n argocd get app fabric -o jsonpath='{.status.sync.status}{"\n"}'   # expect Synced
+  ```
+  Expected: ArgoCD reverts to the Git value (only with selfHeal); after a user-triggered plugin sync the NetBox mirror row shows `10.50.1.0/24`. Negative control: with `selfHeal` unset the value stays `10.50.2.0/24` while the app may remain `Synced`/not revert, confirming why §4 requires it.
+- B (RBAC, **not run**): `kubectl auth can-i create vpcs.vpc.githedgehog.com -n default --as=system:serviceaccount:<ns>:<netbox-sa>` → `no`; `... list namespaces --as=...` → `yes`; `... list vpcs.vpc.githedgehog.com -n default --as=...` → `yes`. Then, via the plugin, run Test Connection and Sync (expect success) and attempt `apply_crd` (e.g. from `nbshell`) expecting a Forbidden (403) `ApiException` and no object change. [U]: whether the plugin records this as `sync_error`.
 - C: change in Git and simultaneously in NetBox: Git wins; NetBox row is overwritten by sync; no ArgoCD flapping (≥3 sync cycles, zero extra revisions).
+- Evidence status: everything in §2-§4 marked [V] is a source reading; **no command in this section has been run**. Tests A-C are specified for a later disposable fabric.
 - Pass = no writes other than ArgoCD succeed; no `OutOfSync` loop; resourceVersion churn bounded.
 
 ## 6. Install / upgrade / backup sketch [P unless marked]
