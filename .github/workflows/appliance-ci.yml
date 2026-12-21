@@ -34,8 +34,9 @@ jobs:
           set -Eeuo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            python3-yaml xorriso grub-efi-amd64-bin mtools dosfstools gnupg zstd shellcheck qemu-utils
-          for tool in xorriso grub-mkstandalone mkfs.vfat mmd mcopy gpg zstd shellcheck qemu-img; do
+            python3-yaml xorriso grub-efi-amd64-bin mtools dosfstools gnupg zstd shellcheck qemu-utils \
+            e2fsprogs fdisk btrfs-progs erofs-utils squashfs-tools p7zip-full
+          for tool in xorriso grub-mkstandalone mkfs.vfat mmd mcopy gpg zstd shellcheck qemu-img debugfs mke2fs sfdisk btrfs mkfs.btrfs fsck.erofs mkfs.erofs unsquashfs mksquashfs 7z; do
             command -v "$tool"
           done
           python3 --version
