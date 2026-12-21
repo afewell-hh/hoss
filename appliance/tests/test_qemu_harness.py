@@ -200,6 +200,20 @@ class TeardownVerdictTests(Base):
         self.assertEqual(ev["failure"], "ValueError: original")
         self.assertTrue(ev["teardown_failed"])
 
+    def test_evidence_write_failure_fails_run_and_cleans_up(self):
+        os.makedirs(os.path.join(self.lab.out, "evidence.json"))   # directory at the evidence path
+        tmp = self.lab.tmp
+        self._bad_guest(False, False)
+        self.assertEqual(self.run_failing(lambda: None), 1)
+        self.assertFalse(os.path.exists(tmp))
+
+    def test_evidence_write_failure_keeps_primary_failure(self):
+        os.makedirs(os.path.join(self.lab.out, "evidence.json"))
+        def body():
+            raise ValueError("original")
+        self.assertEqual(self.run_failing(body), 1)
+        self.assertEqual(self.lab.ev["failure"], "ValueError: original")
+
     def test_clean_success_still_passes(self):
         self.assertEqual(self.run_failing(lambda: None), 0)
         self.assertEqual(self.evidence()["result"], "PASS")

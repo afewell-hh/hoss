@@ -359,7 +359,7 @@ def _scan_cpio(path, where, canaries, depth, tmp, pat=True):
                 return
             if dpos + fsize > size:
                 raise HossfabError(SCAN, f"{where}: truncated cpio member data (cannot inspect)")
-            _check_bytes(name, where, canaries, False)
+            _check_bytes(name, where, canaries, pat)
             label = name.decode("utf-8", "replace")[:200]
             ftype = mode & 0o170000
             if ftype not in CPIO_TYPES:
@@ -598,7 +598,25 @@ def scan_iso(iso, base_files_sha, canaries, out_hint=""):
             r0 = rel.split(os.sep, 1)[1] if os.sep in rel else rel
             data = os.fsencode(r0) + (b"\0" + os.fsencode(target) if target is not None else b"")
             _check_bytes(data, "<ISO path metadata>", canaries, own_of(rel))
-        for root, dirs, files in os.walk(ex):
+        def walk_err(e):
+            raise HossfabError(SCAN, "cannot traverse extracted ISO tree (" + type(e).__name__ + ")")
+
+        def normalise_dirs(top):
+            # Rock Ridge may extract mode-000 directories; give the owner rwx so traversal cannot silently skip them.
+            # Never follow symlinks; only real directories are chmod'ed.
+            stack = [top]
+            while stack:
+                d = stack.pop()
+                try:
+                    os.chmod(d, 0o700)
+                    with os.scandir(d) as it:
+                        for e in it:
+                            if e.is_dir(follow_symlinks=False):
+                                stack.append(e.path)
+                except OSError as e:
+                    walk_err(e)
+        normalise_dirs(ex)
+        for root, dirs, files in os.walk(ex, onerror=walk_err):
             for dn in sorted(dirs):
                 dp = os.path.join(root, dn)
                 meta(os.path.relpath(dp, ex), os.readlink(dp) if os.path.islink(dp) else None)

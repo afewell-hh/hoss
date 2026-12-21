@@ -356,8 +356,11 @@ class Lab:
         try:
             with open(os.path.join(self.out, "evidence.json"), "w") as f:
                 f.write(self.redact(json.dumps(self.ev, indent=1)))
-        except OSError:
-            pass
+        except OSError as e:
+            # Missing evidence is a failed gate: report sanitized error class only; earlier failure stays primary.
+            clean = False
+            self.ev.setdefault("failure", "evidence write failed")
+            print("FAILED: evidence.json could not be written (" + type(e).__name__ + ")", file=sys.stderr)
         shutil.rmtree(self.tmp, ignore_errors=True)
         return clean
 

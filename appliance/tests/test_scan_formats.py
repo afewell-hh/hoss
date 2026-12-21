@@ -163,6 +163,45 @@ class IsoPathMetadata(Base):
         # name carrying a secret-shaped pattern: enforced under /hoss, exempt (canary-only) for inherited members
         scan.scan_iso(self.iso({"docs/$6$abcdefgh$" + "A" * 86: b"x"}), {}, [C])
 
+    def test_unreadable_directory_not_skipped_and_symlink_not_followed(self):
+        root = os.path.join(self.d, "root")
+        shutil.rmtree(root, True)
+        os.makedirs(os.path.join(root, "a", "b"))
+        with open(os.path.join(root, "a", "b", "f.gz"), "wb") as f:
+            f.write(gzip.compress(C))
+        out = os.path.join(self.d, "u.iso")
+        subprocess.run(["xorriso", "-as", "mkisofs", "-R", "-dir-mode", "000", "-o", out, root], check=True, capture_output=True)
+        with self.assertRaises(scan.Finding):      # mode-000 nested compressed canary must be found
+            scan.scan_iso(out, {}, [C])
+        # readable control and symlink-to-outside control stay clean
+        outside = os.path.join(self.d, "outside")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "x.gz"), "wb") as f:
+            f.write(gzip.compress(C))
+        scan.scan_iso(self.iso({"docs/r.txt": b"ok"}, links=[("ln", outside)]), {}, [C])
+
+
+class CpioNamePolicy(Base):
+    H = b"$6$abcdefgh$" + b"A" * 86
+
+    def blob(self, comp):
+        d = newc([(self.H.decode(), b"", 0o100644)])
+        return comp(d)
+
+    def test_member_name_pattern_policy_inherited(self):
+        for comp in (lambda b: b, gzip.compress):
+            with self.subTest(comp=comp):
+                self.run_scan(self.blob(comp), pat=False)       # intentional canary-only
+                with self.assertRaises(scan.Finding):
+                    self.run_scan(self.blob(comp), pat=True)
+
+    def test_member_name_canary_rejected_under_both(self):
+        d = newc([(C.decode(), b"", 0o100644)])
+        for comp in (lambda b: b, gzip.compress):
+            for pat in (False, True):
+                with self.assertRaises(scan.Finding):
+                    self.run_scan(comp(d), pat=pat)
+
 
 def gz_meta(payload, name=None, comment=None, extra=None):
     import struct, zlib
