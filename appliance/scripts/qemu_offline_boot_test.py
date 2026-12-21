@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import shutil
 import socket
 import subprocess
@@ -38,7 +39,7 @@ def sha256(path):
 
 
 class VM:
-    def __init__(self, name, workdir, disk, iso=None, seed=None, mem=8192, cpus=4, vars_fd=None, kvm=True):
+    def __init__(self, name, workdir, disk, iso=None, seed=None, mem=8192, cpus=4, vars_fd=None, kvm=True, cmd_override=None):
         self.name, self.dir = name, workdir
         self.sock_path = os.path.join(workdir, f"{name}.sock")
         self.logfile = os.path.join(workdir, f"{name}.serial.log")
@@ -55,20 +56,25 @@ class VM:
             self.args += ["-drive", f"file={iso},media=cdrom,readonly=on,if=none,id=cd0", "-device", "ide-cd,drive=cd0,bootindex=0"]
         if seed:
             self.args += ["-device", "qemu-xhci", "-drive", f"file={seed},format=raw,if=none,id=seed", "-device", "usb-storage,drive=seed"]
+        if cmd_override:   # test seam only: replaces the qemu command line (fault injection)
+            self.args = list(cmd_override)
         self.proc = None
+        self.s = None
+        self.start_wait = 10.0
         self.peak_rss_kib = 0
 
     def start(self):
         self.proc = subprocess.Popen(self.args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        for _ in range(100):
+        for _ in range(int(self.start_wait * 10)):
             if os.path.exists(self.sock_path):
                 break
             if self.proc.poll() is not None:
                 raise RuntimeError(f"{self.name}: qemu failed to start: " + self.proc.stderr.read().decode(errors="replace")[-400:])
             time.sleep(0.1)
-        self.s = socket.socket(socket.AF_UNIX)
-        self.s.connect(self.sock_path)
-        self.s.setblocking(False)
+        s = socket.socket(socket.AF_UNIX)
+        self.s = s
+        s.connect(self.sock_path)
+        s.setblocking(False)
         self.t0 = time.time()
 
     def _pump(self, timeout):
@@ -131,9 +137,27 @@ class VM:
         self._rss()
 
     def kill(self):
-        if self.proc and self.proc.poll() is None:
+        """Idempotent: safe before start, after exit, and when start() failed part-way."""
+        if self.proc is not None and self.proc.poll() is None:
             self.proc.kill()
-            self.proc.wait()
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
+        if self.proc is not None and self.proc.stderr:
+            try:
+                self.proc.stderr.close()
+            except OSError:
+                pass
+        if self.s is not None:
+            try:
+                self.s.close()
+            except OSError:
+                pass
+            self.s = None
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
 
 
 class Lab:
@@ -141,6 +165,9 @@ class Lab:
         self.iso, self.out, self.kvm, self.disk_gib, self.mem = iso, out, kvm, disk_gib, mem
         self.tmp = tempfile.mkdtemp(prefix="hoss-qemu-")
         os.chmod(self.tmp, 0o700)
+        self.vms = []        # EVERY guest ever created, registered before start()
+        self.cmd_override = None
+        self.qemu_img = "qemu-img"
         self.secrets_ = []   # strings to redact from logs
         self.ev = {"steps": []}
         os.makedirs(out, exist_ok=True)
@@ -192,31 +219,95 @@ class Lab:
         return d, v
 
     def vm(self, name, disk, vars_fd, **kw):
-        return VM(name, self.tmp, disk, vars_fd=vars_fd, kvm=self.kvm, mem=self.mem, **kw)
+        vm = VM(name, self.tmp, disk, vars_fd=vars_fd, kvm=self.kvm, mem=self.mem, cmd_override=self.cmd_override, **kw)
+        self.vms.append(vm)
+        return vm
 
     def disk_hash(self, disk):
         # logical content hash of a qcow2 (convert to raw stream)
-        p = subprocess.Popen(["qemu-img", "convert", "-O", "raw", disk, "/dev/stdout"], stdout=subprocess.PIPE)
-        h = hashlib.sha256()
-        for c in iter(lambda: p.stdout.read(1 << 22), b""):
-            h.update(c)
-        p.wait()
+        # A failed conversion must never yield a digest: it would compare equal to another failure.
+        with tempfile.TemporaryFile() as errf:
+            p = subprocess.Popen([self.qemu_img, "convert", "-O", "raw", disk, "/dev/stdout"], stdout=subprocess.PIPE, stderr=errf)
+            h = hashlib.sha256()
+            try:
+                for c in iter(lambda: p.stdout.read(1 << 22), b""):
+                    h.update(c)
+            finally:
+                p.stdout.close()
+                rc = p.wait()
+            if rc != 0:
+                errf.seek(0)
+                raise RuntimeError(f"disk_hash: qemu-img convert failed (exit {rc}): " + errf.read().decode(errors="replace")[-200:].strip())
         return h.hexdigest()
 
     def save_log(self, vm):
-        data = open(vm.logfile, "rb").read()
+        try:
+            with open(vm.logfile, "rb") as f:
+                data = f.read()
+        except OSError:
+            return None   # guest never produced a serial log
         data = ANSI.sub(b"", data)
         for s in self.secrets_:
             data = data.replace(s.encode(), b"<REDACTED>")
         data = re.sub(rb"\$6\$[A-Za-z0-9./$]+", b"<REDACTED-HASH>", data)
         dst = os.path.join(self.out, f"{vm.name}.serial.sanitized.log")
-        open(dst, "wb").write(data)
+        with open(dst, "wb") as f:
+            f.write(data)
         return dst
 
     def finish(self):
+        """Unconditional teardown: kill+wait every guest, save sanitized logs, write evidence, THEN delete temp files.
+        Never raises (an original failure must not be masked); cleanup problems are recorded in evidence."""
+        errs = []
+        for vm in self.vms:
+            try:
+                vm.kill()
+            except Exception as e:
+                errs.append(f"kill {vm.name}: {type(e).__name__}")
+        survivors = [vm.name for vm in self.vms if vm.alive()]
+        for vm in self.vms:
+            try:
+                self.save_log(vm)
+            except Exception as e:
+                errs.append(f"save_log {vm.name}: {type(e).__name__}")
+        self.ev["guests_started"] = [vm.name for vm in self.vms]
+        self.ev["guests_surviving_cleanup"] = survivors
+        if errs:
+            self.ev["cleanup_errors"] = errs
         self.ev["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        json.dump(self.ev, open(os.path.join(self.out, "evidence.json"), "w"), indent=1)
+        try:
+            with open(os.path.join(self.out, "evidence.json"), "w") as f:
+                json.dump(self.ev, f, indent=1)
+        except OSError:
+            pass
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class Interrupted(BaseException):
+    pass
+
+
+def guarded(lab, body):
+    """Run body(); on ANY outcome (success, error, timeout, SIGINT/SIGTERM/watchdog) tear everything down.
+    Returns the process exit code; the first failure is recorded verbatim in evidence."""
+    try:
+        body()
+        lab.ev["result"] = "PASS"
+        rc = 0
+    except BaseException as e:
+        lab.ev["result"] = "FAIL"
+        lab.ev["failure"] = f"{type(e).__name__}: {e}"
+        print("FAILED:", lab.ev["failure"], file=sys.stderr)
+        rc = 130 if isinstance(e, (Interrupted, KeyboardInterrupt)) else 1
+    finally:
+        lab.finish()
+    if rc == 0:
+        print("ALL PASS")
+    return rc
+
+
+def _raise_interrupt(signum, _frame):
+    raise Interrupted(f"signal {signum} (outer watchdog)" if signum == signal.SIGALRM else f"signal {signum}")
 
 
 def install(lab, name, seed, disk, vars_fd, digest=None, expect="COMPLETE", timeout=900):
@@ -235,17 +326,17 @@ def install(lab, name, seed, disk, vars_fd, digest=None, expect="COMPLETE", time
             return vm, "", time.time() - t0
         out = vm.expect(r"HOSS-INSTALL: REFUSED: [^\n]*", 300, "refusal")
         return vm, out, time.time() - t0
-    except Exception:
-        lab.save_log(vm)
+    except BaseException:
         vm.kill()
+        lab.save_log(vm)
         raise
 
 
-def boot_installed(lab, name, disk, vars_fd, password):
+def boot_installed(lab, name, disk, vars_fd, password, login_timeout=600):
     vm = lab.vm(name, disk, vars_fd)
     vm.start()
     t0 = time.time()
-    vm.expect(r"login: ", 600, "login prompt")
+    vm.expect(r"login: ", login_timeout, "login prompt")
     t_login = time.time() - t0
     vm.send("root")
     vm.expect(r"[Pp]assword: ", 30)
@@ -296,13 +387,14 @@ def main():
     ap.add_argument("--tests", default="full", choices=["full", "negatives", "quick-install"])
     ap.add_argument("--disk-gib", type=int, default=60)
     ap.add_argument("--mem", type=int, default=8192)
+    ap.add_argument("--max-seconds", type=int, default=7200, help="outer watchdog: tear down all guests and fail after this long")
     a = ap.parse_args()
     if not OVMF_CODE:
         sys.exit("OVMF not found")
     lab = Lab(a.iso, a.out, kvm=not a.no_kvm, disk_gib=a.disk_gib, mem=a.mem)
     lab.ev.update({"iso": os.path.basename(a.iso), "iso_sha256": sha256(a.iso), "qemu": sh("qemu-system-x86_64", "--version").splitlines()[0],
                    "host_kernel": os.uname().release, "netdev": "user,restrict=on (guest egress blocked)", "mem_mib": a.mem, "disk_gib": a.disk_gib})
-    try:
+    def body():
         if a.tests in ("full", "negatives"):
             # T3: no seed -> refuse, disk untouched
             disk, v = lab.new_disk("neg-noseed")
@@ -322,7 +414,7 @@ def main():
                 lab.step(f"T3b {label}: refused before any write", "digest mismatch" in out, reason=out.strip()[:100])
                 lab.step(f"T3b {label}: target disk unmodified", lab.disk_hash(disk) == before)
         if a.tests == "negatives":
-            return finish_ok(lab)
+            return
         # T4 install + T5..T7 for VM A and an independent VM B
         ids = {}
         for name in ("vmA", "vmB"):
@@ -342,7 +434,7 @@ def main():
                 vm.kill(); lab.save_log(vm); continue
             # T6: soft reboot, then hard power-off
             vm.send("reboot")
-            vm.proc.wait(timeout=120)  # -no-reboot makes qemu exit on guest reboot
+            vm.wait_exit(120)  # -no-reboot makes qemu exit on guest reboot
             lab.save_log(vm)
             vm, t_login = boot_installed(lab, f"{name}-boot2", disk, v, seed["password"])
             t, _ = wait_ready(vm)
@@ -361,18 +453,11 @@ def main():
         for k in a_:
             lab.step(f"identity differs between VMs: {k}", a_[k] != b_[k] or k == "cluster_ca_sha256" and False)
         lab.ev["identities_redacted"] = {n: {k: hashlib.sha256(v.encode()).hexdigest()[:12] for k, v in d.items()} for n, d in ids.items()}
-        finish_ok(lab)
-    except Exception as e:
-        lab.ev["failure"] = f"{type(e).__name__}: {e}"
-        print("FAILED:", lab.ev["failure"], file=sys.stderr)
-        lab.finish()
-        sys.exit(1)
 
-
-def finish_ok(lab):
-    lab.ev["result"] = "PASS"
-    lab.finish()
-    print("ALL PASS")
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM):
+        signal.signal(sig, _raise_interrupt)
+    signal.alarm(a.max_seconds)   # outer watchdog; per-step timeouts still apply
+    sys.exit(guarded(lab, body))
 
 
 if __name__ == "__main__":

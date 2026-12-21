@@ -23,7 +23,7 @@ trap cleanup EXIT
 mkdir -p "$WORK/seedmnt"
 
 # ---- 1. media + payload verification (against the manifest embedded in the ISO) ----
-for i in $(seq 1 60); do
+for _ in $(seq 1 60); do
   dev=$(blkid -t LABEL=HOSS-ISO -o device 2>/dev/null | head -n1 || true)
   [ -n "$dev" ] && break; sleep 1
 done
@@ -72,7 +72,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in ''|'#'*) continue;; esac
   case "$line" in *$'\t'*) fail "seed.yaml line $lineno: tabs not allowed";; esac
   unq() { local v=$1; v=${v#\"}; v=${v%\"}; v=${v#\'}; v=${v%\'}; printf '%s' "$v"; }
-  if   [[ $line =~ ^admin:[[:space:]]*$ ]]; then section=admin; subsec=""
+  if   [[ $line =~ ^admin:[[:space:]]*$ ]]; then section="admin"; subsec=""
   elif [[ $line =~ ^hostname:[[:space:]]*(.+)$ ]]; then section=""; HOSTN=$(unq "${BASH_REMATCH[1]}")
   elif [[ $line =~ ^network: ]]; then fail "seed.yaml line $lineno: 'network' is not supported in this release"
   elif [[ $section = admin && $line =~ ^[[:space:]]{2}password_hash:[[:space:]]*(.+)$ ]]; then subsec=""; HASH=$(unq "${BASH_REMATCH[1]}")

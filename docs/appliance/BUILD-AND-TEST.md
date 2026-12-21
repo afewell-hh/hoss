@@ -90,11 +90,12 @@ python3 appliance/scripts/qemu_offline_boot_test.py --iso out/hoss-appliance-0.1
 ```
 `--tests negatives` runs only the refusal tests (T3/T3b); `quick-install` stops after Ready. Guest network is `-netdev user,restrict=on` (the guest has a NIC, DHCP and a default route but no egress); the gate asserts a guest `curl` fails.
 VM sizing in the script: 4 vCPU, 8 GiB, 60 GiB disk. The logs are saved sanitized (password and hash redacted) as `*.serial.sanitized.log` plus `evidence.json`.
-Do not run this from GitHub Actions or create VMs from it; run it on the lead-provisioned disposable KVM host (`--max-run-duration=8h --instance-termination-action=STOP`) and delete the host afterwards.
+The runner always tears down on success, error, timeout or SIGINT/SIGTERM: every guest is killed and waited, sanitized serial logs and `evidence.json` are written (including `guests_started` and `guests_surviving_cleanup`, which must be `[]`), then private disks/seeds/temp files are removed. `--max-seconds` (default 7200) is an outer watchdog.
+Real offline proof can run on any bounded, disposable host or runner that provides `/dev/kvm` (a nested-virtualization runner or VM is fine; GCP is not required). Without KVM, `--no-kvm` (software emulation) is far too slow to reach Kubernetes Ready and is smoke-only. Do not create cloud resources from this repo or from Actions; the lead owns any disposable host: give it an explicit maximum runtime/STOP policy, stop proactively and delete task-created VM/disks/network/IP resources afterwards, keeping only sanitized evidence.
 
 ## CI
 
-`cd appliance && make test` runs config validation, secret-lint, build-gate and installer-syntax checks (needs the build tools above; `test_build` skips without them).
+`cd appliance && make test` runs config validation, QEMU-harness fault-injection tests (no QEMU needed), secret-lint, build-gate and installer-syntax and shellcheck checks (an installed shellcheck that reports a warning fails the target; only a missing shellcheck prints a NOTE) (needs the build tools above; `test_build` skips without them).
 I cannot modify `.github/workflows/` with this app's permissions, so no workflow is added in this PR. Suggested job (for a maintainer to add): checkout, `apt-get install` the tools above, `make -C appliance test`.
 The runtime gate is the single real offline boot, not CI.
 

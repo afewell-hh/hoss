@@ -10,7 +10,8 @@ import helpers  # noqa: F401
 
 def check(doc, offline=False):
     doc = copy.deepcopy(doc)
-    doc["build"]["offline"] = offline
+    if isinstance(doc.get("build"), dict):
+        doc["build"]["offline"] = offline
     with tempfile.TemporaryDirectory() as d:
         return run_cli("validate", "-f", write_cfg(d, doc))
 
@@ -125,3 +126,67 @@ class Unsupported(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MalformedShapes(unittest.TestCase):
+    """Wrong-typed sections must give structured exit 3 with no traceback and no value disclosure."""
+    CANARY = "canary-value-xyz"
+
+    def check_bad(self, mutate):
+        doc = example_doc()
+        mutate(doc)
+        code, out, err = check(doc)
+        self.assertEqual(code, 3, out + err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertNotIn(self.CANARY, out + err)
+        self.assertIn("must be", out)
+
+    def test_section_not_a_mapping(self):
+        for path in ("versions", "build", "node", "identity", "metadata", "app_pack", "jumpbox", "services"):
+            self.check_bad(lambda d, p=path: d.__setitem__(p, self.CANARY))
+        self.check_bad(lambda d: d["node"].__setitem__("disk", [self.CANARY]))
+        self.check_bad(lambda d: d["node"].__setitem__("network", self.CANARY))
+        self.check_bad(lambda d: d["identity"].__setitem__("seed", self.CANARY))
+        self.check_bad(lambda d: d["services"].__setitem__("gitops", [self.CANARY]))
+
+    def test_non_string_scalars_and_lists(self):
+        self.check_bad(lambda d: d["versions"].__setitem__("k3s", {"a": 1}))
+        self.check_bad(lambda d: d["node"].__setitem__("hostname_default", [1]))
+        self.check_bad(lambda d: d["build"].__setitem__("output_dir", {"x": 1}))
+        self.check_bad(lambda d: d["identity"]["seed"].__setitem__("required_keys", self.CANARY))
+        self.check_bad(lambda d: d.__setitem__("artifacts", self.CANARY))
+
+    def test_unsupported_mode_value_not_disclosed(self):
+        doc = example_doc()
+        doc["jumpbox"]["mode"] = self.CANARY
+        code, out, err = check(doc)
+        self.assertEqual(code, 3)
+        self.assertNotIn(self.CANARY, out + err)
+
+    def test_raw_malformed_yaml_files(self):
+        for text in ("- a\n- b\n", "versions: [unclosed\n", "just a string\n", ""):
+            with tempfile.TemporaryDirectory() as d:
+                p = os.path.join(d, "hossfab.yaml")
+                with open(p, "w") as f:
+                    f.write(text)
+                code, out, err = run_cli("validate", "-f", p)
+                self.assertEqual(code, 3, text)
+                self.assertNotIn("Traceback", out + err)
+
+
+class CanonicalEmbed(unittest.TestCase):
+    def test_canonical_bytes_drop_comments_and_roundtrip(self):
+        import yaml
+        from hossfab import config
+        canary = "Zk9QmX7vB2nLw4Rt8YcEh3JdAs6UfGpV1oNi5KxT"
+        with tempfile.TemporaryDirectory() as d:
+            p = write_cfg(d, example_doc())
+            with open(p, "a") as f:
+                f.write(f"# note {canary}\n")
+            code, out, _ = run_cli("validate", "-f", p)
+            self.assertEqual(code, 0, out)   # comments are not validated: the lint cannot see them
+            doc, raw = config.load(p)
+        self.assertIn(canary.encode(), raw)
+        emb = config.canonical_config_bytes(doc)
+        self.assertNotIn(canary.encode(), emb)
+        self.assertEqual(yaml.safe_load(emb), example_doc())

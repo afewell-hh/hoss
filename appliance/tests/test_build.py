@@ -31,6 +31,28 @@ class Build(unittest.TestCase):
         leftovers = [f for f in (os.listdir(out) if os.path.isdir(out) else []) if not f.startswith(".hossfab-build-")]
         self.assertEqual(leftovers, [], "partial/published output left behind")
 
+    def test_yaml_comment_canary_never_reaches_iso_config_payload(self):
+        """A credential-like token in a YAML comment is not validated, so it must never be embedded."""
+        canary = "Zk9QmX7vB2nLw4Rt8YcEh3JdAs6UfGpV1oNi5KxT"
+        fx = Fixture(self.tmp)
+        cfg = fx.cfg()
+        with open(cfg, "a") as f:
+            f.write(f"# operator note: api credential {canary}\n")
+        code, out, err = run_cli("build", "-f", cfg)
+        self.assertEqual(code, 0, out + err)
+        iso = os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.iso")
+        got = os.path.join(self.tmp, "embedded.yaml")
+        r = subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/hoss/hossfab.yaml", got], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = open(got, "rb").read()
+        self.assertNotIn(canary.encode(), data)
+        self.assertNotIn(b"#", data)
+        self.assertIn(b"apiVersion: hossfab.hoss.dev/v1alpha1", data)   # meaningful config retained
+        with open(iso, "rb") as f:
+            self.assertNotIn(canary.encode(), f.read())
+        man = json.load(open(os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.manifest.json")))
+        self.assertNotEqual(man["built_from"]["source_config_sha256"], man["built_from"]["config_sha256"])
+
     def test_happy_path_emits_real_iso_and_manifest(self):
         fx = Fixture(self.tmp)
         code, out, err = self.build(fx, {"SOURCE_DATE_EPOCH": "1700000000"})

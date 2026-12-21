@@ -2,18 +2,22 @@
 PY ?= python3
 EXAMPLE := examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml
 
-.PHONY: test test-config test-build validate-example lint-installer
-test: test-config test-build lint-installer validate-example
+.PHONY: test test-qemu-harness test-config test-build validate-example lint-installer
+test: test-config test-qemu-harness test-build lint-installer validate-example
 
 test-config:
 	cd tests && $(PY) -m unittest test_config
+
+test-qemu-harness:
+	cd tests && $(PY) -m unittest test_qemu_harness
 
 test-build:
 	cd tests && $(PY) -m unittest test_build
 
 lint-installer:
 	bash -n installer/hoss-install.sh
-	@command -v shellcheck >/dev/null && shellcheck -S warning installer/hoss-install.sh || echo "shellcheck not installed; skipped"
+	@if command -v shellcheck >/dev/null 2>&1; then shellcheck -S warning installer/hoss-install.sh; \
+	else echo "NOTE: shellcheck is not installed; static lint NOT run (install it for a real check)"; fi
 
 validate-example:
 	$(PY) -m hossfab validate -f $(EXAMPLE)

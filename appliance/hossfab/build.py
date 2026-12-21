@@ -62,7 +62,7 @@ def build(cfg_path, out, repo_root):
         os.makedirs(os.path.join(stage, "syslinux"))
         script = payload.installer_bytes()
         files = {
-            "hoss/hossfab.yaml": raw,
+            "hoss/hossfab.yaml": config.canonical_config_bytes(doc),
             "hoss/install/hoss-install.sh": script,
             "hoss/oem.cpio.gz": payload.oem_cpio_gz(epoch),
             "syslinux/syslinux.cfg": payload.syslinux_cfg(),
@@ -90,7 +90,8 @@ def build(cfg_path, out, repo_root):
         manifest = {
             "schema": "hossfab.hoss.dev/manifest/v1alpha1",
             "appliance_version": ver,
-            "built_from": {"config_sha256": hashlib.sha256(raw).hexdigest(), "hossfab_version": __version__,
+            "built_from": {"source_config_sha256": hashlib.sha256(raw).hexdigest(),
+                           "config_sha256": hashlib.sha256(files["hoss/hossfab.yaml"]).hexdigest(), "hossfab_version": __version__,
                            **_git_source(repo_root),
                            "installer_sha256": hashlib.sha256(script).hexdigest(),
                            "build_host": os.uname().nodename,

@@ -1,0 +1,197 @@
+"""Fault-injection tests for the QEMU runner's teardown and evidence integrity. No real QEMU/KVM is used:
+guests are replaced by tiny fake processes through the Lab.cmd_override seam. This does NOT test a boot."""
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("qemu_gate", os.path.join(os.path.dirname(HERE), "scripts", "qemu_offline_boot_test.py"))
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+
+# Fake guest: opens the serial socket given as argv[1], prints a banner (never a login prompt), then idles.
+FAKE = r"""
+import socket, sys, time
+srv = socket.socket(socket.AF_UNIX); srv.bind(sys.argv[1]); srv.listen(1)
+c, _ = srv.accept(); c.sendall(b"booting\n"); time.sleep(600)
+"""
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:  # zombies count as gone
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._o = tempfile.TemporaryDirectory()
+        self.out = os.path.join(self._o.name, "evidence")
+        self.lab = gate.Lab("unused.iso", self.out, kvm=False)
+        self.addCleanup(self._o.cleanup)
+        self.addCleanup(lambda: [gate.VM.kill(vm) for vm in self.lab.vms])
+
+    def fake_guest(self, name="g"):
+        vm = self.lab.vm(name, "d.qcow2", "v.fd")
+        sock = vm.sock_path
+        vm.args = [sys.executable, "-c", FAKE, sock]
+        return vm
+
+    def evidence(self):
+        with open(os.path.join(self.out, "evidence.json")) as f:
+            return json.load(f)
+
+
+class TeardownTests(Base):
+    def run_failing(self, body):
+        return gate.guarded(self.lab, body)
+
+    def test_login_timeout_kills_guest_keeps_original_error_and_removes_tmp(self):
+        pids = []
+
+        def body():
+            self.lab.cmd_override = None
+            vm = self.fake_guest("login")
+            vm.start()
+            pids.append(vm.proc.pid)
+            vm.expect(r"login: ", 1, "login prompt")   # never appears
+
+        tmp = self.lab.tmp
+        rc = self.run_failing(body)
+        self.assertEqual(rc, 1)
+        ev = self.evidence()
+        self.assertIn("TimeoutError", ev["failure"])
+        self.assertIn("login prompt", ev["failure"])
+        self.assertEqual(ev["guests_surviving_cleanup"], [])
+        self.assertFalse(pid_alive(pids[0]))
+        self.assertFalse(os.path.exists(tmp))
+
+    def test_assertion_failure_after_start_kills_guest(self):
+        pids = []
+
+        def body():
+            vm = self.fake_guest("assert")
+            vm.start()
+            pids.append(vm.proc.pid)
+            self.lab.step("deliberate failure", False)
+
+        self.assertEqual(self.run_failing(body), 1)
+        self.assertEqual(self.evidence()["failure"], "AssertionError: deliberate failure")
+        self.assertFalse(pid_alive(pids[0]))
+
+    def test_start_failure_before_socket_connection_kills_guest(self):
+        pids = []
+
+        def body():
+            vm = self.lab.vm("nosock", "d", "v")
+            vm.args = [sys.executable, "-c", "import time; time.sleep(600)"]   # never creates the socket
+            vm.start_wait = 0.5
+            try:
+                vm.start()
+            finally:
+                pids.append(vm.proc.pid)
+
+        self.assertEqual(self.run_failing(body), 1)
+        self.assertIn("FileNotFoundError", self.evidence()["failure"])
+        self.assertEqual(self.evidence()["guests_started"], ["nosock"])
+        self.assertFalse(pid_alive(pids[0]))
+
+    def test_qemu_exiting_at_start_reports_start_error(self):
+        def body():
+            vm = self.lab.vm("dies", "d", "v")
+            vm.args = [sys.executable, "-c", "import sys; sys.stderr.write('boom'); sys.exit(3)"]
+            vm.start()
+
+        self.assertEqual(self.run_failing(body), 1)
+        self.assertIn("qemu failed to start", self.evidence()["failure"])
+
+    def test_interrupt_and_watchdog_signals_tear_down(self):
+        pids = []
+
+        def body():
+            vm = self.fake_guest("sig")
+            vm.start()
+            pids.append(vm.proc.pid)
+            raise gate.Interrupted("signal 15")
+
+        self.assertEqual(self.run_failing(body), 130)
+        self.assertFalse(pid_alive(pids[0]))
+        with self.assertRaises(gate.Interrupted):
+            gate._raise_interrupt(14, None)
+
+    def test_success_path_also_tears_down_and_logs_sanitized(self):
+        pids = []
+
+        def body():
+            vm = self.fake_guest("ok")
+            vm.start()
+            pids.append(vm.proc.pid)
+            self.lab.secrets_.append("s3cr3t-pw")
+            vm.expect(r"booting", 5)
+            with open(vm.logfile, "wb") as f:   # stand-in for qemu's chardev logfile
+                f.write(b"login ok s3cr3t-pw $6$abc$" + b"A" * 30 + b"\n")
+
+        self.assertEqual(self.run_failing(body), 0)
+        self.assertEqual(self.evidence()["result"], "PASS")
+        self.assertFalse(pid_alive(pids[0]))
+        with open(os.path.join(self.out, "ok.serial.sanitized.log"), "rb") as f:
+            data = f.read()
+        self.assertNotIn(b"s3cr3t-pw", data)
+        self.assertNotIn(b"$6$abc", data)
+
+    def test_cleanup_error_does_not_mask_failure(self):
+        class Bad(gate.VM):
+            def kill(self):
+                raise OSError("kill failed")
+
+        def body():
+            self.lab.vms.append(Bad("bad", self.lab.tmp, "d", vars_fd="v", kvm=False))
+            raise ValueError("original")
+
+        self.assertEqual(self.run_failing(body), 1)
+        ev = self.evidence()
+        self.assertEqual(ev["failure"], "ValueError: original")
+        self.assertTrue(ev["cleanup_errors"])
+
+
+class DiskHashTests(Base):
+    def fake_img(self, script):
+        p = os.path.join(self._o.name, "fake-qemu-img")
+        with open(p, "w") as f:
+            f.write("#!/bin/sh\n" + script + "\n")
+        os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
+        self.lab.qemu_img = p
+
+    def test_success_control_returns_digest_of_stream(self):
+        self.fake_img("printf abc")
+        self.assertEqual(self.lab.disk_hash("x"), gate.hashlib.sha256(b"abc").hexdigest())
+
+    def test_empty_failed_conversion_raises(self):
+        self.fake_img("echo 'qemu-img: could not open' >&2; exit 1")
+        with self.assertRaisesRegex(RuntimeError, "convert failed"):
+            self.lab.disk_hash("x")
+
+    def test_partial_then_failed_conversion_raises(self):
+        self.fake_img("printf partial; exit 1")
+        with self.assertRaisesRegex(RuntimeError, "exit 1"):
+            self.lab.disk_hash("x")
+
+    def test_two_failures_never_compare_equal_as_unchanged(self):
+        self.fake_img("exit 2")
+        with self.assertRaises(RuntimeError):
+            self.lab.disk_hash("x") == self.lab.disk_hash("x")
+
+
+if __name__ == "__main__":
+    unittest.main()

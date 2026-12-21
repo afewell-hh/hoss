@@ -142,11 +142,44 @@ def sig_cache_path(cache_dir, name):
     return os.path.join(cache_dir, "sig", name + ".sig")
 
 
+def _shape(doc):
+    """Structural type check run BEFORE any nested dereference. Messages never include values."""
+    errors = []
+    for path in sorted(SCHEMA, key=lambda p: p.count(".")):
+        if not path:
+            continue
+        parent, _, leaf = path.rpartition(".")
+        par = _get(doc, parent) if parent else doc
+        if isinstance(par, dict) and leaf in par and not isinstance(par[leaf], dict):
+            errors.append((path, "must be a mapping"))
+    for path in ("metadata.name", "node.hostname_default", "node.disk.target", "node.disk.state_partition_label",
+                 "node.network.mode", "identity.seed.label", "identity.secrets_in_iso", "build.output_dir", "build.cache_dir",
+                 "versions.hoss_appliance", "versions.flatcar", "versions.k3s"):
+        val = _get(doc, path)
+        if val is not None and not isinstance(val, str):
+            errors.append((path, "must be a string"))
+    for path in ("identity.seed.required_keys", "identity.seed.optional_keys"):
+        val = _get(doc, path)
+        if val is not None and not (isinstance(val, list) and all(isinstance(x, str) for x in val)):
+            errors.append((path, "must be a list of strings"))
+    if "artifacts" in doc and not isinstance(doc["artifacts"], list):
+        errors.append(("artifacts", "must be a list"))
+    return errors
+
+
+def canonical_config_bytes(doc):
+    """Deterministic serialization of the VALIDATED document. Comments / raw text are never embedded."""
+    return yaml.safe_dump(doc, sort_keys=True, default_flow_style=False, allow_unicode=True).encode()
+
+
 def validate(doc, base_dir="."):
     """Returns (invalid_errors, secret_findings). Never fetches. Pure local check."""
     errors, secrets = [], []
     secrets.extend(lint.lint_config(doc))
     secret_paths = {p for p, _ in secrets}
+    shape = _shape(doc)
+    if shape:
+        return shape, secrets
 
     if doc.get("apiVersion") != API_VERSION:
         errors.append(("apiVersion", f"must be {API_VERSION}"))
@@ -166,7 +199,7 @@ def validate(doc, base_dir="."):
     for path in ("app_pack.mode", "jumpbox.mode", "services.gitops.mode", "services.telemetry.mode"):
         val = _get(doc, path)
         if val != "none":
-            errors.append((path, "only 'none' is supported" if val is None else f"{val!r}: not supported in this release (only 'none')"))
+            errors.append((path, "only 'none' is supported" if val is None else "not supported in this release (only 'none')"))
     if _get(doc, "identity.secrets_in_iso") != "forbidden":
         errors.append(("identity.secrets_in_iso", "must be exactly 'forbidden'"))
     if _get(doc, "node.network.mode") != "dhcp":
