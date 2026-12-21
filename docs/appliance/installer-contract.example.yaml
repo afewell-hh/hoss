@@ -14,12 +14,12 @@ build:
 
 versions:                           # exact pins; floating tags are a validation error
   hoss_appliance: "0.1.0-dev"
-  flatcar: "v4757.2.6"              # upstream Fabricator pin at aa61846 (pkg/fab/versions.go:76); channel stable
-  k3s: "v1.37.3-k3s1"               # upstream pin at aa61846 (versions.go:53); UNVERIFIED, confirm in #82
-  hoss_app_pack: "v0.2.0"           # released Demon app pack; consumed read-only; used only if app_pack.mode=bundled
+  flatcar: "v4757.2.6"              # UNVERIFIED candidate: upstream pin at aa61846 (pkg/fab/versions.go:76); #82 verifies or reports blocked
+  k3s: "v1.37.3-k3s1"               # UNVERIFIED candidate: upstream pin at aa61846 (versions.go:53); #82 verifies or reports blocked
+  # hoss_app_pack intentionally absent: legacy Demon app pack is deferred (installer-contract.md §2.6)
 
 app_pack:
-  mode: none                        # none | bundled. Legacy Demon pack is optional; first slice uses none
+  mode: none                        # only "none" is supported; "bundled" is rejected (exit 3). Legacy runtime deferred to a separate story
 
 artifacts:                          # every entry needs a digest; build fails on mismatch
   - name: flatcar-image
@@ -30,9 +30,6 @@ artifacts:                          # every entry needs a digest; build fails on
     sha256: "<64-hex-redacted>"
   - name: k3s-airgap-images
     source: "<k3s-airgap-ref>"
-    sha256: "<64-hex-redacted>"
-  - name: hoss-app-pack-images      # required only when app_pack.mode=bundled
-    source: "<oci-ref-or-local-tar>"
     sha256: "<64-hex-redacted>"
 
 node:                               # non-secret node shape; identity comes from the seed at install
@@ -48,16 +45,20 @@ identity:
   seed:
     label: HOSS-SEED                # second removable FAT volume, single file seed.yaml
     required_keys: [admin.password_hash, admin.ssh_authorized_keys]
-    optional_keys: [hostname, network, jumpbox.ssh_authorized_keys]
+    optional_keys: [hostname, network]
   secrets_in_iso: forbidden         # fixed policy field: exact-path exemption from secret lint (§6.2); any other value is exit 3
 
-jumpbox:                            # non-secret contract only (installer-contract.md §8a); runs ON the appliance VM
-  mode: local_user                  # local_user (#82 minimal bootstrap) | container (#83 isolated containerized jumpbox)
-  user: jumpbox                     # nonprivileged: no sudo, no privileged groups, SSH key login only (key from seed)
-  kube_context: hoss                # kubectl --context hoss get nodes, run inside the jumpbox
-  service_account: hoss-jumpbox     # created on the node at first boot; token generated at runtime, never in ISO/seed/this file
-  cluster_role_rules: [{resources: [nodes], verbs: [get, list, watch]}]
-  api_server: "https://127.0.0.1:6443"
+jumpbox:                            # non-secret contract only (installer-contract.md §8a); delivered by #83, NOT #82
+  mode: none                        # none (#82 node-only build; console proof) | container (#83 isolated nonprivileged containerized jumpbox)
+  # "local_user" / shared static token jumpbox intentionally does not exist.
+  # container:                      # honored only once #83 lands; validate rejects it before then
+  #   image_ref: "<oci-ref>"         # digest-pinned, no secrets, carried in the ISO
+  #   ssh_port: 2222                 # distinct from host admin sshd
+  #   run_as_user: nonroot
+  #   egress: api-server-only
+  #   kube_context: hoss             # kubectl --context hoss get nodes
+  #   per_operator_identity: true    # keys/credentials supplied at runtime by onboarding, never in ISO/seed/this file
+  #   cluster_role_rules: [{resources: [nodes], verbs: [get, list, watch]}]
 
 services:                           # later-selection hook; first slice supports "none" only
   gitops:

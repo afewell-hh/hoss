@@ -21,8 +21,12 @@ All external repositories were read only; nothing was built, run, or downloaded 
 2. **Do not call `hhfab build`.** It cannot produce a HOSS appliance and would violate the no-secrets-in-ISO rule (§4). HOSS owns its own small builder and re-uses *ideas* and a few Apache-2.0 patterns (§5).
 3. **Commands:** `hossfab init`, `hossfab validate`, `hossfab build` (+ `--version`) only [P]. Everything else is out of scope for the first slice.
 4. **One ISO, no secrets.** The ISO is a public, reproducible artifact. All identity (admin password hash, SSH keys, join/registry tokens, any external-service credentials) is supplied at install time through a separate **seed** volume (§7) or generated on the node at first boot. [P]
-5. **First slice (#78 smallest slice):** one QEMU appliance VM, one ISO; **the appliance VM itself provides the nonprivileged jumpbox** (#78 requirement; no external jumpbox host); single disk; GitOps/telemetry services `none` (hooks reserved, §9). The slice's proof is an **authenticated `kubectl --context hoss get nodes` run inside the appliance's jumpbox as a non-root user, reached over real SSH** (§8a). [P]
-6. **Legacy Demon app pack is optional, not a prerequisite.** Legacy behavior is preserved (the released pack is consumed unchanged and read-only) but bundling it is controlled by `app_pack.mode: none | bundled`; the first-slice acceptance (T4-T6) passes with `none`. A `bundled` build adds its own checks (T10) that do not gate the first slice. [P]
+5. **First vertical slice (#78) = two stories, complete only after BOTH:** [P]
+   - **#82** proves the offline Flatcar/k3s appliance node installs, reaches `Ready` and survives reboot. Its proof uses a **root-only local console** (serial/VGA). That console is explicitly **not** jumpbox acceptance.
+   - **#83** then provides the **isolated, nonprivileged, containerized jumpbox** on the same appliance VM, with onboarding, revocation, per-operator identity and the `hoss` kubectl context (§8a).
+   - There is **no interim jumpbox in #82**: no host-account jumpbox, no shared static token, nothing to replace later.
+   - Single disk; GitOps/telemetry services `none` (hooks reserved, §9).
+6. **Legacy Demon app pack / runtime is deferred entirely.** The first builder supports **no Demon runtime**. `app_pack.mode` accepts only `none`; `bundled` (or anything else) is rejected by `validate` with exit 3 ("not supported in this release"). The builder never copies an `AppPack` CR or app-pack images into k3s. A separately scoped legacy-integration story owns that. The released v0.2.0 app pack and `hossctl` keep working through their existing path, untouched by this ADR. [P]
 
 ## 3. Verified facts about upstream Fabricator (`hhfab build`)
 
@@ -65,15 +69,15 @@ All [V] at `aa61846`.
                   │                         ISO payload (all public):
                   │                          Flatcar live+image, base Ignition (no identity),
                   │                          hoss-install (installer), k3s + airgap imgs,
-                  │                          jumpbox units (nonprivileged user, kubectl, hoss ctx; #82 minimal, #83 containerized),
-                  │                          [optional] HOSS app-pack images/manifests (v0.2.0 unchanged, app_pack.mode=bundled)
+                  │                          [#83] jumpbox container image (digest-pinned; no secrets)
+                  │                          (no Demon runtime / app pack in this release)
                   └───────────────────────────────┬────────────────────────────────┘
         install time (QEMU VM)                    ▼
    seed volume (HOSS-SEED FAT vol) ──► hoss-install ──► per-node Ignition ──► Flatcar on disk
-   (hash, keys, tokens; operator-held)         generates k3s token on node; state on HOSS-STATE partition
-                                               first boot: creates SA hoss-jumpbox + runtime token, writes
-                                               kubeconfig (ctx hoss) into the jumpbox user's home (0600)
-   operator ──ssh (seed key)──► jumpbox user ON the appliance VM ──kubectl --context hoss──► k3s API (same VM)
+   (admin hash/keys; operator-held)            generates k3s token on node; state on HOSS-STATE partition
+   #82 proof: root-only local console ──► node Ready, survives reboot   (NOT jumpbox acceptance)
+   #83: operator ──ssh (per-operator key)──► jumpbox CONTAINER (nonroot, isolated) ──kubectl --context hoss
+        (per-operator identity)               ──► k3s API (same VM, per-operator SA, read-only RBAC)
 
  Reused under Apache-2.0 (attribution + NOTICE, modifications marked):   Reuse as ideas only (clean-room):
    • go-diskfs ISO9660/El Torito assembly pattern  (build.go)             • live-ISO → flatcar-install → state partition flow
@@ -101,14 +105,14 @@ Single input file `hossfab.yaml` ([example](installer-contract.example.yaml)); s
 | Command | Behavior | Exit codes |
 |---|---|---|
 | `hossfab init [--dir D]` | Writes a redacted skeleton `hossfab.yaml` with placeholders and refuses to overwrite an existing file. Makes no network calls. | 0 ok; 2 would overwrite / bad args |
-| `hossfab validate -f hossfab.yaml` | Pure local check: schema, exact version pins (no floating tags), digest present for every artifact, secret lint (§6), `services.*.mode` ∈ supported set, cache completeness when `offline: true`. Never fetches. | 0 valid; 3 invalid (all errors listed, one per line, `path: message`); 4 secret detected |
+| `hossfab validate -f hossfab.yaml` | Pure local check: schema, exact version pins (no floating tags), digest present for every artifact, secret lint (§6), `services.*.mode` ∈ supported set, `app_pack.mode == none` (`bundled` → exit 3), `jumpbox.mode == none` until #83 lands (`container` → exit 3 before then; see §8a), cache completeness when `offline: true`. Never fetches. | 0 valid; 3 invalid (all errors listed, one per line, `path: message`); 4 secret detected |
 | `hossfab build -f hossfab.yaml` | Runs `validate`, resolves artifacts from cache (fetches only if `offline: false`), verifies sha256, assembles ISO, writes manifest, runs post-build ISO scan (§6). Atomic: writes to a temp dir and renames; partial output is never left under the final name. | 0 ok; 3 invalid config; 5 artifact missing/digest mismatch; 6 ISO scan found a secret (output deleted); 7 assembly failure |
 
 Error behavior [P]: fail closed, no partial ISO, errors name the config path and the offending artifact, no secret value is ever echoed (only the key path and a rule id).
 
 ### Artifact manifest (`hoss-appliance-<v>.manifest.json`) [P]
 
-Fields: `schema`, `appliance_version`, `built_from.config_sha256`, `built_from.hossfab_version`, `versions{flatcar,k3s,hoss_app_pack}`, `artifacts[{name,source,sha256,size,path_in_iso}]`, `iso{sha256,size,volume_label}`, `scan{rules_version,result}`, `secrets_in_iso: false` (asserted by the scan, not by trust). Published next to the ISO; also embedded at `/hoss/manifest.json` inside it (the embedded copy omits `iso.sha256`, which cannot be self-referential).
+Fields: `schema`, `appliance_version`, `built_from.config_sha256`, `built_from.hossfab_version`, `versions{flatcar,k3s}`, `artifacts[{name,source,sha256,size,path_in_iso}]`, `iso{sha256,size,volume_label}`, `scan{rules_version,result}`, `secrets_in_iso: false` (asserted by the scan, not by trust). Published next to the ISO; also embedded at `/hoss/manifest.json` inside it (the embedded copy omits `iso.sha256`, which cannot be self-referential).
 
 ## 6. No secrets in the ISO (requirement and enforcement) [P]
 
@@ -117,7 +121,7 @@ Fields: `schema`, `appliance_version`, `built_from.config_sha256`, `built_from.h
 Enforcement, defense in depth:
 1. **Schema:** no field exists for secret values. Unknown keys are errors.
 2. **Config lint:** reject keys matching `(?i)(password|passwd|secret|token|private_?key|credential)` unless the key name ends in `_ref`/`_seed_key` and the value is a seed key name, **or** the full path is one of the fixed policy fields `identity.secrets_in_iso` (value must be exactly `forbidden`; any other value is exit 3) and, in the manifest, `secrets_in_iso` (value must be boolean `false`). These are exact-path allow-list entries, not a pattern, so a `secrets_in_iso` key anywhere else is still rejected, and the value rules still apply to them; reject values matching `\$[156y]\$`, `-----BEGIN .*PRIVATE KEY`, `ssh-(rsa|ed25519) ` , high-entropy strings ≥ 32 chars outside `sha256` fields.
-3. **Post-build scan:** unpack the finished ISO **recursively** (ISO, squashfs/Flatcar image, tarballs, OCI layers, embedded Ignition); anything that cannot be unpacked is a failure, not a pass. Digest strings (`sha256` fields, `@sha256:` refs) are allow-listed from the entropy rule. Apply the same patterns (with the same two exact-path policy-field exemptions, so the embedded `/hoss/manifest.json` and config copy pass) plus known upstream dev values (`pkg/fab/initconfig.go:27-28`). Any hit → exit 6 and delete output. **Limitation:** pattern scans catch common forms only; artifacts from third parties (k3s airgap tarball, app-pack images) are digest-pinned but not content-audited. **[U]** whether app-pack images contain credentials, to be checked in #82.
+3. **Post-build scan:** unpack the finished ISO **recursively** (ISO, squashfs/Flatcar image, tarballs, OCI layers, embedded Ignition); anything that cannot be unpacked is a failure, not a pass. Digest strings (`sha256` fields, `@sha256:` refs) are allow-listed from the entropy rule. Apply the same patterns (with the same two exact-path policy-field exemptions, so the embedded `/hoss/manifest.json` and config copy pass) plus known upstream dev values (`pkg/fab/initconfig.go:27-28`). Any hit → exit 6 and delete output. **Limitation:** pattern scans catch common forms only; artifacts from third parties (k3s airgap tarball, #83 jumpbox image) are digest-pinned but not content-audited.
 4. **Two distinct test families** (they answer different questions and must not be merged):
    - **Exclusion tests (expected: build succeeds, canary absent).** Plant canaries in the host environment (env vars, `~/.ssh`, shell history) and in files outside the declared inputs. A correct builder never reads them, so the build must exit **0**, the scan must report `clean`, and a search of the unpacked ISO for each canary must find nothing. Failure = the builder leaked ambient data.
    - **Scanner negative controls (expected: exit 6).** Build from deliberately contaminated **payload fixtures** whose canary is inside content that does reach the ISO (a fixture payload file, a tarball layer, a nested archive, an embedded Ignition snippet), with each fixture's real sha256 recorded in `hossfab.yaml` so validation and the digest check (exit 5) pass and the scanner is the only gate that can fire. Expected exit **6**, output deleted, canary not printed. A fixture whose digest does *not* match is the separate T9 case (exit 5) and is not scanner evidence. Include one fixture the scanner cannot unpack (expected: exit 6, fail-closed).
@@ -140,24 +144,40 @@ Residual risks [U]: the installed Ignition on disk contains the password hash (a
 
 | Item | Decision | Basis |
 |---|---|---|
-| Base OS | Flatcar Container Linux **stable `v4757.2.6`** | Upstream pin `versions.go:76`; **[U]** existence/signature of the release artifact is confirmed at build time in #82 |
-| Kubernetes | k3s **`v1.37.3-k3s1`**, single server, `--disable=servicelb,traefik` | Upstream pin `versions.go:53`, flags `control_install.go:213`. **[U]** I could not verify this tag exists; #82 must confirm or lower the pin. Pins live only in `hossfab.yaml`. |
+| Base OS | Flatcar Container Linux, **candidate** stable `v4757.2.6` | Upstream pin `versions.go:76`. **Unverified candidate**: no artifact has been fetched or checked. #82 verifies existence, signature and digest before any pin is final; if absent, #82 reports blocked and does not invent or substitute an artifact. |
+| Kubernetes | k3s, **candidate** `v1.37.3-k3s1`, single server, `--disable=servicelb,traefik` | Upstream pin `versions.go:53`, flags `control_install.go:213`. **Unverified candidate**; tag existence/format not verified (see §13 #5). Same rule as above. Pins live only in `hossfab.yaml`. |
 | Storage | Single disk. Flatcar root as shipped; partition 9 recreated as largest, label `HOSS-STATE`, ext4, mounted at `/var/lib/hoss` with k3s data dir and local-path provisioner on it. Min 40 GiB state. | Mirrors `os_install.go:193-199`. Multi-disk/Longhorn/ZFS out of scope. |
-| Airgap | ISO carries k3s binary, k3s airgap images tarball and, only when `app_pack.mode: bundled`, HOSS app-pack images + manifests, all digest-listed in the manifest; node needs no network to reach Ready. Auto-import via k3s `agent/images/` and static manifests dir. | `control_install.go:140-170` pattern |
-| App pack | Optional (`app_pack.mode: none` default for the first slice, `bundled` to preserve legacy behavior). When bundled, the released Demon app pack (`app-pack/`, v0.2.0) is consumed unchanged, read-only. Never a prerequisite for node Ready, jumpbox access or `kubectl get nodes`. | Guardrail; #78 smallest slice |
+| Airgap | ISO carries k3s binary and k3s airgap images tarball (plus, from #83, the digest-pinned jumpbox image), all digest-listed in the manifest; node needs no network to reach Ready. Auto-import via k3s `agent/images/`. | `control_install.go:140-170` pattern |
+| App pack / Demon runtime | **Deferred.** Not bundled, not installed. `app_pack.mode` accepts only `none`; `bundled` is rejected (exit 3) rather than copying an `AppPack` CR into k3s (`app-pack/app-pack.yaml` is a `demon.io/v1` `AppPack`, not Kubernetes workloads, and needs a Demon instance). The released v0.2.0 pack and `hossctl` keep their existing path unchanged. A separately scoped legacy-integration story owns any bundling. | Lead decision on #79; Codex finding on `3bc112d` |
 | Network | DHCP default; static via seed. No Fabric mgmt/dummy/VIP networking. | §3 |
 | Arch / boot | x86_64, UEFI only (matches El Torito EFI-only upstream, `build.go:411-425` (EFI entry at :418-420)). | |
 
-## 8a. Minimal jumpbox, identity and `hoss` context contract [P]
+## 8a. Jumpbox, identity and `hoss` context contract (owned by #83) [P]
 
-Defines only what the first slice needs; identity details remain subject to #80 synthesis. **Boundary correction:** epic #78 requires the *appliance itself* to start the nonprivileged jumpbox, and #83 specifies an isolated containerized jumpbox. The jumpbox is therefore part of the one appliance VM, not a separate host or VM, and acceptance may not be met by SSH plus `scp` to an external machine.
+Architecture-level only; details remain subject to #80 synthesis and are finalized in #83. **Boundaries (lead decision):** #82 proves node boot/Ready/reboot using a **root-only local console**, which is explicitly *not* jumpbox acceptance. **#83** delivers the jumpbox. There is **no temporary host-account or shared-static-token jumpbox** in #82, so nothing is replaced later and no approval question about one remains. The first vertical slice is complete only after both #82 and #83.
 
-- **Jumpbox (on the appliance):** a nonprivileged local account `jumpbox` created by the first-boot unit: no sudo, no privileged groups, no access to the root-only `/etc/rancher/k3s/k3s.yaml`, with `kubectl` available to it (shipped in the ISO payload, digest-pinned like other artifacts). Login is SSH with the operator's seed key (`jumpbox.ssh_authorized_keys` in the seed, defaulting to `admin.ssh_authorized_keys`); password login is disabled.
-- **Appliance-side identity:** the same unit, once k3s is Ready, creates ServiceAccount `hoss-jumpbox` in `kube-system`, a ClusterRole granting only `get,list,watch` on `nodes`, the binding, and a token Secret. It writes `~jumpbox/.kube/config` (cluster `hoss`, user `hoss-jumpbox`, context `hoss`, server `https://127.0.0.1:6443`, CA embedded), owner `jumpbox`, mode 0600. The token is generated at runtime on the node and never appears in the ISO, the seed or `hossfab.yaml`. The k3s admin kubeconfig is never given to the jumpbox account.
-- **TLS:** the in-VM address `127.0.0.1` is already in the k3s serving cert, so the first slice needs no `--tls-san` input; external API access is not part of this acceptance. **[U]** confirm in #82.
-- **Proof shape:** the operator reaches the jumpbox over **real SSH to the appliance VM** (QEMU `hostfwd` or host-only network, §10) as user `jumpbox`, then runs `kubectl --context hoss get nodes` there. Expected: one node `Ready`; wrong token → `Unauthorized`; `get secrets -A` → `Forbidden`; `id -u` non-zero and `sudo -n true` fails.
-- **Ownership and phasing:** #79 (this ADR) defines the contract. **#82** proves the *minimal bootstrap*: nonprivileged account, one static ServiceAccount token, one context, SSH + `get nodes`, boot and reboot. **#83** owns full onboarding/revocation automation: the isolated containerized jumpbox (replacing the plain account without changing the `ssh jumpbox@node` + `kubectl --context hoss` operator interface), per-user onboarding, token rotation and revocation, and identity-provider integration. #80 may replace the static token with its identity model.
-- **Bootstrap proof required in #82 (first-slice gate):** T4, T5, T5b, T6 with `app_pack.mode: none`. Legacy app-pack checks (T10) are a separate, non-gating follow-up; the legacy runtime stays deferred and is not expanded here.
+#83 contract (what #83 must satisfy; mechanism choices stay with #83):
+
+- **Container, on the appliance VM:** the jumpbox is a container on the one appliance VM (not a separate host/VM, no external-machine `scp`). Runtime (k3s-managed pod vs Flatcar-native container) is decided in #83 **[U]**. Requirements: non-root UID, no privileged mode, no added capabilities, read-only root filesystem, no `hostPath`/host network/host PID, no container-runtime socket, no access to the host's `/etc/rancher/k3s/k3s.yaml` or admin credentials, image digest-pinned and carried in the ISO (no secrets in it).
+- **Network isolation:** operators reach only the jumpbox's own SSH endpoint (a port distinct from the host admin sshd). The container's egress is limited to the local k3s API server; no other egress, no access to other pods or the node's other services (enforced, e.g., by network policy or equivalent; mechanism #83 **[U]**).
+- **Per-operator identity:** each operator has their own SSH public key and their own Kubernetes identity (e.g. per-operator ServiceAccount or short-lived credential) bound by RBAC to least privilege (initially `get,list,watch` on `nodes`). No shared account or shared token. Public keys and tokens are supplied or generated at runtime by onboarding; none is in the ISO, `hossfab.yaml` or the build output. Credentials are never logged.
+- **`hoss` context:** inside the jumpbox each operator's kubeconfig has context `hoss` pointing at the in-VM API server, mode 0600, owned by that operator's jumpbox user.
+- **Onboarding / revocation:** onboarding adds an operator (key + identity) without rebuilding the ISO; revocation removes the key and invalidates the Kubernetes credential and terminates that operator's live sessions, without affecting other operators. Bound for effect **[U]**, set by #83.
+- **Host admin path:** the seed's `admin.*` identity is for the root-only console/maintenance and is not reachable from, or shared with, the jumpbox.
+
+Acceptance tests for #83 (architecture level; **not executed**, exact commands written in #83; `J` = jumpbox):
+
+| # | Check | Expected |
+|---|---|---|
+| J1 | `ssh -p <jumpbox-port> -i <opA-key> opA@<node> 'id -u; kubectl --context hoss get nodes'` (operator host is only the SSH client) | UID ≠ 0; one node `Ready` |
+| J2 | Same as J1 for operator B with B's key; compare identities (`kubectl auth whoami`) | different identities; neither can use the other's key or credential |
+| J3 | Negatives: unknown key; password login; `kubectl --context hoss --token=wrong get nodes`; `get secrets -A`; `sudo -n true`; read `k3s.yaml`; reach container runtime socket | rejected / `Unauthorized` / `Forbidden` / permission denied / absent |
+| J4 | From inside the jumpbox: connect to an external address and to a non-API node/pod service | fails (egress limited to the API server) |
+| J5 | Revoke operator A (remove key + credential); A retries J1 with and without a still-open session; B repeats J1 | A refused and A's session ended; A's old token → `Unauthorized`; B unaffected |
+| J6 | Reboot, then hard power-off/start; repeat J1, J3 and J5 outcomes | same results; revoked operator stays revoked; onboarded operator remains |
+| J7 | Scan ISO and manifest for operator keys/tokens | none present (§6) |
+
+The #83 acceptance remains blocked if #82 has not shown a Ready, reboot-surviving node.
 
 ## 9. Selecting existing GitOps/telemetry services later [P]
 
@@ -165,7 +185,7 @@ Defines only what the first slice needs; identity details remain subject to #80 
 
 ## 10. Offline QEMU boot/reboot test plan (to be executed in #82; nothing run in #79)
 
-Host: Linux x86_64 with KVM, `qemu-system-x86_64`, OVMF, `mtools`. **No cloud, no live fabric.** Two network variants: (a) **no-egress reachable network** for T5/T6: a single appliance VM with `-netdev user,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22` (restrict=on blocks guest egress; only the forwarded SSH port is reachable) or a tap on a bridge with no uplink and no NAT/route. The jumpbox is *inside* the appliance, so no second VM is needed; the operator's host is only the SSH client. Egress must be demonstrably absent (guest `curl` to an external address fails). (b) **`-nic none`** isolated boot, a separate check (T5b) that proves boot only.
+Host: Linux x86_64 with KVM, `qemu-system-x86_64`, OVMF, `mtools`. **No cloud, no live fabric.** #82 tests (T1-T9) prove the **node** only and use a **root-only local console** (serial `-serial` / VGA) as the access path; **console login is not jumpbox acceptance and no SSH/jumpbox claim is made in #82**. Two network variants: (a) **no-egress** `-netdev user,restrict=on` (guest egress blocked; used to show the node reaches Ready with no network), and (b) **`-nic none`** isolated boot (T5b). Egress must be demonstrably absent in (a) (guest `curl` to an external address fails). Jumpbox tests are J1-J7 in §8a and belong to #83.
 
 Nothing in this section has been executed. Known blockers for #82: local VM capacity (KVM host with the resources below) is not confirmed to exist, and Flatcar/k3s version availability is unverified [U]; #82 must report either as blocked rather than substitute silently.
 
@@ -176,17 +196,17 @@ Nothing in this section has been executed. Known blockers for #82: local VM capa
 | T2b | **Scanner negative controls:** build from contaminated payload fixtures (canary in a payload file, tarball layer, nested archive, embedded Ignition snippet) with correct sha256 recorded; plus one un-unpackable fixture | each exits **6**, output deleted, canary not printed; never exit 5 (digests match) |
 | T3 | Boot ISO with **no seed**, and with a wrongly named/oversized seed file | install refuses with explicit message; target disk unmodified (hash before/after) |
 | T4 | Boot ISO + seed (`-drive` FAT labelled `HOSS-SEED`) onto blank 60 GiB qcow2 | installer completes; VM reboots from disk |
-| T5 | First boot on variant (a), `app_pack.mode: none`. From the operator host (SSH client only): `ssh -p 2222 -i <seed-key> -o IdentitiesOnly=yes jumpbox@127.0.0.1 'id -u; sudo -n true; systemctl is-active k3s; kubectl --context hoss get nodes'`. Negatives, same ssh prefix: `'kubectl --context hoss --token=wrong get nodes'`; `'kubectl --context hoss get secrets -A'`; `'cat /etc/rancher/k3s/k3s.yaml'`; ssh with an unknown key; ssh password login. Also guest `curl` to an external address | SSH succeeds with the seed key (console login does not count); `id -u` ≠ 0; `sudo -n` fails; `get nodes` shows 1 node `Ready` ≤ 10 min; wrong token → `Unauthorized`; secrets → `Forbidden`; k3s.yaml → permission denied; unknown key and password login rejected; guest curl fails (no egress); no outside image pulls. No `scp`/kubeconfig copy to an external machine is part of, or substitutes for, this test |
-| T5b | Isolated boot, `-nic none` (separate variant) | Boots from disk, serial console login with the seed's credentials works, k3s reaches Ready (`k3s kubectl get nodes` locally on the console). **Proves boot only: it makes no SSH or jumpbox claim.** |
-| T6 | After T5: write a marker file in `/var/lib/hoss` and a k3s object; `reboot`, then hard `poweroff`/start. After **each**, repeat T5's SSH-to-`jumpbox` and `kubectl --context hoss get nodes` commands, positive and negative | marker and object survive; SSH and authenticated `get nodes` work again with the same kubeconfig/token; node Ready ≤ 5 min |
-| T7 | Boot installed disk **without** seed attached | still boots and logs in (seed is not needed after install) |
+| T5 | First boot on variant (a) (no egress). On the root-only local console as the seed's admin/root: `systemctl is-active k3s; k3s kubectl get nodes; k3s kubectl get pods -A`; guest `curl` to an external address | k3s active; 1 node `Ready` ≤ 10 min; all system pods Running from images imported from the ISO (no outside pulls); guest curl fails. **Console proof only: not jumpbox acceptance.** |
+| T5b | Isolated boot, `-nic none` (separate variant); same console commands as T5 | Boots from disk, k3s reaches Ready. **Proves boot only: no SSH or jumpbox claim.** |
+| T6 | After T5: write a marker file in `/var/lib/hoss` and a k3s object; `reboot`, then hard `poweroff`/start. After **each**, repeat T5's console commands | marker and object survive; node `Ready` ≤ 5 min; same node identity |
+| T7 | Boot installed disk **without** seed attached | still boots and the console login works (seed is not needed after install) |
 | T8 | `strings`/scan the ISO and the installed disk's non-state partitions for the seed's hash and token | hash absent from ISO; present only in on-disk Ignition |
 | T9 | Corrupt one artifact in cache | `build` exits 5 |
-| T10 | **Non-gating, legacy.** Build with `app_pack.mode: bundled`, repeat T4-T5 | app-pack pods Running from imported images, zero image pulls; first slice is unaffected if this fails |
+| T10 | `hossfab validate`/`build` with `app_pack.mode: bundled` | exit 3 "not supported in this release"; no ISO produced; no `AppPack` CR or app-pack image appears in any output. (Legacy runtime tests are deferred to a separately scoped story; none are defined here.) |
 
 Evidence to attach in #82: commands, QEMU command lines, serial logs, ISO sha256, manifest, timings.
 
-**Resource estimate** (estimates, not measurements **[U]**): build host 4 vCPU / 8 GiB RAM / 25 GiB free disk (ISO likely 2-4 GiB: Flatcar image ~0.5 GiB, k3s airgap ~0.2 GiB, app-pack images size unmeasured, plus temp copies); test VM 4 vCPU / 8 GiB RAM / 60 GiB disk (40 GiB state minimum); expected wall time build ≤ 10 min warm cache, install ≤ 10 min, first boot to Ready ≤ 10 min. #82 replaces these with measurements.
+**Resource estimate** (estimates, not measurements **[U]**): build host 4 vCPU / 8 GiB RAM / 25 GiB free disk (ISO likely 2-4 GiB: Flatcar image ~0.5 GiB, k3s airgap ~0.2 GiB, jumpbox image size unmeasured, plus temp copies); test VM 4 vCPU / 8 GiB RAM / 60 GiB disk (40 GiB state minimum); expected wall time build ≤ 10 min warm cache, install ≤ 10 min, first boot to Ready ≤ 10 min. #82 replaces these with measurements.
 
 ## 11. Complexity challenges and what was cut [P]
 
@@ -196,9 +216,9 @@ Kept: 3 commands, 1 config file, 1 seed file, 1 manifest. Cut from v1: USB/manua
 
 | Acceptance criterion | Evidence |
 |---|---|
-| Short ADR + one redacted example config specifying `init/validate/build`, ISO contents, runtime secret injection, persistent state, version pins, error behavior | This file §5 (commands, exit codes, errors), §4 diagram + §8 (ISO contents, state, airgap, pins), §7 (secret injection), §8a (appliance-hosted jumpbox/`hoss` context, #82 minimal vs #83 full); [example](installer-contract.example.yaml) |
+| Short ADR + one redacted example config specifying `init/validate/build`, ISO contents, runtime secret injection, persistent state, version pins, error behavior | This file §5 (commands, exit codes, errors), §4 diagram + §8 (ISO contents, state, airgap, pins), §7 (secret injection), §8a (#83 containerized jumpbox, identity, `hoss` context contract and tests J1-J7); [example](installer-contract.example.yaml) |
 | Dependency diagram names reusable Fabricator ideas/code vs HOSS-owned; explicit answer on direct `hhfab build` with source evidence | §4 diagram and Apache-2.0 notes; §3 "Is direct use of `hhfab build` possible?" table with `file:line` at `aa61846` |
-| Offline QEMU boot/reboot test plan and resource estimate concrete; no cloud build/live fabric launched | §10 (T1-T10 incl. T2a/T2b plus estimate; T5/T5b/T6 gate the first slice). Nothing was executed or launched in this story. Blockers kept explicit: version availability and local VM capacity |
+| Offline QEMU boot/reboot test plan and resource estimate concrete; no cloud build/live fabric launched | §10 (T1-T10 incl. T2a/T2b plus estimate; T4-T6 console tests are the #82 gate; jumpbox tests J1-J7 in §8a are the #83 gate; slice complete only after both). Nothing was executed or launched in this story. Blockers kept explicit: version availability and local VM capacity |
 | Independent source review challenges complexity and no-secrets-in-ISO | §13 |
 
 ## 13. Independent source review log
@@ -223,13 +243,15 @@ Lead source review of `3bc112d` found two gaps, addressed in this revision: (1) 
 
 Follow-up on `acc5b84` (lead + Codex), addressed in this revision: (3) jumpbox was a separate host/VM and the SSH proof used `scp` to an external machine, contradicting #78/#83 → §2.5, §4 diagram, §8a, T5/T6 now SSH to the `jumpbox` account on the appliance VM, with #82 minimal bootstrap vs #83 containerized onboarding/revocation; (4) Codex P2: `secrets_in_iso` policy field tripped the secret lint → exact-path exemptions (§6.2-6.3, T1); (5) Codex P2: env canary cannot trigger the scanner and a digest-mismatched fixture trips exit 5 → split into exclusion tests (T2a) and contaminated-fixture scanner controls with matching digests (T2b, §6.4). Legacy app-pack runtime stays deferred. Nothing was executed.
 
+Lead architecture decision on `d8698eb`, addressed in this revision: (6) retain #82/#83 boundaries: #82 proves offline node Ready + reboot via a root-only local console (not jumpbox acceptance); #83 provides the isolated containerized nonprivileged jumpbox with onboarding, revocation, per-operator identity and `hoss` context; slice complete only after both. The interim host-account/shared-static-token jumpbox and its open approval question are removed → §2.5, §4 diagram, §8a (#83 contract, tests J1-J7), T5/T5b/T6; (7) `app_pack.mode: bundled` and the T10 runtime are deferred: `bundled` is rejected (exit 3), no AppPack CR copied into k3s, v0.2.0/`hossctl` path unchanged → §2.6, §5, §8, T10; (8) Flatcar/k3s pins are unverified candidates, no artifacts invented → §8. A standalone current-head Codex review is requested after this push and is not claimed here. Nothing was executed.
+
 ## 14. Open unknowns
 
 1. Existence/signature of Flatcar `v4757.2.6` and k3s `v1.37.3-k3s1` release artifacts (resolve in #82).
-2. Real ISO size and app-pack image contents (credentials audit) (#82).
+2. Real ISO size (#82) and jumpbox image contents (#83).
 3. Whether an unpatched `flatcar-install` hangs in a non-Hedgehog live image; upstream patches it (`os_install.go:163-177`) (#82).
 4. labapp license terms (owner decision) before copying any labapp code.
 5. Whether `$y$` (yescrypt) hashes are accepted by the pinned Flatcar's Ignition/shadow stack; `$6$` is the safe default (#82).
-6. Whether a static ServiceAccount token and a plain nonprivileged account are acceptable to #80 for the #82 bootstrap, and that `kubectl` can ship in the payload (§8a); containerized jumpbox, onboarding and revocation are #83.
+6. #83 mechanism choices: container runtime (k3s pod vs Flatcar-native), egress-isolation mechanism, per-operator Kubernetes credential type, revocation time bound, and whether `kubectl` ships in the jumpbox image (§8a). Reconciled with #80 identity.
 7. Local KVM/VM capacity for #82 is unconfirmed; if absent, #82 is blocked, not substituted.
 8. Reconciliation with identity (#80) and course (#81) contracts: seed schema keys `admin.*`, `gitops.*`, `telemetry.*` are proposals pending the epic synthesis.
