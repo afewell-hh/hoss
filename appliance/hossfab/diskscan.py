@@ -515,10 +515,19 @@ def read_head(stream, n=HEAD):
     return buf
 
 
-def scan_disk_or_fs(kind, head, stream, where, canaries, depth, tmp, pat, scan_file, check_bytes):
+def scan_disk_or_fs(kind, head, stream, where, canaries, depth, tmp, pat, scan_file, check_bytes, charge=None):
     """kind from classify(). scan_file(path, where, canaries, depth, tmp, pat) is the recursive file scanner and
-    check_bytes(data, where, canaries, pat) raises Finding on a hit."""
-    work = tempfile.mkdtemp(dir=tmp, prefix="disk-")
+    check_bytes(data, where, canaries, pat) raises Finding on a hit.
+
+    Storage contract: partition/filesystem carves (part.img/fs.img) live in a private 0700 directory on the VERIFIED
+    kernel-bounded extraction tmpfs (same as extractor output), never in ordinary scratch. Every non-zero block is
+    charged (charge=(charge(path, n), release(path)), the shared scanner scratch budget) BEFORE it is written; all-zero blocks become
+    holes, which tmpfs does not charge, but their logical size is bounded by MAX_PART_BYTES (checked before any write
+    and before truncate). Refuses (exit 6) before reading the image if no verified root is configured."""
+    root = verify_extract_root()
+    work = tempfile.mkdtemp(dir=root, prefix="disk-")
+    global _CHARGE
+    old_charge, _CHARGE = _CHARGE, charge
     try:
         seq = _Chain(head, stream)
         raw = _Raw(where, canaries, pat, check_bytes)
@@ -530,11 +539,18 @@ def scan_disk_or_fs(kind, head, stream, where, canaries, depth, tmp, pat, scan_f
         except OSError as e:
             _fail(where, f"cannot inspect disk image ({type(e).__name__}: {e.strerror or e})")
     finally:
+        _CHARGE = old_charge
         _rmtree(work)
 
 
+_CHARGE = None
+
+
 def _carve(seq, raw, out_path, size, where, counted):
-    """Copy up to `size` bytes to a sparse file, raw-scanning as they pass. -> (bytes, nonzero)."""
+    """Copy up to `size` bytes to a sparse file, raw-scanning as they pass. -> (bytes, nonzero).
+    Non-zero blocks are charged to the shared budget before being written; holes cost nothing but are bounded by size."""
+    if size > MAX_PART_BYTES + 1:
+        _fail(where, "carve size exceeds the inspection bound")
     nonzero, got = False, 0
     with open(out_path, "wb") as out:
         while got < size:
@@ -548,11 +564,20 @@ def _carve(seq, raw, out_path, size, where, counted):
                 if blk.count(0) == len(blk):
                     out.seek(len(blk), os.SEEK_CUR)
                 else:
+                    if _CHARGE is not None:
+                        _CHARGE[0](out_path, len(blk))   # budget check BEFORE the write
                     out.write(blk)
                     nonzero = True
             got += len(chunk)
         out.truncate(got)
     return got, nonzero
+
+
+def _release_carve(path):
+    if _CHARGE is not None:
+        _CHARGE[1](path)
+    elif os.path.exists(path):
+        os.unlink(path)
 
 
 def _inspect_fs(kind, img, work, label, where, canaries, depth, tmp, pat, scan_file):
@@ -579,8 +604,11 @@ def _scan_bare_fs(kind, seq, raw, work, where, canaries, depth, tmp, pat, scan_f
         if total[0] > MAX_PART_BYTES:
             _fail(where, f"filesystem image exceeds the {MAX_PART_BYTES >> 30} GiB inspection bound")
 
-    _carve(seq, raw, img, MAX_PART_BYTES + 1, where, counted)
-    _inspect_fs(kind, img, work, "fs", where, canaries, depth, tmp, pat, scan_file)
+    try:
+        _carve(seq, raw, img, MAX_PART_BYTES + 1, where, counted)
+        _inspect_fs(kind, img, work, "fs", where, canaries, depth, tmp, pat, scan_file)
+    finally:
+        _release_carve(img)
 
 
 def _scan_gpt(head, seq, raw, work, where, canaries, depth, tmp, pat, scan_file):
@@ -603,11 +631,11 @@ def _scan_gpt(head, seq, raw, work, where, canaries, depth, tmp, pat, scan_file)
             counted(len(chunk))
             pos += len(chunk)
         img = os.path.join(work, "part.img")
-        got, nonzero = _carve(seq, raw, img, p.size, where, counted)
-        if got != p.size:
-            _fail(where, f"truncated image inside partition {p.n} (cannot inspect)")
-        pos += got
         try:
+            got, nonzero = _carve(seq, raw, img, p.size, where, counted)
+            if got != p.size:
+                _fail(where, f"truncated image inside partition {p.n} (cannot inspect)")
+            pos += got
             if not nonzero:
                 continue
             with open(img, "rb") as f:
@@ -621,8 +649,7 @@ def _scan_gpt(head, seq, raw, work, where, canaries, depth, tmp, pat, scan_file)
                       f"{'an unsupported ' + u + ' filesystem' if u else 'unrecognised data'}; cannot inspect")
             _inspect_fs(t, img, work, p.label(), where, canaries, depth, tmp, pat, scan_file)
         finally:
-            if os.path.exists(img):
-                os.unlink(img)
+            _release_carve(img)
     # trailing bytes (backup GPT): raw scan, bounded
     while True:
         chunk = seq.read(READ)

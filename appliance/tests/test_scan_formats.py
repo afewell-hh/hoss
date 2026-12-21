@@ -120,6 +120,50 @@ class InheritedPolicy(Base):
             scan.scan_iso(iso({"hoss/sub/oem.cpio.gz": nested}), {}, [C])
 
 
+@unittest.skipUnless(shutil.which("xorriso"), "xorriso")
+class IsoPathMetadata(Base):
+    def iso(self, files, dirs=(), links=()):
+        root = os.path.join(self.d, "root")
+        shutil.rmtree(root, True)
+        os.makedirs(root)
+        for dn in dirs:
+            os.makedirs(os.path.join(root, dn), exist_ok=True)
+        for rel, data in files.items():
+            os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+            with open(os.path.join(root, rel), "wb") as f:
+                f.write(data)
+        for rel, tgt in links:
+            os.symlink(tgt, os.path.join(root, rel))
+        out = os.path.join(self.d, "p.iso")
+        subprocess.run(["xorriso", "-as", "mkisofs", "-R", "-o", out, root], check=True, capture_output=True)
+        return out
+
+    def hit(self, iso):
+        with self.assertRaises(scan.Finding) as cm:
+            scan.scan_iso(iso, {}, [C])
+        self.assertNotIn(C.decode(), str(cm.exception))      # no disclosure of the secret-bearing name
+        self.assertIn("path metadata", str(cm.exception))
+
+    def test_file_name_canary_with_clean_body(self):
+        self.hit(self.iso({"docs/" + C.decode(): b"clean body"}))
+
+    def test_directory_name_canary_including_empty_dir(self):
+        self.hit(self.iso({}, dirs=["docs/" + C.decode()]))
+
+    def test_symlink_name_and_target_canary(self):
+        self.hit(self.iso({"a": b"x"}, links=[(C.decode(), "a")]))
+        self.hit(self.iso({"a": b"x"}, links=[("lnk", C.decode())]))
+
+    def test_benign_paths_and_content_control(self):
+        scan.scan_iso(self.iso({"docs/readme.txt": b"hello", "a/b/c": b"x"}, dirs=["empty"], links=[("l", "a")]), {}, [C])
+        with self.assertRaises(scan.Finding):      # content negative control (compressed canary)
+            scan.scan_iso(self.iso({"docs/f.gz": gzip.compress(C)}), {}, [C])
+
+    def test_pattern_policy_applies_only_to_own_trees(self):
+        # name carrying a secret-shaped pattern: enforced under /hoss, exempt (canary-only) for inherited members
+        scan.scan_iso(self.iso({"docs/$6$abcdefgh$" + "A" * 86: b"x"}), {}, [C])
+
+
 def gz_meta(payload, name=None, comment=None, extra=None):
     import struct, zlib
     flg = (4 if extra is not None else 0) | (8 if name is not None else 0) | (16 if comment is not None else 0)

@@ -178,7 +178,8 @@ def _scan_raw(stream, where, canaries, depth, tmp, pat):
         return
     if kind in ("gpt4k", "mbr") or (isinstance(kind, str) and kind.startswith("unsupported:")):
         raise HossfabError(SCAN, f"{where}: unsupported disk/filesystem image ({kind}); cannot inspect")
-    diskscan.scan_disk_or_fs(kind, head, stream, where, canaries, depth, tmp, pat, _scan_file, _check_bytes)
+    diskscan.scan_disk_or_fs(kind, head, stream, where, canaries, depth, tmp, pat, _scan_file, _check_bytes,
+                             charge=(lambda path, n: _charge(tmp, path, n, where), _spool_release))
 
 
 def _is_tar_header(head):
@@ -587,10 +588,27 @@ def scan_iso(iso, base_files_sha, canaries, out_hint=""):
             if got != want:
                 raise HossfabError(SCAN, f"{p}: differs from pinned base ISO")
         # 2) allow-list of /hoss content and recursive scan of everything in it
-        for root, _dirs, files in os.walk(ex):
+        def own_of(rel):
+            r0 = rel.split(os.sep, 1)[1] if os.sep in rel else rel
+            return r0.split(os.sep, 1)[0] in ("hoss", "boot", "syslinux") and not r0.startswith("hoss" + os.sep + "artifacts" + os.sep)
+
+        def meta(rel, target=None):
+            # Path (and symlink target) are published metadata: search them under the applicable policy BEFORE contents.
+            # Generic location only: a hit never echoes the secret-bearing name.
+            r0 = rel.split(os.sep, 1)[1] if os.sep in rel else rel
+            data = os.fsencode(r0) + (b"\0" + os.fsencode(target) if target is not None else b"")
+            _check_bytes(data, "<ISO path metadata>", canaries, own_of(rel))
+        for root, dirs, files in os.walk(ex):
+            for dn in sorted(dirs):
+                dp = os.path.join(root, dn)
+                meta(os.path.relpath(dp, ex), os.readlink(dp) if os.path.islink(dp) else None)
             for fn in sorted(files):
                 p = os.path.join(root, fn)
                 rel = os.path.relpath(p, ex)
+                if os.path.islink(p):
+                    meta(rel, os.readlink(p))
+                    continue          # never follow links out of the extracted tree
+                meta(rel)
                 if rel == os.path.join("iso", "hoss", "oem.cpio.gz"):   # ONLY the generated overlay; any other suffix match is scanned recursively
                     _scan_cpio_gz(p, rel, canaries, tmp)
                 else:

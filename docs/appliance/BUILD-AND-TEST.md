@@ -200,3 +200,9 @@ used to claim kernel enforcement.
 
 The strict newc/crc cpio walk also searches every validated 110-byte header (all numeric fields, trailer included) with the
 canary and pattern policy, not just member names and data.
+
+### Scanner storage contract (carves and inherited paths)
+
+- Partition/filesystem carves (`part.img`, `fs.img`) are created in a private 0700 directory ON the verified `HOSSFAB_EXTRACT_ROOT` tmpfs, next to extractor output, and are removed immediately after each partition. A disk image or bare filesystem is refused (exit 6) before any byte is read when the root is not verified; there is no fallback to ordinary temp storage.
+- Every non-zero block is charged to the shared scratch budget (`SPOOL_MAX_BYTES`/`SPOOL_MAX_FILE`) BEFORE it is written. All-zero blocks become holes, which tmpfs does not charge; their logical size is bounded separately by the per-partition bound (16 GiB) checked before any write/truncate. Because carve and extraction share the tmpfs, a 16 GiB root bounds them together; exhaustion fails closed.
+- `scan_iso` searches every inherited file, directory and symlink path (and symlink target) as metadata before contents, under the same policy as the content (patterns only for HOSS-authored trees, canary-only for inherited upstream members). A hit reports only the generic location `<ISO path metadata>`, never the name. Symlinks are not followed.

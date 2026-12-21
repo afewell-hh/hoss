@@ -97,6 +97,43 @@ class DiskScan(unittest.TestCase):
         wr(p, wrap(data) if wrap else data)
         scan._scan_file(p, "t", [CANARY], 0, self.tmp, pat)
 
+    def test_carve_charged_before_write_small_budget_and_cleanup(self):
+        """225-byte-class bzip2 of a non-zero highly compressible GPT partition: the carve must be refused by the shared
+        scratch budget (not accepted as an uncharged 4 MiB file); nothing is left behind or charged."""
+        old = (scan.SPOOL_MAX_BYTES, scan.SPOOL_MAX_FILE)
+        self.addCleanup(lambda: (setattr(scan, "SPOOL_MAX_BYTES", old[0]), setattr(scan, "SPOOL_MAX_FILE", old[1])))
+        data = self.disk([(LINUX, b"A" * (4 * MB))])
+        scan.SPOOL_MAX_BYTES = scan.SPOOL_MAX_FILE = 1024
+        with self.assertRaises(HossfabError):
+            self.scan(data)
+        self.assert_clean_tmp()
+        self.assertEqual(scan._SPOOL_FILES, {})
+        self.assertEqual(scan._SPOOL_LIVE, {})
+        # bare filesystem image path is bounded the same way
+        with self.assertRaises(HossfabError):
+            self.scan(self.ext4({"a": b"B" * 100000}))
+        self.assertEqual(scan._SPOOL_FILES, {})
+
+    def test_carve_lives_on_verified_root_and_requires_it(self):
+        seen = []
+        orig = diskscan._carve
+        def spy(seq, raw, out_path, *a):
+            seen.append(out_path)
+            return orig(seq, raw, out_path, *a)
+        diskscan._carve = spy
+        self.addCleanup(setattr, diskscan, "_carve", orig)
+        self.scan(self.disk([(LINUX, self.ext4({"a": b"x"}))]))
+        root = diskscan.verify_extract_root()
+        self.assertTrue(seen and all(os.path.realpath(p).startswith(root + os.sep) for p in seen))
+        old = os.environ.pop(diskscan.EXTRACT_ROOT_ENV)
+        self.addCleanup(os.environ.__setitem__, diskscan.EXTRACT_ROOT_ENV, old)
+        with self.assertRaises(HossfabError):
+            self.scan(self.disk([(BIOS, b"\x01" * 512)]))
+
+    def test_clean_gpt_still_passes_under_default_budget(self):
+        self.scan(self.disk([(LINUX, self.ext4({"a": b"clean"}))]))
+        self.assertEqual(scan._SPOOL_FILES, {})
+
     def assert_clean_tmp(self):
         self.assertEqual(os.listdir(self.tmp), [])
 
