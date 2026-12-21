@@ -101,6 +101,21 @@ class EmptyTarLead(Base):
                 self.bad(wrap(Z * 3 + self._tar(C)), scan.Finding)
         self.clean(Z + gzip.compress(b"clean"))
 
+    def test_zero_padding_across_classification_window(self):
+        H = diskscan.HEAD
+        for n in (1024, H - 512, H - 1, H, H + 512, H + 1024, 1 << 20, (1 << 20) + 512):
+            n -= n % 512
+            Z = b"\0" * n
+            for wrap in (gzip.compress, bz2.compress, lzma.compress):
+                with self.subTest(n=n, wrap=wrap):
+                    self.bad(wrap(Z + self._tar(gzip.compress(C))), scan.Finding)
+                    self.bad(wrap(Z + gzip.compress(C)), scan.Finding)
+                    self.bad(wrap(Z + b"070701" + b"0" * 104 + b"\0" * 4), HossfabError)  # truncated cpio tail
+                    self.bad(wrap(Z + gzip.compress(b"clean")[:-6]), HossfabError)         # truncated tail
+                    self.clean(wrap(Z))                                                    # all-zero EOF
+                    self.clean(wrap(Z + self._tar(b"clean")))
+                    self.bad(wrap(Z + b"plain " + C), scan.Finding)                        # opaque tail still searched
+
     def test_unknown_and_truncated_after_empty_tar(self):
         Z = b"\0" * 1024
         self.bad(Z + self._tar(b"x")[:700], HossfabError)       # truncated recognised trailer

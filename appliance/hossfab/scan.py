@@ -220,6 +220,24 @@ def _looks_nested(head):
             or _zstd_skippable(head) or head[:6] == b"\xfd7zXZ\x00" or head[:6] in CPIO_MAGICS)
 
 
+class _ZerosThen:
+    """Replays `zeros` virtual zero bytes, then `blk`, then the rest of `stream` (for the raw scan after the
+    classification head has already been consumed)."""
+
+    def __init__(self, stream, zeros, blk):
+        self.s, self.z, self.blk = stream, zeros, blk
+
+    def read(self, n):
+        if self.z:
+            k = min(n, self.z)
+            self.z -= k
+            return b"\0" * k
+        if self.blk:
+            out, self.blk = self.blk[:n], self.blk[n:]
+            return out
+        return self.s.read(n)
+
+
 def _scan_decompressed(stream, where, canaries, depth, tmp, pat=True):
     if not hasattr(stream, "peek"):
         stream = io.BufferedReader(stream)
@@ -237,6 +255,25 @@ def _scan_decompressed(stream, where, canaries, depth, tmp, pat=True):
                 if blk.count(0) != 512:
                     nested = _looks_nested(blk)
                     break
+            else:
+                # Zeros run past the classification window: stream forward (counting, never storing) to the first
+                # non-zero 512-byte block. Bounded by RAM (one block) and by the decoder; no zeros are spooled.
+                zeros, blk = 0, b""
+                while True:
+                    blk = diskscan.read_head(stream, 512)
+                    if blk.count(0) != len(blk) or len(blk) < 512:
+                        break
+                    zeros += 512
+                if blk.count(0) != len(blk) and _looks_nested(blk):
+                    # an empty tar followed by an archive/codec header: spool only 2 zero blocks + the remainder;
+                    # the extra zero padding carries no data and the trailer policy applies to the rest.
+                    spool = _spool_copy(stream, tmp, "spool-", where, head[:1024] + blk)
+                    try:
+                        _scan_file(spool, where + "!", canaries, depth + 1, tmp, pat)
+                    finally:
+                        _spool_release(spool)
+                    return
+                stream = _ZerosThen(stream, zeros, blk)
     if not nested:
         # not an archive: raw disk image / filesystem is inspected, other data is stream-scanned without spooling
         _scan_raw(diskscan._Chain(head, stream), where + "!", canaries, depth + 1, tmp, pat)
