@@ -122,8 +122,9 @@ def _scan_file(path, where, canaries, depth, tmp, pat=True):
         kind = _codec(magic)
         if kind == "zstd":
             # zstd -d silently discards skippable-frame payloads, so also search the ENCODED container bytes
+            # under the inherited policy (patterns only where pat=True; upstream pat=False stays canary-only)
             with open(path, "rb") as ef:
-                _scan_stream(ef, where + ":<zstd-encoded>", canaries, False)
+                _scan_stream(ef, where + ":<zstd-encoded>", canaries, pat)
             p = _zstd_stream(path)
             try:
                 _scan_decompressed(p.stdout, where, canaries, depth, tmp, pat)
@@ -590,7 +591,7 @@ def scan_iso(iso, base_files_sha, canaries, out_hint=""):
             for fn in sorted(files):
                 p = os.path.join(root, fn)
                 rel = os.path.relpath(p, ex)
-                if rel.endswith("oem.cpio.gz"):
+                if rel == os.path.join("iso", "hoss", "oem.cpio.gz"):   # ONLY the generated overlay; any other suffix match is scanned recursively
                     _scan_cpio_gz(p, rel, canaries, tmp)
                 else:
                     # third-party pinned payload: integrity + canary only (patterns would hit upstream test strings)

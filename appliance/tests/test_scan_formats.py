@@ -23,11 +23,11 @@ class Base(unittest.TestCase):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
 
-    def run_scan(self, data):
+    def run_scan(self, data, pat=False):
         p = os.path.join(self.d, "f")
         with open(p, "wb") as f:
             f.write(data)
-        scan._scan_file(p, "t", [C], 0, self.d, pat=False)
+        scan._scan_file(p, "t", [C], 0, self.d, pat=pat)
 
     def clean(self, data):
         self.run_scan(data)
@@ -78,6 +78,46 @@ class Trailers(Base):
         self.bad(skip(b"ok") + z(C), scan.Finding)
         # decoded archive classification behind a leading skippable frame
         self.bad(skip(b"ok") + z(gzip.compress(C)), scan.Finding)
+
+
+class InheritedPolicy(Base):
+    PK = b"-----BEGIN PRIVATE KEY-----\nabc\n"
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd")
+    def test_zstd_skippable_pattern_policy(self):
+        import struct
+        z = lambda b: subprocess.run(["zstd", "-q", "-c"], input=b, capture_output=True).stdout
+        skip = lambda b: struct.pack("<II", 0x184D2A50, len(b)) + b
+        data = z(b"clean") + skip(self.PK)
+        with self.assertRaises(scan.Finding):      # HOSS-authored policy: patterns apply to skippable payloads
+            self.run_scan(data, pat=True)
+        self.run_scan(data, pat=False)            # upstream exemption: canary-only
+        with self.assertRaises(scan.Finding):
+            self.run_scan(z(b"clean") + skip(C), pat=False)
+        self.run_scan(z(b"clean") + skip(b"harmless"), pat=True)
+
+    @unittest.skipUnless(shutil.which("xorriso"), "xorriso")
+    def test_scan_iso_oem_suffix(self):
+        from hossfab import payload
+        raw = payload.oem_cpio_gz(0, b'{"a":1}\n')
+        nested = gzip.compress(newc([("m", gzip.compress(C), 0o100644)]))
+
+        def iso(files):
+            root = os.path.join(self.d, "root")
+            shutil.rmtree(root, True)
+            for rel, data in files.items():
+                os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+                with open(os.path.join(root, rel), "wb") as f:
+                    f.write(data)
+            out = os.path.join(self.d, "t.iso")
+            subprocess.run(["xorriso", "-as", "mkisofs", "-o", out, root], check=True, capture_output=True)
+            return out
+        scan.scan_iso(iso({"hoss/oem.cpio.gz": raw}), {}, [C])                 # generated overlay: clean
+        scan.scan_iso(iso({"docs/oem.cpio.gz": raw}), {}, [C])                 # inherited, clean: recursive scan passes
+        with self.assertRaises(scan.Finding):                                  # inherited nested-codec canary
+            scan.scan_iso(iso({"docs/oem.cpio.gz": nested}), {}, [C])
+        with self.assertRaises(scan.Finding):                                  # same suffix under /hoss subdir
+            scan.scan_iso(iso({"hoss/sub/oem.cpio.gz": nested}), {}, [C])
 
 
 def gz_meta(payload, name=None, comment=None, extra=None):
