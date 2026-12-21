@@ -170,8 +170,8 @@ Encrypt the dump (it contains the fabric token) and the secret export. Do not pu
 **Restore and verification (later, on a disposable host; **not run**) [P]:** restore into the same pinned image digest: `pg_restore` the dump, unpack the three volume archives into empty volumes, restore secrets, start. Then verify custom content explicitly:
 ```
 # files present and byte-identical to the backup-time manifest
-docker compose exec netbox sh -c 'cd /opt/netbox/netbox/scripts && sha256sum -c -' < scripts.sha256   # expect all OK
-docker compose exec netbox sh -c 'cd /opt/netbox/netbox/reports && sha256sum -c -' < reports.sha256   # expect all OK
+docker compose exec -T netbox sh -c 'cd /opt/netbox/netbox/scripts && sha256sum -c -' < scripts.sha256   # expect all OK
+docker compose exec -T netbox sh -c 'cd /opt/netbox/netbox/reports && sha256sum -c -' < reports.sha256   # expect all OK
 # NetBox discovers them: open Customization > Scripts / Reports in the UI (or nbshell)
 # and confirm a known custom script and report name from the manifest are listed
 ```
