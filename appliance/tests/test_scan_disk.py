@@ -175,8 +175,8 @@ class DiskScan(unittest.TestCase):
         self.scan(self.disk([(BIOS, gzip.compress(b"nothing here") + pad), (LINUX, self.ext4({"a": b"b"}))]))   # clean control
         self.assert_clean_tmp()
         # bzip2 deliberately does NOT tolerate bytes after the stream end (strict full-consumption policy), and a GPT
-        # partition is always zero-padded to its sector size, so a bz2 container at the start of a raw-approved
-        # partition is recognised-but-uninspectable and FAILS CLOSED (HossfabError, exit 6) - for clean content too.
+        # fixture explicitly appends zero padding, so these bz2 containers are recognised-but-uninspectable
+        # and FAIL CLOSED (HossfabError, exit 6), including the clean-content control.
         # No rstrip(0) and no loosening of the generic bz2 trailer rule.
         for content in (b"x" * 64 + CANARY, b"nothing here"):
             with self.subTest("bz2 refused", content=content[-7:]):
