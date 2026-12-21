@@ -164,6 +164,32 @@ class StateBinding(InstallerTrust):
         self.assertNotIn(self.media, open(os.path.join(inst, "img.path")).read())
         self.assertIn("media not read again", log)
 
+    def test_staged_flatcar_image_keeps_bz2_and_installs_original_raw_bytes(self):
+        """Sink models flatcar-install's extension-based decompression (.bz2 -> bzip2 -dc, else raw copy). Valid bzip2 payload;
+        media mutated after verification. The RAW bytes written must equal the original image."""
+        import bz2
+        raw = b"RAW-DISK-IMAGE" * 100
+        self.payload["flatcar-image"] = bz2.compress(raw)
+        self.write_media(self.payload)
+        self.write_trust(self.payload)
+        self.full_run()   # installs helper fakes; rerun below with the extension-aware sink
+        inst = os.path.join(self.t, "rawinst")
+        os.makedirs(inst)
+        out = os.path.join(inst, "disk.raw")
+        fake(os.path.join(self.bin, "flatcar-install"),
+             f'while [ $# -gt 0 ]; do [ "$1" = -i ] && cp "$2" {inst}/config.ign; [ "$1" = -f ] && f="$2"; shift; done\n'
+             f'case "$f" in *.bz2) bzip2 -dc "$f" > {out};; *) cat "$f" > {out};; esac; exit 0\n')
+        # full_run recreates the fake sink, so run the installer directly with the same environment
+        seedf = os.path.join(inst, "seed.yaml")
+        open(seedf, "w").write(SEED)
+        mut = "".join(f'echo evil > "{self.media}/{pp}"; ' for pp in PATHS.values())
+        fake(os.path.join(self.bin, "mount"), f'[ "$1" = -o ] && {{ cp {seedf} "$4/seed.yaml"; {mut}}}; exit 0\n')
+        env = {"PATH": self.bin + ":" + os.environ["PATH"], "HOSS_MEDIA": self.media, "HOSS_TRUST": self.trust,
+               "HOSS_RUN": self.run_dir, "HOSS_CONSOLE": "none"}
+        r = subprocess.run(["bash", INSTALLER], env=env, capture_output=True, text=True, timeout=60, input=sha(SEED.encode()) + "\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(open(out, "rb").read(), raw)
+
     def test_symlink_created_in_stage_during_copy_fails_before_chmod_and_sink(self):
         """Source changes between the type check and cp: cp creates a SYMLINK in the stage. Must fail before chmod/hash/use."""
         target = os.path.join(self.t, "referent")

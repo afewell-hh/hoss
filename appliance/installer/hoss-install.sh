@@ -51,6 +51,11 @@ while IFS=$'\t' read -r name path sha; do
   case "$path" in *..*) fail "trust anchor path out of bounds: $name";; esac
   [ -f "$MEDIA/$path" ] && [ ! -L "$MEDIA/$path" ] || fail "payload file missing or not a regular file: $name"
   dst="$STAGE/$name"
+  # flatcar-install decompresses ONLY when the -f filename ends in .bz2 (else it writes the bytes raw to disk), so the
+  # staged Flatcar image must keep that suffix. The trust anchor path must already be a .bz2 file.
+  if [ "$name" = flatcar-image ]; then
+    case "$path" in *.bz2) dst="$STAGE/flatcar-image.bz2";; *) fail "flatcar image path must end in .bz2: $name";; esac
+  fi
   avail=$(df -Pk "$STAGE" | awk 'NR==2{print $4}'); need=$(( $(stat -c %s "$MEDIA/$path") / 1024 + 1 ))
   [ "$need" -lt "$avail" ] || fail "not enough live storage to stage payload: $name"
   cp --no-dereference "$MEDIA/$path" "$dst" || fail "cannot stage payload: $name"
@@ -203,7 +208,7 @@ chmod 600 "$WORK/config.ign"
 
 # ---- 6. write disk: Flatcar image + per-node Ignition, then state partition ----
 say "installing Flatcar image to $DISK"
-flatcar-install -d "$DISK" -i "$WORK/config.ign" -f "$STAGE/flatcar-image" >>"$LOG" 2>&1 || fail "flatcar-install failed (see serial log)"
+flatcar-install -d "$DISK" -i "$WORK/config.ign" -f "$STAGE/flatcar-image.bz2" >>"$LOG" 2>&1 || fail "flatcar-install failed (see serial log)"
 sgdisk -e "$DISK" >>"$LOG" 2>&1
 sgdisk -n 10:0:0 -t 10:8300 -c "10:$STATE_LABEL" -u "10:$STATE_GUID" "$DISK" >>"$LOG" 2>&1 || fail "cannot create state partition"
 partprobe "$DISK"; udevadm settle
