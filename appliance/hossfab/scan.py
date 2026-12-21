@@ -145,6 +145,10 @@ def _scan_file(path, where, canaries, depth, tmp, pat=True):
     if _is_tar_header(head512) and tarfile.is_tarfile(path):
         _scan_tar(path, where, canaries, depth, tmp, pat)
         return
+    if len(head512) == 512 and head512.count(0) == 512 and _zero_led_archive(path):
+        # >=2 zero blocks (an empty tar) followed by a recognised archive/codec header: apply the trailer policy
+        _scan_trailer(path, 0, where, canaries, depth, tmp, pat, "empty-tar")
+        return
     if head512[:6] in CPIO_MAGICS:
         _scan_cpio(path, where, canaries, depth, tmp, pat)
         return
@@ -152,6 +156,24 @@ def _scan_file(path, where, canaries, depth, tmp, pat=True):
         raise HossfabError(SCAN, f"{where}: unsupported cpio variant (only newc 070701/070702 is inspected)")
     with open(path, "rb") as f:
         _scan_raw(f, where, canaries, depth, tmp, pat)
+
+
+def _zero_led_archive(path):
+    """True when a zero-led file is an empty tar (>= 2 all-zero 512-byte blocks) whose first non-zero block starts a
+    recognised archive/codec header. Disk/filesystem classification wins first (bare ext, GPT etc. are zero-led too),
+    so real images keep their inspection path. Streams in 512-byte blocks; no magic searching beyond that block."""
+    with open(path, "rb") as f:
+        if diskscan.classify(diskscan.read_head(f)) is not None:
+            return False
+        f.seek(0)
+        pos = 0
+        while True:
+            blk = f.read(512)
+            if not blk:
+                return False
+            if blk.count(0) != len(blk):
+                return pos >= 1024 and _looks_nested(blk)
+            pos += len(blk)
 
 
 def _check_bytes(data, where, canaries, pat):
@@ -204,7 +226,18 @@ def _scan_decompressed(stream, where, canaries, depth, tmp, pat=True):
     # Classify on a COMPLETE prefix (512 bytes or true EOF): a decompressor may return short reads at member
     # boundaries, so peek() is not enough. The bytes are preserved and re-fed to whichever path is chosen.
     head = diskscan.read_head(stream, 512)
-    if not _looks_nested(head):
+    nested = _looks_nested(head)
+    if not nested and len(head) == 512 and head.count(0) == 512:
+        # zero-led: disk/filesystem classification first; else an empty tar followed by a recognised header within
+        # the classification window is an archive (trailer policy applies after spooling).
+        head += diskscan.read_head(stream, diskscan.HEAD - 512)
+        if diskscan.classify(head) is None:
+            for i in range(1024, len(head), 512):
+                blk = head[i:i + 512]
+                if blk.count(0) != 512:
+                    nested = _looks_nested(blk)
+                    break
+    if not nested:
         # not an archive: raw disk image / filesystem is inspected, other data is stream-scanned without spooling
         _scan_raw(diskscan._Chain(head, stream), where + "!", canaries, depth + 1, tmp, pat)
         while stream.read(CHUNK):   # force full consumption so trailing-data checks in the decompressor always run

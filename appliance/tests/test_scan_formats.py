@@ -80,6 +80,45 @@ class Trailers(Base):
         self.bad(skip(b"ok") + z(gzip.compress(C)), scan.Finding)
 
 
+class EmptyTarLead(Base):
+    def _tar(self, data):
+        import tarfile
+        b = io.BytesIO()
+        with tarfile.open(fileobj=b, mode="w") as t:
+            ti = tarfile.TarInfo("m")
+            ti.size = len(data)
+            t.addfile(ti, io.BytesIO(data))
+        return b.getvalue()
+
+    def test_empty_tar_then_archive(self):
+        Z = b"\0" * 1024
+        self.clean(Z)                                   # empty tar / zero padding
+        self.clean(Z + self._tar(b"clean"))
+        for wrap in (lambda b: b, gzip.compress, bz2.compress, lzma.compress):
+            with self.subTest(wrap=wrap):
+                self.bad(wrap(Z + self._tar(gzip.compress(C))), scan.Finding)
+                self.bad(wrap(Z + gzip.compress(C)), scan.Finding)
+                self.bad(wrap(Z * 3 + self._tar(C)), scan.Finding)
+        self.clean(Z + gzip.compress(b"clean"))
+
+    def test_unknown_and_truncated_after_empty_tar(self):
+        Z = b"\0" * 1024
+        self.bad(Z + self._tar(b"x")[:700], HossfabError)       # truncated recognised trailer
+        self.bad(Z + gzip.compress(b"clean")[:-6], HossfabError)
+        self.bad(Z + self._tar(b"x") + b"X" * 600, HossfabError)  # unknown trailer after the nested tar
+        self.bad(Z + b"plain " + C, scan.Finding)                 # opaque bytes are still searched
+
+    def test_disk_classification_preserved(self):
+        # bare ext-like head (1024 zero bytes, then superblock magic) must NOT be treated as an empty tar
+        head = bytearray(4096)
+        head[1080:1082] = b"\x53\xef"
+        self.assertEqual(diskscan.classify(bytes(head)), ("fs", "ext"))
+        p = os.path.join(self.d, "f")
+        with open(p, "wb") as f:
+            f.write(bytes(head))
+        self.assertFalse(scan._zero_led_archive(p))
+
+
 class InheritedPolicy(Base):
     PK = b"-----BEGIN PRIVATE KEY-----\nabc\n"
 
