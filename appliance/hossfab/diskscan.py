@@ -109,6 +109,15 @@ def _starts_container(head):
     return False
 
 
+def _zero_led_archive(img, head):
+    """Zero-led carved partition: >= 2 zero blocks then a recognised archive/codec header (scan._zero_led_archive,
+    streamed, no buffering of the padding). Called only after disk/filesystem classification found nothing."""
+    if len(head) < 512 or head[:512] != b"\0" * 512:
+        return False
+    from . import scan   # late import: scan imports this module
+    return scan._zero_led_archive(img)
+
+
 def _unsupported_fs(head):
     for off, sig, name in _UNSUPPORTED_FS:
         if head[off:off + len(sig)] == sig:
@@ -660,9 +669,10 @@ def _scan_gpt(head, seq, raw, work, where, canaries, depth, tmp, pat, scan_file)
             t = fs_type(phead)
             if t is None:
                 if p.type_guid in RAW_OK and _unsupported_fs(phead) is None:
-                    if _starts_container(phead):
-                        # a recognised supported container at the START of the partition is inspected recursively
-                        # (or fails closed); arbitrary embedded/slack encodings are NOT searched for.
+                    if _starts_container(phead) or _zero_led_archive(img, phead):
+                        # a recognised supported container at the START of the partition (or after an empty-tar
+                        # zero prefix, same bounded rule as a standalone file) is inspected recursively (or fails
+                        # closed); arbitrary embedded/slack encodings are NOT searched for.
                         scan_file(img, f"{where}:{p.label()}", canaries, depth + 1, tmp, pat)
                     continue  # otherwise raw boot/hash bytes: raw-scanned only
                 u = _unsupported_fs(phead)

@@ -190,6 +190,34 @@ class DiskScan(unittest.TestCase):
         # plain bytes with a magic NOT at the start are not searched (documented boundary)
         self.scan(self.disk([(BIOS, b"\x90" * 100 + gzip.compress(b"nothing")), (LINUX, self.ext4({"a": b"b"}))]))
 
+    def test_raw_approved_partition_zero_led_archive_is_inspected(self):
+        import io, tarfile
+        VERITY = "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5"
+
+        def tar_gz(content):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as t:
+                data = gzip.compress(content)
+                ti = tarfile.TarInfo("inner.gz")
+                ti.size = len(data)
+                t.addfile(ti, io.BytesIO(data))
+            return buf.getvalue()
+        ext = self.ext4({"a": b"b"})
+        for guid in (BIOS, VERITY):
+            for zeros in (1024, 4096, 128 * 1024 + 512, 1 << 20):
+                with self.subTest("canary", guid=guid, zeros=zeros):
+                    with self.assertRaises(scan.Finding):
+                        self.scan(self.disk([(guid, b"\0" * zeros + tar_gz(b"x" * 64 + CANARY)), (LINUX, ext)]))
+                    self.assert_clean_tmp()
+                with self.subTest("clean", guid=guid, zeros=zeros):
+                    self.scan(self.disk([(guid, b"\0" * zeros + tar_gz(b"nothing here")), (LINUX, ext)]))
+                    self.assert_clean_tmp()
+        # ordinary raw boot/hash bytes: zero-led with a non-header continuation, or a single zero block, stay raw-only
+        self.scan(self.disk([(BIOS, b"\0" * 4096 + b"\x90" * 600), (VERITY, b"\0" * 512 + tar_gz(b"nothing")), (LINUX, ext)]))
+        self.scan(self.disk([(VERITY, b"\0" * 2048 + b"\x90" * 100 + gzip.compress(b"nothing")), (LINUX, ext)]))
+        self.assert_clean_tmp()
+        self.assertEqual(scan._SPOOL_FILES, {})
+
     def test_canary_in_raw_boot_partition_is_found(self):
         with self.assertRaises(scan.Finding):
             self.scan(self.disk([(BIOS, b"\x90" * 100 + CANARY), (LINUX, self.ext4({"a": b"b"}))]))
