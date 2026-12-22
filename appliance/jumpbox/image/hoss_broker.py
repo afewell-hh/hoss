@@ -339,6 +339,7 @@ class Broker:
                     break
                 rec = self.children.get(pid)
                 if rec:
+                    self._killpg(rec, signal.SIGKILL)   # same group cleanup as the owned-child path before the slot is released
                     self._finish(rec, st)
 
     def poll(self, timeout=0.1):
@@ -392,14 +393,18 @@ class Broker:
 
 # -- client helper (used by tests and by the future front ForceCommand helper) ----------------------------------------------------
 def read_reply(sock, timeout=10.0):
+    """Read exactly ONE newline-delimited reply. SOCK_STREAM may deliver several replies in one recv (e.g. {"ok"} and {"exit"} from a
+    fast transport): bytes after the first newline are kept on the socket object for the next call."""
     sock.settimeout(timeout)
-    buf = b""
-    while not buf.endswith(b"\n"):
+    buf = getattr(sock, "_hoss_buf", b"")
+    while b"\n" not in buf and len(buf) < MAX_MSG:
         c = sock.recv(256)
         if not c:
             break
         buf += c
-    return json.loads(buf.decode()) if buf.strip() else None
+    line, nl, rest = buf.partition(b"\n")
+    sock._hoss_buf = rest if nl else b""
+    return json.loads(line.decode()) if line.strip() else None
 
 
 def request(sock_path, cmd, tty, fds, raw=None, timeout=10.0):

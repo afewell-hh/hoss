@@ -127,3 +127,16 @@ Production `main()` takes no arguments, refuses (78) unless PID 1, and uses fixe
 Tests (`test_jumpbox_broker.py`, imported by `test_jumpbox.py`) are same-uid library fixtures. NOT proved: root/UID separation
 (caller vs broker vs transport uid 19001), PID-1 namespace teardown on broker death, PDEATHSIG ordering after setuid, real OpenSSH.
 Finding 5014839414 stays OPEN until the lead's integrated enforced-owner/lifecycle test passes.
+
+## Step 3: ForceCommand client and opt-in pinned-container broker proof (UNINSTALLED, installed=false)
+
+* `appliance/jumpbox/image/hoss_front_client.py`: stdlib client, no arguments, fixed broker socket, sends only `{"v":1,"cmd","tty"}` plus
+  its own stdin/stdout/stderr as SCM_RIGHTS; identity is the broker's SO_PEERCRED. Exit status = transport status; 75 busy; 78 refused/unavailable.
+* Framing fix found while writing the client: `read_reply` could swallow two coalesced replies (`ok` + `exit`) from a fast transport; both
+  the broker helper and the client now read exactly one newline-delimited reply and keep the remainder. The orphan-reap path now also
+  removes process-group leftovers before releasing an owned child's admission. Ordinary regressions: `ReplyFraming`, `FrontClient`.
+* `appliance/tests/test_jumpbox_broker_runtime.py` (`HOSS_BROKER_RUNTIME=1`, never part of `make test`): local private image FROM
+  `alpine:3.25.1@sha256:deacde40...cf9dc2e` (distro python3/openssh not individually pinned), broker as PID 1 (root, read-only rootfs,
+  caps exactly CHOWN SETUID SETGID KILL, mask 0xe1), real OpenSSH transport as uid 19001, separate backend sshd on an `--internal` network.
+  Limits: the client processes share the broker's container (same PID namespace), the release interleaving is shown by state sampling
+  plus the invariant "release only in `Broker._finish` after waitpid", control volumes are not size-capped, evidence is component-level only.

@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -423,6 +424,84 @@ class MainEntry(unittest.TestCase):
             self.assertIn(needle, main)
         self.assertIn("load_routes(RELAY_DIR)", main)
         self.assertIn("boundary=BOUNDARY", s[s.index("def load_routes("):s.index("def make_argv_for(")])
+
+
+class ReplyFraming(unittest.TestCase):
+    def test_two_replies_in_one_segment_are_read_one_at_a_time(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close); self.addCleanup(b.close)
+        a.sendall(b'{"ok": true}\n{"exit": 3}\n')
+        self.assertEqual(B.read_reply(b, 5), {"ok": True})
+        self.assertEqual(B.read_reply(b, 5), {"exit": 3})
+        a.sendall(b'{"exi')
+        a.sendall(b't": 0}\n')
+        self.assertEqual(B.read_reply(b, 5), {"exit": 0})
+        a.close()
+        self.assertIsNone(B.read_reply(b, 5))
+
+
+_cspec = importlib.util.spec_from_file_location("hoss_front_client", os.path.join(JB, "image", "hoss_front_client.py"))
+C = importlib.util.module_from_spec(_cspec)
+_cspec.loader.exec_module(C)
+
+
+class FrontClient(unittest.TestCase):
+    """The (uninstalled) ForceCommand client against an in-process broker: real Unix socket, real SCM_RIGHTS descriptors, benign children.
+    Same-uid fixture: proves framing/exit semantics only; root/UID separation is proved by test_jumpbox_broker_runtime (opt-in)."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-fc-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.sock = os.path.join(self.t, "b.sock")
+        self.stop = False
+
+    def broker(self, script, **kw):
+        b = B.Broker(self.sock, lambda uid, cmd, tty: ["sh", "-c", script], lambda u: True, min_uid=0, grace=1, **kw)
+        def loop():
+            while not self.stop:
+                b.poll(0.05)
+        th = threading.Thread(target=loop)
+        th.start()
+        def done():
+            self.stop = True
+            th.join(10)
+            b.shutdown(5)
+        self.addCleanup(done)
+        return b
+
+    def call(self, stdin=b"", **kw):
+        saved = {n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)}
+        self.addCleanup(lambda: [signal.signal(n, h) for n, h in saved.items()])
+        ri, wi = os.pipe(); ro, wo = os.pipe(); re_, we = os.pipe()
+        os.write(wi, stdin); os.close(wi)
+        rc = C.run(sock_path=self.sock, cmd="x", tty=False, fds=(ri, wo, we), connect_timeout=5, reply_timeout=10, **kw)
+        for fd in (ri, wo, we):
+            os.close(fd)
+        out, err = os.read(ro, 4096), os.read(re_, 4096)
+        os.close(ro); os.close(re_)
+        return rc, out, err
+
+    def test_stdio_and_exit_status_pass_through_even_when_replies_coalesce(self):
+        self.broker('cat; echo oops >&2; exit 7')
+        rc, out, err = self.call(b"hello\n")
+        self.assertEqual((rc, out, err), (7, b"hello\n", b"oops\n"))
+
+    def test_busy_and_unavailable_exit_codes(self):
+        self.assertEqual(self.call()[0], 78)             # no broker listening
+        self.broker('sleep 30', per_peer=1)
+        # the first session is held with a raw request (run() installs signal handlers, main thread only)
+        s, rep = B.request(self.sock, "x", False, [0, 1, 2])
+        self.addCleanup(s.close)
+        self.assertEqual(rep, {"ok": True})
+        self.assertEqual(self.call()[0], 75)
+
+    def test_client_takes_no_arguments_and_sends_no_identity(self):
+        self.assertEqual(C.main(["hoss-front", "-F", "x"]), 64)
+        s = open(os.path.join(JB, "image", "hoss_front_client.py")).read()
+        self.assertIn('{"v": 1, "cmd": cmd, "tty": bool(tty)}', s)
+        for bad in ("getuid", "geteuid", "argv[1", "environ[\"", "getpass"):
+            self.assertNotIn(bad, s)
+        self.assertEqual(C.SOCK_PATH, B.SOCK_PATH)
 
 
 if __name__ == "__main__":
