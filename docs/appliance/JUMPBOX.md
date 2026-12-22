@@ -224,6 +224,18 @@ it, so current runtime behaviour is unchanged and **the CPU/memory/process resou
   forwarding/agent/ProxyCommand/SendEnv disabled. Exit status is propagated (128+n for a signal death).
 * Admission: 4 concurrent relays per uid via non-blocking `flock` on slot files; the parent keeps the descriptor and supervises the child, so
   the slot is released only when the ssh child has exited (TERM forwarded, KILL after 3 s). A fifth relay exits 75 immediately.
+* **Backend image component (this checkpoint, topology still UNINSTALLED, front still `replicas: 0`).** `image/hoss-backend-entry`
+  (PID 1; exit 78 otherwise) + `image/sshd_config.backend` are shipped in the SAME pinned image/tar (no new pin, no publication). One pod
+  = one identity/generation (`HOSS_UID`, `HOSS_GEN` env rendered by `hoss-topology`). It validates everything BEFORE starting sshd and
+  exits non-zero otherwise (64 identity env, 65 credential Secret, 66 slot, 74 setup): token/CA shape, exactly one ed25519 `relay.pub`,
+  a usable unencrypted ed25519 `hostkey`, the slot being its own filesystem with `/tmp` (= `.tmp` subPath) on the SAME device. Slot
+  and `/tmp` are forced to 0700 while root-owned, then handed to the fixed account `op` (uid = `HOSS_UID`); sshd accepts ONLY the
+  front's relay key (`restrict,pty`) - the operator keys carried in the Secret are never read. Token/CA are copied to a `root:<uid>`
+  0440 dir on a new pod-private in-memory `etc` emptyDir (4Mi, root-owned, never operator-writable, never shared; template updated) and the
+  `hoss` kubeconfig context is written as the operator. Caps unchanged (`CHOWN SETUID SETGID SYS_CHROOT`, no KILL); hard NPROC/NOFILE
+  limits are applied to sshd before it starts. Token refresh inside a running backend is NOT done yet (the credential Secret is staged at
+  add time; a later checkpoint re-stages it). Evidence: `test_jumpbox_backend.py` (unit, sourced real script) and opt-in
+  `test_jumpbox_backend_runtime.py` (real sshd in Docker; kubectl is a recording stub; pids/NPROC only, no cgroups; not k3s/Flatcar).
 * Remaining wiring (later steps): Containerfile install + `ssh`/`flock` availability check on the pinned base, front sshd config, host agent
   creating route/lock files and keys, backend pods, NetworkPolicy/RBAC, installer/podPidsLimit, QEMU acceptance.
 * Tests: `RelayHelper` in `appliance/tests/test_jumpbox.py` (stub ssh transport only; fixture files really owned by the test user).

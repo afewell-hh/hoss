@@ -60,8 +60,14 @@ class Posture(unittest.TestCase):
         self.assertEqual(c["resources"]["requests"]["cpu"], "100m"); self.assertEqual(c["resources"]["requests"]["memory"], "128Mi")
         self.assertEqual(c["resources"]["limits"]["cpu"], "250m"); self.assertEqual(c["resources"]["limits"]["memory"], "384Mi")
         vols = {v["name"]: v for v in s["volumes"]}
-        self.assertEqual(set(vols), {"home", "cred"})
-        self.assertFalse([v for v in s["volumes"] if "emptyDir" in v or "hostPath" in v])    # no shared/ephemeral writable bypass
+        self.assertEqual(set(vols), {"home", "cred", "etc"})
+        self.assertFalse([v for v in s["volumes"] if "hostPath" in v])
+        # the ONLY emptyDir is the pod-private, bounded, in-memory root-owned etc volume (never operator-writable, never shared)
+        self.assertEqual([v["name"] for v in s["volumes"] if "emptyDir" in v], ["etc"])
+        self.assertEqual(vols["etc"]["emptyDir"], {"medium": "Memory", "sizeLimit": "4Mi"})
+        self.assertEqual({m["name"]: m for m in c["volumeMounts"]}["etc"]["mountPath"], "/run/hoss/etc")
+        self.assertNotIn("readOnly", {m["name"]: m for m in c["volumeMounts"]}["etc"])
+        self.assertEqual({e["name"]: e["value"] for e in c["env"]}, {"HOSS_UID": "20001", "HOSS_GEN": "gen0123456789"})
         self.assertEqual(vols["cred"]["secret"]["defaultMode"], 0o400)
         mounts = {m["mountPath"]: m for m in c["volumeMounts"]}
         self.assertEqual(mounts["/tmp"]["name"], "home")                                     # /tmp lives inside the same bounded slot

@@ -1,0 +1,34 @@
+# HOSS per-identity BACKEND sshd (#83). Reached only from the front relay. Accepts ONLY the front's relay key of this generation
+# (/run/hoss/etc/authorized_keys, staged root-owned by hoss-backend-entry). Key-only, no forwarding. Container port 2200.
+# No AcceptEnv directive on purpose (default: no client environment accepted; an argumentless AcceptEnv is a config error).
+Port 2200
+HostKey /run/hoss/cred/hostkey
+PidFile none
+AuthorizedKeysFile /run/hoss/etc/authorized_keys
+StrictModes yes
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PermitEmptyPasswords no
+UsePAM no
+PermitUserEnvironment no
+PermitUserRC no
+AllowUsers op
+AllowGroups hoss-operators
+ForceCommand /usr/local/bin/hoss-session
+AllowTcpForwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+GatewayPorts no
+X11Forwarding no
+PermitTunnel no
+PrintMotd no
+LogLevel VERBOSE
+MaxAuthTries 3
+MaxStartups 4:30:8
+MaxSessions 4
+LoginGraceTime 20
+ClientAliveInterval 60
+ClientAliveCountMax 3

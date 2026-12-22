@@ -73,8 +73,11 @@ spec:
     - name: backend
       image: localhost/hoss-jumpbox:appliance
       imagePullPolicy: Never
-      # image-side backend mode is the next checkpoint: this command does not exist yet, so the pod fails closed (crash loop).
+      # image-side backend entry (PID 1): validates identity/credentials/slot BEFORE sshd; any problem => exit => crash loop (closed).
       command: ["/usr/local/bin/hoss-backend-entry"]
+      env:
+        - {name: HOSS_UID, value: "@UID@"}
+        - {name: HOSS_GEN, value: "@GEN@"}
       ports: [{name: ssh, containerPort: 2200, protocol: TCP}]
       securityContext:
         privileged: false
@@ -91,7 +94,11 @@ spec:
         - {name: home, mountPath: /home/op}
         - {name: home, mountPath: /tmp, subPath: .tmp}
         - {name: cred, mountPath: /run/hoss/cred, readOnly: true}
+        # pod-private, root-owned in-memory volume (account files, per-operator credential copies, accepted relay key): not shared.
+        - {name: etc, mountPath: /run/hoss/etc}
   volumes:
+    - name: etc
+      emptyDir: {medium: Memory, sizeLimit: 4Mi}
     - name: home
       persistentVolumeClaim:
         claimName: hjb-home-@UID@
