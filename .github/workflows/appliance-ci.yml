@@ -26,6 +26,50 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  application-tests:
+    name: application packaging tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Linux application test tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml jq curl coreutils shellcheck
+          python3 --version
+          python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
+          timeout --version | head -n 1
+      - name: Install verified Helm v4.3.3
+        run: |
+          set -Eeuo pipefail
+          helm_tmp=$(mktemp -d "$RUNNER_TEMP/hoss-helm.XXXXXX")
+          trap 'rm -rf -- "$helm_tmp"' EXIT
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 120 \
+            https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz -o "$helm_tmp/helm.tgz"
+          printf '%s  %s\n' 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656 "$helm_tmp/helm.tgz" | sha256sum --check --strict
+          tar -xzf "$helm_tmp/helm.tgz" -C "$helm_tmp" linux-amd64/helm
+          mkdir -p "$RUNNER_TEMP/hoss-test-bin"
+          install -m 0755 "$helm_tmp/linux-amd64/helm" "$RUNNER_TEMP/hoss-test-bin/helm"
+          printf '%s\n' "$RUNNER_TEMP/hoss-test-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/hoss-test-bin/helm" version --short
+      - name: Run application regressions and real pinned chart rendering without skips
+        working-directory: appliance/apps
+        env:
+          HOSSAPPS_CACHE: ${{ runner.temp }}/hoss-apps-test-cache
+        run: |
+          set -Eeuo pipefail
+          git rev-parse HEAD
+          python3 - <<'PY'
+          import sys, unittest
+          suite = unittest.defaultTestLoader.discover("tests", pattern="test_*.py")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.skipped:
+              print("ERROR: Linux application acceptance tests must not skip:", result.skipped, file=sys.stderr)
+          sys.exit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)
+          PY
+          shellcheck -S warning scripts/*.sh
   appliance-tests:
     name: appliance tests
     # The repository's pinned actionlint predates the ubuntu-24.04 label.
