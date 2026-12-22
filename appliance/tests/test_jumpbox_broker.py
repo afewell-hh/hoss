@@ -561,6 +561,31 @@ class RuntimeHarnessHelpers(unittest.TestCase):
         with mock.patch.object(self.R, "git_head", return_value="a" * 40), mock.patch.dict(os.environ, {"GITHUB_SHA": "a" * 40}):
             self.assertEqual(self.R.source_identity(), ("a" * 40, "matched"))
 
+    def test_cap_names_strip_only_optional_prefix(self):
+        c = self.R.cap_names
+        want = sorted(self.R.CAPS)
+        self.assertEqual(c(["CAP_CHOWN", "CAP_KILL", "CAP_SETGID", "CAP_SETUID"]), want)    # observed Docker inspect form
+        self.assertEqual(c(["CHOWN", "KILL", "SETGID", "SETUID"]), want)                   # CLI form
+        self.assertEqual(c(["CAP_KILL", "SETUID", "CHOWN", "CAP_SETGID"]), want)           # mixed, any order
+        self.assertEqual(c(["ALL"]), ["ALL"])
+        self.assertEqual(c(["CAP_ALL"]), ["ALL"])
+        for bad in (["CAP_CHOWN", "CAP_KILL", "CAP_SETGID"],                                 # missing
+                    ["CAP_CHOWN", "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_NET_RAW"],   # extra
+                    ["CAP_CHOWN", "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETUID"],    # duplicate
+                    ["CAP_CHOWN", "CAP_KILL", "CAP_SETGID", "CAP_SYS_ADMIN"],               # substitution
+                    ["cap_chown", "cap_kill", "cap_setgid", "cap_setuid"]):                  # no case folding
+            self.assertNotEqual(c(bad), want, bad)
+        self.assertNotEqual(c([]), ["ALL"])
+        self.assertNotEqual(c(["CAP_CHOWN", "ALL"]), ["ALL"])
+        for junk in (None, "ALL", [None], [1]):
+            self.assertRaises(AssertionError, c, junk)
+
+    def test_cap_assertions_use_helper(self):
+        s = open(self.R.__file__).read()
+        self.assertIn('cap_names(insp["CapAdd"])', s)
+        self.assertIn('cap_names(insp["CapDrop"])', s)
+        self.assertNotIn('sorted(insp["CapAdd"])', s)
+
     def test_harness_posture(self):
         s = open(self.R.__file__).read()
         self.assertNotIn("BEHOST", s)                       # no global fixed backend name

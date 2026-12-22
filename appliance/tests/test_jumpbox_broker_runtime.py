@@ -40,6 +40,14 @@ DEADLINE = 570
 CLIENT = "/usr/local/bin/hoss-front"
 POPULATE_CAPS = ("CHOWN",)       # transient volume-population containers (trusted fixture tar only): nothing else, no network
 
+
+def cap_names(raw):
+    """Docker's HostConfig.CapAdd/CapDrop echoes the names as given to the CLI, and some versions prefix them with CAP_.
+    Strip only that one optional prefix; no case folding, dedup or other tolerance, so extra/missing/duplicate entries still differ."""
+    if not isinstance(raw, (list, tuple)) or not all(isinstance(c, str) for c in raw):
+        raise AssertionError("capability list is not a list of strings: %r" % (raw,))
+    return sorted(c[4:] if c.startswith("CAP_") else c for c in raw)
+
 DOCKERFILE = """FROM %(base)s
 LABEL hossjb-broker=%(run)s
 RUN apk add --no-cache python3 openssh-client openssh-server \\
@@ -410,8 +418,8 @@ class BrokerRuntime(unittest.TestCase):
         self.assertFalse(insp["Privileged"])
         self.assertIn(insp["PidMode"], ("", "private"))
         self.assertTrue(insp["ReadonlyRootfs"])
-        self.assertEqual(sorted(insp["CapAdd"]), sorted(CAPS))
-        self.assertEqual(insp["CapDrop"], ["ALL"])
+        self.assertEqual(cap_names(insp["CapAdd"]), sorted(CAPS), insp["CapAdd"])
+        self.assertEqual(cap_names(insp["CapDrop"]), ["ALL"], insp["CapDrop"])
         s = self.hold(20001, "a")
         t = self.transports()
         self.assertEqual(len(t), 1)
