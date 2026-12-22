@@ -33,6 +33,8 @@ class K3s(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.id = f"hossjb-k3s-{os.getpid()}"
+        cls.keeper = cls.id + "-keeper"     # all fixture names keep the hossjb-* prefix the workflow cleanup sweeps
+        cls.home_vol = cls.id + "-home"
         cls.tmp = tempfile.mkdtemp(prefix="hossjb-k3s-")
         ctx = os.path.join(cls.tmp, "ctx"); os.makedirs(os.path.join(ctx, "tools"))
         for f in ("Containerfile", "sshd_config", "entrypoint.sh"):
@@ -60,6 +62,8 @@ class K3s(unittest.TestCase):
         if os.environ.get("HOSS_K3S_KEEP") == "1":   # debugging only: leaves the container for inspection
             return
         sh("docker", "rm", "-f", "-v", cls.id)
+        sh("docker", "rm", "-f", "-v", cls.keeper)
+        sh("docker", "volume", "rm", "-f", cls.home_vol)
         sh("docker", "rmi", "-f", "localhost/hoss-jumpbox:appliance")
         sh("sudo", "-n", "rm", "-rf", cls.tmp)
 
@@ -101,9 +105,16 @@ class K3s(unittest.TestCase):
             open(os.path.join(ops, n, "uid"), "w").write(str(20001 + i) + "\n")
         open(os.path.join(self.state, "jumpbox", "next-uid"), "w").write("20003\n")
         audit = os.path.join(JB, "host", "audit-policy.yaml")
+        # Stands in for the host's loop-mounted fixed-size home filesystem (block + inode limited, distinct device). It must
+        # SURVIVE the k3s stop/start below, which a per-container --tmpfs does not: so it is a task-owned size/inode-limited tmpfs
+        # volume held by a minimal keeper container (already-pinned K3S_IMAGE) that exists only for this test.
+        r = sh("docker", "volume", "create", "--driver", "local", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
+               "--opt", "o=size=64m,nr_inodes=4096,mode=0755", self.home_vol)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = sh("docker", "run", "-d", "--name", self.keeper, "--entrypoint", "/bin/sleep", "-v", f"{self.home_vol}:/keep", K3S_IMAGE, "3600")
+        self.assertEqual(r.returncode, 0, r.stderr)
         r = sh("docker", "run", "-d", "--name", self.id, "--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run",
-               # stands in for the host's loop-mounted fixed-size home filesystem (block + inode limited, distinct device)
-               "--tmpfs", "/var/lib/hoss/jumpbox-home/mnt:mode=0755,size=64m,nr_inodes=4096", "-v", "/tmp:/tmp",
+               "-v", f"{self.home_vol}:/var/lib/hoss/jumpbox-home/mnt", "-v", "/tmp:/tmp",
                "-v", f"{self.tar}:/var/lib/rancher/k3s/agent/images/jb.tar:ro", "-v", f"{audit}:/etc/hoss/audit-policy.yaml:ro",
                K3S_IMAGE, "server", "--disable=servicelb", "--disable=traefik", "--disable=metrics-server",
                "--kube-apiserver-arg=audit-policy-file=/etc/hoss/audit-policy.yaml", "--kube-apiserver-arg=audit-log-path=/var/log/hoss-audit.log")
@@ -185,3 +196,26 @@ class K3s(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HomeFixtureWiring(unittest.TestCase):
+    """Always runs (no docker): the home-filesystem fixture must outlive a k3s restart and be fully cleaned up."""
+
+    def src(self):
+        return open(os.path.abspath(__file__)).read()
+
+    def test_home_is_bounded_volume_held_by_keeper_not_container_tmpfs(self):
+        s = self.src()
+        self.assertNotIn('"--tmpfs", "/var/lib/hoss/jumpbox-home', s)
+        for frag in ("type=tmpfs", "size=64m,nr_inodes=4096", "self.keeper", "K3S_IMAGE, \"3600\"",
+                     "{self.home_vol}:/var/lib/hoss/jumpbox-home/mnt"):
+            self.assertIn(frag, s)
+        self.assertLess(s.index('"volume", "create"'), s.index('"--name", self.keeper'))
+        self.assertLess(s.index('"--name", self.keeper'), s.index('"--name", self.id'))
+
+    def test_cleanup_removes_keeper_and_volume_with_hossjb_names(self):
+        s = self.src()
+        self.assertIn('cls.id + "-keeper"', s)
+        self.assertIn('cls.id + "-home"', s)
+        self.assertIn('"rm", "-f", "-v", cls.keeper', s)
+        self.assertIn('"volume", "rm", "-f", cls.home_vol', s)
