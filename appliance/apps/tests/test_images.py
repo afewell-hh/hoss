@@ -182,4 +182,71 @@ class OnlineStagingTests(unittest.TestCase):
         self.assertEqual(got_plat, plat)
         self.assertEqual(open(victim).read(), "PRECIOUS", "a cache-controlled symlink must never be written through")
         self.assertFalse(os.path.islink(path))
-        self.assertEqual([n for n in os.listdir(os.path.join(cache, "images")) if n.startswith(".stage-")], [], "staging dir is removed")
+        self.assertEqual([n for n in os.listdir(os.path.join(cache, "images")) if n.startswith(".")], [], "no staging leftovers in the cache")
+
+
+class PrivateStagingOutsideCacheTests(unittest.TestCase):
+    """Downloads are staged outside the (untrusted, writable) cache tree; a replaceable cache parent is never written through."""
+
+    def _setup(self, swap):
+        cache, tools, outside = tempfile.mkdtemp(), tempfile.mkdtemp(), tempfile.mkdtemp()
+        for d in (cache, tools, outside):
+            self.addCleanup(shutil.rmtree, d, True)
+        index, plat, blobs = make_image(b"net2")
+        pin = sha(index)
+        hexd = pin.split(":")[1]
+        src, idxf = os.path.join(tools, "image.tar"), os.path.join(tools, "index.json")
+        write_archive(src, plat, blobs)
+        with open(idxf, "wb") as f:
+            f.write(index)
+        log = os.path.join(tools, "dests.log")
+        victim = os.path.join(outside, "victim")
+        with open(victim, "w") as f:
+            f.write("PRECIOUS")
+        for n in (hexd + ".tar", hexd + ".index.json"):   # attacker-planted targets reachable through a swapped parent
+            os.symlink(victim, os.path.join(outside, n))
+        swap_cmd = ""
+        if swap:   # the attacker replaces the cache's images/ directory with a symlink while skopeo runs
+            swap_cmd = 'mv "%s/images" "%s/images.old"; ln -s "%s" "%s/images"\n' % (cache, cache, outside, cache)
+        with open(os.path.join(tools, "skopeo"), "w") as f:
+            f.write('#!/bin/bash\nif [ "$1" = inspect ]; then cat "%s"; exit 0; fi\n%s'
+                    'for a in "$@"; do case "$a" in oci-archive:*) d=${a#oci-archive:}; d=${d%%%%:*}; echo "$d" >> "%s"; cp "%s" "$d";; esac; done\n'
+                    % (idxf, swap_cmd, log, src))
+        os.chmod(os.path.join(tools, "skopeo"), 0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = tools + os.pathsep + old
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+        im = {"name": "x", "ref": "example.invalid/x:1.0", "digest": pin}
+        return cache, outside, victim, log, im, plat
+
+    def test_downloads_are_staged_outside_the_cache(self):
+        cache, _, _, log, im, plat = self._setup(swap=False)
+        path, got, _ = bundle.fetch_image(im, ["gitea"], cache, offline=False)
+        self.assertEqual(got, plat)
+        dests = open(log).read().split()
+        self.assertTrue(dests)
+        for d in dests:
+            self.assertFalse(os.path.realpath(d).startswith(os.path.realpath(cache) + os.sep), "skopeo wrote inside the cache: " + d)
+        self.assertEqual([n for n in os.listdir(os.path.join(cache, "images")) if n.startswith(".")], [], "no staging/publish leftovers")
+        with open(path[:-4] + ".index.json", "rb") as f:
+            bundle.verify_archive(path, f.read(), im["digest"])
+
+    def test_replaced_cache_parent_is_never_written_through(self):
+        cache, outside, victim, _, im, _ = self._setup(swap=True)
+        with self.assertRaises(Exception):
+            bundle.fetch_image(im, ["gitea"], cache, offline=False)
+        self.assertEqual(open(victim).read(), "PRECIOUS")
+        extra = [n for n in os.listdir(outside) if n != "victim" and not os.path.islink(os.path.join(outside, n))]
+        self.assertEqual(extra, [], "nothing was created in the attacker-chosen directory")
+
+    def test_temp_dir_inside_cache_is_refused(self):
+        cache = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cache, True)
+        old = tempfile.tempdir
+        tempfile.tempdir = cache
+        try:
+            with self.assertRaises(AppsError):
+                bundle.make_stage(cache)
+        finally:
+            tempfile.tempdir = old
+        self.assertEqual(os.listdir(cache), [], "refused staging directory is removed")

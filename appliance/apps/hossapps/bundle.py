@@ -88,10 +88,41 @@ def verify_archive(archive, index_raw, pin, svc="bundle"):
     return plat
 
 
-def _fetch_index(im, svc, path, stage):
-    """Download + verify the pinned index. `stage` is a private (0700, random-name) directory made by the caller: nothing is
-    written to a predictable cache path, so a cache-controlled symlink is never followed/truncated. `os.replace` publishes
-    atomically and replaces (never follows) whatever is at `path`."""
+def make_stage(cache_dir, svc="bundle"):
+    """Builder-private staging directory (fresh 0700 mkdtemp) that is NOT inside the selected cache tree. The cache parent may be
+    writable/replaceable by others, so nothing downloaded is ever written below it until it has been verified."""
+    stage = tempfile.mkdtemp(prefix="hossapps-stage-")
+    real, cache = os.path.realpath(stage), os.path.realpath(cache_dir)
+    if real == cache or real.startswith(cache + os.sep):
+        shutil.rmtree(stage, ignore_errors=True)
+        raise AppsError(svc, "temporary directory lies inside the image cache; set TMPDIR outside the cache")
+    return stage
+
+
+def _publish(src, images_dir, name):
+    """Copy the verified staged file `src` into the cache as `name`. The cache directory is opened once (no symlink following)
+    and every later operation is relative to that fd, so renaming/replacing the directory path afterwards cannot redirect it.
+    The copy goes to a new O_EXCL random-name file, then `rename` replaces (never follows) whatever is at `name`."""
+    dfd = os.open(images_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        tmpname = ".publish-" + os.urandom(8).hex()
+        fd = os.open(tmpname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644, dir_fd=dfd)
+        try:
+            with open(src, "rb") as s, os.fdopen(fd, "wb") as d:
+                shutil.copyfileobj(s, d, 1 << 20)
+            os.rename(tmpname, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except BaseException:
+            try:
+                os.unlink(tmpname, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dfd)
+
+
+def _fetch_index(im, svc, stage):
+    """Download + verify the pinned index into the private `stage`; returns the verified bytes (the caller publishes them)."""
     repo = im["ref"].rsplit(":", 1)[0]
     r = subprocess.run(["skopeo", "inspect", "--raw", f"docker://{repo}@{im['digest']}"], capture_output=True)
     if r.returncode != 0 or _sha(r.stdout) != im["digest"]:
@@ -100,7 +131,6 @@ def _fetch_index(im, svc, path, stage):
     fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(r.stdout)
-    os.replace(part, path)
     return r.stdout
 
 
@@ -135,11 +165,10 @@ def fetch_image(im, svc_names, cache_dir, offline):
         raise AppsError(svc, f"image {im['ref']} absent from cache and offline mode forbids fetching it")
     rnd.require_tool("skopeo", svc)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    # All staging happens in a fresh random-name 0700 directory (mkdtemp creates it exclusively), so no predictable,
-    # cache-controlled path (e.g. a planted `<digest>.tar.part` symlink) is ever opened for writing by us or by skopeo.
-    stage = tempfile.mkdtemp(prefix=".stage-", dir=os.path.dirname(path))
+    # All downloads go to a private 0700 directory OUTSIDE the cache tree; only verified bytes are published into the cache.
+    stage = make_stage(cache_dir, svc)
     try:
-        raw = _fetch_index(im, svc, idx_path, stage)
+        raw = _fetch_index(im, svc, stage)
         tmp = os.path.join(stage, "image.tar")
         repo = im["ref"].rsplit(":", 1)[0]
         r = subprocess.run(["skopeo", "copy", "--quiet", "--override-os", "linux", "--override-arch", "amd64",
@@ -147,7 +176,9 @@ def fetch_image(im, svc_names, cache_dir, offline):
         if r.returncode != 0:
             raise AppsError(svc, f"cannot fetch image {im['ref']}@{im['digest'][:19]}...")
         plat = verify_archive(tmp, raw, im["digest"], svc)
-        os.replace(tmp, path)   # atomic; replaces (does not follow) anything the cache holds at `path`
+        images_dir = os.path.dirname(path)
+        _publish(os.path.join(stage, "index.json"), images_dir, os.path.basename(idx_path))
+        _publish(tmp, images_dir, os.path.basename(path))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     return path, plat, raw

@@ -233,8 +233,10 @@ runner therefore proves less (the PR states which ran).
   call now fails harmlessly (it needs the disabled endpoint); Prometheus polls its config every 30s instead.
 - **Live `externalIPs`.** The every-boot refusal predicate now also rejects any Service in `gitea`/`argocd`/`monitoring` with
   non-empty `spec.externalIPs`, whatever its type.
-- **Image-index staging.** Online fetches stage the index and archive in a fresh random-name 0700 directory inside the cache
-  (`mkdtemp`), open files `O_EXCL|O_NOFOLLOW`, and publish with `os.replace`; no predictable cache path is written.
+- **Image-index staging.** Online fetches (skopeo and index) write only into a builder-private 0700 `mkdtemp` directory
+  OUTSIDE the cache tree (refused if `TMPDIR` is inside the cache). After verification the bytes are published by opening the
+  cache `images/` directory once with `O_NOFOLLOW`, creating an `O_EXCL` random-name file relative to that fd and `rename`-ing it
+  into place, so a cache parent that is writable or replaced by a symlink is never written through (the open fails closed).
 - **Proof port-forward.** The background process is `exec`'d so `$!` is the real `kubectl port-forward`; cleanup kills and reaps it.
 - **Health probes.** Every probe (kubectl and curl) is bounded by `min(5s, time left to the deadline)` (>=1s) with
   `--request-timeout` and `timeout -k`.
