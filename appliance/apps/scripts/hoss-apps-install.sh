@@ -146,16 +146,25 @@ setup_front() {
   # per-install CA (key stays in the Secret) and a leaf for the configured address; reissued on address change or near expiry
   FRONT_TMP=$(umask 077; mktemp -d)
   if ! k -n monitoring get secret hoss-front-ca >/dev/null 2>&1; then
-    ( umask 077; openssl req -x509 -newkey rsa:3072 -nodes -keyout "$FRONT_TMP/ca.key" -out "$FRONT_TMP/ca.crt" -days 3650 -subj "/CN=HOSS appliance front CA" >/dev/null 2>&1 ) \
+    # Explicit X.509 extensions (own minimal config, independent of the host openssl.cnf) so strict clients (Python/OpenSSL 3
+    # X509_STRICT, Go, browsers) accept it as a trust anchor: critical CA:true, keyCertSign/cRLSign, subjectKeyIdentifier.
+    printf '[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=v3_ca\n[dn]\nCN=HOSS appliance front CA\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n' >"$FRONT_TMP/ca.cnf"
+    ( umask 077; openssl req -x509 -newkey rsa:3072 -nodes -config "$FRONT_TMP/ca.cnf" -keyout "$FRONT_TMP/ca.key" -out "$FRONT_TMP/ca.crt" -days 3650 >/dev/null 2>&1 ) \
       || front_fail "cannot create the per-install CA"
     k -n monitoring create secret tls hoss-front-ca --cert="$FRONT_TMP/ca.crt" --key="$FRONT_TMP/ca.key" >/dev/null || front_fail "cannot store the CA"
     say "created per-install Secret monitoring/hoss-front-ca"
   fi
   secret_field hoss-front-ca 'tls\.crt' >"$FRONT_TMP/ca.crt"; ( umask 077; secret_field hoss-front-ca 'tls\.key' >"$FRONT_TMP/ca.key" )
+  # An existing CA from an earlier prototype may lack the CA extensions: fail closed (never silently keep a trust anchor that
+  # strict clients reject). Explicit replacement path for a test appliance: delete both Secrets, then rerun; clients must
+  # then re-fetch the newly published CA certificate.
+  { openssl x509 -in "$FRONT_TMP/ca.crt" -noout -ext basicConstraints,keyUsage 2>/dev/null | grep -q 'CA:TRUE'; } \
+    && openssl x509 -in "$FRONT_TMP/ca.crt" -noout -ext keyUsage 2>/dev/null | grep -q 'Certificate Sign' \
+    || front_fail "existing CA Secret monitoring/hoss-front-ca lacks CA basicConstraints/keyCertSign (old prototype CA); replace it explicitly: kubectl -n monitoring delete secret hoss-front-ca hoss-front-tls, rerun, and redistribute the new $FRONT_PUB/ca.crt"
   local have_bind; have_bind=$(k -n monitoring get secret hoss-front-tls -o 'jsonpath={.metadata.annotations.hoss\.io/bind}' 2>/dev/null || true)
   secret_field hoss-front-tls 'tls\.crt' >"$FRONT_TMP/leaf.crt" || true
-  if [ "$have_bind" != "$bind" ] || ! openssl x509 -in "$FRONT_TMP/leaf.crt" -noout -checkend 2592000 >/dev/null 2>&1 || ! openssl verify -CAfile "$FRONT_TMP/ca.crt" "$FRONT_TMP/leaf.crt" >/dev/null 2>&1; then
-    printf 'subjectAltName=IP:%s,DNS:hoss-front.local\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$bind" >"$FRONT_TMP/ext"
+  if [ "$have_bind" != "$bind" ] || ! openssl x509 -in "$FRONT_TMP/leaf.crt" -noout -checkend 2592000 >/dev/null 2>&1 || ! openssl verify -x509_strict -purpose sslserver -CAfile "$FRONT_TMP/ca.crt" "$FRONT_TMP/leaf.crt" >/dev/null 2>&1; then
+    printf 'subjectAltName=IP:%s,DNS:hoss-front.local\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n' "$bind" >"$FRONT_TMP/ext"
     ( umask 077
       openssl req -newkey rsa:3072 -nodes -keyout "$FRONT_TMP/leaf.key" -out "$FRONT_TMP/leaf.csr" -subj "/CN=hoss-front" >/dev/null 2>&1 &&
       openssl x509 -req -in "$FRONT_TMP/leaf.csr" -CA "$FRONT_TMP/ca.crt" -CAkey "$FRONT_TMP/ca.key" -CAcreateserial -out "$FRONT_TMP/leaf.crt" -days 825 -extfile "$FRONT_TMP/ext" >/dev/null 2>&1

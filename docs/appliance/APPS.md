@@ -338,3 +338,14 @@ external address. IPv4 only. In-cluster pods can still reach every backend (no N
 - **CA/leaf (5010717328).** Fixed in 3500e82 (the leaf is reissued when it does not verify against the current CA). Regression added: `test_leaf_is_reissued_when_only_the_ca_secret_was_lost`.
 - **Chart cache cleanup (5010717324).** `render.fetch_chart` now hashes and removes cached charts only through `safefs` (ancestor-checked directory fd). Tests: `ChartCacheCleanupTests`.
 - Not proven: real Caddy routing, real k3s, offline appliance run.
+
+### 12.2 Front PKI extensions (strict-client interoperability)
+
+The per-install CA is issued with critical `basicConstraints=CA:TRUE`, critical `keyUsage=keyCertSign,cRLSign` and a
+`subjectKeyIdentifier`, from a minimal config written by the installer (independent of the host `openssl.cnf`). The leaf has
+`CA:FALSE`, `keyUsage=digitalSignature,keyEncipherment`, `extendedKeyUsage=serverAuth`, the bind-address SAN, and subject/authority
+key identifiers. The leaf is reissued whenever it fails `openssl verify -x509_strict -purpose sslserver` against the current CA.
+Trigger: real-proxy CI failed with `CA cert does not include key usage extension`. An existing CA Secret from the earlier
+prototype (no CA extensions) fails closed with `REFUSED: front: ... old prototype CA`. Explicit test-appliance replacement:
+`kubectl -n monitoring delete secret hoss-front-ca hoss-front-tls`, rerun the installer, redistribute the new
+`/var/lib/hoss/apps-front/ca.crt`. Unexecuted here; the CI real-proxy smoke is authoritative.

@@ -471,10 +471,36 @@ class FrontTests(unittest.TestCase):
         leaf = os.path.join(self.tmp, "leaf.crt")
         with open(leaf, "w") as f:
             f.write(h.slurp(os.path.join(self.sec, "monitoring.hoss-front-tls.tls.crt")))
-        v = subprocess.run(["openssl", "verify", "-CAfile", os.path.join(self.b.front_pub, "ca.crt"), leaf], capture_output=True, text=True)
+        v = subprocess.run(["openssl", "verify", "-x509_strict", "-purpose", "sslserver", "-CAfile", os.path.join(self.b.front_pub, "ca.crt"), leaf], capture_output=True, text=True)
         self.assertIn("OK", v.stdout, v.stderr)
         txt = subprocess.run(["openssl", "x509", "-in", leaf, "-noout", "-ext", "subjectAltName"], capture_output=True, text=True).stdout
         self.assertIn("192.0.2.10", txt)
+        cat = subprocess.run(["openssl", "x509", "-in", os.path.join(self.b.front_pub, "ca.crt"), "-noout", "-ext", "basicConstraints,keyUsage,subjectKeyIdentifier"], capture_output=True, text=True).stdout
+        self.assertIn("critical", cat)
+        self.assertIn("CA:TRUE", cat)
+        self.assertIn("Certificate Sign", cat)
+        self.assertIn("CRL Sign", cat)
+        self.assertIn("Subject Key Identifier", cat)
+        lt = subprocess.run(["openssl", "x509", "-in", leaf, "-noout", "-ext", "keyUsage,extendedKeyUsage,subjectKeyIdentifier,authorityKeyIdentifier,basicConstraints"], capture_output=True, text=True).stdout
+        for want in ("Digital Signature", "TLS Web Server Authentication", "Subject Key Identifier", "keyid:", "CA:FALSE"):
+            self.assertIn(want, lt)
+
+    def test_old_prototype_ca_without_ca_extensions_fails_closed_with_replacement_guidance(self):
+        self.cfg()
+        self.assertEqual(self.b.run().returncode, 0)
+        d = os.path.join(self.tmp, "oldca")
+        os.makedirs(d)
+        with open(os.path.join(d, "o.cnf"), "w") as f:
+            f.write("[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=old\n")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-config", "o.cnf", "-keyout", "ca.key", "-out", "ca.crt", "-days", "2"], check=True, capture_output=True, cwd=d)
+        for ext, src in (("tls.crt", "ca.crt"), ("tls.key", "ca.key")):
+            with open(os.path.join(d, src)) as s, open(os.path.join(self.sec, f"monitoring.hoss-front-ca.{ext}"), "w") as t:
+                t.write(s.read())
+        r = self.b.run()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("REFUSED: front:", r.stderr)
+        self.assertIn("old prototype CA", r.stderr)
+        self.assertIn("delete secret hoss-front-ca hoss-front-tls", r.stderr)
 
     def test_caddyfile_is_tls_bound_deny_by_default_and_has_no_mutation_routes(self):
         self.cfg()
@@ -539,7 +565,7 @@ class FrontTests(unittest.TestCase):
         leaf = os.path.join(self.tmp, "leaf2.crt")
         with open(leaf, "w") as f:
             f.write(h.slurp(os.path.join(self.sec, "monitoring.hoss-front-tls.tls.crt")))
-        v = subprocess.run(["openssl", "verify", "-CAfile", os.path.join(self.b.front_pub, "ca.crt"), leaf], capture_output=True, text=True)
+        v = subprocess.run(["openssl", "verify", "-x509_strict", "-purpose", "sslserver", "-CAfile", os.path.join(self.b.front_pub, "ca.crt"), leaf], capture_output=True, text=True)
         self.assertIn("OK", v.stdout, v.stderr)
 
     def test_invalid_inputs_fail_closed_and_remove_the_front(self):
