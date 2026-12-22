@@ -89,6 +89,7 @@ class InstallerJumpbox(TI.StateBinding):
 
     def setUp(self):
         super().setUp()
+        self.home_mib = "2"
         self.assets = os.path.join(self.t, "jbassets")
         os.makedirs(self.assets)
         for n in ("hoss-jumpbox", "manifests.yaml", "audit-policy.yaml"):
@@ -100,7 +101,7 @@ class InstallerJumpbox(TI.StateBinding):
 
         def run(cmd, *a, **kw):   # full_run() builds a clean env; inject the asset dir override into it
             if kw.get("env") is not None:
-                kw["env"] = dict(kw["env"], HOSS_JUMPBOX_ASSETS=self.assets)
+                kw["env"] = dict(kw["env"], HOSS_JUMPBOX_ASSETS=self.assets, HOSS_JUMPBOX_HOME_MIB=self.home_mib, HOSS_JUMPBOX_HOME_INODES="256")
             return real(cmd, *a, **kw)
         patcher = mock.patch.object(TI.subprocess, "run", run)
         patcher.start()
@@ -148,6 +149,34 @@ class InstallerJumpbox(TI.StateBinding):
         self.assertEqual(open(self.state("k3s/agent/images/hoss-jumpbox-image.tar"), "rb").read(), b"jumpbox-image-bytes")
         self.assertNotIn("alice@laptop", json.dumps(ign))
         self.assertEqual(oct(os.stat(self.state("jumpbox/operators")).st_mode & 0o777), "0o700")
+
+    def test_home_filesystem_is_separate_preallocated_and_mounted_before_k3s(self):
+        rc, log, guid, ign = self.run_seed(OPSEED)
+        self.assertEqual(rc, 0, log)
+        img = self.state("jumpbox-home", "home.img")
+        st = os.stat(img)
+        self.assertEqual(st.st_size, 2 * 1048576)
+        self.assertGreaterEqual(st.st_blocks * 512, st.st_size, "backing file must be fully allocated, not sparse")
+        self.assertEqual(oct(st.st_mode & 0o777), "0o600")
+        self.assertEqual(oct(os.stat(self.state("jumpbox-home")).st_mode & 0o777), "0o700")
+        self.assertEqual(open(self.state("jumpbox-home", "size-bytes")).read().strip(), str(2 * 1048576))
+        u = self.units(ign)
+        self.assertTrue(u["hoss-jumpbox-home.service"]["enabled"])
+        self.assertIn("Before=hoss-k3s.service", u["hoss-jumpbox-home.service"]["contents"])
+        files = {f["path"] for f in ign["storage"]["files"]}
+        self.assertIn("/opt/bin/hoss-jumpbox-home.sh", files)
+        self.assertIn("/etc/systemd/system/hoss-k3s.service.d/10-jumpbox-home.conf", files)
+        # control records are never on the home filesystem
+        self.assertTrue(os.path.isdir(self.state("jumpbox", "operators")))
+        self.assertFalse(os.path.exists(self.state("jumpbox-home", "operators")))
+
+    def test_home_filesystem_creation_failure_fails_closed(self):
+        # an unusable size must refuse the install rather than fall back to storing homes on the shared state filesystem
+        self.home_mib = "not-a-number"
+        rc, log, guid, ign = self.run_seed(OPSEED)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("invalid jumpbox home limits", log)
+        self.assertNotIn("COMPLETE", log)
 
     def test_ignition_secret_free(self):
         rc, log, guid, ign = self.run_seed(OPSEED)
@@ -467,6 +496,58 @@ class SyncPath(unittest.TestCase):
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=timeout, env=e)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return time.monotonic() - t0
+
+    # --- storage isolation: homes on their own bounded filesystem, never the control-state filesystem -------------------------------
+    def test_home_on_shared_state_filesystem_is_refused(self):
+        self.drive(f'home_isolated; echo "rc=$?" >> "{self.log}"\n')
+        self.assertIn("rc=1", open(self.log).read())          # real stat: home and data are on the same fs in this tmpdir
+
+    def test_home_on_distinct_filesystem_is_accepted(self):
+        # fixture `stat` reporting different device numbers for the state dir and the home dir (no privilege to mount in CI)
+        p = os.path.join(self.bin, "stat")
+        open(p, "w").write('#!/bin/bash\ncase "$3" in */home) echo 2;; *) echo 1;; esac\n')
+        os.chmod(p, 0o755)
+        self.drive(f'home_isolated; echo "rc=$?" >> "{self.log}"\n')
+        self.assertIn("rc=0", open(self.log).read())
+
+    def test_missing_home_mount_is_refused_not_created_on_shared_state(self):
+        shutil.rmtree(os.path.join(self.data, "home"))
+        self.drive(f'home_isolated; echo "rc=$?" >> "{self.log}"\n')
+        self.assertIn("rc=1", open(self.log).read())
+        self.assertFalse(os.path.exists(os.path.join(self.data, "home")), "must not fall back to creating homes on shared state")
+
+    def test_shared_home_escape_is_fixture_only(self):
+        self.drive(f'home_isolated; echo "rc=$?" >> "{self.log}"\n', HOSS_ALLOW_SHARED_HOME="1")
+        self.assertIn("rc=0", open(self.log).read())
+        self.assertNotIn("HOSS_ALLOW_SHARED_HOME", open(os.path.join(JB, "host", "manifests.yaml")).read())
+
+    def test_fresh_home_filesystem_lost_and_found_is_not_legacy_state(self):
+        os.makedirs(os.path.join(self.data, "home", "lost+found"))
+        self.drive(f'ledger_init; echo "rc=$?" >> "{self.log}"\n')
+        self.assertIn("rc=0", open(self.log).read())
+
+    def test_home_exhaustion_does_not_block_control_records(self):
+        # the ledger/retirement live under $DATA, not under $DATA/home: a refused home allocation (fixture: unwritable home) must not
+        # stop the control ledger from being written
+        os.chmod(os.path.join(self.data, "home"), 0o500)
+        self.addCleanup(os.chmod, os.path.join(self.data, "home"), 0o700)
+        self.drive(f'ledger_init && ledger_put alice 20001 gen-one-aaaa; echo "rc=$?" >> "{self.log}"\n')
+        self.assertIn("rc=0", open(self.log).read())
+        self.assertIn("alice 20001 gen-one-aaaa", open(os.path.join(self.data, "identities")).read())
+
+    def test_manifests_separate_home_volume(self):
+        d = [x for x in docs() if x["kind"] == "Deployment"][0]["spec"]["template"]["spec"]
+        vols = {v["name"]: v for v in d["volumes"]}
+        self.assertEqual(vols["home"]["persistentVolumeClaim"]["claimName"], "jumpbox-home")
+        self.assertNotEqual(vols["home"]["persistentVolumeClaim"]["claimName"], vols["data"]["persistentVolumeClaim"]["claimName"])
+        mounts = {m["name"]: m["mountPath"] for m in d["containers"][0]["volumeMounts"]}
+        self.assertEqual((mounts["data"], mounts["home"]), ("/data", "/data/home"))
+        pv = [x for x in docs() if x["kind"] == "PersistentVolume"][0]
+        self.assertNotIn("hostPath", pv["spec"])
+        self.assertEqual(pv["spec"]["local"]["path"], "/var/lib/hoss/jumpbox-home/mnt")
+        pvc = [x for x in docs() if x["kind"] == "PersistentVolumeClaim" and x["metadata"]["name"] == "jumpbox-home"][0]
+        self.assertEqual(pvc["spec"]["volumeName"], "jumpbox-home")
+        self.assertNotEqual(pvc["spec"]["storageClassName"], "local-path")
 
     def test_recreated_identity_revokes_old_session_before_publishing(self):
         k1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIkeyone"

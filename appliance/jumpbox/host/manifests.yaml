@@ -40,6 +40,34 @@ spec:
   accessModes: ["ReadWriteOnce"]
   resources: {requests: {storage: 1Gi}}
 ---
+# Operator-writable homes live on their OWN filesystem: a fixed-size, fully preallocated, inode-limited ext4 image on the state
+# partition, loop-mounted on the host (hoss-jumpbox-home.service, before k3s) at /var/lib/hoss/jumpbox-home/mnt. It is exposed
+# as a static local PV (not hostPath, no external provisioner). Control records (identity ledger, retired uids, host keys) stay on
+# jumpbox-data above and keep working when homes are full. 1Gi here is the real, enforced size of that filesystem.
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: jumpbox-home}
+spec:
+  capacity: {storage: 1Gi}
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: hoss-jumpbox-home
+  volumeMode: Filesystem
+  local: {path: /var/lib/hoss/jumpbox-home/mnt}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions: [{key: kubernetes.io/os, operator: In, values: [linux]}]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: jumpbox-home, namespace: hoss-jumpbox}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: hoss-jumpbox-home
+  volumeName: jumpbox-home
+  resources: {requests: {storage: 1Gi}}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: jumpbox, namespace: hoss-jumpbox}
@@ -80,11 +108,13 @@ spec:
             - {name: run, mountPath: /run}
             - {name: tmp, mountPath: /tmp}
             - {name: data, mountPath: /data}
+            - {name: home, mountPath: /data/home}
             - {name: api, mountPath: /var/run/jumpbox-api, readOnly: true}
       volumes:
         - {name: run, emptyDir: {medium: Memory, sizeLimit: 16Mi}}
         - {name: tmp, emptyDir: {sizeLimit: 64Mi}}
         - {name: data, persistentVolumeClaim: {claimName: jumpbox-data}}
+        - {name: home, persistentVolumeClaim: {claimName: jumpbox-home}}
         - name: api
           projected:
             defaultMode: 256   # = 0400

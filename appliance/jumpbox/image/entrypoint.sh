@@ -16,8 +16,21 @@ PASSBUDGET=${HOSS_PASS_BUDGET:-10}; KCBACKOFF=${HOSS_KUBECONFIG_BACKOFF:-60}
 KEYRE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
 log() { printf 'hoss-jumpbox: %s\n' "$*"; }
 
+# Storage isolation (fail closed): operator-writable homes ($DATA/home) must be a DIFFERENT filesystem from the control state
+# ($DATA: identities ledger, retired uids, host keys). The pod mounts a separate fixed-size, inode-limited volume there, so a full
+# or inode-exhausted home can never stop control records from being written. No silent fallback to the shared state filesystem.
+# HOSS_ALLOW_SHARED_HOME=1 exists only for unprivileged test fixtures and is never set by the manifests.
+home_isolated() {
+  [ "${HOSS_ALLOW_SHARED_HOME:-}" != 1 ] || return 0
+  local dd hd
+  [ -d "$DATA/home" ] || { log "storage isolation: $DATA/home is not mounted; refusing to start (no fallback to shared state)"; return 1; }
+  dd=$(stat -c %d "$DATA") && hd=$(stat -c %d "$DATA/home") || { log "storage isolation: cannot stat state/home; refusing to start"; return 1; }
+  [ "$dd" != "$hd" ] || { log "storage isolation: $DATA/home shares a filesystem with the control state; refusing to start"; return 1; }
+}
+
 setup() {
   local f
+  home_isolated || exit 1
   # emptyDir/PVC roots are created 0777; sshd StrictModes refuses keys under a group/world-writable parent.
   chmod 0755 "$(dirname "$RUN")" "$DATA"
   mkdir -p "$RUN/etc" "$RUN/keys" "$RUN/creds" "$RUN/sshd" "$DATA/home" "$DATA/hostkeys"
@@ -181,7 +194,10 @@ ledger_init() {
       [ "$rc" -eq 1 ] || { ledger_bad "retired-uid ledger malformed"; return 1; }
     fi
   else
-    if [ -d "$DATA/home" ]; then out=$(ls -A "$DATA/home") || { ledger_bad "cannot inspect homes"; return 1; }; else out=""; fi
+    if [ -d "$DATA/home" ]; then
+      out=$(ls -A "$DATA/home") || { ledger_bad "cannot inspect homes"; return 1; }
+      out=$(printf '%s\n' "$out" | grep -vx 'lost+found' || true)   # a freshly made ext4 home filesystem has lost+found
+    else out=""; fi
     if [ -n "$out" ] || [ -e "$RETIRED" ]; then
       ledger_bad "found homes/retired uids from before the identity ledger existed and cannot associate them with a generation (purge per JUMPBOX.md)"; return 1
     fi

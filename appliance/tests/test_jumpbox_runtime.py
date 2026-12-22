@@ -80,8 +80,13 @@ class Runtime(unittest.TestCase):
     def start(self, vol, name, extra_env=()):
         self.volumes.append(vol); self.containers.append(name)
         sh("docker", "volume", "create", vol)
+        self.volumes.append(vol + "-home"); sh("docker", "volume", "create", vol + "-home")
+        # /data (control state) and /data/home are separate mounts, as in the pod. Docker volumes share one host filesystem, so this
+        # fixture needs the test-only escape for the device-number check; the check itself is covered by test_jumpbox.SyncPath
+        # and by the QEMU acceptance mode, which uses the real loop-mounted home filesystem.
         args = ["docker", "run", "-d", "--name", name, "--read-only", "--tmpfs", "/run:size=16m", "--tmpfs", "/tmp:size=64m",
-                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-v", f"{vol}:/data", "-v", f"{self.fx}:/fixture:ro",
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-v", f"{vol}:/data", "-v", f"{vol}-home:/data/home",
+                "-v", f"{self.fx}:/fixture:ro", "-e", "HOSS_ALLOW_SHARED_HOME=1",
                 "-v", f"{self.apivol}:/var/run/jumpbox-api:ro", "-e", "HOSS_POLL=1", "--restart", "on-failure", "-p", "127.0.0.1::2200"]
         for c in CAPS:
             args += ["--cap-add", c]

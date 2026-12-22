@@ -101,7 +101,9 @@ class K3s(unittest.TestCase):
             open(os.path.join(ops, n, "uid"), "w").write(str(20001 + i) + "\n")
         open(os.path.join(self.state, "jumpbox", "next-uid"), "w").write("20003\n")
         audit = os.path.join(JB, "host", "audit-policy.yaml")
-        r = sh("docker", "run", "-d", "--name", self.id, "--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run", "-v", "/tmp:/tmp",
+        r = sh("docker", "run", "-d", "--name", self.id, "--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run",
+               # stands in for the host's loop-mounted fixed-size home filesystem (block + inode limited, distinct device)
+               "--tmpfs", "/var/lib/hoss/jumpbox-home/mnt:mode=0755,size=64m,nr_inodes=4096", "-v", "/tmp:/tmp",
                "-v", f"{self.tar}:/var/lib/rancher/k3s/agent/images/jb.tar:ro", "-v", f"{audit}:/etc/hoss/audit-policy.yaml:ro",
                K3S_IMAGE, "server", "--disable=servicelb", "--disable=traefik", "--disable=metrics-server",
                "--kube-apiserver-arg=audit-policy-file=/etc/hoss/audit-policy.yaml", "--kube-apiserver-arg=audit-log-path=/var/log/hoss-audit.log")
@@ -116,6 +118,14 @@ class K3s(unittest.TestCase):
         r = self.ssh(ip, "alice", "id -u; kubectl config get-contexts -o name; kubectl --context hoss get nodes --no-headers")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.split("\n")[:2], ["20001", "hoss"]); self.assertIn("Ready", r.stdout)
+        # J1b: homes are on a different, size/inode-bounded filesystem than the control state (/data)
+        r = self.ssh(ip, "alice", "echo $(stat -c %d /data/home) $(stat -c %d /data); df -k /data/home | tail -n 1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d_home, d_data = r.stdout.split("\n")[0].split()
+        self.assertNotEqual(d_home, d_data, "home shares a filesystem with the control state")
+        self.assertIn("65536", r.stdout, "home filesystem must show the configured (bounded) size")
+        r = self.ssh(ip, "alice", "cat /data/identities /data/hostkeys/ssh_host_ed25519_key >/dev/null 2>&1; echo rc=$?")   # control state unreadable
+        self.assertNotIn("rc=0", r.stdout)
         # J2: distinct identities; RBAC denies everything but nodes; J3 negatives
         wa = self.ssh(ip, "alice", "kubectl --context hoss auth whoami -o jsonpath='{.status.userInfo.username}'").stdout.strip()
         wb = self.ssh(ip, "bob", "kubectl --context hoss auth whoami -o jsonpath='{.status.userInfo.username}'").stdout.strip()

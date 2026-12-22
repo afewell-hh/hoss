@@ -74,6 +74,26 @@ private key exists at install time.
 * **Host keys**: the jumpbox SSH host key is generated on first start of each instance on its own PVC. Tokens and the SA signing
   key are per cluster. Nothing shared is in the image.
 
+## Storage isolation (homes vs. control state)
+
+Operators can write to their home, so homes must not share a filesystem with anything the host or jumpbox needs to keep working.
+
+* **Control state** (identity ledger `/data/identities`, `retired-uids`, SSH host keys, the host agent's `/var/lib/hoss/jumpbox`) stays on
+  the protected state storage (`jumpbox-data` PVC / state partition). Operators have no write access to it.
+* **Homes** (`/data/home`) are a **separate ext4 filesystem** that lives in a fully preallocated, root-only (0600) backing file
+  `/var/lib/hoss/jumpbox-home/home.img` on the existing state partition (no extra disk or partition). The installer creates it
+  (`fallocate` + `mkfs.ext4 -m 0 -N <inodes>`): default **1 GiB and 16384 inodes** (`HOSS_JUMPBOX_HOME_MIB`, `HOSS_JUMPBOX_HOME_INODES`
+  are installer-time overrides). Both block and inode limits are enforced by the filesystem itself; the file never grows.
+* `hoss-jumpbox-home.service` loop-mounts it (`nosuid,nodev`) at `/var/lib/hoss/jumpbox-home/mnt` before k3s; `hoss-k3s.service` requires it
+  and has an `ExecStartPre=mountpoint -q` guard. It is exposed to the pod as a static **local PV/PVC** (`jumpbox-home`, no hostPath, no
+  external provisioner) mounted at `/data/home`. The pod stays unprivileged.
+* **Fail closed, no fallback:** if the loop mount, `fallocate`/`mkfs`, the size record or the allocation check fails, k3s does not start; if
+  `/data/home` is missing or on the same device as `/data`, the jumpbox entrypoint refuses to start (exit 1). Homes are never silently
+  placed on shared state. (`HOSS_ALLOW_SHARED_HOME=1` is a test-fixture-only escape and is never set by the manifests.)
+* When homes reach their limit, operators get `ENOSPC` in their home only; ledger/retirement writes and `hoss-jumpbox remove` keep working.
+* Resize/migration: the size is fixed at install. An install from before this change has homes on the shared state PVC and is **not**
+  migrated; reinstall (homes were never a data of record) or copy files out manually.
+
 ## Onboard / revoke (host admin, `ssh -p 2222 core@host`)
 
 ```

@@ -242,16 +242,41 @@ SCRUB_SRC="data:,$(jq -rn --rawfile s "$WORK/scrub.sh" '$s|@uri')"
 # Jumpbox node additions (#83). Host admin sshd moves to 2222 so the jumpbox pod can own host port 22 (hostPort).
 K3S_EXTRA=""; JB_JSON='{"files":[],"units":[]}'
 if [ "$JUMPBOX" = true ]; then
+  # Operator homes get their own fixed-size, inode-limited ext4 filesystem (backing file on the state partition, created below).
+  # This boot-time script mounts it before k3s and FAILS CLOSED (k3s will not start) if anything is off: there is no fallback
+  # to storing homes on the shared state filesystem.
+  cat > "$WORK/jb-home-mount.sh" <<'JBHOMEEOF'
+#!/bin/bash
+set -euo pipefail
+B=/var/lib/hoss/jumpbox-home; IMG=$B/home.img; M=$B/mnt
+fail() { echo "hoss-jumpbox-home: $*" >&2; exit 1; }
+for t in mount stat mountpoint; do command -v "$t" >/dev/null || fail "required tool missing: $t"; done
+mountpoint -q /var/lib/hoss || fail "state is not mounted"
+{ [ -f "$IMG" ] && [ ! -L "$IMG" ]; } || fail "home backing file missing"
+want=$(cat "$B/size-bytes") || fail "size record missing"
+[[ $want =~ ^[0-9]+$ ]] || fail "size record corrupt"
+[ "$(stat -c %s "$IMG")" = "$want" ] || fail "home backing file size changed"
+[ $(( $(stat -c %b "$IMG") * $(stat -c %B "$IMG") )) -ge "$want" ] || fail "home backing file is not fully allocated"
+mkdir -p "$M"
+mountpoint -q "$M" || mount -o loop,nosuid,nodev "$IMG" "$M" || fail "cannot loop-mount the home filesystem"
+mountpoint -q "$M" || fail "home filesystem is not mounted"
+[ "$(stat -c %d "$M")" != "$(stat -c %d /var/lib/hoss)" ] || fail "home shares a filesystem with the control state"
+chmod 0755 "$M"
+JBHOMEEOF
+  JB_HOME_SRC="data:,$(jq -rn --rawfile s "$WORK/jb-home-mount.sh" '$s|@uri')"
   K3S_EXTRA=" --kube-apiserver-arg=audit-policy-file=/etc/hoss/audit-policy.yaml --kube-apiserver-arg=audit-log-path=/var/lib/hoss/audit/audit.log --kube-apiserver-arg=audit-log-maxage=30 --kube-apiserver-arg=audit-log-maxbackup=5 --kube-apiserver-arg=audit-log-maxsize=50"
   JB_AGENT="data:,$(jq -rn --rawfile s "$JBASSETS/hoss-jumpbox" '$s|@uri')"
   JB_MAN="data:,$(jq -rn --rawfile s "$JBASSETS/manifests.yaml" '$s|@uri')"
   JB_AUD="data:,$(jq -rn --rawfile s "$JBASSETS/audit-policy.yaml" '$s|@uri')"
-  JB_JSON=$(jq -n --arg a "$JB_AGENT" --arg m "$JB_MAN" --arg u "$JB_AUD" '
+  JB_JSON=$(jq -n --arg a "$JB_AGENT" --arg m "$JB_MAN" --arg u "$JB_AUD" --arg h "$JB_HOME_SRC" '
   {files:[
+    {path:"/opt/bin/hoss-jumpbox-home.sh",mode:493,overwrite:true,contents:{source:$h}},
+    {path:"/etc/systemd/system/hoss-k3s.service.d/10-jumpbox-home.conf",mode:420,overwrite:true,contents:{source:"data:,%5BUnit%5D%0ARequires%3Dhoss-jumpbox-home.service%0AAfter%3Dhoss-jumpbox-home.service%0A%5BService%5D%0AExecStartPre%3D%2Fusr%2Fbin%2Fmountpoint%20-q%20%2Fvar%2Flib%2Fhoss%2Fjumpbox-home%2Fmnt%0A"}},
     {path:"/opt/bin/hoss-jumpbox",mode:493,overwrite:true,contents:{source:$a}},
     {path:"/etc/hoss/jumpbox/manifests.yaml",mode:292,overwrite:true,contents:{source:$m}},
     {path:"/etc/hoss/audit-policy.yaml",mode:292,overwrite:true,contents:{source:$u}}],
    units:[
+    {name:"hoss-jumpbox-home.service",enabled:true,contents:"[Unit]\nDescription=HOSS jumpbox home filesystem (fixed-size, inode-limited)\nAfter=hoss-state.service\nRequires=hoss-state.service\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/opt/bin/hoss-jumpbox-home.sh\n[Install]\nWantedBy=multi-user.target\n"},
     {name:"sshd.socket",dropins:[{name:"10-hoss-admin-port.conf",contents:"[Socket]\nListenStream=\nListenStream=2222\n"}]},
     {name:"hoss-jumpbox-reconcile.service",contents:"[Unit]\nDescription=Reconcile HOSS jumpbox operators and credentials\nAfter=hoss-k3s.service\nWants=hoss-k3s.service\n[Service]\nType=oneshot\nTimeoutStartSec=900\nExecStart=/opt/bin/hoss-jumpbox reconcile\n"},
     {name:"hoss-jumpbox-reconcile.timer",enabled:true,contents:"[Unit]\nDescription=Refresh HOSS jumpbox operator credentials\n[Timer]\nOnBootSec=20s\nOnUnitInactiveSec=10min\nAccuracySec=5s\n[Install]\nWantedBy=timers.target\n"}]}')
@@ -301,6 +326,15 @@ if [ "$JUMPBOX" = true ]; then
     printf '%s' "${OPKEYS[$i]}" > "$od/authorized_keys"; echo "$uid" > "$od/uid"; uid=$((uid+1))
   done
   echo "$uid" > "$WORK/state/jumpbox/next-uid"; chmod 0700 "$WORK/state/jumpbox"
+  # Home filesystem backing file: fully preallocated (never sparse, never grows), root-only, block AND inode limited.
+  HOME_MIB=${HOSS_JUMPBOX_HOME_MIB:-1024}; HOME_INODES=${HOSS_JUMPBOX_HOME_INODES:-16384}
+  [[ $HOME_MIB =~ ^[0-9]+$ && $HOME_INODES =~ ^[0-9]+$ ]] || fail "invalid jumpbox home limits"
+  command -v fallocate >/dev/null || fail "fallocate is required to preallocate the jumpbox home filesystem"
+  jbh="$WORK/state/jumpbox-home"; mkdir -m 0700 "$jbh"
+  fallocate -l "${HOME_MIB}M" "$jbh/home.img" || fail "cannot preallocate the jumpbox home filesystem (state partition too small?)"
+  chmod 0600 "$jbh/home.img"
+  mkfs.ext4 -q -F -m 0 -N "$HOME_INODES" -L HOSS-HOME "$jbh/home.img" >>"$LOG" 2>&1 || fail "cannot create the jumpbox home filesystem"
+  printf '%s\n' $((HOME_MIB * 1048576)) > "$jbh/size-bytes"
 fi
 sync; umount "$WORK/state"
 rm -rf "$WORK/seed.yaml" "$WORK/seed.env"

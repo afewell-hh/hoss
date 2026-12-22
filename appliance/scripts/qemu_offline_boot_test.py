@@ -1124,6 +1124,23 @@ def jumpbox_checks(lab, vm, jb, tag):
     lab.step(f"{tag}: per-operator Kubernetes identities", sa["alice"] == "system:serviceaccount:hoss-jumpbox:op-alice"
              and sa["bob"] == "system:serviceaccount:hoss-jumpbox:op-bob")
     lab.step(f"{tag}: per-operator unix uids differ", bool(uid["alice"] and uid["bob"]) and uid["alice"] != uid["bob"])
+    # Storage isolation (real loop-mounted home filesystem): distinct device from the control state, bounded block + inode capacity.
+    rc, out, err = jb.op("alice", "echo $(stat -c %d /data/home) $(stat -c %d /data); stat -f -c '%b %S %c' /data/home")
+    ok_iso = False
+    if rc == 0:
+        ls = out.splitlines()
+        try:
+            dh, dd = ls[0].split()
+            blocks, bsize, inodes = (int(x) for x in ls[1].split())
+            ok_iso = dh != dd and blocks * bsize <= 1024 * 1048576 and inodes <= 16384
+        except (ValueError, IndexError):
+            ok_iso = False
+    lab.step(f"{tag}: operator home is a separate filesystem with bounded blocks and inodes", ok_iso)
+    rc, out = vm.run("findmnt -n -o SOURCE,FSTYPE,OPTIONS /var/lib/hoss/jumpbox-home/mnt; stat -c '%s %a %U' /var/lib/hoss/jumpbox-home/home.img", 60)
+    lab.step(f"{tag}: host home mount is a root-only loop-mounted ext4 backing file (nosuid,nodev)",
+             rc == 0 and "ext4" in out and "nosuid" in out and "nodev" in out and re.search(r"^1073741824 600 root$", out, re.M) is not None)
+    rc, out, err = jb.op("alice", "cat /data/identities >/dev/null 2>&1; echo rc=$?")
+    lab.step(f"{tag}: operators cannot read the control ledger", "rc=0" not in out)
     for me, other in (("alice", "bob"), ("bob", "alice")):
         rc, out, err = jb.op(me, "test -r /run/hoss/creds/%s/token && test -r /run/hoss/creds/%s/ca.crt" % (me, me))
         lab.step(f"{tag}: {me} can read own credential files", rc == 0)
