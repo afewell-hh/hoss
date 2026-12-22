@@ -540,11 +540,11 @@ class ArchiveFormatLimitTests(unittest.TestCase):
 
     def test_symlink_member_is_refused(self):
         self.write(self.members(extra=[("blobs/sha256/" + "aa" * 32, b"")]), types={"blobs/sha256/" + "aa" * 32: tarfile.SYMTYPE})
-        self.refused("not a plain regular file")
+        self.refused("entry type other than a plain file or directory")
 
     def test_device_member_is_refused(self):
         self.write(self.members(extra=[("dev", b"")]), types={"dev": tarfile.CHRTYPE})
-        self.refused("not a plain regular file")
+        self.refused("entry type other than a plain file or directory")
 
     def test_sparse_member_is_refused(self):
         self.write(self.members())
@@ -558,7 +558,7 @@ class ArchiveFormatLimitTests(unittest.TestCase):
     def test_too_many_members_is_refused(self):
         self.write(self.members())
         with mock.patch.object(bundle, "MAX_ARCHIVE_MEMBERS", 2):
-            self.refused("archive members")
+            self.refused("more than 2 archive entries")
 
     def test_too_many_layers_is_refused(self):
         self.write(self.members())
