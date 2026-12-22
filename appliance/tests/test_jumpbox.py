@@ -166,6 +166,14 @@ class InstallerJumpbox(TI.StateBinding):
         self.assertNotEqual(rc, 0); self.assertIsNone(ign)
         self.assertIn("no jumpbox", log)
 
+    def test_reserved_operator_name_refused(self):
+        for bad in ("root", "daemon", "sshd", "nobody"):
+            with self.subTest(bad):
+                rc, log, guid, ign = self.run_seed(OPSEED.replace("name: alice", "name: " + bad))
+                self.assertNotEqual(rc, 0, log)
+                self.assertIsNone(ign, log)
+                self.assertIn("reserved", log)
+
     def test_bad_operator_input_refused_before_any_write(self):
         cases = {"name": OPSEED.replace("name: alice", "name: Alice;rm"),
                  "dup": OPSEED.replace("name: bob", "name: alice"),
@@ -330,7 +338,7 @@ class ManifestPosture(unittest.TestCase):
 class BoundedReconcile(unittest.TestCase):
     """Deterministic, fixture-level (not Flatcar) checks of the entrypoint's bounded per-operator subprocess."""
 
-    SRC = os.path.join(ROOT, "appliance", "jumpbox", "image", "entrypoint.sh")
+    SRC = os.path.join(JB, "image", "entrypoint.sh")
 
     def _run_bounded(self, secs, body):
         text = open(self.SRC).read()
@@ -352,6 +360,34 @@ class BoundedReconcile(unittest.TestCase):
             ps = subprocess.run(["pgrep", "-f", "sleep 300"], capture_output=True, text=True)
             self.assertEqual(ps.stdout.strip(), "", "grandchild process leaked after timeout")
 
+    def test_fixture_path_is_cwd_independent(self):
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(tempfile.gettempdir())
+        self.assertTrue(os.path.isfile(self.SRC), self.SRC)
+
+    def test_pass_budget_bounds_many_blocked_operators(self):
+        # 13 operators whose step blocks: total time is bounded by the global pass budget, not by operator count.
+        text = open(self.SRC).read()
+        rb = text[text.index("run_bounded() {"):]
+        rb = rb[:rb.index("\n}\n") + 3]
+        script = ("KCTIMEOUT=10; PASSBUDGET=2; SECONDS=0\n" + rb +
+                  'PASS_END=$((SECONDS + PASSBUDGET)); n=0\n'
+                  'for i in $(seq 1 13); do\n'
+                  '  left=$((PASS_END - SECONDS)); lim=$KCTIMEOUT; [ "$left" -lt "$lim" ] && lim=$left\n'
+                  '  if [ "$lim" -ge 1 ]; then run_bounded "$lim" sleep 300; n=$((n+1)); fi\n'
+                  'done\necho "attempted=$n"\n')
+        t0 = __import__("time").monotonic()
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertLess(__import__("time").monotonic() - t0, 8, r.stdout + r.stderr)
+        self.assertLess(int(r.stdout.split("attempted=")[1]), 13)
+        self.assertEqual(subprocess.run(["pgrep", "-f", "sleep 300"], capture_output=True, text=True).stdout.strip(), "")
+
+    def test_reserved_names_rejected_in_all_three_paths(self):
+        self.assertIn("reserved_name", open(self.SRC).read())
+        self.assertIn("RESERVED_RE", open(os.path.join(JB, "host", "hoss-jumpbox")).read())
+        self.assertIn("is reserved", open(os.path.join(ROOT, "installer", "hoss-install.sh")).read())
+
     def test_fast_child_returns_its_status(self):
         r, dt = self._run_bounded(5, "bash -c 'exit 3'")
         self.assertIn("rc=3", r.stdout)
@@ -359,9 +395,12 @@ class BoundedReconcile(unittest.TestCase):
 
     def test_source_posture(self):
         s = open(self.SRC).read()
-        self.assertIn('run_bounded "$KCTIMEOUT" su', s)
+        self.assertIn('run_bounded "$lim" su', s)
+        self.assertIn("PASS_END", s)
         self.assertIn("--request-timeout", s)
-        self.assertIn("SECONDS - last_ok", s)
+        self.assertIn("SECONDS - LAST_OK", s)
+        # outage clock is stamped at the API read, before revocation/provisioning
+        self.assertLess(s.index("LAST_OK=$SECONDS   #"), s.index('revoke "$n" "${UIDS[$n]}"'))
         # revocation is applied before any provisioning in the sync pass
         self.assertLess(s.index('revoke "$n" "${UIDS[$n]}"'), s.index('provision "$n" "$uid" "$item"'))
 

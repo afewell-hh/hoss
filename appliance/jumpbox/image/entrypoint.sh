@@ -9,6 +9,9 @@ RUN=/run/hoss; DATA=/data; NS=hoss-jumpbox; GID=20000
 API=/var/run/jumpbox-api
 POLL=${HOSS_POLL:-5}; FAILCLOSED=${HOSS_FAILCLOSED_AFTER:-120}
 KCTIMEOUT=${HOSS_KUBECONFIG_TIMEOUT:-10}; REQTIMEOUT=${HOSS_REQUEST_TIMEOUT:-10}
+# Global wall-clock budget for ALL operator-file work in one sync pass, independent of operator count; an operator whose
+# kubeconfig step failed/timed out is not retried for KCBACKOFF seconds so it cannot starve others or the next revocation poll.
+PASSBUDGET=${HOSS_PASS_BUDGET:-10}; KCBACKOFF=${HOSS_KUBECONFIG_BACKOFF:-60}
 KEYRE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
 log() { printf 'hoss-jumpbox: %s\n' "$*"; }
 
@@ -39,6 +42,11 @@ KC
 export KUBECONFIG=$SYNCKC
 
 declare -A UIDS=()   # active operator -> uid
+declare -A KCFAIL=() # operator -> $SECONDS of the last failed/timed-out kubeconfig attempt
+LAST_OK=$SECONDS     # $SECONDS at the last successful API read (stamped inside sync_once, before any provisioning)
+PASS_END=0
+# Names colliding with base image accounts/groups are never operators (the first passwd entry would win at login).
+reserved_name() { grep -q "^$1:" /usr/share/hoss/passwd /usr/share/hoss/group; }
 declare -A KCDONE=() # operator -> 1 once the hoss kubeconfig entries were written in this process lifetime
 # Run a command in its own session/process group with a hard deadline; on timeout the whole group is SIGKILLed and reaped.
 # Anything touching operator-controlled files (their home, ~/.kube/config) MUST go through this: an operator can point it at a
@@ -56,9 +64,12 @@ run_bounded() {
 }
 sync_once() {
   local json; json=$(kubectl get secrets --request-timeout="${REQTIMEOUT}s" -n "$NS" -l hoss.dev/operator=true -o json 2>/dev/null) || return 1
+  LAST_OK=$SECONDS   # outage clock is stamped at the API read, not after (possibly slow) provisioning
+  PASS_END=$((SECONDS + PASSBUDGET))
   local -A want=()
   local name uid
   while IFS=$'\t' read -r name uid; do
+    ! reserved_name "$name" || { log "ignoring operator name that collides with an image account"; continue; }
     [[ $name =~ ^[a-z][a-z0-9-]{0,30}$ ]] && [[ $uid =~ ^[0-9]+$ ]] && [ "$uid" -ge 20001 ] || { log "ignoring malformed operator entry"; continue; }
     want[$name]=$uid
   done < <(jq -r '.items[] | [(.metadata.labels["hoss.dev/operator-name"]), (.data.uid // "" | @base64d | rtrimstr("\n"))] | @tsv' <<<"$json")
@@ -92,7 +103,7 @@ rebuild_accounts() {
 revoke() {
   local n=$1 uid=$2
   rm -f "$RUN/keys/$n"; rm -rf "$RUN/creds/$n"
-  unset "UIDS[$n]" "KCDONE[$n]"
+  unset "UIDS[$n]" "KCDONE[$n]" "KCFAIL[$n]"
   rebuild_accounts
   pkill -KILL -u "$uid" 2>/dev/null || true
   log "operator $n revoked: keys removed, sessions killed"
@@ -119,14 +130,16 @@ provision() {
   if [ ! -d "$DATA/home/$n" ]; then mkdir -p "$DATA/home/$n"; chown "$uid:$uid" "$DATA/home/$n"; chmod 0700 "$DATA/home/$n"; fi
   # Done once per process lifetime (entries are static: they point at root-managed token/ca files refreshed in place),
   # with a hard deadline and process-group kill, after revocation was already applied in this sync pass.
-  if [ -z "${KCDONE[$n]:-}" ]; then
-    if run_bounded "$KCTIMEOUT" su -s /bin/bash "$n" -c '
+  local left=$((PASS_END - SECONDS)) lim=$KCTIMEOUT
+  [ "$left" -lt "$lim" ] && lim=$left
+  if [ -z "${KCDONE[$n]:-}" ] && [ "$lim" -ge 1 ] && { [ -z "${KCFAIL[$n]:-}" ] || [ $((SECONDS - KCFAIL[$n])) -ge "$KCBACKOFF" ]; }; then
+    if run_bounded "$lim" su -s /bin/bash "$n" -c '
       set -e; umask 077; mkdir -p "$HOME/.kube"; kc="$HOME/.kube/config"; d=/run/hoss/creds/'"$n"'
       kubectl config --kubeconfig "$kc" set-cluster hoss --server=https://kubernetes.default.svc:443 --certificate-authority="$d/ca.crt" >/dev/null
       kubectl config --kubeconfig "$kc" set users.hoss.tokenFile "$d/token" >/dev/null
       kubectl config --kubeconfig "$kc" set-context hoss --cluster=hoss --user=hoss >/dev/null
       [ -n "$(kubectl config --kubeconfig "$kc" current-context 2>/dev/null)" ] || kubectl config --kubeconfig "$kc" use-context hoss >/dev/null
-      chmod 0600 "$kc"'; then KCDONE[$n]=1; else log "could not update kubeconfig for $n (bounded ${KCTIMEOUT}s; will retry)"; fi
+      chmod 0600 "$kc"'; then KCDONE[$n]=1; unset "KCFAIL[$n]"; else KCFAIL[$n]=$SECONDS; log "could not update kubeconfig for $n (bounded ${lim}s; retry after ${KCBACKOFF}s)"; fi
   fi
 }
 revoke_all() { local n; for n in "${!UIDS[@]}"; do revoke "$n" "${UIDS[$n]}"; done; }
@@ -138,13 +151,11 @@ log "initial sync done: ${#UIDS[@]} operator(s)"
 /usr/sbin/sshd -D -e -f /etc/hoss/sshd_config &
 SSHD=$!
 trap 'kill "$SSHD" 2>/dev/null; exit 0' TERM INT
-last_ok=$SECONDS
 while kill -0 "$SSHD" 2>/dev/null; do
   sleep "$POLL"
-  # fail-closed deadline is wall-clock since the last successful sync (not a count of polls)
-  if sync_once; then last_ok=$SECONDS; else
-    fails=$((SECONDS - last_ok))
-    if [ "$fails" -ge "$FAILCLOSED" ] && [ "${#UIDS[@]}" -gt 0 ]; then log "API unreachable for ${fails}s: failing closed"; revoke_all; fi
-  fi
+  # fail-closed deadline is wall-clock since the last successful API read (LAST_OK is stamped inside sync_once)
+  sync_once || true
+  fails=$((SECONDS - LAST_OK))
+  if [ "$fails" -ge "$FAILCLOSED" ] && [ "${#UIDS[@]}" -gt 0 ]; then log "API unreachable for ${fails}s: failing closed"; revoke_all; fi
 done
 exit 1

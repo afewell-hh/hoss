@@ -17,6 +17,7 @@ NS=hoss-jumpbox
 TOKEN_TTL=${HOSS_TOKEN_TTL:-1h}
 export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
 NAME_RE='^[a-z][a-z0-9-]{0,30}$'
+RESERVED_RE='^(root|bin|daemon|adm|lp|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|ftp|sshd|games|ntp|guest|nobody|smmsp|xfs|at|core|hoss-operators)$'
 KEY_RE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
 TMPD=""; trap 'rm -rf "${TMPD:-}"' EXIT   # token/CA scratch dir (mode 0700) never outlives the process
 kc() { "$K3S" kubectl "$@"; }
@@ -46,7 +47,7 @@ reconcile() {
   local -A have=()
   for d in "$OPS"/*/; do
     [ -d "$d" ] || continue
-    n=$(basename "$d"); [[ $n =~ $NAME_RE ]] || { echo "hoss-jumpbox: skipping invalid operator dir name" >&2; continue; }
+    n=$(basename "$d"); { [[ $n =~ $NAME_RE ]] && ! [[ $n =~ $RESERVED_RE ]]; } || { echo "hoss-jumpbox: skipping invalid operator dir name" >&2; continue; }
     [ -s "$d/authorized_keys" ] && [ -s "$d/uid" ] || { echo "hoss-jumpbox: skipping incomplete operator $n" >&2; continue; }
     have[$n]=1
     kc create serviceaccount "op-$n" -n "$NS" --dry-run=client -o yaml | kc apply -f - >/dev/null
@@ -81,6 +82,7 @@ add() {
   [ $# -eq 2 ] || die "usage: hoss-jumpbox add NAME PUBKEY_FILE"
   local n=$1 f=$2 k cnt=0
   [[ $n =~ $NAME_RE ]] || die "operator name must match $NAME_RE"
+  ! [[ $n =~ $RESERVED_RE ]] || die "operator name $n is reserved (collides with an image account)"
   [ -f "$f" ] || die "key file not found"
   mkdir -p "$OPS"; chmod 0700 "$STATE" "$OPS"
   [ ! -e "$OPS/$n" ] || die "operator $n already exists"

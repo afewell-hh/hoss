@@ -145,6 +145,7 @@ if [ "$JUMPBOX" = true ]; then
   declare -A seen=()
   for i in "${!OPNAMES[@]}"; do
     [[ ${OPNAMES[$i]} =~ ^[a-z][a-z0-9-]{0,30}$ ]] || fail "operator name must match ^[a-z][a-z0-9-]{0,30}\$"
+    [[ ${OPNAMES[$i]} =~ ^(root|bin|daemon|adm|lp|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|ftp|sshd|games|ntp|guest|nobody|smmsp|xfs|at|core|hoss-operators)$ ]] && fail "operator name ${OPNAMES[$i]} is reserved (collides with an image account)"
     [ -z "${seen[${OPNAMES[$i]}]:-}" ] || fail "duplicate operator name"; seen[${OPNAMES[$i]}]=1
     [ -n "${OPKEYS[$i]}" ] || fail "every operator needs at least one ssh key"
     while IFS= read -r k; do
