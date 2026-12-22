@@ -1413,9 +1413,14 @@ class JumpboxModeWiringTests(Base):
                 h = gate.passwd_hash(pw)
             self.assertRegex(h, r"^\$6\$[^$]+\$[./0-9A-Za-z]{86}$")
             for argv, inp in seen:
-                self.assertNotIn(pw, argv)
-                self.assertIn("-stdin", argv)
+                # Exact public command structure: only the fixed algorithm flag and -stdin; no extra operand. The password
+                # '-6' equals the legitimate algorithm flag, so detect a plaintext operand by structure, not by membership.
+                self.assertEqual(argv, ["openssl", "passwd", "-6", "-stdin"])
+                self.assertEqual(len(argv), 4)
+                self.assertEqual(argv.count("-stdin"), 1)
                 self.assertEqual(inp, pw + "\n")
+                if pw != "-6":   # for every other password the plaintext must appear nowhere in argv
+                    self.assertNotIn(pw, argv)
             # same salt + same password reproduces the hash (the password really was hashed, not an option)
             salt = h.split("$")[2]
             again = real(["openssl", "passwd", "-6", "-salt", salt, "-stdin"], input=pw + "\n", capture_output=True, text=True, check=True).stdout.strip()
