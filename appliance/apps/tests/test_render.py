@@ -114,7 +114,8 @@ class RealRenderTests(unittest.TestCase):
             for d in (x for x in yaml.safe_load_all(text) if x):
                 if d.get("kind") == "Service":
                     self.assertEqual(d["spec"].get("type", "ClusterIP"), "ClusterIP", f"{name}/{d['metadata']['name']}")
-                    self.assertFalse(any("nodePort" in p for p in d["spec"]["ports"]), f"{name}/{d['metadata']['name']}")
+                    self.assertFalse(any("nodePort" in p for p in (d["spec"].get("ports") or [])), f"{name}/{d['metadata']['name']}")
+                    self.assertFalse(d["spec"].get("externalIPs"), f"{name}/{d['metadata']['name']}")
                 self.assertNotIn(d.get("kind"), ("Ingress", "HTTPRoute"), name)
             self.assertNotIn("web.enable-lifecycle", text, name)
             self.assertNotIn("web.enable-admin-api", text, name)
@@ -128,7 +129,7 @@ class RealRenderTests(unittest.TestCase):
         for s in inv["services"]:
             m = re.match(r"^kube:/api/v1/namespaces/([^/]+)/services/([^:]+):(\d+)/proxy/", s["readiness"]["url"])
             ports = [str(p["port"]) for d in yaml.safe_load_all(self.out[s["name"]]) if d and d.get("kind") == "Service"
-                     and d["metadata"]["name"] == m.group(2) for p in d["spec"]["ports"]]
+                     and d["metadata"]["name"] == m.group(2) for p in (d["spec"].get("ports") or [])]
             self.assertIn(m.group(3), ports, s["name"])
 
     def test_loki_is_cluster_internal(self):
@@ -137,7 +138,7 @@ class RealRenderTests(unittest.TestCase):
         for d in docs:
             if d.get("kind") == "Service":
                 self.assertEqual(d["spec"].get("type", "ClusterIP"), "ClusterIP", d["metadata"]["name"])
-                self.assertFalse(any("nodePort" in p for p in d["spec"]["ports"]), d["metadata"]["name"])
+                self.assertFalse(any("nodePort" in p for p in (d["spec"].get("ports") or [])), d["metadata"]["name"])
             self.assertNotIn(d.get("kind"), ("Ingress", "HTTPRoute"))
 
 
