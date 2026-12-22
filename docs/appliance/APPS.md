@@ -231,8 +231,10 @@ runner therefore proves less (the PR states which ran).
 - **Image-index staging.** Online fetches (skopeo and index) write only into a builder-private 0700 `mkdtemp` directory
   OUTSIDE the cache tree (refused if `TMPDIR` is inside the cache). After verification the bytes are published through
   `safefs.publish`: an `O_EXCL` random-name file relative to a pinned directory fd, then `rename` into place.
-- **Cache ancestors (finding 5010352710).** `safefs.open_trusted_dir` resolves the cache root once, then opens every component
-  from `/` with `O_NOFOLLOW`; the final `images/`/`charts/` component is never resolved. A component owned by a uid other than
+- **Cache ancestors (finding 5010352710).** `safefs.open_trusted_dir` does not use `realpath` (finding 5010587470). It walks
+  every component from `/` with `lstat` relative to the parent fd. A symlink is followed only if root or the builder owns it
+  (system links such as `/var`); a symlink owned by anyone else, such as a cache root pre-created in sticky `/tmp`, is refused,
+  as is any symlink whose target contains `..`. The final `images/`/`charts/` component is never followed. A component owned by a uid other than
   root/the builder, or group/world-writable (unless sticky and root-owned, e.g. `/tmp`), is REFUSED, because its writer could
   rename it and redirect later writes. Guarantee: the builder never writes into, nor reads from, a cache path that an
   unprivileged user can replace. Consequence: a deliberately shared 0777 cache is rejected; use a builder-owned cache directory.

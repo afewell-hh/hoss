@@ -16,18 +16,44 @@ NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 def open_trusted_dir(path, svc="bundle"):
     """Return an fd for `path`, refusing replaceable ancestors (see module docstring). Caller closes the fd."""
-    # The caller-chosen parent (e.g. the cache root, possibly reached through system symlinks like /var -> /private/var) is
-    # resolved once; the final component (images/, charts/) is NEVER resolved, so a symlink swapped in there is refused.
-    parent, leaf = os.path.split(os.path.abspath(path))
-    real = os.path.join(os.path.realpath(parent), leaf)
+    # Nothing is resolved with realpath (that would follow an attacker-planted cache-root symlink before any ownership check).
+    # Instead every component is looked at with lstat relative to its parent fd. A symlink is followed ONLY when it is owned by
+    # root or the builder (system links such as /var -> /private/var, or the builder's own); a symlink owned by anyone else
+    # (for example one pre-created in a sticky /tmp) is refused. The containing directory has already been checked to be
+    # non-replaceable by others, so a trusted-owner symlink cannot have been planted by an unprivileged user.
     me = os.geteuid()
+    pending = [p for p in os.path.abspath(path).split(os.sep) if p]
+    pending.reverse()           # pop() yields the next component
+    links = 0
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for part in [p for p in real.split(os.sep) if p]:
+        while pending:
+            part = pending.pop()
+            try:
+                lst = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            except OSError as e:
+                raise AppsError(svc, f"cache path component {part!r} of {path} is unreadable ({e.strerror}); refused")
+            if stat.S_ISLNK(lst.st_mode):
+                links += 1
+                if not pending:   # the final component (images/, charts/) is never followed, whoever owns the link
+                    raise AppsError(svc, f"cache directory {part!r} of {path} is a symlink; refused")
+                if lst.st_uid not in (0, me):
+                    raise AppsError(svc, f"cache path component {part!r} of {path} is a symlink owned by uid {lst.st_uid}; refused")
+                if links > 16:
+                    raise AppsError(svc, f"too many symlinks in cache path {path}; refused")
+                target = os.readlink(part, dir_fd=fd)
+                parts = [p for p in target.split(os.sep) if p]
+                if ".." in parts:
+                    raise AppsError(svc, f"cache path symlink {part!r} of {path} uses '..'; refused")
+                if target.startswith(os.sep):
+                    os.close(fd)
+                    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+                pending.extend(reversed([p for p in parts if p != "."]))
+                continue
             try:
                 nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=fd)
             except OSError as e:
-                raise AppsError(svc, f"cache path component {part!r} of {path} is a symlink or unreadable ({e.strerror}); refused")
+                raise AppsError(svc, f"cache path component {part!r} of {path} is not a plain directory ({e.strerror}); refused")
             os.close(fd)
             fd = nfd
             st = os.fstat(fd)

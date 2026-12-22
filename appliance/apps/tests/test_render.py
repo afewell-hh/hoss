@@ -21,8 +21,10 @@ def pod(image):
 class CheckRenderedTests(unittest.TestCase):
     def setUp(self):
         self.inv = inventory.load()
-        self.svc = self.inv["services"][4]  # loki
-        self.ref = self.inv["images"][-1]["ref"]
+        self.svc = next(s for s in self.inv["services"] if s["name"] == "loki")
+        byname = {i["name"]: i for i in self.inv["images"]}
+        self.assertEqual(len(self.svc["images"]), 1)
+        self.ref = byname[self.svc["images"][0]]["ref"]  # selected by service, never by list position
 
     def test_ok(self):
         render.check_rendered(self.svc, [pod(self.ref)], self.inv)
@@ -277,8 +279,10 @@ class ImagePinStampTests(unittest.TestCase):
         import yaml
         self.copy, self.yaml = copy.deepcopy, yaml
         self.inv = inventory.load()
-        self.svc = self.inv["services"][4]  # loki
-        self.docs = lambda: [pod(self.inv["images"][-1]["ref"]),
+        self.svc = next(s for s in self.inv["services"] if s["name"] == "loki")
+        byname = {i["name"]: i for i in self.inv["images"]}
+        loki_ref = byname[self.svc["images"][0]]["ref"]
+        self.docs = lambda: [pod(loki_ref),
                              {"kind": "Job", "spec": {"template": {"spec": {}}}},
                              {"kind": "Service", "spec": {}}]
 

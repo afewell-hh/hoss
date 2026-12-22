@@ -282,6 +282,41 @@ class CacheBoundaryTests(unittest.TestCase):
         with self.assertRaises(AppsError):
             bundle.fetch_image(self.im, ["gitea"], self.cache, offline=True)
 
+    def _linked_root(self):
+        real_root = os.path.join(self.base, "real-cache")
+        os.rename(self.cache, real_root)
+        os.symlink(real_root, self.cache)    # `cache` is now a symlink to the populated cache
+        return real_root
+
+    def test_builder_owned_symlinked_cache_root_still_works(self):
+        self._linked_root()
+        path, plat, _ = bundle.fetch_image(self.im, ["gitea"], self.cache, offline=True)
+        self.assertEqual(plat, self.plat)
+
+    def test_foreign_owned_symlinked_cache_root_is_refused(self):
+        """A cache-root symlink pre-created by another user (sticky /tmp) must be refused before it is resolved."""
+        from unittest import mock
+        from hossapps import safefs
+        self._linked_root()
+        real_stat = os.stat
+
+        class Foreign:
+            def __init__(self, st):
+                self.st_mode, self.st_uid = st.st_mode, 65534
+
+        def fake_stat(p, *a, **kw):
+            st = real_stat(p, *a, **kw)
+            return Foreign(st) if p == "cache" and kw.get("follow_symlinks") is False else st
+        with mock.patch.object(safefs.os, "stat", fake_stat), self.assertRaises(AppsError) as c:
+            bundle.fetch_image(self.im, ["gitea"], self.cache, offline=True)
+        self.assertIn("symlink owned by uid 65534", str(c.exception))
+
+    def test_symlink_with_dotdot_target_is_refused(self):
+        os.rename(self.cache, os.path.join(self.base, "real-cache"))
+        os.symlink(os.path.join("..", os.path.basename(self.base), "real-cache"), self.cache)
+        with self.assertRaises(AppsError):
+            bundle.fetch_image(self.im, ["gitea"], self.cache, offline=True)
+
     def test_symlinked_archive_entry_is_never_read(self):
         secret_path = os.path.join(self.base, "secret")
         with open(secret_path, "w") as f:
