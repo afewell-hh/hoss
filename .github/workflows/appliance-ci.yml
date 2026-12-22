@@ -12,6 +12,11 @@ on:
       - '.github/workflows/appliance-ci.yml'
   workflow_dispatch:
     inputs:
+      build_jumpbox_image:
+        description: Build an unpublished jumpbox image tar from verified immutable inputs
+        required: false
+        default: false
+        type: boolean
       real_flatcar_preflight:
         description: Verify and scan the pinned real Flatcar disk image and complete base ISO
         required: false
@@ -26,6 +31,70 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  jumpbox-image:
+    name: unpublished jumpbox image
+    if: github.event_name == 'workflow_dispatch' && inputs.build_jumpbox_image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build from verified base and static tool inputs
+        env:
+          JUMPBOX_OUT: ${{ runner.temp }}/hoss-jumpbox-output
+        run: |
+          set -Eeuo pipefail
+          input_dir=$(mktemp -d "$RUNNER_TEMP/hoss-jumpbox-inputs.XXXXXX")
+          trap 'rm -rf -- "$input_dir"' EXIT
+          mkdir -p "$JUMPBOX_OUT"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl -o "$input_dir/kubectl"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://github.com/githedgehog/fabric/releases/download/v0.148.2/hhfctl-linux-amd64-v0.148.2.tar.gz \
+            -o "$input_dir/hhfctl.tar.gz"
+          printf '%s  %s\n' \
+            9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c "$input_dir/kubectl" \
+            838da285e1a170cfad4678cc7f23ddd0cb22633d432257d77ae1b26834c37c8f "$input_dir/hhfctl.tar.gz" | sha256sum --check --strict
+          python3 - "$input_dir" <<'PY'
+          import pathlib, sys, tarfile
+          root = pathlib.Path(sys.argv[1])
+          with tarfile.open(root / "hhfctl.tar.gz") as archive:
+              files = [m for m in archive if m.isfile() and pathlib.PurePosixPath(m.name).name == "hhfctl"]
+              assert len(files) == 1, "release archive must contain exactly one regular hhfctl"
+              with archive.extractfile(files[0]) as source:
+                  (root / "hhfctl").write_bytes(source.read())
+          PY
+          printf '%s  %s\n' 36fb8aa8d9e48349e09013e5fa4f08f253d0de6a8076947fafa1c12172eafc3f "$input_dir/hhfctl" | sha256sum --check --strict
+          chmod 0755 "$input_dir/kubectl" "$input_dir/hhfctl"
+          base_image=docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          printf 'BASE_IMAGE=%q\nKUBECTL_FILE=%q\nKUBECTL_SHA256=%q\nHHFCTL_FILE=%q\nHHFCTL_SHA256=%q\n' \
+            "$base_image" "$input_dir/kubectl" 9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c \
+            "$input_dir/hhfctl" 36fb8aa8d9e48349e09013e5fa4f08f253d0de6a8076947fafa1c12172eafc3f > "$input_dir/pins"
+          bash appliance/jumpbox/image/build-image.sh "$input_dir/pins" "$JUMPBOX_OUT/hoss-jumpbox-image.tar"
+          docker run --rm --network none --entrypoint /bin/sh localhost/hoss-jumpbox:appliance \
+            -ec 'kubectl version --client; hhfctl --version'
+          python3 - "$JUMPBOX_OUT" "$base_image" <<'PY'
+          import hashlib, json, pathlib, subprocess, sys
+          root = pathlib.Path(sys.argv[1])
+          with (root / "hoss-jumpbox-image.tar").open("rb") as f:
+              digest = hashlib.file_digest(f, "sha256").hexdigest()
+          metadata = {
+              "source_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+              "base_image": sys.argv[2], "kubectl_version": "v1.37.3", "hhfctl_version": "v0.148.2",
+              "image_id": subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", "localhost/hoss-jumpbox:appliance"], text=True).strip(),
+              "artifact_sha256": digest, "artifact_bytes": (root / "hoss-jumpbox-image.tar").stat().st_size,
+              "published": False, "runtime_acceptance": "pending",
+          }
+          (root / "build-manifest.json").write_text(json.dumps(metadata, indent=2) + "\n")
+          print(json.dumps(metadata, sort_keys=True))
+          PY
+      - name: Retain private test input and source manifest
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-jumpbox-${{ github.sha }}
+          path: ${{ runner.temp }}/hoss-jumpbox-output/
+          if-no-files-found: error
+          retention-days: 3
   appliance-tests:
     name: appliance tests
     # The repository's pinned actionlint predates the ubuntu-24.04 label.
