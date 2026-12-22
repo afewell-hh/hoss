@@ -138,8 +138,9 @@ class WrapperTests(StubTools):
         subprocess.run([w, "ctr", "-n", "k8s.io", "images", "ls"], check=True)
         calls = self.calls().splitlines()
         self.assertIn("kubectl -n x get pods", calls)
-        # explicit socket, same as .github/scripts/import-app-images.py; routing only, NOT proof that k3s ctr accepts it
-        self.assertIn(f"docker exec -i {name} k3s ctr --address /run/k3s/containerd/containerd.sock -n k8s.io images ls", calls)
+        # same argv as .github/scripts/import-app-images.py (bare `ctr`, which passed against the pinned image); the `k3s ctr`
+        # form is NOT used. Routing only, not proof against the real image.
+        self.assertIn(f"docker exec -i {name} ctr --address /run/k3s/containerd/containerd.sock -n k8s.io images ls", calls)
         self.assertEqual(subprocess.run([w, "server"], capture_output=True).returncode, 2)
 
     def test_unsafe_container_name_is_refused(self):

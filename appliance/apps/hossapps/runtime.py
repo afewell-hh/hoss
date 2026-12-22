@@ -151,7 +151,7 @@ def wrapper_script(name):
         raise HarnessError("unsafe container name")
     return ("#!/bin/sh\n# test plumbing only: `k3s kubectl` -> host kubectl (KUBECONFIG of the test cluster); `k3s ctr` -> inside the test container\n"
             'case "$1" in\n  kubectl) shift; exec kubectl "$@" ;;\n'
-            f'  ctr) shift; exec docker exec -i {shlex.quote(name)} k3s ctr --address /run/k3s/containerd/containerd.sock "$@" ;;\n'
+            f'  ctr) shift; exec docker exec -i {shlex.quote(name)} ctr --address /run/k3s/containerd/containerd.sock "$@" ;;\n'
             '  *) echo "unsupported k3s subcommand: $1" >&2; exit 2 ;;\nesac\n')
 
 
@@ -273,6 +273,10 @@ class Runtime:
     def run_script(self, rel, *args, timeout):
         rc, out = self.sh([os.path.join(self.apps, rel), *args], timeout, self.script_env())
         keep = [ln for ln in out.splitlines() if re.match(r"^(hoss-apps|hoss-apps-health|READY|NOT-READY|PASS|FAIL|seeded|usage)", ln)]
+        if rc != 0:
+            # bounded, redacted tail of unprefixed output (stderr is merged) so the next failure is actionable; no dumps
+            tail = [ln[:200] for ln in out.splitlines() if ln.strip() and ln not in keep][-8:]
+            keep += ["diag: " + ln for ln in tail]
         return rc, self.redact("\n".join(keep))
 
     # -- steps

@@ -28,6 +28,35 @@ MAX_MANIFEST_BYTES = 4 << 20  # image manifests are a few KiB
 MAX_LAYERS = 512
 
 
+def _prescan_tar_headers(archive, bad):
+    """Walk the raw 512-byte tar headers BEFORE tarfile parses anything, with O(1) memory. Every entry (directories included)
+    counts toward MAX_ARCHIVE_MEMBERS, and only plain files and directories (typeflag '0', NUL, '5') are allowed, so the
+    variable-size GNU long-name/pax/sparse headers that tarfile would read fully into memory are refused up front."""
+    count = 0
+    with open(archive, "rb") as f:
+        total = os.fstat(f.fileno()).st_size
+        pos = 0
+        while pos + 512 <= total:
+            f.seek(pos)
+            h = f.read(512)
+            if h == b"\0" * 512:
+                break
+            count += 1
+            if count > MAX_ARCHIVE_MEMBERS:
+                raise bad(f"more than {MAX_ARCHIVE_MEMBERS} archive entries")
+            if h[156:157] not in (b"0", b"\0", b"5"):
+                raise bad("archive has an entry type other than a plain file or directory (extended, link, device or sparse headers are refused)")
+            if h[124] & 0x80:
+                raise bad("archive entry size uses a non-octal encoding")
+            try:
+                size = int(h[124:136].split(b"\0")[0].strip() or b"0", 8)
+            except ValueError:
+                raise bad("archive entry has a malformed size")
+            pos += 512 + (size + 511) // 512 * 512
+            if pos > total + 511:
+                raise bad("archive entry runs past the end of the archive")
+
+
 def _sha(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
@@ -59,9 +88,10 @@ def verify_archive(archive, index_raw, pin, svc="bundle"):
         return AppsError(svc, f"image archive {os.path.basename(archive)} does not match pin {pin[:19]}...: {why}")
     try:
         # "r:" = plain uncompressed tar only: a compressed archive could expand far beyond the snapshot ceiling.
+        _prescan_tar_headers(archive, bad)
         with tarfile.open(archive, "r:") as t:
             members = {}
-            for ti in iter(t.next, None):       # headers only; the count is bounded
+            for ti in iter(t.next, None):       # prescan already bounded the entry count and refused extended/sparse headers
                 if len(members) >= MAX_ARCHIVE_MEMBERS:
                     raise bad(f"more than {MAX_ARCHIVE_MEMBERS} archive members")
                 if ti.isdir():

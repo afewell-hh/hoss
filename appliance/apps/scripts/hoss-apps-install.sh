@@ -57,12 +57,25 @@ until [ "$(kt get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.ty
 done
 
 # ---- 3. import images into containerd and verify the imported digest (skip when already present) ----
+# Digest of an image reference in containerd. An absent image is NOT an error (empty result); a failing ctr IS, with a short
+# bounded stderr tail (no secrets are involved), so a broken containerd CLI is never mistaken for "not imported yet".
+image_digest() {  # ref -> digest on stdout
+  local out err
+  err=$(mktemp) || fail "cannot create a temporary file"
+  if ! out=$(ctr images ls "name==$1" 2>"$err"); then
+    local why; why=$(tail -n 3 "$err" | cut -c1-200 | tr '\n' ' '); rm -f "$err"
+    fail "containerd image listing failed for $1: ${why:-no error output}"
+  fi
+  rm -f "$err"
+  awk -v r="$1" '$1==r {print $3; exit}' <<<"$out"
+}
 while read -r svc name ref want archive; do
-  have=$(ctr images ls "name==$ref" 2>/dev/null | awk -v r="$ref" '$1==r {print $3}' | head -n1)
+  [ -n "$ref" ] && [ -n "$want" ] && [ -n "$archive" ] || fail "[$svc] inventory entry for image $name is incomplete"
+  have=$(image_digest "$ref")
   if [ "$have" != "$want" ]; then
     say "[$svc] importing image $ref"
     ctr images import "$APPS/$archive" >/dev/null 2>&1 || fail "[$svc] cannot import image $ref"
-    have=$(ctr images ls "name==$ref" 2>/dev/null | awk -v r="$ref" '$1==r {print $3}' | head -n1)
+    have=$(image_digest "$ref")
     [ "$have" = "$want" ] || fail "[$svc] image $ref digest after import does not match the bundle pin"
   fi
 done < <(jq -r '. as $r | ((.services[] | .name as $s | .images[] | {s: $s, i: .}), {s: "front", i: .front.image}) | . as $x | "\($x.s) \($x.i) \($r.images[$x.i].ref) \($r.images[$x.i].platform_manifest_digest) \($r.images[$x.i].archive)"' "$INV")
