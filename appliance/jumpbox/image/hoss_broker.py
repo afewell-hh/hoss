@@ -25,6 +25,7 @@ import array
 import ctypes
 import json
 import os
+import resource
 import selectors
 import signal
 import socket
@@ -54,6 +55,28 @@ SSH_BIN = "/usr/bin/ssh"
 TRANSPORT_UID = 19001   # dedicated trusted transport uid, disjoint from operator/backend uids (provisioning is NOT done here)
 TRANSPORT_GID = 19001
 PR_SET_PDEATHSIG = 1
+
+# frontend image only (main_front): the trusted authentication sshd the broker supervises as a child. Fixed paths, no overrides.
+FRONT_SSHD = ["/usr/sbin/sshd", "-D", "-e", "-f", "/etc/hoss/sshd_config.front"]
+FRONT_SSHD_CONFIG = "/etc/hoss/sshd_config.front"
+FRONT_HOSTKEY = CONTROL_ROOT + "/sshd/ssh_host_ed25519_key"
+FRONT_KEYS_DIR = CONTROL_ROOT + "/keys"
+FRONT_ETC = CONTROL_ROOT + "/etc"
+# Hard per-uid limits (RLIMIT_NPROC is counted per REAL uid; uid 0 is exempt in the init user namespace, so control is budgeted by the
+# pod pids limit instead). sshd inherits the operator limits; operator sessions inherit them from sshd and cannot raise them.
+OP_NPROC = 16          # per operator uid: 4 relays x (sshd session + sh + hoss-front client) = 12, +4 headroom
+OP_NOFILE = 64
+TRANSPORT_NPROC = 40   # uid 19001, shared by all relays: 8 identities x 4 relays = 32 transports, +8 headroom
+TRANSPORT_NOFILE = 64
+
+
+def limits_pre(nproc, nofile):
+    """preexec helper: hard AND soft limits (lowers soft first by setting both at once)."""
+    def f():
+        resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (nofile, nofile))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    return f
 
 
 def _close_all(fds):
@@ -162,6 +185,7 @@ class Broker:
         self.children, self.pending = {}, {}
         self.sel = selectors.DefaultSelector()
         self._stop = False
+        self.aux = None                 # optional supervised trusted child (the frontend authentication sshd)
         self.pid = os.getpid()
         if listener is None:
             listener = self._listen(sock_path)
@@ -268,9 +292,12 @@ class Broker:
         env = {"PATH": "/usr/bin:/bin", "LANG": "C", "TERM": "xterm"}
         parent, confine = self.pid, self.confine
         libc = ctypes.CDLL(None, use_errno=True) if confine else None
+        limited = bool(getattr(self, "transport_limits", False))
 
         def pre():
             # order matters: drop identity first (setuid can clear PDEATHSIG), then arm PDEATHSIG, then re-check the parent
+            if limited:
+                limits_pre(TRANSPORT_NPROC, TRANSPORT_NOFILE)()     # while still root; the hard limit then binds uid 19001
             os.setgroups([])
             os.setgid(confine[1])
             os.setuid(confine[0])
@@ -315,7 +342,38 @@ class Broker:
         self._reply(rec.conn, {"exit": code})
         rec.conn.close()
 
+    # -- supervised trusted child (frontend authentication sshd) -------------------------------------------------------------------
+    def start_aux(self, argv, pre=None):
+        """Start the fixed authentication sshd in its own session. Called only AFTER the listener exists and routes/keys were staged and
+        validated, so nothing can authenticate (and so nothing can request admission) before the broker is ready."""
+        self.aux = subprocess.Popen(argv, stdin=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin", "LANG": "C"}, close_fds=True,
+                                    start_new_session=True, preexec_fn=pre)
+
+    def _aux_check(self):
+        a = self.aux
+        if a is not None and a.returncode is None and a.poll() is not None:
+            sys.stderr.write("hoss-broker: authentication sshd exited; shutting down (PID 1 exit tears the namespace down)\n")
+            self._stop = True
+
+    def _stop_aux(self):
+        """Bounded: SIGTERM to the sshd group, escalate to SIGKILL after the grace period, reap. Done FIRST on shutdown so nothing new
+        can authenticate while owned transports are being cancelled."""
+        a = self.aux
+        if a is None or a.returncode is not None:
+            return
+        for sig, wait in ((signal.SIGTERM, self.grace), (signal.SIGKILL, 2.0)):
+            try:
+                os.killpg(a.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+            end = time.monotonic() + wait
+            while a.returncode is None and a.poll() is None and time.monotonic() < end:
+                time.sleep(0.02)
+            if a.returncode is not None:
+                return
+
     def _reap(self):
+        self._aux_check()
         for pid, rec in list(self.children.items()):
             try:
                 r = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -338,6 +396,10 @@ class Broker:
                     break
                 if pid == 0:
                     break
+                if self.aux is not None and pid == self.aux.pid:
+                    self.aux.returncode = os.waitstatus_to_exitcode(st)
+                    self._stop = True
+                    continue
                 rec = self.children.get(pid)
                 if rec:
                     self._killpg(rec, signal.SIGKILL)   # same group cleanup as the owned-child path before the slot is released
@@ -370,6 +432,7 @@ class Broker:
 
     def shutdown(self, deadline=None):
         """Stop accepting, terminate ONLY owned process groups, escalate, wait for every owned child, then forget them."""
+        self._stop_aux()
         try:
             self.sel.unregister(self.listener)
         except (KeyError, ValueError):
@@ -514,6 +577,47 @@ def make_argv_for(relay_dir, ssh_bin):
             a.append(cmd)               # ONE argument after the fixed destination; never evaluated here
         return a
     return argv_for
+
+
+def main_front(argv=None):
+    """FRONTEND IMAGE entry (hoss_front_entry.py). Same fixed-path/PID-1 rules as main(), plus: the root/control-owned staged material
+    (sshd config in the read-only image, host key, authorized-keys dir, account files) must already be present and safe BEFORE the
+    listener is bound and BEFORE the authentication sshd is started; the broker then supervises that sshd as a trusted child. Takes no
+    arguments, reads no path, uid or target from argv or the environment. Any failure refuses to start (78); the kubelet restarts the
+    container, and PID 1 exit has already destroyed every transport of the previous namespace, so a restart can never admit while old
+    transports are alive."""
+    argv = sys.argv if argv is None else argv
+    if len(argv) != 1:
+        sys.stderr.write("hoss-broker: takes no arguments\n")
+        return 64
+    if os.getpid() != 1:
+        sys.stderr.write("hoss-broker: refusing to run: not PID 1 of a private PID namespace\n")
+        return 78
+    ok = os.geteuid() == 0 and check_chain(CONTROL_ROOT, BOUNDARY, 0) and check_chain(SOCK_DIR, BOUNDARY, 0) \
+        and check_path(SOCK_DIR, 0, 0o711, "d") and check_chain(FRONT_KEYS_DIR, BOUNDARY, 0) and check_chain(FRONT_ETC, BOUNDARY, 0) \
+        and check_chain(os.path.dirname(FRONT_HOSTKEY), BOUNDARY, 0) and check_path(FRONT_HOSTKEY, 0, 0o600, "f") \
+        and check_path(FRONT_SSHD_CONFIG, 0, 0o644, "f") and check_path(FRONT_ETC + "/passwd", 0, 0o644, "f")
+    if not ok:
+        sys.stderr.write("hoss-broker: staged control material missing/unsafe; refusing to start\n")
+        return 78
+    try:
+        routes = load_routes(RELAY_DIR)
+        b = Broker(SOCK_PATH, make_argv_for(RELAY_DIR, SSH_BIN), routes.__contains__, confine=(TRANSPORT_UID, TRANSPORT_GID),
+                   reap_orphans=True)
+    except OSError as e:
+        sys.stderr.write(f"hoss-broker: refusing to start: {e}\n")
+        return 78
+    b.transport_limits = True
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, lambda *_: b.stop())
+    try:
+        b.start_aux(FRONT_SSHD, pre=limits_pre(OP_NPROC, OP_NOFILE))
+    except (OSError, subprocess.SubprocessError) as e:
+        sys.stderr.write(f"hoss-broker: cannot start the authentication sshd: {e}\n")
+        b.shutdown(deadline=1)
+        return 78
+    b.run()
+    return 70
 
 
 def main(argv=None):

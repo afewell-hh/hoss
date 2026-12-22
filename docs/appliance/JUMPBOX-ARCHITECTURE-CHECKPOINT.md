@@ -107,6 +107,12 @@ Revert this document's commit; no runtime behavior changes.
 
 **Option A (preferred, small): trusted front broker owns admission.** A root-owned (or dedicated front-uid) process, not killable by operator uids, runs `ForceCommand` as a tiny client that connects to a UNIX socket `/run/hoss/front/broker.sock` (mode 0666 dir-traversable, peer identity taken from `SO_PEERCRED`, never from the request). The broker counts live sessions per peer uid, and itself forks/execs the ssh client under a fixed uid *different from every operator uid* (e.g. `hoss-relay` uid 19000) with `PR_SET_PDEATHSIG=SIGKILL` set before exec and `setsid`. Lifetime: the slot is released only on `waitpid` of that ssh child, which the operator cannot signal (different uid, no CAP_KILL). The client relays stdio/tty fds via SCM_RIGHTS, so the ssh process is a broker child, not an operator child. Races: (1) parent-death: if the broker dies, PDEATHSIG kills all ssh children and the kernel drops the sockets; the broker restarts with count 0 and no survivors, so counts cannot under-report. (2) PDEATHSIG fork/exec race: the child checks `getppid()` after `prctl` and exits if reparented before exec. (3) client death mid-admission: broker sees EOF on the socket and kills the child's process group before releasing the slot.
 
+> **Correction (step 4): the PDEATHSIG-only lifecycle argument above is superseded.** `PR_SET_PDEATHSIG` is defence in depth only (it
+> fires on the death of the *thread* that forked, is cleared by some credential changes, and is not relied on for accounting). The
+> binding lifecycle is: the broker is **PID 1 of the container's private PID namespace**; if it exits or is killed the kernel destroys
+> the namespace and every transport, authentication sshd and operator process in it atomically, and the kubelet only then starts a new
+> container. A restart therefore can never admit while old transports are alive (opt-in fixture `test_05`).
+
 **Option B: kernel accounting.** Run ssh with the same process through `exec` (no supervisor) under per-uid `RLIMIT_NPROC`, with relay-ssh processes owned by a uid disjoint from the backend/operator shells so the counts do not mix. Weaker (limits processes, not admitted sessions) and needs distinct frontend/backend uid accounting; use only if A is rejected.
 
 **What real pinned-SSH tests must prove:** with the pinned OpenSSH client and sshd on a private socket: (a) five concurrent sessions for one uid: fifth refused promptly; (b) `kill -9` of the client-side `hoss-relay` process and of every operator-uid process does not free a slot while the ssh child lives; (c) slot is freed within a bounded time after the ssh child exits; (d) broker SIGKILL leaves no surviving ssh child; (e) tty and command pass-through unchanged. Benign sleeps only, no exhaustion.
@@ -148,3 +154,48 @@ Finding 5014839414 stays OPEN until the lead's integrated enforced-owner/lifecyc
   caps exactly CHOWN SETUID SETGID KILL, mask 0xe1), real OpenSSH transport as uid 19001, separate backend sshd on an `--internal` network.
   Limits: the client processes share the broker's container (same PID namespace), the release interleaving is shown by state sampling
   plus the invariant "release only in `Broker._finish` after waitpid", control volumes are not size-capped, evidence is component-level only.
+
+## Step 4: production frontend image / lifecycle vertical slice (UNINSTALLED, installed=false)
+
+Scope: the **frontend image and its entry boundary only**. NOT done here (explicitly pending): host-generated per-generation relay keys,
+backend Secrets and route publication into `/run/hoss/front`; narrow `hoss-front` RBAC/namespace; per-identity backend pods, cgroups,
+hard per-identity storage/tmp and the coordinated revoke-all-pods-before-replacement sequence; manifests/ISO wiring; Flatcar/offline
+acceptance. No claim of full topology, resource-isolation acceptance or story completion. The current single-pod jumpbox is unchanged.
+
+Files: `image/Containerfile.front` (distinct image; python3 + OpenSSH client/server only; no kubectl/hhfctl/git/bash/jq; operator accounts
+and every key are staged at runtime, `/etc/passwd|group|shadow` are symlinks into `/run/hoss/front/etc`), `image/sshd_config.front`,
+`image/hoss_front_entry.py` (entrypoint `python3 -E -s`, no args, no env), `hoss_broker.main_front`, ForceCommand client
+`hoss_front_client.py` installed as `/usr/local/bin/hoss-front`. The operator image (`Containerfile`, `entrypoint.sh`, `sshd_config`) is untouched.
+
+* **Lifecycle.** The broker is PID 1 and *supervises* the fixed authentication sshd (`/usr/sbin/sshd -D -e -f /etc/hoss/sshd_config.front`)
+  as a trusted child in its own session. Order in `main_front`: PID-1 check, then validation of the staged control material (control
+  root chain root-owned/not group-other-writable, sshd config 0644, host key 0600, accounts, keys dir), then immutable route load and listener bind,
+  and only then `start_aux`. Nothing can authenticate, so nothing can request admission, before the broker is ready. Any failure refuses to
+  start (78). If sshd dies the broker shuts down; on SIGTERM/INT/HUP shutdown is bounded: sshd group TERM (grace 3 s) then KILL, listener
+  closed, every owned transport group cancelled/escalated/reaped, then PID 1 exits 70 and the namespace is torn down. Every restart is a
+  new container and a new PID namespace, so it cannot admit with old transports alive.
+* **Identity and routing.** sshd authenticates a numeric uid; the ForceCommand client sends only `{"v":1,"cmd","tty"}` plus its three
+  descriptors; the broker takes the uid from SO_PEERCRED and selects the route from an immutable table loaded once from root-owned
+  `/run/hoss/front/relay/<uid>.{conf,key,kh}` (strict pin per generation; key group-readable only by transport gid 19001). Transports run as
+  uid 19001 and are the only process with relay key access; operator uids cannot read it.
+* **Front sshd.** Key-only, `UsePAM no`, `AcceptEnv` empty, `PermitUserEnvironment/RC no`, no forwarding/agent/X11/tunnel, no Subsystem,
+  `ForceCommand /usr/local/bin/hoss-front` run by the account's normal read-only `/bin/sh -c` (no rc files for a non-login `-c`),
+  home `/var/empty`, authorized keys under root-owned `/run/hoss/front/keys/%u`. The front mounts no operator home, token Secret or API credential.
+* **Capabilities (exact).** Container: CHOWN SETUID SETGID SYS_CHROOT KILL (mask `0x400e1`): CHOWN pty ownership, SETUID/SETGID privsep and
+  the transport drop, SYS_CHROOT sshd privsep, KILL so the root broker can signal uid-19001 transports. Operator-uid and transport processes
+  have CapEff/CapPrm = 0 (so no operator CAP_KILL; the bounding set is irrelevant without file caps/ambient and `no-new-privileges`).
+  Read-only rootfs, `/tmp` root-only 0700 8 MiB tmpfs, private PID namespace, no privileged/hostPID/hostNetwork.
+* **PID budget (pod `pidsLimit` 256, hard per-uid RLIMIT_NPROC).** Operators 16 each (4 relays x [sshd session + sh + client] = 12, +4);
+  8 identities = 128. Transports (uid 19001, 32 max live) NPROC 40. Root control (exempt from RLIMIT_NPROC in the init user ns; budgeted by
+  the pod limit): broker 1 + sshd listener 1 + <=8 pre-auth (`MaxStartups 4:30:8`) + <=32 `[priv]` monitors = 42; sshd privsep uid <=8.
+  Worst case 128 + 40 + 42 + 8 = **218 <= 256, >= 38 reserved headroom** (checked arithmetically in `test_pid_budget_fits_under_256`). The
+  NPROC values are set as combined soft+hard limits before exec (`limits_pre`), inherited by sshd and from it by operator sessions, which have
+  no CAP_SYS_RESOURCE to raise them. Under user-namespace remapping root would not be exempt; that configuration is not used. Memory/CPU
+  per identity still require the pending per-identity pods.
+* **Evidence status.** Ordinary regressions: `AuxSupervision`, `FrontImagePlumbing` (in `test_jumpbox_broker.py`). Opt-in real-image fixture
+  `appliance/tests/test_jumpbox_front_runtime.py` (UNRUN by the implementer: no docker permission in the agent job). It proves, for the lead to run:
+  production `Containerfile.front` image from the pinned alpine digest; front/backend/client as three containers on an internal network;
+  actual uid/CapEff/NPROC values; authenticated-uid route selection with forged env/argv/key/user; command, exit status, stdin/stdout, TTY,
+  wrong-pin refusal; 4 live relays and a refused fifth (rc 75); graceful `docker stop` (exit 70, bounded) and `kill -9` of PID 1 leave no
+  transports before a new front; ownership-scoped cleanup with absence JSON. Limits: Docker on a shared kernel, not Flatcar/k3s; the backend
+  is a plain sshd container; pre-existing component fixture is intact and independent.

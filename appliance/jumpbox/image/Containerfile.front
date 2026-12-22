@@ -1,0 +1,23 @@
+# HOSS FRONTEND image (#83 step 4). NOT wired into the ISO, manifests or CI by this change. Contains NO secrets, host keys or accounts
+# beyond the base distro: operator accounts, authorized keys, relay credentials, pins and the sshd host key are staged at runtime under
+# /run/hoss/front by control (root) BEFORE the container starts. BASE_IMAGE must be digest-pinned (name@sha256:...).
+# No kubectl/hhfctl/git/jq/bash: the front never runs operator workload and never talks to the Kubernetes API in this slice.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+RUN apk add --no-cache python3 openssh-server openssh-client \
+ && rm -f /etc/ssh/ssh_host_* /etc/motd \
+ && mkdir -p /usr/share/hoss /var/empty /opt/hoss \
+ && cp /etc/passwd /etc/group /etc/shadow /usr/share/hoss/ \
+ && echo "hoss-operators:x:20000:" >> /usr/share/hoss/group \
+ && echo "hbtrans:x:19001:19001:hoss transport:/var/empty:/sbin/nologin" >> /usr/share/hoss/passwd \
+ && echo "hbtrans:x:19001:" >> /usr/share/hoss/group \
+ && rm /etc/passwd /etc/group /etc/shadow \
+ && ln -s /run/hoss/front/etc/passwd /etc/passwd && ln -s /run/hoss/front/etc/group /etc/group && ln -s /run/hoss/front/etc/shadow /etc/shadow
+COPY sshd_config.front /etc/hoss/sshd_config.front
+COPY hoss_broker.py hoss_front_entry.py /opt/hoss/
+COPY hoss_front_client.py /usr/local/bin/hoss-front
+RUN chmod 0644 /etc/hoss/sshd_config.front /opt/hoss/hoss_broker.py /opt/hoss/hoss_front_entry.py \
+ && chmod 0755 /usr/local/bin/hoss-front /opt /opt/hoss /etc/hoss
+EXPOSE 2200
+# broker = PID 1 of the container's private PID namespace; it supervises sshd (see hoss_broker.main_front). No arguments, no env.
+ENTRYPOINT ["/usr/bin/python3", "-E", "-s", "/opt/hoss/hoss_front_entry.py"]

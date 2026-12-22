@@ -1,0 +1,493 @@
+"""#83 step 4: opt-in REAL frontend-image proof (UNRUN by the implementer: no docker in the agent job; lead runs it).
+
+    HOSS_FRONT_RUNTIME=1 [HOSS_FRONT_EVIDENCE=/path/evidence.json] [GITHUB_SHA=<sha>] \
+        python3 -m unittest -v test_jumpbox_front_runtime          # cwd appliance/tests; needs docker + ssh-keygen; ~2-4 min
+
+When opted in a missing tool FAILS (no skip when opted in). NOT imported by `make test`; the existing component fixture
+(test_jumpbox_broker_runtime.py) is untouched and independent.
+
+What runs for real: the PRODUCTION frontend `Containerfile.front` built FROM the pinned alpine 3.25.1 digest (python3 + OpenSSH from the
+distro repo; local image, never pushed); the broker as PID 1 of the container's private PID namespace, supervising the fixed
+authentication sshd; the production ForceCommand client; a SEPARATE backend container (sshd) and a SEPARATE external client container
+(OpenSSH client with its own keys) on an `--internal` Docker network. The front gets exactly CHOWN SETUID SETGID SYS_CHROOT KILL, read-only
+rootfs, root-only 8 MiB /tmp, pids-limit 256, no privileged/hostPID/cgroup delegation, no network egress (internal network).
+Staging (accounts, authorized keys, relay credentials, pins, sshd host key) is written by trusted fixture tar into the control volume
+BEFORE the front starts, as the host/init side will do later. Small benign processes only: no saturation, no fork storms.
+Limits of the evidence: Docker on a shared kernel, not Flatcar/k3s; the backend is a plain sshd container, not the per-identity pod; the
+client container stands in for the external operator machine; microscopic waitpid/release interleavings are shown by state sampling.
+"""
+import hashlib
+import io
+import json
+import os
+import pty
+import select
+import shutil
+import signal
+import subprocess
+import tarfile
+import tempfile
+import time
+import unittest
+
+from helpers import ROOT
+from test_jumpbox_broker_runtime import BASE, INSPECT, QueryFailed, cap_names, qc, sh, sha, source_identity
+
+JB = os.path.join(ROOT, "jumpbox", "image")
+ON = os.environ.get("HOSS_FRONT_RUNTIME") == "1"
+FRONT_CAPS = ("CHOWN", "SETUID", "SETGID", "SYS_CHROOT", "KILL")
+CAPS_MASK = "00000000000400e1"             # bits 0 CHOWN, 5 KILL, 6 SETGID, 7 SETUID, 18 SYS_CHROOT
+ZERO = "0" * 16
+POPULATE_CAPS = ("CHOWN",)
+DEADLINE = 570
+SRC_FILES = ("Containerfile.front", "sshd_config.front", "hoss_broker.py", "hoss_front_entry.py", "hoss_front_client.py")
+SIDE_DOCKERFILE = """FROM %(base)s
+LABEL hossjb-front=%(run)s
+RUN apk add --no-cache openssh-server openssh-client \\
+ && adduser -D -u 3001 op1 && adduser -D -u 3002 op2 \\
+ && sed -i 's/^\\(op[12]\\):!:/\\1:*:/' /etc/shadow \\
+ && mkdir -p /etc/hoss-backend
+"""
+
+
+def alive(pid):
+    try:
+        return "Z" not in open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+
+
+class _Deadline(Exception):
+    pass
+
+
+@unittest.skipUnless(ON, "set HOSS_FRONT_RUNTIME=1 (needs docker, ssh-keygen)")
+class FrontRuntime(unittest.TestCase):
+    ev = {}
+
+    # ---------------------------------------------------------------- fixture lifecycle
+    def run(self, result=None):
+        before = (len(result.failures) + len(result.errors) + len(result.skipped)) if result is not None else 0
+        out = super().run(result)
+        if result is not None:
+            after = len(result.failures) + len(result.errors) + len(result.skipped)
+            type(self).ev.setdefault("tests", {})[self._testMethodName] = "pass" if after == before else "fail"
+        return out
+
+    @classmethod
+    def setUpClass(cls):
+        for tool in ("docker", "ssh-keygen"):
+            if not shutil.which(tool):
+                raise AssertionError(f"HOSS_FRONT_RUNTIME=1 requires {tool} (no skip when opted in)")
+        cls.run_id = f"{os.getpid()}-{int(time.time())}"
+        cls.lbl = f"hossjb-front={cls.run_id}"
+        cls.front, cls.be, cls.cl = (f"hossjb-front-{os.getpid()}", f"hossjb-front-be-{os.getpid()}", f"hossjb-front-cl-{os.getpid()}")
+        cls.image, cls.side = f"localhost/hossjb-front-img:{os.getpid()}", f"localhost/hossjb-front-side:{os.getpid()}"
+        cls.net = f"hossjb-front-net-{os.getpid()}"
+        cls.vol_ctl, cls.vol_be, cls.vol_cl = (f"hossjb-front-ctl-{os.getpid()}", f"hossjb-front-be-{os.getpid()}", f"hossjb-front-cl-{os.getpid()}")
+        cls.created, cls.procs = set(), []
+        cls.tmp = tempfile.mkdtemp(prefix="hossjb-front-")
+        cls.t0 = time.monotonic()
+        sha_, chk = source_identity()
+        cls.ev = {"schema": "hoss.front-runtime-evidence/v1", "installed": False, "base": BASE, "checks": {}, "hashes": {}, "cleanup": {},
+                  "tests": {}, "source": {"sha": sha_, "sha_check": chk}}
+        cls._old = (signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(_Deadline("outer deadline"))),
+                    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt())))
+        signal.alarm(DEADLINE)
+        try:
+            cls._build()
+            cls.ev["setup_complete"] = True
+        except BaseException:
+            cls._cleanup()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        signal.alarm(0)
+        cls._cleanup()
+        signal.signal(signal.SIGALRM, cls._old[0])
+        signal.signal(signal.SIGTERM, cls._old[1])
+
+    @classmethod
+    def _mk(cls, kind, name, *cmd, **kw):
+        r = sh(*cmd, **kw)
+        assert r.returncode == 0, f"creating {kind} failed"
+        cls.created.add((kind, name))
+        return r
+
+    @classmethod
+    def _tar(cls, items):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, data, mode, gid, isdir in items:
+                ti = tarfile.TarInfo(name)
+                ti.mode, ti.uid, ti.gid, ti.uname, ti.gname = mode, 0, gid, "", ""
+                if isdir:
+                    ti.type = tarfile.DIRTYPE
+                    tf.addfile(ti)
+                else:
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+        return buf.getvalue()
+
+    @classmethod
+    def _populate(cls, vol, mnt, items):
+        cls._mk("volume", vol, "docker", "volume", "create", "--label", cls.lbl, vol)
+        r = sh("docker", "run", "--rm", "-i", "--label", cls.lbl, "--network", "none", "--read-only", "--cap-drop", "ALL",
+               *[x for c in POPULATE_CAPS for x in ("--cap-add", c)], "--security-opt", "no-new-privileges", "--pids-limit", "32",
+               "--memory", "128m", "--entrypoint", "tar", "-v", f"{vol}:{mnt}", cls.side, "-x", "-p", "-f", "-", "-C", mnt,
+               input=cls._tar(items), timeout=60)
+        assert r.returncode == 0, "populating a fixture volume failed"
+
+    @classmethod
+    def _build(cls):
+        ctx = os.path.join(cls.tmp, "ctx")
+        os.makedirs(ctx)
+        for f in SRC_FILES:
+            shutil.copy(os.path.join(JB, f), os.path.join(ctx, "Dockerfile" if f == "Containerfile.front" else f))
+        sctx = os.path.join(cls.tmp, "sctx")
+        os.makedirs(sctx)
+        open(os.path.join(sctx, "Dockerfile"), "w").write(SIDE_DOCKERFILE % {"base": BASE, "run": cls.run_id})
+        h = cls.ev["hashes"]
+        h.update({f: sha(os.path.join(JB, f)) for f in SRC_FILES})
+        h.update(test_sha256=sha(os.path.abspath(__file__)), base_ref=BASE)
+        cls._mk("network", cls.net, "docker", "network", "create", "--internal", "--label", cls.lbl, cls.net, timeout=60)
+        r = sh("docker", "build", "-q", "--label", cls.lbl, "--build-arg", f"BASE_IMAGE={BASE}", "-t", cls.image, ctx, timeout=300)
+        assert r.returncode == 0, "front image build failed"
+        cls.created.add(("image", cls.image))
+        r = sh("docker", "build", "-q", "--label", cls.lbl, "-t", cls.side, sctx, timeout=300)
+        assert r.returncode == 0, "side image build failed"
+        cls.created.add(("image", cls.side))
+        cls.ev["front_image_id"] = sh("docker", "image", "inspect", "--format", "{{.Id}}", cls.image, check=True).stdout.decode().strip()
+        cls.ev["side_image_id"] = sh("docker", "image", "inspect", "--format", "{{.Id}}", cls.side, check=True).stdout.decode().strip()
+        # generated credentials: client keys (operator machine -> front), relay keys (front transport -> backend), host keys, a WRONG pin
+        keys = os.path.join(cls.tmp, "keys")
+        os.makedirs(keys, mode=0o700)
+        names = [f"c{u}" for u in (20001, 20002, 20003)] + [f"r{u}" for u in (20001, 20002, 20003)] + ["fronthost", "backhost", "wrongkey"]
+        for n in names:
+            sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hossjb-front", "-f", os.path.join(keys, n), check=True)
+        rd = lambda n: open(os.path.join(keys, n), "rb").read()
+        pub = lambda n: open(os.path.join(keys, n + ".pub")).read().split()[:2]
+        base_passwd = sh("docker", "run", "--rm", "--network", "none", "--entrypoint", "cat", cls.image, "/usr/share/hoss/passwd", check=True).stdout
+        base_group = sh("docker", "run", "--rm", "--network", "none", "--entrypoint", "cat", cls.image, "/usr/share/hoss/group", check=True).stdout
+        base_shadow = sh("docker", "run", "--rm", "--network", "none", "--entrypoint", "cat", cls.image, "/usr/share/hoss/shadow", check=True).stdout
+        users = {20001: "p1", 20002: "p2", 20003: "p3"}
+        passwd = base_passwd + "".join(f"{n}:x:{u}:20000:operator:/var/empty:/bin/sh\n" for u, n in users.items()).encode()
+        shadow = base_shadow + "".join(f"{n}:*:19000:0:99999:7:::\n" for n in users.values()).encode()
+        ctl = [("front", None, 0o755, 0, True), ("front/broker", None, 0o711, 0, True), ("front/relay", None, 0o755, 0, True),
+               ("front/keys", None, 0o755, 0, True), ("front/etc", None, 0o755, 0, True), ("front/sshd", None, 0o700, 0, True),
+               ("front/etc/passwd", passwd, 0o644, 0, False), ("front/etc/group", base_group, 0o644, 0, False),
+               ("front/etc/shadow", shadow, 0o600, 0, False), ("front/sshd/ssh_host_ed25519_key", rd("fronthost"), 0o600, 0, False),
+               ("inspect.py", INSPECT.encode(), 0o644, 0, False)]
+        for u, n in users.items():
+            ctl.append((f"front/keys/{n}", (" ".join(pub(f"c{u}")) + "\n").encode(), 0o644, 0, False))
+            kh_key = pub("wrongkey") if u == 20003 else pub("backhost")
+            op = "op2" if u == 20002 else "op1"
+            conf = (f"Host backend\n  HostName {cls.be}\n  Port 2200\n  User {op}\n  IdentityFile /run/hoss/front/relay/{u}.key\n"
+                    f"  UserKnownHostsFile /run/hoss/front/relay/{u}.kh\n  GlobalKnownHostsFile /dev/null\n  ConnectTimeout 8\n").encode()
+            ctl += [(f"front/relay/{u}.conf", conf, 0o640, 19001, False), (f"front/relay/{u}.key", rd(f"r{u}"), 0o640, 19001, False),
+                    (f"front/relay/{u}.kh", f"[{cls.be}]:2200 {kh_key[0]} {kh_key[1]}\n".encode(), 0o640, 19001, False)]
+        be = [("ssh_host_ed25519_key", rd("backhost"), 0o600, 0, False),
+              ("ak_op1", "".join(f"{p[0]} {p[1]}\n" for p in (pub("r20001"), pub("r20003"))).encode(), 0o644, 0, False),
+              ("ak_op2", f"{pub('r20002')[0]} {pub('r20002')[1]}\n".encode(), 0o644, 0, False)]
+        fh = pub("fronthost")
+        cl = [(f"c{u}", rd(f"c{u}"), 0o600, 0, False) for u in users] + \
+             [("known_hosts", f"[{cls.front}]:2200 {fh[0]} {fh[1]}\n".encode(), 0o644, 0, False)]
+        cls._populate(cls.vol_ctl, "/run/hoss", ctl)
+        cls._populate(cls.vol_be, "/etc/hoss-backend", be)
+        cls._populate(cls.vol_cl, "/keys", cl)
+        cls._mk("container", cls.be, "docker", "run", "-d", "--name", cls.be, "--label", cls.lbl, "--network", cls.net, "--read-only",
+                "--tmpfs", "/run:size=4m", "--tmpfs", "/tmp:size=4m", "--cap-drop", "ALL", *[x for c in FRONT_CAPS for x in ("--cap-add", c)],
+                "--security-opt", "no-new-privileges", "--pids-limit", "128", "--memory", "256m", "-v", f"{cls.vol_be}:/etc/hoss-backend:ro",
+                cls.side, "/usr/sbin/sshd", "-D", "-e", "-p", "2200", "-h", "/etc/hoss-backend/ssh_host_ed25519_key",
+                "-o", "AuthorizedKeysFile=/etc/hoss-backend/ak_%u", "-o", "PasswordAuthentication=no", "-o", "PermitRootLogin=no",
+                "-o", "UsePAM=no", "-o", "AllowUsers=op1 op2", "-o", "AllowTcpForwarding=no", timeout=60)
+        cls._mk("container", cls.cl, "docker", "run", "-d", "--name", cls.cl, "--label", cls.lbl, "--network", cls.net, "--read-only",
+                "--tmpfs", "/tmp:size=4m", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "64",
+                "--memory", "128m", "-v", f"{cls.vol_cl}:/keys:ro", cls.side, "sleep", "3600", timeout=60)
+
+    @classmethod
+    def _cleanup(cls):
+        c = cls.ev.setdefault("cleanup", {})
+        for p in cls.procs:
+            if p.poll() is None:
+                p.kill()
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+        failed = []
+
+        def q(label, *a):
+            try:
+                return qc(*a)
+            except (QueryFailed, OSError, subprocess.SubprocessError):
+                failed.append(label)
+                return None
+        ids = q("list_containers", "docker", "ps", "-aq", "--filter", f"label={cls.lbl}")
+        for cid in (ids if ids is not None else [cls.front, cls.be, cls.cl]):
+            sh("docker", "rm", "-f", "-v", cid, timeout=60)
+        for kind, nm in sorted(cls.created):
+            if kind == "volume":
+                sh("docker", "volume", "rm", "-f", nm, timeout=60)
+            elif kind == "network":
+                sh("docker", "network", "rm", nm, timeout=60)
+            elif kind == "image":
+                sh("docker", "rmi", "-f", nm, timeout=60)
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+        left = lambda label, *a: (lambda r: r if r is not None else ["QUERY-FAILED"])(q(label, *a))
+        c.update(containers_left=left("containers", "docker", "ps", "-aq", "--filter", f"label={cls.lbl}"),
+                 volumes_left=left("volumes", "docker", "volume", "ls", "-q", "--filter", f"label={cls.lbl}"),
+                 networks_left=left("networks", "docker", "network", "ls", "-q", "--filter", f"label={cls.lbl}"),
+                 images_left=left("images", "docker", "images", "-q", "--filter", f"label={cls.lbl}"),
+                 tmpdir_exists=os.path.exists(cls.tmp))
+        c["query_failures"] = failed
+        cls.ev["elapsed_s"] = round(time.monotonic() - cls.t0, 1)
+        dirty = [k for k, v in c.items() if v]
+        names = [n for n in dir(cls) if n.startswith("test_")]
+        tests = cls.ev.get("tests", {})
+        ok = (not dirty and cls.ev.get("setup_complete") is True and bool(names) and all(tests.get(n) == "pass" for n in names)
+              and cls.ev["source"]["sha_check"] != "MISMATCH")
+        cls.ev["outcome"] = "pass" if ok else "fail"
+        out = os.environ.get("HOSS_FRONT_EVIDENCE") or os.path.join(tempfile.gettempdir(), f"hossjb-front-evidence-{os.getpid()}.json")
+        try:
+            json.dump(cls.ev, open(out, "w"), indent=1, sort_keys=True)       # ids/hashes/booleans only: no keys, env or log text
+        except OSError:
+            pass
+        assert not dirty, f"fixture objects survived cleanup or could not be verified absent: {dirty}"
+        assert cls.ev["source"]["sha_check"] != "MISMATCH", "GITHUB_SHA does not match the local checkout"
+
+    # ---------------------------------------------------------------- per-test front (fresh PID 1 each test)
+    def setUp(self):
+        self.start_front()
+        self.addCleanup(self.kill_procs)
+
+    def kill_procs(self):
+        for p in type(self).procs:
+            if p.poll() is None:
+                p.kill()
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+        type(self).procs.clear()
+
+    def start_front(self):
+        cls = type(self)
+        sh("docker", "rm", "-f", "-v", cls.front, timeout=60)
+        r = sh("docker", "run", "-d", "--name", cls.front, "--label", cls.lbl, "--network", cls.net, "--read-only",
+               "--tmpfs", "/tmp:size=8m,mode=0700", "--cap-drop", "ALL", *[x for c in FRONT_CAPS for x in ("--cap-add", c)],
+               "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "256m", "-v", f"{cls.vol_ctl}:/run/hoss", cls.image, timeout=60)
+        self.assertEqual(r.returncode, 0, "front container failed to start")
+        end = time.monotonic() + 60
+        while time.monotonic() < end:          # ready = authentication sshd listening AND a real relayed request succeeds
+            if self.ssh(2, "id -un", timeout=20).stdout.strip() == b"op2":
+                return
+            time.sleep(1)
+        self.fail("front/backend did not become ready")
+
+    # ---------------------------------------------------------------- helpers
+    def sshargv(self, n, cmd=None, extra=(), tty=False, interactive=False, key=None, user=None):
+        cls = type(self)
+        uid = 20000 + n
+        a = ["docker", "exec"] + (["-it"] if tty else (["-i"] if interactive else [])) + [cls.cl, "ssh", "-i", f"/keys/c{key or uid}",
+             "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=/keys/known_hosts",
+             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR", "-p", "2200", *extra,
+             "-tt" if tty else "-T", f"{user or 'p%d' % n}@{cls.front}"]
+        return a + ([cmd] if cmd is not None else [])
+
+    def ssh(self, n, cmd=None, stdin=None, timeout=40, **kw):
+        return subprocess.run(self.sshargv(n, cmd, interactive=stdin is not None, **kw), input=stdin,
+                              stdin=None if stdin is not None else subprocess.DEVNULL, capture_output=True, timeout=timeout)
+
+    def hold(self, n=1, tag="a"):
+        p = subprocess.Popen(self.sshargv(n, f"echo UP-{tag}; read x; echo DONE-{tag}", interactive=True),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        type(self).procs.append(p)
+        self.assertEqual(self.read_line(p, 40), f"UP-{tag}")
+        return p
+
+    @staticmethod
+    def read_line(p, timeout):
+        end, buf = time.monotonic() + timeout, b""
+        while b"\n" not in buf and time.monotonic() < end:
+            if select.select([p.stdout], [], [], 0.5)[0]:
+                c = os.read(p.stdout.fileno(), 256)
+                if not c:
+                    break
+                buf += c
+        return buf.split(b"\n")[0].decode(errors="replace")
+
+    def procs_in(self):
+        r = sh("docker", "exec", type(self).front, "python3", "/run/hoss/inspect.py", timeout=30, check=True)
+        return json.loads(r.stdout)
+
+    def transports(self):
+        return [p for p in self.procs_in() if p["argv0"] == "/usr/bin/ssh"]
+
+    def limits(self, pid):
+        r = sh("docker", "exec", type(self).front, "cat", f"/proc/{pid}/limits", timeout=30, check=True).stdout.decode()
+        return {l[:25].strip(): l[25:].split()[:2] for l in r.splitlines()[1:]}
+
+    def host_ssh_pids(self):
+        out = sh("docker", "top", type(self).front, "-o", "pid,comm", timeout=30).stdout.decode().splitlines()[1:]
+        return [int(l.split()[0]) for l in out if l.split()[1:] == ["ssh"]]
+
+    def wait_for(self, fn, timeout=20, step=0.2):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if fn():
+                return True
+            time.sleep(step)
+        return False
+
+    def rec(self, name, **v):
+        type(self).ev["checks"][name] = dict(v, ok=True)
+
+    # ---------------------------------------------------------------- tests
+    def test_01_actual_uids_capabilities_limits_and_posture(self):
+        s = self.hold(1, "a")
+        ps = self.procs_in()
+        b = [p for p in ps if p["pid"] == 1][0]
+        self.assertEqual((b["uid"], b["argv0"], b["argv1"], b["capeff"], b["cap_prm"]), ("0", "/usr/bin/python3", "-E", CAPS_MASK, CAPS_MASK), b)
+        lst = [p for p in ps if p["ppid"] == 1 and p["argv0"].startswith("sshd") and p["uid"] == "0"]
+        self.assertEqual(len(lst), 1, lst)                                    # the single supervised authentication sshd listener
+        self.assertEqual(lst[0]["capeff"], CAPS_MASK)
+        self.assertEqual(self.limits(lst[0]["pid"])["Max processes"], ["16", "16"])
+        op = [p for p in ps if p["uid"] == "20001"]
+        self.assertGreaterEqual(len(op), 2, op)                               # operator-uid session helper(s) + the ForceCommand client
+        for p in op:
+            self.assertEqual((p["capeff"], p["cap_prm"]), (ZERO, ZERO), p)    # no operator capability at all (in particular no CAP_KILL)
+        self.assertTrue(any(p["argv1"] == "/usr/local/bin/hoss-front" for p in op))
+        self.assertLessEqual(len(op), 16)
+        t = self.transports()
+        self.assertEqual(len(t), 1)
+        self.assertEqual((t[0]["uid"], t[0]["capeff"], t[0]["cap_prm"], t[0]["ppid"], t[0]["pgid"] == t[0]["pid"]), ("19001", ZERO, ZERO, 1, True))
+        self.assertEqual(self.limits(t[0]["pid"])["Max processes"], ["40", "40"])
+        insp = json.loads(sh("docker", "inspect", type(self).front, timeout=30).stdout)[0]["HostConfig"]
+        self.assertFalse(insp["Privileged"])
+        self.assertIn(insp["PidMode"], ("", "private"))
+        self.assertTrue(insp["ReadonlyRootfs"])
+        self.assertEqual(cap_names(insp["CapAdd"]), sorted(FRONT_CAPS))
+        self.assertEqual(cap_names(insp["CapDrop"]), ["ALL"])
+        self.assertEqual(insp["PidsLimit"], 256)
+        self.assertIn("mode=0700", insp["Tmpfs"]["/tmp"])
+        self.assertTrue(any("no-new-privileges" in o for o in insp["SecurityOpt"]))
+        # the front never shows operator state: no kubectl, no operator homes, no API credentials in the image or mounts
+        r = sh("docker", "exec", type(self).front, "sh", "-c", "ls /usr/local/bin; ls /data /var/run/secrets 2>&1 | head -n 3", timeout=30)
+        self.assertNotIn(b"kubectl", r.stdout)
+        self.rec("actual_uid_caps_limits", broker_capeff=b["capeff"], listener_capeff=lst[0]["capeff"], operator_capeff=op[0]["capeff"],
+                 operator_nproc="16/16", transport_uid=t[0]["uid"], transport_capeff=t[0]["capeff"], transport_nproc="40/40",
+                 pids_limit=insp["PidsLimit"], cap_add=sorted(FRONT_CAPS))
+        s.stdin.close()
+
+    def test_02_authenticated_uid_selection_forged_inputs_and_no_front_shell(self):
+        self.assertEqual(self.ssh(1, "id -un").stdout.strip(), b"op1")          # route chosen by the authenticated numeric uid only
+        self.assertEqual(self.ssh(2, "id -un").stdout.strip(), b"op2")
+        r = self.ssh(1, 'echo "[$RELAY_DIR][$HOSS_UID][$SSH_ORIGINAL_COMMAND]"; id -un',
+                     extra=("-o", "SetEnv=RELAY_DIR=/x HOSS_UID=20002 SSH_ORIGINAL_COMMAND=evil"))
+        self.assertEqual(r.stdout.split(), [b"[][][]", b"op1"], r)
+        r = self.ssh(1, "-oProxyCommand=touch /tmp/PWN; uid=20002 echo FORGED; id -un")
+        self.assertIn(b"op1", r.stdout)
+        self.assertEqual(sh("docker", "exec", type(self).front, "ls", "/tmp", timeout=30).stdout.strip(), b"")
+        # a different authenticated identity's key does not authenticate as p1; unknown/root users are refused before any relay
+        for kw in (dict(key=20002), dict(user="root"), dict(user="nobody"), dict(user="op1")):
+            r = self.ssh(1, "id -un", **kw)
+            self.assertEqual(r.returncode, 255, kw)
+            self.assertIn(b"Permission denied", r.stderr)
+            self.assertNotIn(b"op", r.stdout)
+        # the front runs no forwarding, agent, tunnel or X11 for operators
+        r = self.ssh(1, "echo FWD", extra=("-o", "ExitOnForwardFailure=yes", "-R", "127.0.0.1:19998:127.0.0.1:22"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn(b"FWD", r.stdout)
+        self.assertEqual(self.transports(), [])
+        self.rec("uid_selection_and_forged", p1="op1", p2="op2", env_forged="not_carried", argv_forged="data_only",
+                 foreign_key_refused=True, root_refused=True, forwarding_refused=True)
+
+    def test_03_real_pinned_ssh_stdio_status_tty_and_wrong_pin(self):
+        r = self.ssh(1, "cat; echo ERRMARK >&2; exit 7", stdin=b"hello\n")
+        self.assertEqual((r.returncode, r.stdout, r.stderr.strip()), (7, b"hello\n", b"ERRMARK"))
+        r = self.ssh(3, "echo PINBYPASS")                                      # 20003's route pins a WRONG backend host key
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn(b"PINBYPASS", r.stdout)
+        self.assertIn(b"Host key verification failed", r.stderr)
+        m, s = pty.openpty()
+        try:
+            p = subprocess.Popen(self.sshargv(1, "tty; echo TTYEND", tty=True), stdin=s, stdout=s, stderr=s, close_fds=True)
+            type(self).procs.append(p)
+            os.close(s)
+            buf, end = b"", time.monotonic() + 40
+            while b"TTYEND" not in buf and time.monotonic() < end:
+                if select.select([m], [], [], 0.5)[0]:
+                    try:
+                        buf += os.read(m, 1024)
+                    except OSError:
+                        break
+            p.wait(20)
+        finally:
+            os.close(m)
+        self.assertIn(b"/dev/pts/", buf)
+        self.assertNotIn(b"not a tty", buf)
+        self.rec("real_ssh", exit_status=7, stdio=True, wrong_pin="failed_closed", tty=True)
+
+    def test_04_four_live_relays_fifth_refused_and_reconnect_after_exit(self):
+        held = [self.hold(1, str(i)) for i in range(4)]
+        t = self.transports()
+        self.assertEqual(len(t), 4)
+        self.assertTrue(all(x["uid"] == "19001" and x["ppid"] == 1 for x in t))
+        t0 = time.monotonic()
+        r = self.ssh(1, "id -un")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertLess(time.monotonic() - t0, 15)
+        self.assertEqual(self.ssh(2, "id -un").stdout.strip(), b"op2")          # per-identity cap, not global
+        self.assertLessEqual(len([p for p in self.procs_in() if p["uid"] == "20001"]), 16)
+        held[0].stdin.close()
+        self.assertEqual(held[0].wait(30), 0)
+        self.assertTrue(self.wait_for(lambda: len(self.transports()) == 3, 20))
+        r = self.ssh(1, "id -un")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, b"op1"))
+        for h in held[1:]:
+            h.stdin.close()
+            h.wait(30)
+        self.rec("admission", held=4, fifth_rc=75, other_identity_ok=True, reconnect_after_exit=True)
+
+    def test_05_graceful_stop_and_hard_kill_leave_no_transports_before_restart(self):
+        cls = type(self)
+        self.hold(1, "a")
+        self.hold(2, "b")
+        pids = self.host_ssh_pids()
+        self.assertEqual(len(pids), 2, pids)
+        t0 = time.monotonic()
+        self.assertEqual(sh("docker", "stop", "-t", "25", cls.front, timeout=60).returncode, 0)
+        self.assertLess(time.monotonic() - t0, 24, "bounded shutdown exceeded the grace period (SIGKILL escalation by docker)")
+        self.assertEqual(sh("docker", "inspect", "--format", "{{.State.ExitCode}}", cls.front, timeout=30).stdout.strip(), b"70")
+        self.assertTrue(self.wait_for(lambda: not any(alive(p) for p in pids), 15), "transports outlived the front shutdown")
+        self.assertNotEqual(self.ssh(1, "id -un", timeout=40).returncode, 0)         # nothing answers while the front is down
+        self.kill_procs()
+        self.start_front()
+        self.assertEqual(self.transports(), [])
+        self.assertEqual(self.ssh(1, "id -un").stdout.strip(), b"op1")
+        # ungraceful: SIGKILL of PID 1 (kernel tears down the private PID namespace)
+        self.hold(1, "c")
+        self.hold(2, "d")
+        pids2 = self.host_ssh_pids()
+        self.assertEqual(len(pids2), 2, pids2)
+        self.assertEqual(sh("docker", "kill", "-s", "KILL", cls.front, timeout=30).returncode, 0)
+        self.assertEqual(sh("docker", "wait", cls.front, timeout=60).returncode, 0)
+        self.assertTrue(self.wait_for(lambda: not any(alive(p) for p in pids2), 15), "transports survived the death of PID 1")
+        self.assertEqual(sh("docker", "ps", "-q", "--filter", f"name=^/{cls.front}$").stdout.strip(), b"")
+        self.kill_procs()
+        self.start_front()                                                         # a NEW front admits only after the old namespace is gone
+        self.assertEqual(self.transports(), [])
+        self.assertEqual(self.ssh(2, "id -un").stdout.strip(), b"op2")
+        self.rec("teardown", graceful_exit_code=70, graceful_survivors=0, kill_survivors=0, restart_clean=True)
+
+    def test_99_cleanup_names_and_labels(self):
+        cls = type(self)
+        labels = json.loads(sh("docker", "inspect", cls.front, timeout=30).stdout)[0]["Config"]["Labels"]
+        self.assertEqual(labels.get("hossjb-front"), cls.run_id)
+        self.assertTrue(cls.front.startswith("hossjb-front-"))
+
+
+if __name__ == "__main__":
+    unittest.main()

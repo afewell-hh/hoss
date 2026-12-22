@@ -595,5 +595,128 @@ class RuntimeHarnessHelpers(unittest.TestCase):
         self.assertNotIn("sh(*a, timeout=60).stdout.decode().split()", s)   # old unchecked query helper
 
 
+class AuxSupervision(Live):
+    """#83 step 4: the broker supervises a trusted child (the frontend authentication sshd). Benign sleeps only; real processes."""
+
+    def test_aux_exit_stops_the_broker_and_is_reaped(self):
+        self.start()
+        self.broker.start_aux(["/bin/sleep", "60"])
+        pid = self.broker.aux.pid
+        os.kill(pid, signal.SIGKILL)
+        self.th.join(timeout=15)
+        self.assertFalse(self.th.is_alive(), "broker kept running after its authentication sshd died")
+        self.assertIsNotNone(self.broker.aux.returncode)
+        self.assertFalse(alive(pid))
+
+    def test_shutdown_terminates_aux_first_and_escalates_a_term_ignoring_aux(self):
+        self.start()
+        self.broker.start_aux(["/bin/sh", "-c", 'trap "" TERM; while :; do sleep 0.2; done'])
+        pid = self.broker.aux.pid
+        time.sleep(0.5)
+        t0 = time.monotonic()
+        self.broker.stop()
+        self.th.join(timeout=20)
+        self.assertFalse(self.th.is_alive())
+        self.assertLess(time.monotonic() - t0, 15)
+        self.assertEqual(self.broker.aux.returncode, -signal.SIGKILL)
+        self.assertFalse(alive(pid))
+
+    def test_aux_is_reaped_by_wildcard_orphan_reaping_too(self):
+        self.start(reap_orphans=True)
+        self.broker.start_aux(["/bin/sleep", "60"])
+        pid = self.broker.aux.pid
+        os.kill(pid, signal.SIGKILL)
+        self.th.join(timeout=15)
+        self.assertFalse(self.th.is_alive())
+        self.assertFalse(alive(pid))
+
+
+class FrontImagePlumbing(unittest.TestCase):
+    """#83 step 4 source plumbing for the frontend image (ordinary collection; no docker). The real-image proof is opt-in
+    (test_jumpbox_front_runtime.py)."""
+
+    IMG = os.path.join(JB, "image")
+
+    def rd(self, n):
+        return open(os.path.join(self.IMG, n)).read()
+
+    def test_containerfile_is_distinct_minimal_and_unprivileged_entry(self):
+        cf = self.rd("Containerfile.front")
+        self.assertIn("python3 openssh-server openssh-client", cf)
+        body = "\n".join(l for l in cf.splitlines() if not l.startswith("#"))
+        for banned in ("kubectl", "hhfctl", "git ", "jq "):
+            self.assertNotIn(banned, body, banned)
+        self.assertIn('ENTRYPOINT ["/usr/bin/python3", "-E", "-s", "/opt/hoss/hoss_front_entry.py"]', cf)
+        self.assertNotIn("ENV ", cf)
+        self.assertIn("COPY hoss_front_client.py /usr/local/bin/hoss-front", cf)
+        self.assertIn("COPY sshd_config.front /etc/hoss/sshd_config.front", cf)
+        self.assertIn("ln -s /run/hoss/front/etc/passwd /etc/passwd", cf)      # accounts are staged by control, never baked in
+        # the operator image is untouched by the frontend
+        for f in ("Containerfile", "entrypoint.sh", "sshd_config", "build-image.sh"):
+            self.assertNotIn("hoss_front", self.rd(f), f)
+
+    def test_front_sshd_config_authenticates_only(self):
+        c = self.rd("sshd_config.front")
+        for line in ("PasswordAuthentication no", "PermitRootLogin no", "AuthenticationMethods publickey", "UsePAM no", "StrictModes yes",
+                     "PermitUserEnvironment no", "PermitUserRC no", "AcceptEnv\n", "AllowTcpForwarding no", "AllowAgentForwarding no",
+                     "X11Forwarding no", "PermitTunnel no", "AllowGroups hoss-operators", "ForceCommand /usr/local/bin/hoss-front",
+                     "AuthorizedKeysFile /run/hoss/front/keys/%u", "HostKey /run/hoss/front/sshd/ssh_host_ed25519_key", "Port 2200",
+                     "MaxStartups 4:30:8", "MaxSessions 4"):
+            self.assertIn(line, c)
+        self.assertNotIn("Subsystem", c)
+        self.assertNotIn("/data/", c)                      # no operator home/state paths
+        self.assertNotIn("AuthorizedKeysCommand", c)
+
+    def test_main_front_fixed_paths_validation_before_listener_and_sshd(self):
+        s = open(SRC).read()
+        mf = s[s.index("def main_front("):s.index("def main(")]
+        self.assertNotIn("os.environ", mf)
+        self.assertIn("len(argv) != 1", mf)
+        self.assertLess(mf.index("os.getpid() != 1"), mf.index("check_chain(CONTROL_ROOT"))
+        for needle in ("FRONT_KEYS_DIR", "FRONT_ETC", "FRONT_HOSTKEY", "FRONT_SSHD_CONFIG"):
+            self.assertIn(needle, mf)
+        # staging is validated first, then routes/listener, then (and only then) the authentication sshd is started
+        self.assertLess(mf.index("check_chain(CONTROL_ROOT"), mf.index("load_routes(RELAY_DIR)"))
+        self.assertLess(mf.index("Broker(SOCK_PATH"), mf.index("start_aux(FRONT_SSHD"))
+        self.assertIn("transport_limits = True", mf)
+        self.assertEqual(B.FRONT_SSHD, ["/usr/sbin/sshd", "-D", "-e", "-f", "/etc/hoss/sshd_config.front"])
+        self.assertEqual(B.FRONT_SSHD_CONFIG, "/etc/hoss/sshd_config.front")
+        self.assertNotIn("sshd", s[s.index("def main("):])   # the component entry point is unchanged (no sshd)
+
+    def test_entry_takes_no_arguments_and_refuses_outside_pid1(self):
+        r = subprocess.run([sys.executable, "-E", "-s", os.path.join(JB, "image", "hoss_front_entry.py"), "x"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 64, r.stderr)
+        r = subprocess.run([sys.executable, "-E", "-s", os.path.join(JB, "image", "hoss_front_entry.py")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 78, r.stderr)
+        self.assertIn("PID 1", r.stderr)
+
+    def test_pid_budget_fits_under_256(self):
+        # 8 identities x OP_NPROC (operators) + transports (uid 19001) + root control (broker, sshd listener, <=8 pre-auth, <= 32 [priv])
+        # + the sshd privsep uid (<= 8 pre-auth children)
+        total = B.MAX_IDENTITIES * B.OP_NPROC + B.TRANSPORT_NPROC + (1 + 1 + 8 + B.MAX_IDENTITIES * B.MAX_PER_PEER) + 8
+        self.assertEqual(B.OP_NPROC, 16)
+        self.assertGreaterEqual(B.TRANSPORT_NPROC, B.MAX_IDENTITIES * B.MAX_PER_PEER)       # 32 live transports fit
+        self.assertGreaterEqual(B.OP_NPROC, B.MAX_PER_PEER * 3 + 1)                          # 4 relays x (sshd session + sh + client)
+        self.assertLessEqual(total, 256 - 32, total)                                         # >= 32 pids of headroom
+
+    def test_limits_pre_sets_hard_and_soft_together(self):
+        import resource
+        code = ("import resource,sys,importlib.util as u\n"
+                f"s=u.spec_from_file_location('b','{SRC}');m=u.module_from_spec(s);s.loader.exec_module(m)\n"
+                "m.limits_pre(33,77)()\n"
+                "print(resource.getrlimit(resource.RLIMIT_NPROC), resource.getrlimit(resource.RLIMIT_NOFILE), resource.getrlimit(resource.RLIMIT_CORE))")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "(33, 33) (77, 77) (0, 0)")
+        self.assertTrue(hasattr(resource, "RLIMIT_NPROC"))
+
+    def test_opt_in_runtime_fixture_is_present_and_never_skips_when_opted_in(self):
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_jumpbox_front_runtime.py")
+        s = open(p).read()
+        for needle in ("HOSS_FRONT_RUNTIME", "Containerfile.front", '"outcome"', "tmpdir_exists", "import BASE, INSPECT", "no skip when opted in"):
+            self.assertIn(needle, s)
+        self.assertNotIn("skipTest", s)
+
+
 if __name__ == "__main__":
     unittest.main()
