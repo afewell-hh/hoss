@@ -83,7 +83,11 @@ class Posture(unittest.TestCase):
 
     def test_old_single_pod_manifests_untouched(self):
         self.assertTrue(os.path.exists(os.path.join(HOST, "manifests.yaml")))
-        self.assertNotIn("topology", open(os.path.join(ROOT, "installer", "hoss-install.sh")).read())
+        # topology stays UNINSTALLED: no installer/payload/host-agent integration of its assets or command
+        for rel in ("installer/hoss-install.sh", "hossfab/payload.py", "jumpbox/host/hoss-jumpbox"):
+            txt = open(os.path.join(ROOT, rel)).read()
+            for needle in ("hoss-topology", "backend.yaml.tmpl", "topology.yaml"):
+                self.assertNotIn(needle, txt, (rel, needle))
 
 
 FAKE = r'''#!/bin/bash
@@ -97,6 +101,7 @@ case "$verb" in
   label) cat "$3"; exit 0;;
   apply)
     f=$2; [ -e "$S/fail_apply" ] && exit 1
+    if [ -e "$S/fail_apply_pod" ] && ! head -n1 "$f" | grep -q '^SECRET' && grep -q "$(cat "$S/fail_apply_pod")" "$f"; then exit 1; fi
     case "$(head -n1 "$f")" in SECRET*) read -r _ ns nm < <(head -n1 "$f"); mkdir -p "$S/secrets/$ns"; echo x > "$S/secrets/$ns/$nm"; exit 0;; esac
     awk '/^kind:/{k=$2} /^metadata:/{m=1} m&&/^  name:/{n=$2} m&&/^  namespace:/{ns=$2} /^spec:/{m=0} /^---/{if(k=="Pod")print ns, n; k="";m=0;n="";ns=""} END{if(k=="Pod")print ns, n}' "$f" \
       | while read -r ns nm; do
@@ -196,6 +201,45 @@ class Lifecycle(unittest.TestCase):
         os.unlink(os.path.join(self.fake, "fail_get"))
         open(os.path.join(self.fake, "fail_delete_secret"), "w").close()
         self.assertNotEqual(self.run_topo("topo_teardown_all\n").returncode, 0)
+
+    def test_api_query_failure_refuses_add_staging(self):
+        open(os.path.join(self.fake, "fail_get"), "w").close()
+        r = self.run_topo(self.add("alice", 20001))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "ident", "alice")))
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.pods(), [])
+
+    def test_teardown_failure_then_reconcile_recovers_before_any_publication(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        stuck = os.path.join(self.fake, "stuck_pods")
+        open(stuck, "w").close()
+        self.assertNotEqual(self.run_topo("topo_remove alice\n").returncode, 0)
+        # still stuck: reconcile and add must neither publish nor clean up
+        self.assertNotEqual(self.run_topo("topo_apply_all\n").returncode, 0)
+        self.assertEqual(self.routes(), [])
+        self.assertNotEqual(self.run_topo(self.add("carol", 20003)).returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "ident", "carol")))
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "deleted_other")))
+        os.unlink(stuck)
+        r = self.run_topo("topo_apply_all\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.routes(), ["front-20002"])
+        self.assertEqual(self.pods(), ["hjb-bob-20002"])
+        self.assertIn("hjb-alice-20001", open(os.path.join(self.fake, "deleted_other")).read())
+        rem = [d for d in os.listdir(os.path.join(self.state, "ident")) if d.startswith(".removed-alice")]
+        self.assertEqual(len(rem), 1)       # retired identity dir (uid reservation) kept, marked cleaned
+        self.assertTrue(os.path.exists(os.path.join(self.state, "ident", rem[0], "cleaned")))
+
+    def test_backend_apply_failure_blocks_all_publication(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        shutil.rmtree(os.path.join(self.fake, "pods"))
+        shutil.rmtree(os.path.join(self.fake, "secrets"))
+        open(os.path.join(self.fake, "fail_apply_pod"), "w").write("20001")
+        r = self.run_topo("topo_apply_all\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.routes(), [])          # bob's backend applied fine but nothing is published after alice's failure
+        self.assertEqual(self.pods(), ["hjb-bob-20002"])
 
     def test_replacement_refused_while_old_generation_pod_exists(self):
         self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
