@@ -17,7 +17,7 @@ FAKE = r'''#!/bin/bash
 [ "$1" = kubectl ] && shift
 S=$FAKE/secrets; mkdir -p "$S"
 case "$1 $2" in
-  "get --raw") exit 0;;
+  "get --raw") [ -n "${FAIL_READYZ:-}" ] && exit 1; exit 0;;
   "get endpointslices") [ -n "${NO_IP:-}" ] && exit 0; echo 10.0.0.5; exit 0;;
   "get configmap") [ -n "${NO_CA:-}" ] && exit 0; echo CAPEM; exit 0;;
   "get secrets") [ -n "${HANG:-}" ] && exec sleep 300; [ -n "${FAIL_LIST_SECRETS:-}" ] && exit 1; ls "$S"; exit 0;;
@@ -135,6 +135,26 @@ class HostAgent(unittest.TestCase):
         self.assertIn("revocations were already applied", r.stderr)
         self.assertEqual(self.secrets(), ["bob"])
         self.assertIn("op-alice", open(os.path.join(self.fake, "deleted")).read())
+
+    def test_readyz_failure_cannot_preserve_removed_access(self):
+        for n in ("alice", "bob"):
+            self.assertEqual(self.run_agent("add", n, self.keyf).returncode, 0)
+        # /readyz fails while the Secret API still works: removal must still delete alice's Secret and report the failure
+        r = self.run_agent("remove", "alice", FAIL_READYZ="1", HOSS_API_WAIT="1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not ready", r.stderr)
+        self.assertEqual(self.secrets(), ["bob"])
+        self.assertIn("op-alice", open(os.path.join(self.fake, "deleted")).read())
+        self.assertNotIn("FAILED to revoke", r.stderr)
+
+    def test_readyz_failure_with_failing_delete_reports_incomplete(self):
+        for n in ("alice", "bob"):
+            self.assertEqual(self.run_agent("add", n, self.keyf).returncode, 0)
+        r = self.run_agent("remove", "alice", FAIL_READYZ="1", HOSS_API_WAIT="1", FAIL_DELETE_SECRET="alice")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("FAILED to revoke alice", r.stderr)
+        self.assertIn("op-alice", open(os.path.join(self.fake, "attempted")).read())
+        self.assertIn("alice", self.secrets())
 
     def test_missing_ca_cannot_skip_revocation(self):
         self._revoke_with_setup_failure(NO_CA="1")

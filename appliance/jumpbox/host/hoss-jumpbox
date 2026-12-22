@@ -126,7 +126,9 @@ reserve_uid() {
 reconcile() {
   [ "$(id -u)" -eq 0 ] || [ "${HOSS_JUMPBOX_TEST_NONROOT:-}" = 1 ] || die "must run as root"
   mkdir -p "$OPS"; chmod 0700 "$STATE" "$OPS"
-  wait_api
+  # NOTE: no readiness gate here. Revocation is attempted FIRST (a failing /readyz with a working Secret API must not preserve
+  # removed access); wait_api runs only after the sweep, or between two sweep attempts when the first one failed (e.g. API
+  # still starting after boot), so first-boot behaviour is unchanged.
   TMPD=$(mktemp -d)
   local d n
   local -A have=()
@@ -139,7 +141,10 @@ reconcile() {
   # 1. REVOKE FIRST: pending revocations never wait on (or get skipped by) a fallible refresh of the remaining operators.
   # Called inside `( reconcile ) || ...` by remove, where errexit is IGNORED: every enumeration and deletion is checked explicitly,
   # a failure never stops the remaining revocations, and any failure makes the whole command fail (never a false "revoked").
-  local revfail=0 okn existing sas
+  local revfail=0 attempt
+  for attempt in 1 2; do
+  revfail=0
+  local okn existing sas
   if ! existing=$(kc get secrets -n "$NS" -l hoss.dev/operator=true -o jsonpath='{range .items[*]}{.metadata.labels.hoss\.dev/operator-name}{"\n"}{end}'); then
     echo "hoss-jumpbox: cannot enumerate operator Secrets; revocation incomplete" >&2; revfail=$((revfail+1)); existing=""
   fi
@@ -165,7 +170,13 @@ reconcile() {
     kc delete serviceaccount "op-$n" -n "$NS" --ignore-not-found >/dev/null || okn=0
     [ "$okn" -eq 1 ] || { echo "hoss-jumpbox: FAILED to revoke orphaned identity $n" >&2; revfail=$((revfail+1)); }
   done
+  [ "$revfail" -eq 0 ] && break
+  # first attempt failed: give the API a bounded chance to become ready, then sweep once more
+  [ "$attempt" -eq 1 ] && { ( wait_api ) 2>/dev/null || true; }   # subshell: die() exits it, not us
+  done
   [ "$revfail" -eq 0 ] || die "$revfail revocation step(s) failed; removal is NOT complete (rerun reconcile; the operator stays withdrawn from desired state)"
+  # readiness is required only for the refresh below (die inside wait_api reports honestly; revocations were already applied)
+  ( wait_api ) 2>/dev/null || die "Kubernetes API not ready (revocations were already applied)"
   # 2. refresh setup (API endpoint IP, manifests, CA). Fallible, but only AFTER revocation has been applied.
   local ip; ip=$(kc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].endpoints[0].addresses[0]}') \
     || die "cannot query API endpoint (revocations were already applied)"

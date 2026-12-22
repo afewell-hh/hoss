@@ -761,5 +761,42 @@ class SyncPath(unittest.TestCase):
         self.assertEqual(pod["restartPolicy"], "Always")
 
 
+@unittest.skipUnless(shutil.which("mkfs.ext4") and shutil.which("fallocate"), "needs real mkfs.ext4 and fallocate")
+class HomeImageRealMkfs(unittest.TestCase):
+    """Real mke2fs on a real preallocated file (no fake): the installer's exact format sequence must leave it fully allocated."""
+
+    def alloc(self, p):
+        st = os.stat(p)
+        return st.st_blocks * 512
+
+    def test_installer_flags_keep_full_allocation(self):
+        src = open(os.path.join(ROOT, "installer", "hoss-install.sh")).read()
+        line = [l for l in src.splitlines() if "mkfs.ext4" in l and "HOSS-HOME" in l]
+        self.assertEqual(len(line), 1)
+        self.assertIn("-E nodiscard", line[0])
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or None) as d:
+            img = os.path.join(d, "home.img")
+            mib = 16
+            subprocess.run(["fallocate", "-l", f"{mib}M", img], check=True)
+            subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-N", "256", "-E", "nodiscard", "-L", "HOSS-HOME", img],
+                           check=True, capture_output=True, timeout=60)
+            subprocess.run(["fallocate", "-l", f"{mib}M", img], check=True)
+            self.assertEqual(os.stat(img).st_size, mib * 1048576)
+            self.assertGreaterEqual(self.alloc(img), mib * 1048576, "home image must be fully allocated after formatting")
+
+    def test_installer_verifies_allocation_after_format(self):
+        s = open(os.path.join(ROOT, "installer", "hoss-install.sh")).read()
+        self.assertIn("is not fully allocated after formatting", s)
+        self.assertLess(s.index("-E nodiscard"), s.index("is not fully allocated after formatting"))
+
+
+class HostReadinessOrder(unittest.TestCase):
+    def test_wait_api_follows_revocation_sweep(self):
+        s = open(os.path.join(JB, "host", "hoss-jumpbox")).read()
+        r = s[s.index("reconcile() {"):s.index("\nadd() {")]
+        self.assertLess(r.index("cannot enumerate operator Secrets"), r.index("( wait_api )"))
+        self.assertNotIn("\n  wait_api\n", r)
+
+
 if __name__ == "__main__":
     unittest.main()

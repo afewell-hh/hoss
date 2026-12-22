@@ -333,7 +333,13 @@ if [ "$JUMPBOX" = true ]; then
   jbh="$WORK/state/jumpbox-home"; mkdir -m 0700 "$jbh"
   fallocate -l "${HOME_MIB}M" "$jbh/home.img" || fail "cannot preallocate the jumpbox home filesystem (state partition too small?)"
   chmod 0600 "$jbh/home.img"
-  mkfs.ext4 -q -F -m 0 -N "$HOME_INODES" -L HOSS-HOME "$jbh/home.img" >>"$LOG" 2>&1 || fail "cannot create the jumpbox home filesystem"
+  # nodiscard: mke2fs otherwise punches holes in the backing file (undoing the preallocation); then re-fill any hole and VERIFY
+  # the allocated bytes, because the boot-time check refuses a not-fully-allocated image (and k3s would not start).
+  mkfs.ext4 -q -F -m 0 -N "$HOME_INODES" -E nodiscard -L HOSS-HOME "$jbh/home.img" >>"$LOG" 2>&1 || fail "cannot create the jumpbox home filesystem"
+  fallocate -l "${HOME_MIB}M" "$jbh/home.img" || fail "cannot re-allocate the jumpbox home filesystem after formatting"
+  sync
+  read -r _blocks _bsz < <(stat -c '%b %B' "$jbh/home.img") || fail "cannot stat the jumpbox home filesystem"
+  [ $((_blocks * _bsz)) -ge $((HOME_MIB * 1048576)) ] || fail "jumpbox home filesystem is not fully allocated after formatting"
   printf '%s\n' $((HOME_MIB * 1048576)) > "$jbh/size-bytes"
 fi
 sync; umount "$WORK/state"
