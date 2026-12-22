@@ -154,7 +154,7 @@ setup_front() {
   secret_field hoss-front-ca 'tls\.crt' >"$FRONT_TMP/ca.crt"; ( umask 077; secret_field hoss-front-ca 'tls\.key' >"$FRONT_TMP/ca.key" )
   local have_bind; have_bind=$(k -n monitoring get secret hoss-front-tls -o 'jsonpath={.metadata.annotations.hoss\.io/bind}' 2>/dev/null || true)
   secret_field hoss-front-tls 'tls\.crt' >"$FRONT_TMP/leaf.crt" || true
-  if [ "$have_bind" != "$bind" ] || ! openssl x509 -in "$FRONT_TMP/leaf.crt" -noout -checkend 2592000 >/dev/null 2>&1; then
+  if [ "$have_bind" != "$bind" ] || ! openssl x509 -in "$FRONT_TMP/leaf.crt" -noout -checkend 2592000 >/dev/null 2>&1 || ! openssl verify -CAfile "$FRONT_TMP/ca.crt" "$FRONT_TMP/leaf.crt" >/dev/null 2>&1; then
     printf 'subjectAltName=IP:%s,DNS:hoss-front.local\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$bind" >"$FRONT_TMP/ext"
     ( umask 077
       openssl req -newkey rsa:3072 -nodes -keyout "$FRONT_TMP/leaf.key" -out "$FRONT_TMP/leaf.csr" -subj "/CN=hoss-front" >/dev/null 2>&1 &&
@@ -175,13 +175,16 @@ setup_front() {
     def tok($n): if $n == "prometheus" then $ENV.PTOKEN else $ENV.LTOKEN end;
     "{\n  admin off\n  auto_https off\n  persist_config off\n}\n",
     (.front.endpoints | to_entries[] | .key as $n | .value as $e |
-      "https://:\($ports[$n]) {\n  bind \($bind)\n  tls /etc/hoss-front-tls/tls.crt /etc/hoss-front-tls/tls.key\n" +
+      "https://:\($ports[$n]) {\n  bind \($bind)\n  tls /etc/hoss-front-tls/tls.crt /etc/hoss-front-tls/tls.key\n  header Strict-Transport-Security \"max-age=31536000\"\n" +
       (if $e.auth == "backend" then "  reverse_proxy \($e.upstream)\n"
        else "  @authed header Authorization \"Bearer \(tok($n))\"\n  handle @authed {\n    @allowed path \($e.paths | join(" "))\n    handle @allowed {\n      reverse_proxy \($e.upstream) {\n        header_up -Authorization\n      }\n    }\n    handle {\n      respond \"forbidden\" 403\n    }\n  }\n  handle {\n    respond \"unauthorized\" 401\n  }\n" end) + "}\n")' "$INV" >"$FRONT_TMP/Caddyfile" \
     || front_fail "cannot generate the front configuration"
   unset PTOKEN LTOKEN
   k -n monitoring create secret generic hoss-front-config --from-file=Caddyfile="$FRONT_TMP/Caddyfile" --dry-run=client -o yaml | apply_stdin_secret
   k apply --server-side --force-conflicts -f "$APPS/$fm" >/dev/null || front_fail "applying the front manifest failed"
+  # externally advertised HTTPS root URLs, derived from the validated profile address/ports (never from Git/ISO)
+  k -n gitea set env deployment/gitea "GITEA__server__ROOT_URL=https://$bind:$(jq -r '.gitea' <<<"$ports_json")/" >/dev/null || front_fail "cannot set the Gitea root URL"
+  k -n monitoring set env deployment/grafana "GF_SERVER_ROOT_URL=https://$bind:$(jq -r '.grafana' <<<"$ports_json")/" >/dev/null || front_fail "cannot set the Grafana root URL"
   # roll the pod when its config or certificate changed (Secret volume updates are not picked up by Caddy on their own)
   local h; h=$(cat "$FRONT_TMP/Caddyfile" "$FRONT_TMP/leaf.crt" | sha256sum | cut -c1-32)
   k -n monitoring patch deployment hoss-front --type merge -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"hoss.io/front-config\":\"$h\"}}}}}" >/dev/null \

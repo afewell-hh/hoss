@@ -496,6 +496,15 @@ class FrontTests(unittest.TestCase):
         self.assertIn("header_up -Authorization", c)                 # the front's credential is not forwarded to the backend
         for forbidden in ("/-/reload", "/-/quit", "/api/v1/admin", "/loki/api/v1/delete", "enable-lifecycle"):
             self.assertNotIn(forbidden, c)
+        self.assertEqual(c.count('header Strict-Transport-Security "max-age=31536000"'), 5)   # HSTS on every listener
+
+    def test_advertised_urls_come_from_the_validated_profile_and_are_https(self):
+        self.cfg()
+        self.assertEqual(self.b.run().returncode, 0)
+        calls = h.slurp(os.path.join(self.b.state, "calls"))
+        self.assertIn(f"GITEA__server__ROOT_URL=https://192.0.2.10:{PORTS['gitea']}/", calls)
+        self.assertIn(f"GF_SERVER_ROOT_URL=https://192.0.2.10:{PORTS['grafana']}/", calls)
+        self.assertNotIn("http://192.0.2.10", calls)
         self.assertIn("path /api/v1/write /api/v1/query", c)
         self.assertIn("/loki/api/v1/push", c)
         self.assertIn("reverse_proxy gitea-http.gitea.svc.cluster.local:3000", c)   # UIs keep their own per-install login

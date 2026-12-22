@@ -24,3 +24,5 @@ initChownData:
     registry: docker.io
     repository: library/busybox
     tag: "1.37.0"
+grafana.ini:
+  security: {cookie_secure: true, cookie_samesite: lax}   # login cookie is Secure (only ever served through the TLS front)

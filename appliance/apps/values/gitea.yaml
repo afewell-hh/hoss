@@ -13,10 +13,10 @@ gitea:
     passwordMode: initialOnlyNoReset
   config:
     database: {DB_TYPE: sqlite3}
-    session: {PROVIDER: memory}
+    session: {PROVIDER: memory, COOKIE_SECURE: true}   # login session cookie is Secure (only ever served through the TLS front)
     cache: {ADAPTER: memory}
     queue: {TYPE: level}
-    server: {ROOT_URL: "http://gitea-http.gitea.svc.cluster.local:3000/"}
+    server: {ROOT_URL: "https://gitea-http.gitea.svc.cluster.local:3000/"}
     service: {DISABLE_REGISTRATION: true}
     metrics: {ENABLED: false}
 persistence:

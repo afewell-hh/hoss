@@ -316,5 +316,18 @@ node `inventory.json` `front` block.
 
 **Limits.** Not run against real k3s, Caddy or containerd (stub-k3s tests plus real `openssl` only). hostNetwork port binding, Caddyfile
 acceptance by Caddy 2.10.2 and header-matcher behaviour are unverified at runtime. The Caddyfile Secret contains the tokens (it is a Secret,
-root-readable through the API). Gitea's `ROOT_URL` is still the static placeholder, so Gitea-generated absolute links may not match the
+root-readable through the API). Gitea/Grafana root URLs are set at install time (`set env`) from the validated profile; whether Gitea picks up `GITEA__server__ROOT_URL` is unverified at runtime. Previously the placeholder could mismatch the
 external address. IPv4 only. In-cluster pods can still reach every backend (no NetworkPolicy). Tokens are not rotated automatically.
+
+### 13. Cookie, HSTS and root-URL hardening (security thread 5010903884)
+
+- Gitea `session.COOKIE_SECURE=true` and Grafana `security.cookie_secure=true` are set in the values, so login cookies carry `Secure`.
+  Over the front's HTTPS they are accepted; a plaintext hit on a listener never gets a session cookie that a browser will send back over HTTP.
+- Every front listener sends `Strict-Transport-Security: max-age=31536000`.
+- `hoss-apps-install.sh` sets `GITEA__server__ROOT_URL` and `GF_SERVER_ROOT_URL` to `https://<bind_address>:<port>/` from the validated
+  front config on every boot (idempotent; unchanged values do not roll the pods).
+- Tests: `test_login_session_cookies_are_secure` (real render), the Caddyfile HSTS-count test and
+  `test_advertised_urls_come_from_the_validated_profile_and_are_https`. Not run here (python denied); unverified: real browser cookie behaviour.
+- Operators using the loopback `port-forward` over plain HTTP: browsers treat localhost as a secure context for `Secure` cookies; curl-based proofs use Basic auth and are unaffected.
+- 5010717328 (leaf not reissued when CA changes): the leaf is now also reissued when `openssl verify -CAfile <current CA>` fails. No dedicated regression added (unrun).
+- Still open, not fixed here: 5010689778 (front readiness check) and 5010717324 (chart-cache cleanup skips the ancestor check).

@@ -110,6 +110,10 @@ class RealRenderTests(unittest.TestCase):
         self.assertIn("name: gitea-admin", self.out["gitea"])
         self.assertIn("grafana-admin", self.out["grafana"])
 
+    def test_login_session_cookies_are_secure(self):
+        self.assertRegex(self.out["gitea"], r"(?i)COOKIE_SECURE.{0,6}true")
+        self.assertIn("cookie_secure = true", self.out["grafana"])
+
     def test_every_service_is_cluster_internal_and_has_no_management_endpoint(self):
         import yaml
         for name, text in self.out.items():
