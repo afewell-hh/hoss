@@ -597,6 +597,16 @@ def main_front(argv=None):
     if os.getpid() != 1:
         sys.stderr.write("hoss-broker: refusing to run: not PID 1 of a private PID namespace\n")
         return 78
+    if os.geteuid() != 0:
+        sys.stderr.write("hoss-broker: must run as root; refusing to start\n")
+        return 78
+    # Stage ALL trusted material from the single control bundle BEFORE anything is bound or started. No fallback to pre-staged files.
+    try:
+        import hoss_front_stage
+        hoss_front_stage.stage_from_bundle()
+    except Exception as e:          # StageError or an import/IO problem: never continue with unvalidated material
+        sys.stderr.write(f"hoss-broker: trusted-material staging failed: {e}; refusing to start\n")
+        return 78
     ok = os.geteuid() == 0 and check_chain(CONTROL_ROOT, BOUNDARY, 0) and check_chain(SOCK_DIR, BOUNDARY, 0) \
         and check_path(SOCK_DIR, 0, 0o711, "d") and check_chain(FRONT_KEYS_DIR, BOUNDARY, 0) and check_chain(FRONT_ETC, BOUNDARY, 0) \
         and check_chain(os.path.dirname(FRONT_HOSTKEY), BOUNDARY, 0) and check_path(FRONT_HOSTKEY, 0, 0o600, "f") \

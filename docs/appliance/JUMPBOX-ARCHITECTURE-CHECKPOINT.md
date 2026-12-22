@@ -199,3 +199,23 @@ and every key are staged at runtime, `/etc/passwd|group|shadow` are symlinks int
   wrong-pin refusal; 4 live relays and a refused fifth (rc 75); graceful `docker stop` (exit 70, bounded) and `kill -9` of PID 1 leave no
   transports before a new front; ownership-scoped cleanup with absence JSON. Limits: Docker on a shared kernel, not Flatcar/k3s; the backend
   is a plain sshd container; pre-existing component fixture is intact and independent.
+
+## Step 5: frontend trusted-material staging (UNINSTALLED, installed=false; topology replicas stay 0)
+
+The frontend no longer relies on pre-staged control files. `image/hoss_front_stage.py` (called by `hoss_broker.main_front` after the PID-1 and
+root checks and BEFORE the broker binds or sshd starts) reads ONE bundle `/run/hoss/bundle/bundle.json` (read-only mount, root-owned,
+not group/other-writable, <= 256 KiB, read once = one snapshot; a Secret-style symlink is accepted only if it resolves inside the same
+directory), validates it fully in memory, then wipes and re-creates `/run/hoss/front` (a restarted container never trusts old files):
+`etc/{passwd,group,shadow}`, `keys/<name>`, `relay/<uid>.{conf,key,kh}` (root:19001 0640; keys are checked with `ssh-keygen -y` at 0600 first),
+`sshd/ssh_host_ed25519_key` (0600, taken from the bundle, never generated), `broker/` (0711). No fallback to pre-staged files: any
+failure exits 78 and serves nothing. No env/argv paths, no tokens, no API access; errors never include key material.
+
+Bundle schema `hoss.front-bundle/v1` (JSON; duplicate/unknown keys, NaN and wrong types rejected):
+`{"schema", "host_key": <OpenSSH ed25519 PEM>, "identities": [1..8 x {"name" ^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$, "uid" int 20001..3999999999,
+"gen" [A-Za-z0-9-]{8,64}, "authorized_keys": [1..16 unique plain ssh-ed25519/ssh-rsa keys, no options], "relay_key": <PEM>,
+"backend_host": DNS name, "backend_pin": "ssh-ed25519 AAAA...", "backend_user": optional, default "op"}]}`. Names/uids unique; names colliding with
+base-image accounts/groups and uids of base accounts, 19001 (transport) or 20000 are rejected. Backend port is fixed 2200.
+Producer (next slice, host orchestration): persist the front host key, publish the whole bundle atomically, and replace front + all
+backends together on any change (no live reload; routes are immutable per container lifetime). Not done here: host publication, change
+detection, manifests/replicas, installer wiring. Tests: `test_jumpbox_front_stage.py` (unit, unprivileged tmpdir, needs ssh-keygen),
+`test_jumpbox_front_runtime.py` (opt-in; the fixture now supplies only the bundle). Rollback: revert this commit.

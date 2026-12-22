@@ -14,9 +14,9 @@ RUN apk add --no-cache python3 openssh-server openssh-client \
  && rm /etc/passwd /etc/group /etc/shadow \
  && ln -s /run/hoss/front/etc/passwd /etc/passwd && ln -s /run/hoss/front/etc/group /etc/group && ln -s /run/hoss/front/etc/shadow /etc/shadow
 COPY sshd_config.front /etc/hoss/sshd_config.front
-COPY hoss_broker.py hoss_front_entry.py /opt/hoss/
+COPY hoss_broker.py hoss_front_stage.py hoss_front_entry.py /opt/hoss/
 COPY hoss_front_client.py /usr/local/bin/hoss-front
-RUN chmod 0644 /etc/hoss/sshd_config.front /opt/hoss/hoss_broker.py /opt/hoss/hoss_front_entry.py \
+RUN chmod 0644 /etc/hoss/sshd_config.front /opt/hoss/hoss_broker.py /opt/hoss/hoss_front_stage.py /opt/hoss/hoss_front_entry.py \
  && chmod 0755 /usr/local/bin/hoss-front /opt /opt/hoss /etc/hoss
 EXPOSE 2200
 # broker = PID 1 of the container's private PID namespace; it supervises sshd (see hoss_broker.main_front). No arguments, no env.

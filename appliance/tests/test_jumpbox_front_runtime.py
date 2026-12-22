@@ -40,7 +40,7 @@ CAPS_MASK = "00000000000400e1"             # bits 0 CHOWN, 5 KILL, 6 SETGID, 7 S
 ZERO = "0" * 16
 POPULATE_CAPS = ("CHOWN",)
 DEADLINE = 570
-SRC_FILES = ("Containerfile.front", "sshd_config.front", "hoss_broker.py", "hoss_front_entry.py", "hoss_front_client.py")
+SRC_FILES = ("Containerfile.front", "sshd_config.front", "hoss_broker.py", "hoss_front_stage.py", "hoss_front_entry.py", "hoss_front_client.py")
 SIDE_DOCKERFILE = """FROM %(base)s
 LABEL hossjb-front=%(run)s
 RUN apk add --no-cache openssh-server openssh-client \\
@@ -179,25 +179,14 @@ class FrontRuntime(unittest.TestCase):
             sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hossjb-front", "-f", os.path.join(keys, n), check=True)
         rd = lambda n: open(os.path.join(keys, n), "rb").read()
         pub = lambda n: open(os.path.join(keys, n + ".pub")).read().split()[:2]
-        base_passwd = sh("docker", "run", "--rm", "--network", "none", "--entrypoint", "cat", cls.image, "/usr/share/hoss/passwd", check=True).stdout
-        base_group = sh("docker", "run", "--rm", "--network", "none", "--entrypoint", "cat", cls.image, "/usr/share/hoss/group", check=True).stdout
-        base_shadow = sh("docker", "run", "--rm", "--network", "none", "--entrypoint", "cat", cls.image, "/usr/share/hoss/shadow", check=True).stdout
         users = {20001: "p1", 20002: "p2", 20003: "p3"}
-        passwd = base_passwd + "".join(f"{n}:x:{u}:20000:operator:/var/empty:/bin/sh\n" for u, n in users.items()).encode()
-        shadow = base_shadow + "".join(f"{n}:*:19000:0:99999:7:::\n" for n in users.values()).encode()
-        ctl = [("front", None, 0o755, 0, True), ("front/broker", None, 0o711, 0, True), ("front/relay", None, 0o755, 0, True),
-               ("front/keys", None, 0o755, 0, True), ("front/etc", None, 0o755, 0, True), ("front/sshd", None, 0o700, 0, True),
-               ("front/etc/passwd", passwd, 0o644, 0, False), ("front/etc/group", base_group, 0o644, 0, False),
-               ("front/etc/shadow", shadow, 0o600, 0, False), ("front/sshd/ssh_host_ed25519_key", rd("fronthost"), 0o600, 0, False),
-               ("inspect.py", INSPECT.encode(), 0o644, 0, False)]
-        for u, n in users.items():
-            ctl.append((f"front/keys/{n}", (" ".join(pub(f"c{u}")) + "\n").encode(), 0o644, 0, False))
-            kh_key = pub("wrongkey") if u == 20003 else pub("backhost")
-            op = "op2" if u == 20002 else "op1"
-            conf = (f"Host backend\n  HostName {cls.be}\n  Port 2200\n  User {op}\n  IdentityFile /run/hoss/front/relay/{u}.key\n"
-                    f"  UserKnownHostsFile /run/hoss/front/relay/{u}.kh\n  GlobalKnownHostsFile /dev/null\n  ConnectTimeout 8\n").encode()
-            ctl += [(f"front/relay/{u}.conf", conf, 0o640, 19001, False), (f"front/relay/{u}.key", rd(f"r{u}"), 0o640, 19001, False),
-                    (f"front/relay/{u}.kh", f"[{cls.be}]:2200 {kh_key[0]} {kh_key[1]}\n".encode(), 0o640, 19001, False)]
+        # The front stages EVERYTHING itself from ONE read-only bundle (hoss_front_stage); the fixture no longer pre-stages control files.
+        bundle = {"schema": "hoss.front-bundle/v1", "host_key": rd("fronthost").decode(), "identities": [
+            {"name": n, "uid": u, "gen": f"gen-{n}-0001", "authorized_keys": [" ".join(pub(f"c{u}"))], "relay_key": rd(f"r{u}").decode(),
+             "backend_host": cls.be, "backend_pin": " ".join(pub("wrongkey") if u == 20003 else pub("backhost")),
+             "backend_user": "op2" if u == 20002 else "op1"} for u, n in users.items()]}
+        ctl = [("inspect.py", INSPECT.encode(), 0o644, 0, False)]
+        bnd = [("bundle.json", json.dumps(bundle).encode(), 0o644, 0, False)]
         be = [("ssh_host_ed25519_key", rd("backhost"), 0o600, 0, False),
               ("ak_op1", "".join(f"{p[0]} {p[1]}\n" for p in (pub("r20001"), pub("r20003"))).encode(), 0o644, 0, False),
               ("ak_op2", f"{pub('r20002')[0]} {pub('r20002')[1]}\n".encode(), 0o644, 0, False)]
@@ -205,6 +194,8 @@ class FrontRuntime(unittest.TestCase):
         cl = [(f"c{u}", rd(f"c{u}"), 0o600, 0, False) for u in users] + \
              [("known_hosts", f"[{cls.front}]:2200 {fh[0]} {fh[1]}\n".encode(), 0o644, 0, False)]
         cls._populate(cls.vol_ctl, "/run/hoss", ctl)
+        cls.vol_bnd = cls.vol_ctl + "-bundle"
+        cls._populate(cls.vol_bnd, "/run/hoss/bundle", bnd)
         cls._populate(cls.vol_be, "/etc/hoss-backend", be)
         cls._populate(cls.vol_cl, "/keys", cl)
         cls._mk("container", cls.be, "docker", "run", "-d", "--name", cls.be, "--label", cls.lbl, "--network", cls.net, "--read-only",
@@ -291,7 +282,7 @@ class FrontRuntime(unittest.TestCase):
             cls.created.discard(("container", cls.front))
         r = sh("docker", "run", "-d", "--name", cls.front, "--label", cls.lbl, "--network", cls.net, "--read-only",
                "--tmpfs", "/tmp:size=8m,mode=0700", "--cap-drop", "ALL", *[x for c in FRONT_CAPS for x in ("--cap-add", c)],
-               "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "256m", "-v", f"{cls.vol_ctl}:/run/hoss", cls.image, timeout=60)
+               "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "256m", "-v", f"{cls.vol_ctl}:/run/hoss", "-v", f"{cls.vol_bnd}:/run/hoss/bundle:ro", cls.image, timeout=60)
         self.assertEqual(r.returncode, 0, "front container failed to start (name collision or docker error); nothing foreign was removed")
         cls.created.add(("container", cls.front))
         end = time.monotonic() + 60
