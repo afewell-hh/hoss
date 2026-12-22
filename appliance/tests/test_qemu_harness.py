@@ -785,8 +785,20 @@ class SecretLeakTests(Base):
         self.assertTrue(leaks[0].startswith("journal/dmesg via SYSLOG_IDENTIFIER"))
 
     def test_wired_into_positive_path(self):
+        import inspect
+        # Per-path wiring (no global count): positive path (main) and jumpbox path each scan after boot1 AND after power-off.
+        pos = inspect.getsource(gate.main)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 {name} boot1", seed)', pos)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 {name} after power-off", seed)', pos)
+        self.assertEqual(pos.count("check_no_secret_leaks(lab, vm,"), 2)
+        jb = inspect.getsource(gate.jumpbox_acceptance)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 J {name} boot1", seed)', jb)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 J {name} after power-off", seed)', jb)
+        self.assertEqual(jb.count("check_no_secret_leaks(lab, vm,"), 2)
+        # the definition exists exactly once and these four calls are the only call sites in the module
         src = open(gate.__file__).read()
-        self.assertEqual(src.count("check_no_secret_leaks(lab, vm,"), 3)  # definition + 2 call sites
+        self.assertEqual(src.count("def check_no_secret_leaks(lab, vm, tag, seed)"), 1)
+        self.assertEqual(src.count("check_no_secret_leaks(lab, vm,"), 5)
 
 
 class PersistenceTests(Base):
