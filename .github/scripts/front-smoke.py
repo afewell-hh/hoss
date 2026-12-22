@@ -95,12 +95,13 @@ def main():
             )
             assert started.returncode == 0, "pinned front container failed to start"
             context = ssl.create_default_context(cafile=str(Path(fixture.b.front_pub) / "ca.crt"))
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
 
             def request(service, path, token=None, method="GET"):
                 headers = {"Authorization": "Bearer " + token} if token is not None else {}
                 req = urllib.request.Request("https://127.0.0.1:" + str(ports[service]) + path, headers=headers, method=method)
                 try:
-                    with urllib.request.urlopen(req, context=context, timeout=3) as response:
+                    with opener.open(req, timeout=3) as response:
                         return response.status, response.headers
                 except urllib.error.HTTPError as error:
                     try:
@@ -109,13 +110,26 @@ def main():
                         error.close()
 
             deadline = time.monotonic() + 30
+            last_problem = "no response"
             while True:
                 try:
-                    if request("prometheus", "/api/v1/query")[0] == 401:
+                    code = request("prometheus", "/api/v1/query")[0]
+                    last_problem = "HTTP " + str(code)
+                    if code == 401:
                         break
-                except (OSError, urllib.error.URLError):
-                    pass
-                assert time.monotonic() < deadline, "front never became reachable over verified TLS"
+                except (OSError, urllib.error.URLError) as error:
+                    last_problem = type(error).__name__ + ": " + str(getattr(error, "reason", error))
+                if time.monotonic() >= deadline:
+                    state = command("docker", "inspect", "--format", "{{.State.Status}} exit={{.State.ExitCode}}", container)
+                    logs = command("docker", "logs", "--tail", "15", container)
+                    diagnostic = logs.stdout + logs.stderr
+                    for endpoint in ("prometheus", "loki"):
+                        token = (secrets / ("monitoring.hoss-front-auth." + endpoint + "-token")).read_text().strip()
+                        if token:
+                            diagnostic = diagnostic.replace(token, "[synthetic credential redacted]")
+                    print("Front startup diagnostic: " + state.stdout.strip() + "; " + last_problem, file=sys.stderr)
+                    print(diagnostic[-3000:], file=sys.stderr)
+                    raise AssertionError("front never became reachable over verified TLS")
                 time.sleep(0.2)
             checks = 0
             for name, path, method in (("prometheus", "/api/v1/query", "GET"), ("prometheus", "/api/v1/write", "POST"), ("loki", "/loki/api/v1/query_range", "GET"), ("loki", "/loki/api/v1/push", "POST")):
