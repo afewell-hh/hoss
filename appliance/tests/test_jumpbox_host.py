@@ -123,6 +123,24 @@ class HostAgent(unittest.TestCase):
         self.assertIn("operation deadline exceeded", r.stderr)   # watchdog survived long enough to report and to TERM the command
         self.assertLess(time.time() - t0, 30)
 
+    def test_storage_failure_in_retirement_does_not_block_revocation(self):
+        self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)
+        self.assertEqual(self.run_agent("add", "bob", self.keyf).returncode, 0)
+        old = self.uid("alice")
+        # a regular file where the retirement directory must be: mkdir/cp fail like a storage-write failure would
+        open(os.path.join(self.state, "retired"), "w").write("x")
+        r = self.run_agent("remove", "alice")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("retirement", r.stderr)
+        self.assertEqual(self.secrets(), ["bob"])                       # access withdrawn anyway
+        self.assertFalse(os.path.exists(os.path.join(self.state, "operators", "alice")))
+        # uid stays reserved (never reused) even though the retirement record could not be written
+        held = [d for d in os.listdir(os.path.join(self.state, "operators")) if d.startswith(".removed-alice")]
+        self.assertEqual(len(held), 1)
+        os.unlink(os.path.join(self.state, "retired"))
+        self.assertEqual(self.run_agent("add", "carol", self.keyf).returncode, 0)
+        self.assertGreater(int(self.uid("carol")), int(old))
+
     def test_normal_exit_returns_promptly_with_captured_output(self):
         # default (1200 s) deadline: if the watchdog's sleep inherited the capture pipes, communicate() would block ~20 min
         t0 = time.time()

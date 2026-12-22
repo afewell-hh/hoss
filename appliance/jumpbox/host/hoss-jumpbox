@@ -26,6 +26,19 @@ KCTO=${HOSS_KC_TIMEOUT:-60}
 kc() { timeout -k 5 "$KCTO" "$K3S" kubectl "$@" 9>&-; }
 die() { echo "hoss-jumpbox: $*" >&2; exit 1; }
 WATCHDOG=""
+# Pure-bash /proc walk (no procps dependency): print every descendant pid of $1, deepest first, skipping $2 and its subtree.
+descendants() {
+  local root=$1 skip=$2 f pid line ppid c
+  local -a kids=()
+  for f in /proc/[0-9]*/stat; do
+    pid=${f#/proc/}; pid=${pid%/stat}
+    line=$(<"$f") 2>/dev/null || continue
+    line=${line##*) }                     # comm may contain spaces/parens: drop everything through the last ") "
+    read -r _ ppid _ <<<"$line"
+    if [ "$ppid" = "$root" ] && [ "$pid" != "$skip" ]; then kids+=("$pid"); fi
+  done
+  for c in "${kids[@]}"; do descendants "$c" "$skip"; echo "$c"; done
+}
 # Whole-operation deadline for lock-holding commands: the watchdog closes the lock fd first (so it never keeps the lock alive),
 # then terminates this process (EXIT trap cleans scratch; the flock is released when the fd closes with the process).
 start_watchdog() {
@@ -36,9 +49,15 @@ start_watchdog() {
     trap 'kill "$sp" 2>/dev/null; exit 0' TERM INT
     wait "$sp" || exit 0
     echo "hoss-jumpbox: operation deadline exceeded; aborting" >&2
-    # Kill the command's children EXCEPT this watchdog (a plain `pkill -P` would hit the watchdog itself before the TERM below).
-    local c; for c in $(pgrep -P "$1" 2>/dev/null); do [ "$c" = "$me" ] || kill -KILL "$c" 2>/dev/null; done
-    kill -TERM "$1" 2>/dev/null; sleep 2; kill -KILL "$1" 2>/dev/null
+    # Freeze the command first (it cannot spawn replacements), kill its WHOLE descendant tree (timeout -> kubectl -> sleep ...,
+    # whose inherited stdout/stderr would otherwise keep the caller's capture pipes open), then let it exit through its EXIT
+    # trap (scratch cleanup, lock fd closes with the process). The watchdog itself is excluded from the sweep.
+    kill -STOP "$1" 2>/dev/null
+    local v; for v in $(descendants "$1" "$me"); do kill -KILL "$v" 2>/dev/null; done
+    kill -TERM "$1" 2>/dev/null; kill -CONT "$1" 2>/dev/null
+    local _i; for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 "$1" 2>/dev/null || exit 0; sleep 0.1; done
+    for v in $(descendants "$1" "$me"); do kill -KILL "$v" 2>/dev/null; done
+    kill -KILL "$1" 2>/dev/null
     exit 0
   ) &
   WATCHDOG=$!
@@ -83,7 +102,7 @@ persist_replace() { sync && mv -f "$1" "$2" && sync; }
 # Fails closed on unreadable/corrupt/missing counters when existing or retired identities make initialization unsafe.
 reserve_uid() {
   local f v max=20000 have=0 next
-  for f in "$OPS"/*/uid "$STATE"/retired/*.uid; do
+  for f in "$OPS"/*/uid "$OPS"/.removed-*/uid "$STATE"/retired/*.uid; do
     [ -e "$f" ] || continue
     have=1
     v=$(cat "$f") || { echo "hoss-jumpbox: cannot read allocated uid state" >&2; return 1; }
@@ -184,10 +203,22 @@ remove() {
   [ $# -eq 1 ] || die "usage: hoss-jumpbox remove NAME"
   [[ $1 =~ $NAME_RE ]] || die "invalid operator name"
   [ -d "$OPS/$1" ] || die "no such operator"
-  mkdir -p "$STATE/retired"; cp "$OPS/$1/uid" "$STATE/retired/$1.uid"   # uids are never reused for a different name
-  sync || die "could not persist uid retirement; operator not removed"
-  rm -rf "${OPS:?}/$1"
-  reconcile
+  # 1. WITHDRAW ACCESS FIRST: an in-place rename (no new space needed) takes the operator out of the desired state. Dot-dirs are
+  #    ignored by reconcile but still count for uid allocation (reserve_uid), so the uid can never be reused while it sits here.
+  local gone="$OPS/.removed-$1.$$"
+  mv "$OPS/$1" "$gone" || die "could not withdraw operator $1 (nothing changed)"
+  # 2. revoke in the cluster (always attempted, whatever happens to the retirement record below)
+  local rc_rec=0 rc_rec_msg=""
+  { mkdir -p "$STATE/retired" && cp "$gone/uid" "$STATE/retired/$1.uid" && sync; } 2>/dev/null || { rc_rec=1; rc_rec_msg="could not persist the uid retirement record"; }
+  local rc_rec2=0
+  # (subshell: reconcile's die() must not skip step 3; the subshell has its own scratch cleanup)
+  ( trap 'rm -rf "${TMPD:-}"' EXIT; reconcile ) || rc_rec2=$?
+  # 3. drop the withdrawn copy only once the retirement record is durable; otherwise it stays as the (counted) uid reservation
+  if [ "$rc_rec" -eq 0 ]; then rm -rf "${gone:?}"; else
+    echo "hoss-jumpbox: $rc_rec_msg; operator $1 WAS revoked, its uid stays reserved in $gone (fix storage, then rerun remove cleanup by deleting that directory)" >&2
+  fi
+  [ "$rc_rec" -eq 0 ] || exit 1
+  return "$rc_rec2"
 }
 
 list() { for d in "$OPS"/*/; do [ -d "$d" ] && basename "$d"; done || true; }

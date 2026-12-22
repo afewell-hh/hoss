@@ -1259,6 +1259,14 @@ class JumpboxModeWiringTests(Base):
         self.assertIn("guest egress blocked", vn)
         self.assertIn("images imported from airgap tarball", vn)
 
+    def test_jumpbox_mode_runs_t8_leak_scan_on_its_own_install(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "qemu_offline_boot_test.py")).read()
+        body = src[src.index("def jumpbox_acceptance("):src.index("def main(")]
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 J {name} boot1", seed)', body)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 J {name} after power-off", seed)', body)
+        # the seed passed is the operator-carrying jumpbox seed of this very install
+        self.assertIn('seed = lab.make_seed(name, operators=("alice", "bob"))', body)
+
     def test_default_netdev_has_no_forward_and_stays_restricted(self):
         vm = self.lab.vm("d", "d.qcow2", "v.fd")
         nd = _pairs(vm.args, "-netdev")

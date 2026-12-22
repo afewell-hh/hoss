@@ -1168,6 +1168,8 @@ def jumpbox_acceptance(lab, tar, expect_sha, source_root):
         hostkeys[name] = jb.read_hostkeys(vm)
         wait_until(f"{name} operator SSH", lambda: jb.op("alice", "true")[0] == 0, JB_READY_DEADLINE, 5)
         jumpbox_checks(lab, vm, jb, f"J {name}")
+        # T8 against this jumpbox ISO's own installed state (operators/ledger/homes/audit log included in the scanned dirs)
+        check_no_secret_leaks(lab, vm, f"T8 J {name} boot1", seed)
 
         # persistent state for bob (alice is the lifecycle subject below)
         rc, out, err = jb.op("bob", "printf 'm-%s\\n' $RANDOM$RANDOM > ~/.accept-marker && kubectl config set-context fabric-x --cluster=hoss --user=hoss >/dev/null && cat ~/.accept-marker")
@@ -1226,6 +1228,8 @@ def jumpbox_acceptance(lab, tar, expect_sha, source_root):
             lab.step(f"J {name}: get nodes Ready after {kind}", rc == 0 and re.search(r"\sReady\s", out) is not None)
             lab.step(f"J {name}: re-added alice still logs in after {kind}", jb.op("alice", "id -u")[1] == str(uid2))
             lab.step(f"J {name}: same node identity after {kind}", identity(vm) == ids[name])
+            if kind == "power-off":
+                check_no_secret_leaks(lab, vm, f"T8 J {name} after power-off", seed)
             check_no_failed_units(lab, vm, f"J {name} {kind}")
         vm.kill()
         lab.save_log(vm)
