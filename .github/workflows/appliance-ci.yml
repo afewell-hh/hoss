@@ -16,6 +16,11 @@ on:
       - '.github/scripts/import-app-images.py'
   workflow_dispatch:
     inputs:
+      apps_runtime:
+        description: Exercise all five real services, data and container restart using a fresh pinned k3s test cluster
+        required: false
+        default: false
+        type: boolean
       real_apps_bundle:
         description: Build and replay the complete pinned application bundle with real OCI images
         required: false
@@ -38,7 +43,7 @@ jobs:
   application-tests:
     name: application packaging tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: ${{ inputs.apps_runtime && 70 || 15 }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -128,7 +133,7 @@ jobs:
       - name: Exercise real pinned front TLS, authentication and local backend routing
         run: timeout --kill-after=10s 180s python3 .github/scripts/front-smoke.py
       - name: Build the complete application bundle and replay it without fetching
-        if: github.event_name == 'workflow_dispatch' && inputs.real_apps_bundle
+        if: github.event_name == 'workflow_dispatch' && (inputs.real_apps_bundle || inputs.apps_runtime)
         working-directory: appliance/apps
         run: |
           set -Eeuo pipefail
@@ -168,12 +173,12 @@ jobs:
           tar -C "$bundle_out" -cf "$RUNNER_TEMP/hoss-apps-bundle.tar" .
           sha256sum "$RUNNER_TEMP/hoss-apps-bundle.tar" | tee "$RUNNER_TEMP/hoss-apps-bundle.sha256"
       - name: Import all real archives into pinned k3s containerd
-        if: github.event_name == 'workflow_dispatch' && inputs.real_apps_bundle
+        if: github.event_name == 'workflow_dispatch' && (inputs.real_apps_bundle || inputs.apps_runtime)
         run: |
           set -Eeuo pipefail
           timeout -k 15 600 python3 .github/scripts/import-app-images.py "$RUNNER_TEMP/hoss-apps-real" | tee "$RUNNER_TEMP/hoss-apps-import-report.jsonl"
       - name: Clean up application import test containers
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.real_apps_bundle
+        if: always() && github.event_name == 'workflow_dispatch' && (inputs.real_apps_bundle || inputs.apps_runtime)
         run: |
           set -Eeuo pipefail
           for container in $(docker ps -a --format '{{.Names}}'); do
@@ -181,8 +186,40 @@ jobs:
           done
           remaining=$(docker ps -a --format '{{.Names}}' | awk '/^hossapps-import-/ {print}')
           test -z "$remaining"
+      - name: Exercise five real services and data across a local container restart
+        if: github.event_name == 'workflow_dispatch' && inputs.apps_runtime
+        run: |
+          set -Eeuo pipefail
+          tools_dir="$RUNNER_TEMP/hoss-apps-runtime-bin"
+          mkdir -p "$tools_dir" "$RUNNER_TEMP/hoss-apps-runtime"
+          curl -fsSL --retry 3 -o "$tools_dir/kubectl" https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl
+          echo '9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c  '"$tools_dir/kubectl" | sha256sum -c -
+          chmod 0755 "$tools_dir/kubectl"
+          export PATH="$tools_dir:$PATH"
+          kubectl version --client
+          sudo -n env PATH="$PATH" PYTHONPATH="$GITHUB_WORKSPACE/appliance/apps" TMPDIR="$RUNNER_TEMP/hoss-apps-runtime" \
+            timeout -k 30 3420 python3 -m hossapps.runtime "$RUNNER_TEMP/hoss-apps-real" \
+            --outer-timeout 3300 --evidence "$RUNNER_TEMP/hoss-apps-runtime.json"
+      - name: Clean up real application runtime resources
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.apps_runtime
+        run: |
+          set -Eeuo pipefail
+          for container in $(docker ps -a --format '{{.Names}}'); do
+            case "$container" in hossapps-rt-*) docker rm -f -v "$container";; esac
+          done
+          remaining=$(docker ps -a --format '{{.Names}}' | awk '/^hossapps-rt-/ {print}')
+          test -z "$remaining"
+          sudo rm -rf -- "$RUNNER_TEMP/hoss-apps-runtime"
+      - name: Retain sanitized module-runtime evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.apps_runtime
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-apps-runtime-${{ github.sha }}
+          path: ${{ runner.temp }}/hoss-apps-runtime.json
+          if-no-files-found: warn
+          retention-days: 3
       - name: Retain unpublished application test input and provenance
-        if: github.event_name == 'workflow_dispatch' && inputs.real_apps_bundle
+        if: github.event_name == 'workflow_dispatch' && (inputs.real_apps_bundle || inputs.apps_runtime)
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: hoss-apps-${{ github.sha }}
