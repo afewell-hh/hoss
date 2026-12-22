@@ -1,0 +1,134 @@
+"""#83 host agent `hoss-jumpbox`: behavioural tests with a fake k3s (state kept in files). Not Flatcar/real-cluster evidence."""
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from helpers import ROOT
+
+AGENT = os.path.join(ROOT, "jumpbox", "host", "hoss-jumpbox")
+KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample alice@laptop"
+
+# Fake `k3s kubectl`: cluster state = $FAKE/secrets/<name> files. `create secret` emits "SECRET <name>", `apply` materialises it.
+# FAIL_TOKEN=<name> makes `create token op-<name>` fail (a refresh failure).
+FAKE = r'''#!/bin/bash
+[ "$1" = kubectl ] && shift
+S=$FAKE/secrets; mkdir -p "$S"
+case "$1 $2" in
+  "get --raw") exit 0;;
+  "get endpointslices") echo 10.0.0.5; exit 0;;
+  "get configmap") echo CAPEM; exit 0;;
+  "get secrets") ls "$S"; exit 0;;
+  "get serviceaccount") exit 0;;
+  "create token") [ "op-${FAIL_TOKEN:-}" = "$3" ] && exit 1; echo TOK; exit 0;;
+  "create secret") echo "SECRET ${4#op-}"; exit 0;;
+  "create serviceaccount"|"create clusterrolebinding") echo NOOP; exit 0;;
+  "label --local") cat; exit 0;;
+  "apply -f") l=$(cat); case "$l" in "SECRET "*) echo x > "$S/${l#SECRET }";; esac; exit 0;;
+  "delete secret") rm -f "$S/${3#op-}"; echo "$3" >> "$FAKE/deleted"; exit 0;;
+  "delete serviceaccount"|"delete clusterrolebinding") exit 0;;
+esac
+exit 0
+'''
+
+
+class HostAgent(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-host-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.state = os.path.join(self.t, "state")
+        self.assets = os.path.join(self.t, "assets")
+        self.fake = os.path.join(self.t, "fake")
+        os.makedirs(self.assets)
+        os.makedirs(self.fake)
+        open(os.path.join(self.assets, "manifests.yaml"), "w").write("kind: x\n")
+        self.k3s = os.path.join(self.t, "k3s")
+        open(self.k3s, "w").write(FAKE)
+        os.chmod(self.k3s, 0o755)
+        self.keyf = os.path.join(self.t, "key.pub")
+        open(self.keyf, "w").write(KEY + "\n")
+
+    def env(self, **kw):
+        e = dict(os.environ, HOSS_JUMPBOX_STATE=self.state, HOSS_JUMPBOX_ASSETS=self.assets, HOSS_K3S=self.k3s,
+                 FAKE=self.fake, HOSS_JUMPBOX_TEST_NONROOT="1", HOSS_API_WAIT="2", HOSS_LOCK_WAIT="60")
+        e.update(kw)
+        return e
+
+    def run_agent(self, *args, **kw):
+        return subprocess.run(["bash", AGENT, *args], env=self.env(**kw), capture_output=True, text=True, timeout=120)
+
+    def popen(self, *args):
+        return subprocess.Popen(["bash", AGENT, *args], env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def secrets(self):
+        d = os.path.join(self.fake, "secrets")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def uid(self, n):
+        return open(os.path.join(self.state, "operators", n, "uid")).read().strip()
+
+    def test_refresh_failure_cannot_skip_revocation(self):
+        for n in ("alice", "bob"):
+            r = self.run_agent("add", n, self.keyf)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.secrets(), ["alice", "bob"])
+        # bob's refresh will now fail; removing alice must still revoke her (failure is reported, not swallowed)
+        r = self.run_agent("remove", "alice", FAIL_TOKEN="bob")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refresh failed for bob", r.stderr)
+        self.assertEqual(self.secrets(), ["bob"])
+        self.assertIn("op-alice", open(os.path.join(self.fake, "deleted")).read())
+
+    def test_one_refresh_failure_does_not_stop_other_operators(self):
+        for n in ("alice", "bob"):
+            self.assertEqual(self.run_agent("add", n, self.keyf).returncode, 0)
+        os.unlink(os.path.join(self.fake, "secrets", "alice"))
+        r = self.run_agent("reconcile", FAIL_TOKEN="bob")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.secrets(), ["alice", "bob"])   # alice republished although bob failed
+
+    def test_simultaneous_adds_get_distinct_durable_uids(self):
+        names = ["op%d" % i for i in range(6)]
+        ps = [self.popen("add", n, self.keyf) for n in names]
+        for p in ps:
+            out, err = p.communicate(timeout=180)
+            self.assertEqual(p.returncode, 0, err)
+        uids = [self.uid(n) for n in names]
+        self.assertEqual(len(set(uids)), len(names), uids)
+        self.assertEqual(sorted(int(u) for u in uids), list(range(20001, 20001 + len(names))))
+        self.assertEqual(open(os.path.join(self.state, "next-uid")).read().strip(), str(20001 + len(names)))
+        self.assertEqual(self.secrets(), sorted(names))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "next-uid.new")))
+        left = [e for e in os.listdir(os.path.join(self.state, "operators")) if e.startswith(".new-")]
+        self.assertEqual(left, [])
+
+    def test_concurrent_add_remove_reconcile_is_coherent(self):
+        self.assertEqual(self.run_agent("add", "keep", self.keyf).returncode, 0)
+        self.assertEqual(self.run_agent("add", "gone", self.keyf).returncode, 0)
+        ps = [self.popen("add", "new1", self.keyf), self.popen("remove", "gone"), self.popen("reconcile"),
+              self.popen("add", "new2", self.keyf)]
+        for p in ps:
+            p.communicate(timeout=180)
+            self.assertEqual(p.returncode, 0)
+        self.assertEqual(self.run_agent("reconcile").returncode, 0)
+        self.assertEqual(self.secrets(), ["keep", "new1", "new2"])
+        self.assertEqual(len({self.uid(n) for n in ("keep", "new1", "new2")}), 3)
+
+    def test_readd_gets_fresh_uid(self):
+        self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)
+        first = self.uid("alice")
+        self.assertEqual(self.run_agent("remove", "alice").returncode, 0)
+        self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)
+        self.assertNotEqual(first, self.uid("alice"))
+
+    def test_corrupt_next_uid_refused(self):
+        os.makedirs(self.state)
+        open(os.path.join(self.state, "next-uid"), "w").write("garbage\n")
+        r = self.run_agent("add", "alice", self.keyf)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "operators", "alice")))
+
+
+if __name__ == "__main__":
+    unittest.main()

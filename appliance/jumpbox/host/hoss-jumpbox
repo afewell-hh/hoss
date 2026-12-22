@@ -28,8 +28,23 @@ wait_api() {
   die "Kubernetes API not ready"
 }
 
+refresh_operator() {   # subshell: a failing step fails this operator only
+  (
+    set -euo pipefail
+    local n=$1 d=$2 ca=$3 tmp=$4
+    kc create serviceaccount "op-$n" -n "$NS" --dry-run=client -o yaml | kc apply -f - >/dev/null
+    kc create clusterrolebinding "hoss-op-$n" --clusterrole=hoss-operator --serviceaccount="$NS:op-$n" --dry-run=client -o yaml | kc apply -f - >/dev/null
+    kc create token "op-$n" -n "$NS" --duration="$TOKEN_TTL" > "$tmp/token"
+    printf '%s\n' "$ca" > "$tmp/ca.crt"
+    cp "$d/authorized_keys" "$tmp/authorized_keys"; cp "$d/uid" "$tmp/uid"
+    kc create secret generic "op-$n" -n "$NS" --from-file=token="$tmp/token" --from-file=ca.crt="$tmp/ca.crt" \
+      --from-file=authorized_keys="$tmp/authorized_keys" --from-file=uid="$tmp/uid" --dry-run=client -o yaml \
+      | kc label --local -f - hoss.dev/operator=true "hoss.dev/operator-name=$n" -o yaml | kc apply -f - >/dev/null
+  )
+}
+
 reconcile() {
-  [ "$(id -u)" -eq 0 ] || die "must run as root"
+  [ "$(id -u)" -eq 0 ] || [ "${HOSS_JUMPBOX_TEST_NONROOT:-}" = 1 ] || die "must run as root"
   mkdir -p "$OPS"; chmod 0700 "$STATE" "$OPS"
   wait_api
   local ip; ip=$(kc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
@@ -50,16 +65,8 @@ reconcile() {
     n=$(basename "$d"); { [[ $n =~ $NAME_RE ]] && ! [[ $n =~ $RESERVED_RE ]]; } || { echo "hoss-jumpbox: skipping invalid operator dir name" >&2; continue; }
     [ -s "$d/authorized_keys" ] && [ -s "$d/uid" ] || { echo "hoss-jumpbox: skipping incomplete operator $n" >&2; continue; }
     have[$n]=1
-    kc create serviceaccount "op-$n" -n "$NS" --dry-run=client -o yaml | kc apply -f - >/dev/null
-    kc create clusterrolebinding "hoss-op-$n" --clusterrole=hoss-operator --serviceaccount="$NS:op-$n" --dry-run=client -o yaml | kc apply -f - >/dev/null
-    kc create token "op-$n" -n "$NS" --duration="$TOKEN_TTL" > "$tmp/token"
-    printf '%s\n' "$ca" > "$tmp/ca.crt"
-    cp "$d/authorized_keys" "$tmp/authorized_keys"; cp "$d/uid" "$tmp/uid"
-    kc create secret generic "op-$n" -n "$NS" --from-file=token="$tmp/token" --from-file=ca.crt="$tmp/ca.crt" \
-      --from-file=authorized_keys="$tmp/authorized_keys" --from-file=uid="$tmp/uid" --dry-run=client -o yaml \
-      | kc label --local -f - hoss.dev/operator=true "hoss.dev/operator-name=$n" -o yaml | kc apply -f - >/dev/null
   done
-  # revoke: anything in the cluster with no operator dir loses its binding, identity and Secret
+  # 1. REVOKE FIRST: pending revocations never wait on (or get skipped by) a fallible refresh of the remaining operators.
   local existing; existing=$(kc get secrets -n "$NS" -l hoss.dev/operator=true -o jsonpath='{range .items[*]}{.metadata.labels.hoss\.dev/operator-name}{"\n"}{end}')
   for n in $existing; do
     [ -n "${have[$n]:-}" ] && continue
@@ -75,6 +82,12 @@ reconcile() {
     kc delete clusterrolebinding "hoss-op-$n" --ignore-not-found >/dev/null
     kc delete serviceaccount "op-$n" -n "$NS" --ignore-not-found >/dev/null
   done
+  # 2. refresh the remaining operators; one operator's failure must not stop the others, and is reported by exit status.
+  local failed=0
+  for n in "${!have[@]}"; do
+    refresh_operator "$n" "$OPS/$n" "$ca" "$tmp" || { echo "hoss-jumpbox: refresh failed for $n" >&2; failed=$((failed+1)); }
+  done
+  [ "$failed" -eq 0 ] || die "$failed operator refresh(es) failed (revocations were already applied)"
   echo "hoss-jumpbox: reconciled ${#have[@]} operator(s)"
 }
 
@@ -96,7 +109,8 @@ add() {
   # Every onboarding gets a NEW unix uid, including a name that returns after `remove`: a recreated identity must never share
   # a uid (credential ownership, home, leftover processes) with a previous generation. Retired uids are never reallocated.
   local next; next=$(cat "$STATE/next-uid" 2>/dev/null || echo 20001)
-  echo "$next" > "$d/uid"; echo $((next+1)) > "$STATE/next-uid"
+  [[ $next =~ ^[0-9]+$ ]] && [ "$next" -ge 20001 ] || { rm -rf "$d"; die "corrupt next-uid state"; }
+  echo "$next" > "$d/uid"; echo $((next+1)) > "$STATE/next-uid.new" && mv -f "$STATE/next-uid.new" "$STATE/next-uid"
   mv "$d" "$OPS/$n"
   reconcile
 }
@@ -114,6 +128,13 @@ list() { for d in "$OPS"/*/; do [ -d "$d" ] && basename "$d"; done || true; }
 
 cmd=${1:-}; shift || true
 case "$cmd" in
-  reconcile) reconcile;; add) add "$@";; remove) remove "$@";; list) list;;
+  reconcile|add|remove)
+    # One host-wide lock, taken once here (never inside add/remove/reconcile, so no nested-lock deadlock):
+    # all state mutation and UID allocation is serialized.
+    mkdir -p "$STATE"; chmod 0700 "$STATE"
+    exec 9>"$STATE/.lock"
+    flock -w "${HOSS_LOCK_WAIT:-600}" 9 || die "could not acquire the state lock"
+    "$cmd" "$@";;
+  list) list;;
   *) die "usage: hoss-jumpbox reconcile|add NAME KEYFILE|remove NAME|list";;
 esac
