@@ -51,6 +51,7 @@ class Stage(unittest.TestCase):
             open(os.path.join(self.base, n), "w").write(c)
         self.bdir = os.path.join(self.t, "bundle")
         os.makedirs(self.bdir)
+        os.makedirs(os.path.join(self.t, "run"))          # the fixture's trusted parent of the boundary (stage creates only the boundary itself)
         self.root = os.path.join(self.t, "run", "hoss", "front")
         self.boundary = os.path.join(self.t, "run", "hoss")
 
@@ -195,10 +196,32 @@ class Stage(unittest.TestCase):
         self.assertEqual(S.FRONT_ROOT, "/run/hoss/front")
 
     def test_no_key_generation_or_api_access_in_stage_module(self):
-        s = open(os.path.join(JB, "hoss_front_stage.py")).read()
-        code = "\n".join(l for l in s.splitlines() if not l.strip().startswith("#"))
-        for banned in ("ssh-keygen\", \"-t", "kubectl", "urllib", "socket", "os.environ", "sys.argv"):
-            self.assertNotIn(banned, code, banned)
+        import ast
+        tree = ast.parse(open(os.path.join(JB, "hoss_front_stage.py")).read())
+        # structural check: documentation (docstrings) and comments are not code
+        doc_ids = set()
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.Module, ast.FunctionDef, ast.ClassDef)) and n.body and isinstance(n.body[0], ast.Expr) \
+                    and isinstance(n.body[0].value, ast.Constant) and isinstance(n.body[0].value.value, str):
+                doc_ids.add(id(n.body[0].value))
+        mods, attrs, strs, keygen_t = set(), set(), [], False
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                mods |= {a.name.split(".")[0] for a in n.names}
+            elif isinstance(n, ast.ImportFrom):
+                mods.add((n.module or "").split(".")[0])
+            elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
+                attrs.add(f"{n.value.id}.{n.attr}")
+            elif isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in doc_ids:
+                strs.append(n.value)
+            elif isinstance(n, ast.List):
+                el = [e.value for e in n.elts if isinstance(e, ast.Constant)]
+                if el[:1] == ["ssh-keygen"] and "-t" in el:
+                    keygen_t = True
+        self.assertFalse(mods & {"socket", "urllib", "http", "ssl", "requests"}, mods)
+        self.assertFalse(attrs & {"os.environ", "sys.argv", "os.getenv"}, attrs)
+        self.assertFalse([x for x in strs if "kubectl" in x or "kubernetes" in x], "API access")
+        self.assertFalse(keygen_t, "key generation")
 
 
 if __name__ == "__main__":

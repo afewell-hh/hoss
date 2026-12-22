@@ -266,4 +266,6 @@ def stage(spec, root=FRONT_ROOT, base_dir=BASE_DIR, boundary=BOUNDARY, owner_uid
 
 def stage_from_bundle(bundle_dir=BUNDLE_DIR, **kw):
     """Read once, validate fully in memory, then stage. Production entry: no arguments."""
-    return stage(parse(read_bundle(bundle_dir), kw.get("base_dir", BASE_DIR)), **kw)
+    # The bundle must be owned by the SAME control owner that owns the staged tree: root (0) in production (no arguments), an explicit
+    # owner_uid only in unprivileged unit fixtures.
+    return stage(parse(read_bundle(bundle_dir, owner=kw.get("owner_uid", 0)), kw.get("base_dir", BASE_DIR)), **kw)
