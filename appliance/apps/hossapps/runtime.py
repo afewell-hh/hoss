@@ -151,7 +151,7 @@ def wrapper_script(name):
         raise HarnessError("unsafe container name")
     return ("#!/bin/sh\n# test plumbing only: `k3s kubectl` -> host kubectl (KUBECONFIG of the test cluster); `k3s ctr` -> inside the test container\n"
             'case "$1" in\n  kubectl) shift; exec kubectl "$@" ;;\n'
-            f'  ctr) exec docker exec -i {shlex.quote(name)} k3s "$@" ;;\n'
+            f'  ctr) shift; exec docker exec -i {shlex.quote(name)} k3s ctr --address /run/k3s/containerd/containerd.sock "$@" ;;\n'
             '  *) echo "unsupported k3s subcommand: $1" >&2; exit 2 ;;\nesac\n')
 
 
@@ -590,7 +590,8 @@ class Runtime:
         finally:
             signal.alarm(0)
             self.finish(status)
-        return 0 if status == "pass" else 1
+        # the verdict is the FINAL post-cleanup result computed by finish(), never the pre-cleanup local status
+        return self.exit_code()
 
     def _interrupt(self, signum, frame):
         if getattr(self, "_closing", False):
@@ -626,7 +627,12 @@ class Runtime:
             except Exception:
                 self.ev["source_bundle_unmodified"] = False
             cl = self.ev.get("cleanup", {})
-            if status == "pass" and (not cl.get("container_absent") or not self.ev["source_bundle_unmodified"]):
+            # every required cleanup outcome must be explicitly True; a missing key (e.g. cleanup raised) is a failure.
+            # The private dir only counts as required when one was created.
+            required = [cl.get("container_absent") is True, cl.get("volumes_absent") is True, self.ev["source_bundle_unmodified"] is True]
+            if self.work:
+                required.append(cl.get("private_dir_removed") is True)
+            if status == "pass" and not all(required):
                 status = "fail"
             self.ev["result"] = status
             self.ev["failed_probes"] = self.failures
@@ -654,7 +660,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     rt = Runtime(a.bundle, a.evidence, a.outer_timeout, a.ready_wait)
     try:
-        rt.run()
+        return rt.run()
     except BaseException as e:
         print(f"hossapps.runtime: FAILED: {rt.redact(type(e).__name__ + ': ' + str(e))[:300]}", file=sys.stderr)
     return rt.exit_code()

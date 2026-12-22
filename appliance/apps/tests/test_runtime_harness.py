@@ -100,7 +100,8 @@ class WrapperTests(StubTools):
         subprocess.run([w, "ctr", "-n", "k8s.io", "images", "ls"], check=True)
         calls = self.calls().splitlines()
         self.assertIn("kubectl -n x get pods", calls)
-        self.assertIn(f"docker exec -i {name} k3s ctr -n k8s.io images ls", calls)
+        # explicit socket, same as .github/scripts/import-app-images.py; routing only, NOT proof that k3s ctr accepts it
+        self.assertIn(f"docker exec -i {name} k3s ctr --address /run/k3s/containerd/containerd.sock -n k8s.io images ls", calls)
         self.assertEqual(subprocess.run([w, "server"], capture_output=True).returncode, 2)
 
     def test_unsafe_container_name_is_refused(self):
@@ -201,6 +202,92 @@ class BoundsAndCleanupTests(StubTools):
             f.write("changed")
         r.finish("pass")
         self.assertEqual(r.exit_code(), 1)
+
+    # ---- run()/main() level: the process verdict must be the FINAL post-cleanup result
+    def _main(self, env=None, mutate=None, rmtree_noop=False, fail_probe=False):
+        """Drive the real Runtime.run() through rt.main() with every step stubbed; only cleanup/finish/exit code are real."""
+        dockerp = os.path.join(self.bin, "docker")
+        with open(dockerp, "w") as f:
+            f.write('#!/bin/sh\ncase "$1" in ps) echo "$STUB_PS";; volume) [ "$2" = ls ] && echo "$STUB_VOLS";; esac\nexit 0\n')
+        ev = os.path.join(self.tmp, "ev.json")
+        for s in (rt.signal.SIGTERM, rt.signal.SIGINT, rt.signal.SIGHUP, rt.signal.SIGALRM):
+            self.addCleanup(rt.signal.signal, s, rt.signal.getsignal(s))
+        works = []
+
+        def prep(self_):
+            self_.work = tempfile.mkdtemp(prefix="hossapps-rt-")
+            works.append(self_.work)
+            self_.src_tree = rt.tree_digest(self_.bundle)
+            self_.volumes = ["vol1"]
+
+        def install(self_, *a):
+            if mutate:
+                mutate()
+            return 0, ""
+
+        def check(self_, name, fn):
+            if fail_probe and name.startswith("shipped proof seed"):
+                self_.failures.append(name)
+        stubs = {"preflight": None, "start_k3s": None, "write_front_profile": None, "load_credentials": None,
+                 "front_security_probes": None, "telemetry_probes": None, "ui_probes": None, "eventually": None, "proof": None}
+        with mock.patch.dict(os.environ, {"STUB_PS": "", "STUB_VOLS": "", **(env or {})}), \
+                mock.patch.object(rt.Runtime, "prepare_dirs", autospec=True, side_effect=prep), \
+                mock.patch.object(rt.Runtime, "install", autospec=True, side_effect=install), \
+                mock.patch.object(rt.Runtime, "check", autospec=True, side_effect=check), \
+                mock.patch.object(rt.Runtime, "container_ip", return_value="10.0.0.9"), \
+                mock.patch.object(rt.Runtime, "health", return_value=[]), \
+                mock.patch.object(rt.Runtime, "secret_fingerprints", return_value={}), \
+                mock.patch.object(rt.Runtime, "stable_fp", return_value={}), \
+                mock.patch.object(rt.Runtime, "docker", return_value=(0, "")), \
+                mock.patch.object(rt.Runtime, "kube", return_value="ok"), \
+                mock.patch.multiple(rt.Runtime, **{k: mock.DEFAULT for k in stubs}):
+            with mock.patch.object(rt.Runtime, "bind", "10.0.0.9", create=True):
+                if rmtree_noop:
+                    with mock.patch.object(rt.shutil, "rmtree"):
+                        code = rt.main([self.bundle, "--evidence", ev])
+                else:
+                    code = rt.main([self.bundle, "--evidence", ev])
+        for w in works:
+            shutil.rmtree(w, ignore_errors=True)
+        return code, json.load(open(ev))
+
+    def test_main_clean_run_passes(self):
+        code, ev = self._main()
+        self.assertEqual((code, ev["result"]), (0, "pass"))
+
+    def test_main_failed_container_removal_exits_nonzero(self):
+        code, ev = self._main(env={"STUB_PS": "abc123"})
+        self.assertEqual(code, 1)
+        self.assertEqual(ev["result"], "fail")
+        self.assertFalse(ev["cleanup"]["container_absent"])
+
+    def test_main_surviving_anonymous_volume_exits_nonzero(self):
+        code, ev = self._main(env={"STUB_VOLS": "vol1"})
+        self.assertEqual(code, 1)
+        self.assertEqual(ev["result"], "fail")
+        self.assertFalse(ev["cleanup"]["volumes_absent"])
+
+    def test_main_failed_private_dir_removal_exits_nonzero(self):
+        code, ev = self._main(rmtree_noop=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(ev["result"], "fail")
+        self.assertFalse(ev["cleanup"]["private_dir_removed"])
+
+    def test_main_changed_source_bundle_exits_nonzero(self):
+        def mutate():
+            with open(os.path.join(self.bundle, "f"), "w") as f:
+                f.write("changed")
+        code, ev = self._main(mutate=mutate)
+        self.assertEqual(code, 1)
+        self.assertEqual(ev["result"], "fail")
+        self.assertFalse(ev["source_bundle_unmodified"])
+
+    def test_main_cleanup_failure_keeps_original_probe_failure_evidence(self):
+        code, ev = self._main(env={"STUB_PS": "abc123"}, fail_probe=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(ev["result"], "fail")
+        self.assertEqual(ev["failed_probes"], ["shipped proof seed (repo, Argo Application, Loki line)"])
+        self.assertFalse(ev["cleanup"]["container_absent"])
 
     def test_evidence_with_a_credential_is_withheld(self):
         out = os.path.join(self.tmp, "ev.json")
