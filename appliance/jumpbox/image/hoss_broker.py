@@ -44,6 +44,7 @@ GRACE = 3.0
 MIN_UID = 20001
 
 # fixed production constants (main() uses ONLY these)
+BOUNDARY = "/run/hoss"   # fixed trust boundary: every ancestor of the control paths up to here must be root-owned, not group/other-writable
 CONTROL_ROOT = "/run/hoss/front"
 SOCK_DIR = CONTROL_ROOT + "/broker"
 SOCK_PATH = SOCK_DIR + "/broker.sock"
@@ -427,10 +428,37 @@ def check_path(p, owner, max_mode, kind):
     return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
 
 
-def load_routes(relay_dir, owner=0, min_uid=MIN_UID):
+def check_chain(p, boundary, owner):
+    """Directory `p` must be its own canonical path (no symlink in any component), lie at or under `boundary`, and `p` plus EVERY
+    ancestor up to and including `boundary` must be a directory owned by `owner` and not writable by group/other (mode within 0755).
+    Mirrors relay_ancestors_ok in hoss-relay."""
+    if not (isinstance(p, str) and isinstance(boundary, str) and os.path.isabs(p) and os.path.isabs(boundary)):
+        return False
+    if p != os.path.normpath(p) or boundary != os.path.normpath(boundary):
+        return False
+    if not (p == boundary or p.startswith(boundary.rstrip("/") + "/")):
+        return False
+    try:
+        if os.path.realpath(p) != p:
+            return False
+    except OSError:
+        return False
+    d = p
+    while True:
+        if not check_path(d, owner, 0o755, "d"):
+            return False
+        if d == boundary:
+            return True
+        parent = os.path.dirname(d)
+        if parent == d:
+            return False
+        d = parent
+
+
+def load_routes(relay_dir, owner=0, min_uid=MIN_UID, boundary=BOUNDARY):
     """Immutable route table, loaded ONCE: uids that have a complete, control-owned <uid>.conf/.key/.kh triple."""
-    if not check_path(relay_dir, owner, 0o755, "d"):
-        raise OSError("relay directory missing or unsafe")
+    if not check_chain(relay_dir, boundary, owner):
+        raise OSError("relay directory or an ancestor missing or unsafe")
     uids = set()
     for name in os.listdir(relay_dir):
         if name.endswith(".conf") and name[:-5].isdigit() and not name.startswith("0") and int(name[:-5]) >= min_uid:
@@ -460,7 +488,8 @@ def main(argv=None):
     if os.getpid() != 1:
         sys.stderr.write("hoss-broker: refusing to run: not PID 1 of a private PID namespace\n")
         return 78
-    if os.geteuid() != 0 or not check_path(CONTROL_ROOT, 0, 0o755, "d") or not check_path(SOCK_DIR, 0, 0o711, "d"):
+    if os.geteuid() != 0 or not check_chain(CONTROL_ROOT, BOUNDARY, 0) or not check_chain(SOCK_DIR, BOUNDARY, 0) \
+            or not check_path(SOCK_DIR, 0, 0o711, "d"):
         sys.stderr.write("hoss-broker: control root or socket directory missing/unsafe\n")
         return 78
     try:

@@ -329,10 +329,100 @@ class MainEntry(unittest.TestCase):
                     p = os.path.join(d, f"{u}.{e}")
                     open(p, "w").write("x\n")
                     os.chmod(p, 0o640)
-            self.assertEqual(B.load_routes(d, owner=os.getuid()), {20001})
+            me = os.getuid()
+            self.assertEqual(B.load_routes(d, owner=me, boundary=d), {20001})
             os.chmod(os.path.join(d, "20001.key"), 0o644)
-            self.assertEqual(B.load_routes(d, owner=os.getuid()), set())
-            self.assertRaises(OSError, B.load_routes, d, os.getuid() + 1)
+            self.assertEqual(B.load_routes(d, owner=me, boundary=d), set())
+            self.assertRaises(OSError, B.load_routes, d, me + 1, B.MIN_UID, d)
+
+    def tree(self, root, *names):
+        """root/a/b/... all 0755 and really owned by the current user; returns the deepest path."""
+        p = root
+        for n in names:
+            p = os.path.join(p, n)
+            os.mkdir(p)
+            os.chmod(p, 0o755)
+        return p
+
+    def test_ancestor_chain_accepts_legitimate_fixed_layout(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = os.path.realpath(t)
+            os.chmod(t, 0o755)
+            deep = self.tree(t, "front", "relay")
+            me = os.getuid()
+            self.assertTrue(B.check_chain(deep, t, me))
+            self.assertTrue(B.check_chain(t, t, me))
+            sock = os.path.join(t, "front", "broker")
+            os.mkdir(sock)
+            os.chmod(sock, 0o711)
+            self.assertTrue(B.check_chain(sock, t, me))
+            for e in ("conf", "key", "kh"):
+                p = os.path.join(deep, f"20001.{e}")
+                open(p, "w").write("x\n")
+                os.chmod(p, 0o640)
+            self.assertEqual(B.load_routes(deep, owner=me, boundary=t), {20001})
+
+    def test_ancestor_chain_rejects_group_or_other_writable_ancestor(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = os.path.realpath(t)
+            os.chmod(t, 0o755)
+            deep = self.tree(t, "front", "relay")
+            me = os.getuid()
+            for ancestor in (os.path.join(t, "front"), t):
+                for bad in (0o775, 0o757):
+                    os.chmod(ancestor, bad)
+                    self.assertFalse(B.check_chain(deep, t, me), (ancestor, oct(bad)))
+                    self.assertRaises(OSError, B.load_routes, deep, me, B.MIN_UID, t)
+                os.chmod(ancestor, 0o755)
+            self.assertTrue(B.check_chain(deep, t, me))
+
+    def test_ancestor_chain_rejects_wrong_owner(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = os.path.realpath(t)
+            os.chmod(t, 0o755)
+            deep = self.tree(t, "front", "relay")
+            self.assertFalse(B.check_chain(deep, t, os.getuid() + 1))
+
+    def test_ancestor_chain_rejects_symlinked_ancestor_and_leaf(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = os.path.realpath(t)
+            os.chmod(t, 0o755)
+            real = self.tree(t, "real", "relay")
+            me = os.getuid()
+            os.symlink(os.path.join(t, "real"), os.path.join(t, "front"))      # ancestor component is a symlink
+            via = os.path.join(t, "front", "relay")
+            self.assertFalse(B.check_chain(via, t, me))
+            self.assertRaises(OSError, B.load_routes, via, me, B.MIN_UID, t)
+            os.symlink(real, os.path.join(t, "leaflink"))                      # the directory itself is a symlink
+            self.assertFalse(B.check_chain(os.path.join(t, "leaflink"), t, me))
+            self.assertTrue(B.check_chain(real, t, me))
+
+    def test_ancestor_chain_rejects_out_of_root_and_non_canonical_paths(self):
+        with tempfile.TemporaryDirectory() as t, tempfile.TemporaryDirectory() as other:
+            t, other = os.path.realpath(t), os.path.realpath(other)
+            for x in (t, other):
+                os.chmod(x, 0o755)
+            deep = self.tree(t, "front", "relay")
+            outside = self.tree(other, "relay")
+            me = os.getuid()
+            self.assertFalse(B.check_chain(outside, t, me))                        # not under the boundary
+            self.assertFalse(B.check_chain(t + "-evil", t, me))                    # prefix lookalike
+            self.assertFalse(B.check_chain(deep + "/../relay", t, me))             # non-normalised
+            self.assertFalse(B.check_chain(deep + "/", t, me))
+            self.assertFalse(B.check_chain("relative/relay", t, me))
+            self.assertFalse(B.check_chain(os.path.join(t, "missing"), t, me))
+            self.assertFalse(B.check_chain(deep, "relative", me))
+            self.assertFalse(B.check_chain(os.path.dirname(t), t, me))             # parent of the boundary is outside it
+            self.assertRaises(OSError, B.load_routes, outside, me, B.MIN_UID, t)
+
+    def test_main_checks_the_whole_fixed_chain_and_boundary_is_fixed(self):
+        s = open(SRC).read()
+        self.assertIn('BOUNDARY = "/run/hoss"', s)
+        main = s[s.index("def main("):]
+        for needle in ("check_chain(CONTROL_ROOT, BOUNDARY, 0)", "check_chain(SOCK_DIR, BOUNDARY, 0)"):
+            self.assertIn(needle, main)
+        self.assertIn("load_routes(RELAY_DIR)", main)
+        self.assertIn("boundary=BOUNDARY", s[s.index("def load_routes("):s.index("def make_argv_for(")])
 
 
 if __name__ == "__main__":
