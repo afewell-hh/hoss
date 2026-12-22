@@ -12,6 +12,11 @@ on:
       - '.github/workflows/appliance-ci.yml'
   workflow_dispatch:
     inputs:
+      jumpbox_runtime:
+        description: Run bounded real SSH container and local k3s jumpbox tests
+        required: false
+        default: false
+        type: boolean
       build_jumpbox_image:
         description: Build an unpublished jumpbox image tar from verified immutable inputs
         required: false
@@ -31,6 +36,56 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  jumpbox-runtime:
+    name: jumpbox SSH and k3s runtime
+    if: github.event_name == 'workflow_dispatch' && inputs.jumpbox_runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install verified runtime test tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml jq openssh-client util-linux
+          mkdir -p "$RUNNER_TEMP/hoss-runtime-bin"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/hoss-runtime-bin/kubectl"
+          printf '%s  %s\n' 9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c "$RUNNER_TEMP/hoss-runtime-bin/kubectl" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/hoss-runtime-bin/kubectl"
+          printf '%s\n' "$RUNNER_TEMP/hoss-runtime-bin" >> "$GITHUB_PATH"
+          sudo -n true
+          docker version
+          git rev-parse HEAD
+      - name: Exercise real SSH and local k3s with pinned test images
+        working-directory: appliance/tests
+        env:
+          HOSS_JUMPBOX_RUNTIME: '1'
+          HOSS_JUMPBOX_K3S: '1'
+          HOSS_JUMPBOX_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_K3S_IMAGE: docker.io/rancher/k3s:v1.37.3-k3s1@sha256:80bfd663457d6bab8f12c97a6023bd681ceca2a3e9de8279e995665a33a2b956
+        run: |
+          set -Eeuo pipefail
+          timeout --kill-after=15s 600s python3 - <<'PY'
+          import sys, unittest
+          suite = unittest.defaultTestLoader.loadTestsFromNames(["test_jumpbox_runtime", "test_jumpbox_k3s"])
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)
+          PY
+      - name: Remove task-owned test containers and volumes
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          for container in $(docker ps -a --format '{{.Names}}'); do
+            case "$container" in hossjb-*) docker rm -f "$container";; esac
+          done
+          for volume in $(docker volume ls --format '{{.Name}}'); do
+            case "$volume" in hossjb-*) docker volume rm -f "$volume";; esac
+          done
+          docker image rm -f localhost/hoss-jumpbox:appliance >/dev/null 2>&1 || true
+          remaining=$(docker ps -a --format '{{.Names}}' | awk '/^hossjb-/ {print}')
+          test -z "$remaining"
   jumpbox-image:
     name: unpublished jumpbox image
     if: github.event_name == 'workflow_dispatch' && inputs.build_jumpbox_image
