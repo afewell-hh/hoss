@@ -23,6 +23,11 @@ NODE_FILES = {"scripts/hoss-apps-install.sh": "bin/hoss-apps-install.sh", "scrip
               "scripts/hoss-apps.service": "systemd/hoss-apps.service"}
 
 
+MAX_ARCHIVE_MEMBERS = 4096   # tar members in a cached image archive (index + manifest + config + layers)
+MAX_MANIFEST_BYTES = 4 << 20  # image manifests are a few KiB
+MAX_LAYERS = 512
+
+
 def _sha(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
@@ -53,24 +58,48 @@ def verify_archive(archive, index_raw, pin, svc="bundle"):
     def bad(why):
         return AppsError(svc, f"image archive {os.path.basename(archive)} does not match pin {pin[:19]}...: {why}")
     try:
-        with tarfile.open(archive) as t:
+        # "r:" = plain uncompressed tar only: a compressed archive could expand far beyond the snapshot ceiling.
+        with tarfile.open(archive, "r:") as t:
+            members = {}
+            for ti in iter(t.next, None):       # headers only; the count is bounded
+                if len(members) >= MAX_ARCHIVE_MEMBERS:
+                    raise bad(f"more than {MAX_ARCHIVE_MEMBERS} archive members")
+                if ti.isdir():
+                    continue
+                if not ti.isreg() or ti.issparse():
+                    raise bad(f"member {ti.name[:60]!r} is not a plain regular file (links, devices and sparse files are refused)")
+                if ti.name in members:
+                    raise bad(f"duplicate member {ti.name[:60]!r}")
+                members[ti.name] = ti
+
             def blob(d):
-                try:
-                    return t.extractfile("blobs/sha256/" + d.split(":", 1)[1])
-                except KeyError:
-                    return None
-            ms = json.load(t.extractfile("index.json")).get("manifests") or []
+                ti = members.get("blobs/sha256/" + d.split(":", 1)[1])
+                return t.extractfile(ti) if ti is not None else None
+
+            def read_meta(ti, what, limit):
+                if ti.size > limit:
+                    raise bad(f"{what} is {ti.size} bytes, over the {limit} byte limit")
+                with t.extractfile(ti) as mf:
+                    data = mf.read(limit + 1)   # bounded read even if the header size lied
+                if len(data) > limit:
+                    raise bad(f"{what} is over the {limit} byte limit")
+                return data
+            if "index.json" not in members:
+                raise bad("index.json missing")
+            ms = json.loads(read_meta(members["index.json"], "index.json", MAX_INDEX_BYTES)).get("manifests") or []
             if len(ms) != 1 or ms[0].get("digest") != plat:
                 raise bad("archive manifest is not the pinned linux/amd64 manifest")
-            f = blob(plat)
-            if f is None:
+            mti = members.get("blobs/sha256/" + plat.split(":", 1)[1])
+            if mti is None:
                 raise bad("manifest blob missing")
-            mraw = f.read()
+            mraw = read_meta(mti, "manifest blob", MAX_MANIFEST_BYTES)
             if _sha(mraw) != plat:
                 raise bad("manifest blob content hash mismatch")
             m = json.loads(mraw)
             if not m.get("config") or not m.get("layers"):
                 raise bad("manifest lacks config or layers")
+            if len(m["layers"]) > MAX_LAYERS:
+                raise bad(f"more than {MAX_LAYERS} layers")
             for d in [m["config"]] + list(m["layers"]):
                 dg = d.get("digest", "")
                 if not DIGEST_RE.match(dg):

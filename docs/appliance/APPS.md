@@ -425,3 +425,16 @@ plumbing evidence only. As of this change neither the harness nor those tests ha
   oversized or growing entries are refused and the partial private snapshot removed. Limits: image archive 8 GiB, chart 64 MiB,
   index 1 MiB; `load_verified_chart` caps its read too.
 - Tests added are unexecuted here (python is denied by auto mode); run `make -C appliance test-apps` on Linux.
+
+### 12.4 Review correction at c14d492 (archive metadata and format bounds, thread 5012252535)
+
+- **Format.** `verify_archive` opens the cached image only as a plain uncompressed tar (`r:`), so it cannot expand past the snapshot
+  ceiling. It scans headers with a member cap (4096) and refuses any non-regular, non-directory member (symlinks, hardlinks, devices),
+  GNU sparse members and duplicate member names, all before any JSON parse or hashing.
+- **Metadata reads.** `index.json` is capped at 1 MiB and the platform manifest at 4 MiB. The header size is checked first, and the
+  read itself is bounded to limit+1 bytes in case the header lied. A manifest with more than 512 layers is refused.
+- **Unchanged.** The exact pinned index, platform digest and full config/layer blob hashing; the private cache boundaries; all pins.
+- **Tests.** `ArchiveFormatLimitTests` (`tests/test_images.py`) uses tiny fixtures and lowers the limits with `mock.patch`.
+  Cases: oversized index, oversized manifest, lying header, gzip, symlink, device, sparse, duplicate, too many members, too many
+  layers, missing index, and a refused archive leaving no private snapshot in `TMPDIR`.
+- Unexecuted by the author (python denied in the agent session); run `make -C appliance test-apps` on Linux.

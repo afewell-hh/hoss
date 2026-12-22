@@ -10,6 +10,7 @@ import shutil
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 import helpers as h  # noqa: F401  (puts apps/ on sys.path)
 from hossapps import bundle
@@ -475,3 +476,111 @@ class DirTransportCopyTests(unittest.TestCase):
         self.assertIn("--preserve-digests", copies[0])
         self.assertIn(" dir:", copies[0])
         self.assertNotIn("oci-archive:", copies[0])
+
+
+class ArchiveFormatLimitTests(unittest.TestCase):
+    """verify_archive must bound metadata reads and refuse non-plain archive forms BEFORE parsing/hashing. Fixtures are tiny:
+    limits are lowered with mock.patch instead of allocating large data."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.index, self.plat, self.blobs = make_image(b"lim")
+        self.pin = sha(self.index)
+        self.tar = os.path.join(self.d, "a.tar")
+
+    def verify(self):
+        return bundle.verify_archive(self.tar, self.index, self.pin, "gitea")
+
+    def members(self, extra=(), index=None, blobs=None):
+        idx = index if index is not None else json.dumps({"schemaVersion": 2, "manifests": [{"digest": self.plat}]}).encode()
+        out = [("index.json", idx)] + [("blobs/sha256/" + d.split(":")[1], v) for d, v in (blobs or self.blobs).items()]
+        return out + list(extra)
+
+    def write(self, members, mode="w", types=None):
+        with tarfile.open(self.tar, mode) as t:
+            for name, data in members:
+                ti = tarfile.TarInfo(name)
+                ti.size = len(data)
+                if types and name in types:
+                    ti.type = types[name]
+                    ti.size = 0
+                    ti.linkname = "/etc/passwd"
+                    t.addfile(ti)
+                else:
+                    t.addfile(ti, io.BytesIO(data))
+
+    def refused(self, text):
+        with self.assertRaises(AppsError) as c:
+            self.verify()
+        self.assertIn(text, str(c.exception))
+        self.assertIn("[gitea]", str(c.exception))
+
+    def test_normal_archive_still_verifies(self):
+        self.write(self.members())
+        self.assertEqual(self.verify(), self.plat)
+
+    def test_oversized_index_member_is_refused_before_parsing(self):
+        self.write(self.members(index=b"[" + b" " * (bundle.MAX_INDEX_BYTES + 1) + b"]"))
+        self.refused("byte limit")
+
+    def test_oversized_manifest_member_is_refused_before_hashing(self):
+        self.write(self.members())
+        with mock.patch.object(bundle, "MAX_MANIFEST_BYTES", 8):
+            self.refused("byte limit")
+
+    def test_header_size_lying_about_a_small_member_is_still_bounded(self):
+        self.write(self.members())
+        with mock.patch.object(bundle, "MAX_INDEX_BYTES", 10):
+            self.refused("byte limit")
+
+    def test_compressed_archive_is_refused(self):
+        self.write(self.members(), "w:gz")
+        self.refused("not a readable OCI archive")
+
+    def test_symlink_member_is_refused(self):
+        self.write(self.members(extra=[("blobs/sha256/" + "aa" * 32, b"")]), types={"blobs/sha256/" + "aa" * 32: tarfile.SYMTYPE})
+        self.refused("not a plain regular file")
+
+    def test_device_member_is_refused(self):
+        self.write(self.members(extra=[("dev", b"")]), types={"dev": tarfile.CHRTYPE})
+        self.refused("not a plain regular file")
+
+    def test_sparse_member_is_refused(self):
+        self.write(self.members())
+        with mock.patch.object(tarfile.TarInfo, "issparse", lambda self: self.name == "index.json"):
+            self.refused("not a plain regular file")
+
+    def test_duplicate_member_is_refused(self):
+        self.write(self.members(extra=[("index.json", b"{}")]))
+        self.refused("duplicate member")
+
+    def test_too_many_members_is_refused(self):
+        self.write(self.members())
+        with mock.patch.object(bundle, "MAX_ARCHIVE_MEMBERS", 2):
+            self.refused("archive members")
+
+    def test_too_many_layers_is_refused(self):
+        self.write(self.members())
+        with mock.patch.object(bundle, "MAX_LAYERS", 0):
+            self.refused("layers")
+
+    def test_missing_index_member_is_refused(self):
+        self.write(self.members()[1:])
+        self.refused("index.json missing")
+
+    def test_refusal_leaves_no_private_snapshot_behind(self):
+        cache, tmp = tempfile.mkdtemp(), tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cache, True)
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(cache, "images"))
+        hexd = self.pin.split(":")[1]
+        self.write(self.members(), "w:gz")
+        shutil.copy(self.tar, os.path.join(cache, "images", hexd + ".tar"))
+        with open(os.path.join(cache, "images", hexd + ".index.json"), "wb") as f:
+            f.write(self.index)
+        im = {"name": "x", "ref": "example.invalid/x:1.0", "digest": self.pin}
+        with mock.patch.dict(os.environ, {"TMPDIR": tmp}), mock.patch.object(tempfile, "tempdir", None):
+            with self.assertRaises(AppsError):
+                bundle.fetch_image(im, ["gitea"], cache, offline=True)
+        self.assertEqual(os.listdir(tmp), [])
