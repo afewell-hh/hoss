@@ -469,3 +469,12 @@ plumbing evidence only. As of this change neither the harness nor those tests ha
 - **Special files.** Cache entries are opened `O_NONBLOCK|O_NOFOLLOW` and must be regular files, so a FIFO with no writer is refused at once.
 - Tests: `tests/test_snapshot_bounds.py` (tiny fixtures; limits lowered with `mock.patch`). Unexecuted by the author: python is
   denied in the agent session. Run `make -C appliance test-apps` on Linux.
+
+## 13. Runtime-harness failure diagnostics (bounded, public fields only)
+
+On a failed or interrupted run, `Runtime.diagnostics` records two evidence keys, both built by allowlist from `kubectl get ... -o json`:
+
+- `pods` (max 60 pods, 8 containers, 8 conditions each): namespace, name, phase, pod reason, condition type/status/reason, and per container `ready`, restart count, current and last state with waiting/terminated `reason` and terminated `exitCode`.
+- `events` (max 40 entries): events aggregated by namespace/kind/object/reason/type with a summed `count`.
+
+Never retained: env, Secrets, config, annotations, labels, command/args, manifests, status/condition/event free-text messages, or workload logs. Values must be short token-like strings (otherwise dropped), pass through the harness redaction, and the final evidence secret scan still applies. Tests (`DiagnosticsTests`) use synthetic secret-bearing input. These are diagnostics only: no timeout, skip or mock-service change.

@@ -149,6 +149,70 @@ class WrapperTests(StubTools):
                 rt.wrapper_script(bad)
 
 
+SECRET = "s3cr3t-token-VALUE"
+
+
+def synthetic_pods(n=1):
+    items = []
+    for i in range(n):
+        items.append({
+            "metadata": {"namespace": "monitoring", "name": f"grafana-{i}", "annotations": {"a": SECRET}, "labels": {"l": SECRET}},
+            "spec": {"containers": [{"name": "g", "env": [{"name": "PW", "value": SECRET}], "args": ["--pw=" + SECRET], "command": ["x"]}]},
+            "status": {"phase": "Running", "reason": "Evicted", "message": "msg " + SECRET,
+                       "conditions": [{"type": "Ready", "status": "False", "reason": "ContainersNotReady", "message": "m " + SECRET}],
+                       "containerStatuses": [{"name": "g", "ready": False, "restartCount": 4, "image": "img",
+                                              "state": {"waiting": {"reason": "CrashLoopBackOff", "message": SECRET}},
+                                              "lastState": {"terminated": {"reason": "Error", "exitCode": 1, "message": SECRET}}}]}})
+    return {"items": items}
+
+
+class DiagnosticsTests(StubTools):
+    def test_public_reasons_kept_and_secret_fields_excluded(self):
+        pods = rt.summarize_pods(synthetic_pods(), lambda s: s)
+        flat = json.dumps(pods)
+        for kept in ("CrashLoopBackOff", "ContainersNotReady", "Evicted", "Error", "monitoring", "grafana-0"):
+            self.assertIn(kept, flat)
+        self.assertEqual(pods[0]["containers"][0]["last"]["exitCode"], 1)
+        self.assertFalse(pods[0]["containers"][0]["ready"])
+        for dropped in (SECRET, "--pw", "annotations", "env", "command", "message"):
+            self.assertNotIn(dropped, flat)
+
+    def test_events_keep_reason_and_count_not_message(self):
+        ev = {"items": [{"involvedObject": {"namespace": "apps", "kind": "Pod", "name": "gitea-0"}, "reason": "FailedMount", "type": "Warning",
+                         "count": 3, "message": "mount " + SECRET},
+                        {"involvedObject": {"namespace": "apps", "kind": "Pod", "name": "gitea-0"}, "reason": "FailedMount", "type": "Warning",
+                         "message": SECRET}]}
+        out = rt.summarize_events(ev)
+        self.assertEqual(out, [{"ns": "apps", "kind": "Pod", "object": "gitea-0", "reason": "FailedMount", "type": "Warning", "count": 4}])
+        self.assertNotIn(SECRET, json.dumps(out))
+
+    def test_cardinality_is_bounded(self):
+        self.assertEqual(len(rt.summarize_pods(synthetic_pods(500))), rt.MAX_DIAG_PODS)
+        ev = {"items": [{"involvedObject": {"name": f"p{i}"}, "reason": "R"} for i in range(500)]}
+        self.assertEqual(len(rt.summarize_events(ev)), rt.MAX_DIAG_EVENTS)
+
+    def test_non_token_values_are_dropped_and_registered_secrets_redacted(self):
+        r = rt.Runtime(self.bundle)
+        r.secrets.add(SECRET)
+        doc = {"items": [{"metadata": {"namespace": "ns", "name": "n"}, "status": {"phase": "free text with spaces " + SECRET,
+                                                                                      "reason": "pw-" + SECRET}}]}
+        out = json.dumps(rt.summarize_pods(doc, r.redact))
+        self.assertNotIn(SECRET, out)
+        self.assertNotIn("free text", out)
+
+    def test_diagnostics_stores_summaries_and_survives_kubectl_failure(self):
+        r = rt.Runtime(self.bundle)
+        docs = {"pods": json.dumps(synthetic_pods()), "events": json.dumps({"items": []})}
+        with mock.patch.object(rt.Runtime, "kube", autospec=True, side_effect=lambda s, *a, **k: docs[a[1]]):
+            r.diagnostics()
+        self.assertEqual(r.ev["pods"][0]["containers"][0]["state"]["reason"], "CrashLoopBackOff")
+        self.assertEqual(r.ev["events"], [])
+        self.assertNotIn(SECRET, json.dumps(r.ev))
+        r2 = rt.Runtime(self.bundle)
+        with mock.patch.object(rt.Runtime, "kube", autospec=True, side_effect=rt.HarnessError("x")):
+            r2.diagnostics()  # must not raise
+
+
 class BoundsAndCleanupTests(StubTools):
     def test_missing_required_tool_fails_instead_of_skipping(self):
         r = rt.Runtime(self.bundle)

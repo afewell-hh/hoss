@@ -50,6 +50,63 @@ LIMITATIONS = [
 ARGO_VERSION_PATH = "/api/version"
 
 
+MAX_DIAG_PODS, MAX_DIAG_CONTAINERS, MAX_DIAG_CONDITIONS, MAX_DIAG_EVENTS = 60, 8, 8, 40
+
+
+def _pub(redact, v, n=48):
+    """Public scalar only: short, whitespace-free token (reasons/names/types); anything else is dropped."""
+    if isinstance(v, bool) or isinstance(v, int):
+        return v
+    if not isinstance(v, str):
+        return None
+    return redact(v)[:n] if re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", v) else None
+
+
+def _cstate(redact, st):
+    for k in ("waiting", "terminated"):
+        s = (st or {}).get(k)
+        if isinstance(s, dict):
+            out = {"state": k, "reason": _pub(redact, s.get("reason"))}
+            if k == "terminated":
+                out["exitCode"] = _pub(redact, s.get("exitCode"))
+            return out
+    return {"state": "running"} if (st or {}).get("running") is not None else {}
+
+
+def summarize_pods(doc, redact=lambda s: s):
+    """Allowlist of public pod status fields from `kubectl get pods -o json`. Never copies env, args, command, annotations, labels,
+    volumes, spec, condition/status messages or logs; cardinality is capped."""
+    out = []
+    for p in (doc.get("items") or [])[:MAX_DIAG_PODS]:
+        md, st = p.get("metadata") or {}, p.get("status") or {}
+        rec = {"ns": _pub(redact, md.get("namespace")), "name": _pub(redact, md.get("name"), 63), "phase": _pub(redact, st.get("phase")),
+               "reason": _pub(redact, st.get("reason")),
+               "conditions": [{"type": _pub(redact, c.get("type")), "status": _pub(redact, c.get("status")), "reason": _pub(redact, c.get("reason"))}
+                              for c in (st.get("conditions") or [])[:MAX_DIAG_CONDITIONS] if isinstance(c, dict)],
+               "containers": []}
+        for kind in ("initContainerStatuses", "containerStatuses"):
+            for c in (st.get(kind) or [])[:MAX_DIAG_CONTAINERS]:
+                if not isinstance(c, dict):
+                    continue
+                cur, last = _cstate(redact, c.get("state")), _cstate(redact, (c.get("lastState") or {}))
+                rec["containers"].append({"name": _pub(redact, c.get("name"), 63), "init": kind.startswith("init"), "ready": c.get("ready") is True,
+                                          "restarts": _pub(redact, c.get("restartCount")), "state": cur, "last": last})
+        out.append(rec)
+    return out
+
+
+def summarize_events(doc, redact=lambda s: s):
+    """Aggregate events by (namespace, object kind/name, reason, type) with a count. The free-text message is never retained."""
+    agg = {}
+    for e in (doc.get("items") or [])[:2000]:
+        o = e.get("involvedObject") or {}
+        key = tuple(_pub(redact, v, 63) for v in (o.get("namespace"), o.get("kind"), o.get("name"), e.get("reason"), e.get("type")))
+        n = e.get("count") if isinstance(e.get("count"), int) and not isinstance(e.get("count"), bool) else 1
+        agg[key] = agg.get(key, 0) + max(n, 0)
+    top = sorted(agg.items(), key=lambda kv: (-kv[1], str(kv[0])))[:MAX_DIAG_EVENTS]
+    return [{"ns": k[0], "kind": k[1], "object": k[2], "reason": k[3], "type": k[4], "count": n} for k, n in top]
+
+
 class HarnessError(Exception):
     pass
 
@@ -536,8 +593,11 @@ class Runtime:
         raise last
 
     def diagnostics(self):
+        """Failure evidence: allowlisted public pod status and event reasons only (see summarize_pods/summarize_events)."""
         with contextlib.suppress(Exception):
-            self.ev["pods"] = self.kube("get", "pods", "-A", "--no-headers", "-o", "custom-columns=NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready", timeout=20).splitlines()[:60]
+            self.ev["pods"] = summarize_pods(json.loads(self.kube("get", "pods", "-A", "-o", "json", timeout=20)), self.redact)
+        with contextlib.suppress(Exception):
+            self.ev["events"] = summarize_events(json.loads(self.kube("get", "events", "-A", "-o", "json", timeout=20)), self.redact)
 
     # -- orchestration
     def run(self):
