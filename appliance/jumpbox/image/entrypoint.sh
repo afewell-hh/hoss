@@ -184,12 +184,15 @@ ledger_init() {
     if [ -n "$out" ] || [ -e "$RETIRED" ]; then
       ledger_bad "found homes/retired uids from before the identity ledger existed and cannot associate them with a generation (purge per JUMPBOX.md)"; return 1
     fi
-    { printf '%s\n' "$IDENT_HDR" > "$IDENT.new" && sync && mv -f "$IDENT.new" "$IDENT"; } || { rm -f "$IDENT.new"; ledger_bad "cannot initialise ledger"; return 1; }
+    { printf '%s\n' "$IDENT_HDR" > "$IDENT.new" && persist_replace "$IDENT.new" "$IDENT"; } || { rm -f "$IDENT.new"; ledger_bad "cannot initialise ledger"; return 1; }
   fi
   LEDGER_OK=1
 }
+# Durable atomic replace: flush the new file's data, rename, then flush again so the rename (directory metadata) is on disk too.
+# Success is reported only after BOTH barriers; any failure is a failure of the caller's admission (fail closed).
+persist_replace() { sync && mv -f "$1" "$2" && sync; }
 ledger_put() {   # replace-or-add one association atomically; failure is reported to the caller
-  { awk -v n="$1" '$1 != n' "$IDENT" > "$IDENT.new" && printf '%s %s %s\n' "$1" "$2" "$3" >> "$IDENT.new" && sync && mv -f "$IDENT.new" "$IDENT"; } \
+  { awk -v n="$1" '$1 != n' "$IDENT" > "$IDENT.new" && printf '%s %s %s\n' "$1" "$2" "$3" >> "$IDENT.new" && persist_replace "$IDENT.new" "$IDENT"; } \
     || { rm -f "$IDENT.new"; return 1; }
 }
 retire_uid() { printf '%s\n' "$1" >> "$RETIRED" && sync; }

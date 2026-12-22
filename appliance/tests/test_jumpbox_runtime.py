@@ -169,7 +169,20 @@ class Runtime(unittest.TestCase):
                 "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "alice@127.0.0.1", "id")
         self.assertNotEqual(pw.returncode, 0)
         # persistence of home + host key across a container restart on the same volume
-        self.ssh(p1, "alice", "alice", "echo kept > ~/marker; kubectl config set-context fabric-x --cluster=hoss --user=hoss >/dev/null")
+        # Preparation must demonstrably succeed BEFORE the restart (bounded retry: the preceding negative logins may leave sshd
+        # briefly dropping connections from this source; that is a hypothesis, protections are untouched). Verify by reading back.
+        prep = "echo kept > ~/marker && kubectl config set-context fabric-x --cluster=hoss --user=hoss >/dev/null"
+        check = "cat ~/marker; kubectl config get-contexts -o name | sort | tr '\\n' ' '"
+        end, last = time.time() + 60, None
+        while time.time() < end:
+            w = self.ssh(p1, "alice", "alice", prep)
+            v = self.ssh(p1, "alice", "alice", check) if w.returncode == 0 else w
+            last = f"prep rc={w.returncode} stderr={w.stderr.strip()[-200:]!r} verify_stdout={v.stdout.strip()[-100:]!r}"
+            if w.returncode == 0 and v.returncode == 0 and v.stdout.split("\n")[0] == "kept" and "fabric-x" in v.stdout:
+                break
+            time.sleep(2)
+        else:
+            self.fail(f"pre-restart marker/context preparation did not succeed in 60s ({last})\n{self.diag(self.id + '-c1')}")
         hk1 = self.hostkey(p1, self.id + "-c1")
         sh("docker", "restart", "-t", "2", self.id + "-c1")
         p1 = int(sh("docker", "port", self.id + "-c1", "2200/tcp").stdout.split(":")[-1])

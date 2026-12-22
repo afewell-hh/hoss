@@ -436,7 +436,10 @@ class SyncPath(unittest.TestCase):
             os.chmod(p, 0o755)
         tool("kubectl", 'cat "$FAKE_JSON"\n')
         tool("chown", "exit 0\n")
-        tool("sync", f'[ -e "{self.t}/syncfail" ] && exit 1\nexit 0\n')   # touch syncfail => durable writes fail
+        # touch syncfail => every barrier fails; touch syncfail_post => only barriers AFTER the rename (no .new pending) fail.
+        # Each call records whether a replacement file was still pending, so tests can assert the barrier ordering.
+        tool("sync", f'n={self.data}/identities.new; if [ -e "$n" ]; then echo pre >> "{self.t}/synctrace"; else echo post >> "{self.t}/synctrace"; fi\n'
+                     f'[ -e "{self.t}/syncfail" ] && exit 1\n[ -e "{self.t}/syncfail_post" ] && [ ! -e "$n" ] && exit 1\nexit 0\n')
         # records what the operator's key file looked like at the moment sessions are killed
         tool("pkill", f'echo "kill $* keys_alice=$([ -e "{self.run_dir}/keys/alice" ] && echo present || echo absent)" >> "{self.log}"\n')
         tool("su", f'n=$3\nif grep -qx "$n" "{self.block}"; then exec sleep 299; fi\ntouch "{self.log}.kc.$n"\nexit 0\n')
@@ -563,6 +566,24 @@ class SyncPath(unittest.TestCase):
         self.drive(f'FAKE_JSON="{j1}" sync_once\n')
         self.assertFalse(self.published())
         self.assertEqual(os.listdir(os.path.join(self.data, "home")), [])
+
+    def test_ledger_replacement_flushed_after_rename_before_admission(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
+        self.drive(f'FAKE_JSON="{j1}" sync_once\n')
+        trace = open(os.path.join(self.t, "synctrace")).read().split()
+        # initial ledger creation and the association write each: flush data (pre) then flush the rename (post)
+        self.assertEqual(trace[:4], ["pre", "post", "pre", "post"], trace)
+        self.assertTrue(self.published())
+
+    def test_failed_post_rename_flush_publishes_nothing(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
+        open(os.path.join(self.t, "syncfail_post"), "w").close()
+        self.drive(f'FAKE_JSON="{j1}" sync_once\n')
+        self.assertFalse(self.published())
+        self.assertEqual(os.listdir(os.path.join(self.data, "home")), [])
+        os.unlink(os.path.join(self.t, "syncfail_post"))
+        self.drive(f'FAKE_JSON="{j1}" sync_once\n')   # barrier works again: only now is the identity admitted
+        self.assertTrue(self.published())
 
     def test_failed_retirement_write_fails_closed_across_restart(self):
         j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
