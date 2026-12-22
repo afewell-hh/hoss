@@ -5,7 +5,8 @@
 # Never logs key or token values.
 set -uo pipefail
 umask 077
-RUN=/run/hoss; DATA=/data; NS=hoss-jumpbox; GID=20000
+RUN=${HOSS_RUN:-/run/hoss}; DATA=${HOSS_DATA:-/data}; NS=hoss-jumpbox; GID=20000
+BASE=${HOSS_BASE:-/usr/share/hoss}   # base image account files (overridable only so the sync path can be tested unprivileged)
 API=/var/run/jumpbox-api
 POLL=${HOSS_POLL:-5}; FAILCLOSED=${HOSS_FAILCLOSED_AFTER:-120}
 KCTIMEOUT=${HOSS_KUBECONFIG_TIMEOUT:-10}; REQTIMEOUT=${HOSS_REQUEST_TIMEOUT:-10}
@@ -15,23 +16,25 @@ PASSBUDGET=${HOSS_PASS_BUDGET:-10}; KCBACKOFF=${HOSS_KUBECONFIG_BACKOFF:-60}
 KEYRE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
 log() { printf 'hoss-jumpbox: %s\n' "$*"; }
 
-# emptyDir/PVC roots are created 0777; sshd StrictModes refuses keys under a group/world-writable parent.
-chmod 0755 /run /data
-mkdir -p "$RUN/etc" "$RUN/keys" "$RUN/creds" "$RUN/sshd" "$DATA/home" "$DATA/hostkeys"
-# creds is traverse-only; each <op> dir inside is root-owned, group = that operator's own gid, mode 0750
-chmod 0755 "$RUN" "$RUN/etc" "$RUN/keys" "$DATA/home"; chmod 0711 "$RUN/creds"; chmod 0700 "$DATA/hostkeys"
-for f in passwd group shadow; do cp /usr/share/hoss/$f "$RUN/etc/$f"; done   # base accounts (ssh-keygen needs uid 0 to resolve)
-chmod 0644 "$RUN/etc/passwd" "$RUN/etc/group"; chmod 0600 "$RUN/etc/shadow"
+setup() {
+  local f
+  # emptyDir/PVC roots are created 0777; sshd StrictModes refuses keys under a group/world-writable parent.
+  chmod 0755 "$(dirname "$RUN")" "$DATA"
+  mkdir -p "$RUN/etc" "$RUN/keys" "$RUN/creds" "$RUN/sshd" "$DATA/home" "$DATA/hostkeys"
+  # creds is traverse-only; each <op> dir inside is root-owned, group = that operator's own gid, mode 0750
+  chmod 0755 "$RUN" "$RUN/etc" "$RUN/keys" "$DATA/home"; chmod 0711 "$RUN/creds"; chmod 0700 "$DATA/hostkeys"
+  for f in passwd group shadow; do cp "$BASE/$f" "$RUN/etc/$f"; done   # base accounts (ssh-keygen needs uid 0 to resolve)
+  chmod 0644 "$RUN/etc/passwd" "$RUN/etc/group"; chmod 0600 "$RUN/etc/shadow"
 
-# Per-instance SSH host key, generated on first start and persisted on the data volume. Never in the image.
-if [ ! -s "$DATA/hostkeys/ssh_host_ed25519_key" ]; then
-  ssh-keygen -q -t ed25519 -N '' -C "hoss-jumpbox-$(cat /proc/sys/kernel/random/uuid)" -f "$DATA/hostkeys/ssh_host_ed25519_key" || exit 1
-  log "generated a new SSH host key (first start on this volume)"
-fi
+  # Per-instance SSH host key, generated on first start and persisted on the data volume. Never in the image.
+  if [ ! -s "$DATA/hostkeys/ssh_host_ed25519_key" ]; then
+    ssh-keygen -q -t ed25519 -N '' -C "hoss-jumpbox-$(cat /proc/sys/kernel/random/uuid)" -f "$DATA/hostkeys/ssh_host_ed25519_key" || exit 1
+    log "generated a new SSH host key (first start on this volume)"
+  fi
 
-# Root-only kubeconfig for the sync loop (projected pod token; mode 0400 and root-owned, not readable by operators).
-SYNCKC=$RUN/sync.kubeconfig
-cat > "$SYNCKC" <<KC
+  # Root-only kubeconfig for the sync loop (projected pod token; mode 0400 and root-owned, not readable by operators).
+  SYNCKC=$RUN/sync.kubeconfig
+  cat > "$SYNCKC" <<KC
 apiVersion: v1
 kind: Config
 clusters: [{name: c, cluster: {server: "https://kubernetes.default.svc:443", certificate-authority: $API/ca.crt}}]
@@ -39,14 +42,17 @@ users: [{name: u, user: {tokenFile: $API/token}}]
 contexts: [{name: c, context: {cluster: c, user: u, namespace: $NS}}]
 current-context: c
 KC
-export KUBECONFIG=$SYNCKC
+  export KUBECONFIG=$SYNCKC
+}
 
 declare -A UIDS=()   # active operator -> uid
+declare -A GEN=()    # active operator -> identity generation (the Secret's metadata.uid) it was provisioned from
+declare -A WANTGEN=() # per sync pass: operator -> generation currently in the cluster
 declare -A KCFAIL=() # operator -> $SECONDS of the last failed/timed-out kubeconfig attempt
 LAST_OK=$SECONDS     # $SECONDS at the last successful API read (stamped inside sync_once, before any provisioning)
 PASS_END=0
 # Names colliding with base image accounts/groups are never operators (the first passwd entry would win at login).
-reserved_name() { grep -q "^$1:" /usr/share/hoss/passwd /usr/share/hoss/group; }
+reserved_name() { grep -q "^$1:" "$BASE/passwd" "$BASE/group"; }
 declare -A KCDONE=() # operator -> 1 once the hoss kubeconfig entries were written in this process lifetime
 # Run a command in its own session/process group with a hard deadline; on timeout the whole group is SIGKILLed and reaped.
 # Anything touching operator-controlled files (their home, ~/.kube/config) MUST go through this: an operator can point it at a
@@ -67,18 +73,23 @@ sync_once() {
   LAST_OK=$SECONDS   # outage clock is stamped at the API read, not after (possibly slow) provisioning
   PASS_END=$((SECONDS + PASSBUDGET))
   local -A want=()
-  local name uid
-  while IFS=$'\t' read -r name uid; do
+  local name uid gen
+  WANTGEN=()
+  while IFS=$'\t' read -r name uid gen; do
     ! reserved_name "$name" || { log "ignoring operator name that collides with an image account"; continue; }
-    [[ $name =~ ^[a-z][a-z0-9-]{0,30}$ ]] && [[ $uid =~ ^[0-9]+$ ]] && [ "$uid" -ge 20001 ] || { log "ignoring malformed operator entry"; continue; }
-    want[$name]=$uid
-  done < <(jq -r '.items[] | [(.metadata.labels["hoss.dev/operator-name"]), (.data.uid // "" | @base64d | rtrimstr("\n"))] | @tsv' <<<"$json")
-  # remove operators that are gone: delete keys first (blocks new sessions), then kill live ones, then the account
+    [[ $name =~ ^[a-z][a-z0-9-]{0,30}$ ]] && [[ $uid =~ ^[0-9]+$ ]] && [ "$uid" -ge 20001 ] && [[ $gen =~ ^[A-Za-z0-9-]{8,64}$ ]] || { log "ignoring malformed operator entry"; continue; }
+    want[$name]=$uid; WANTGEN[$name]=$gen
+  done < <(jq -r '.items[] | [(.metadata.labels["hoss.dev/operator-name"]), (.data.uid // "" | @base64d | rtrimstr("\n")), (.metadata.uid // "")] | @tsv' <<<"$json")
+  # Remove operators that are gone OR whose identity was recreated (different Secret uid / unix uid, e.g. remove+re-add between
+  # two polls): delete keys first (blocks new sessions), then kill live ones, then the account. Done before anything is published.
   local n
   for n in "${!UIDS[@]}"; do
-    if [ -z "${want[$n]:-}" ]; then revoke "$n" "${UIDS[$n]}"; fi
+    if [ -z "${want[$n]:-}" ] || [ "${GEN[$n]:-}" != "${WANTGEN[$n]:-}" ] || [ "${UIDS[$n]}" != "${want[$n]}" ]; then revoke "$n" "${UIDS[$n]}"; fi
   done
-  for n in "${!want[@]}"; do
+  # Fair kubeconfig scheduling under the pass budget: never-attempted operators first, then the least recently failed one.
+  # Operators still in backoff are skipped without consuming budget, so blocked earlier operators cannot starve later ones.
+  local order; order=$(for n in "${!want[@]}"; do printf '%s %s\n' "${KCFAIL[$n]:--1}" "$n"; done | sort -n -k1,1 -k2,2 | cut -d' ' -f2)
+  for n in $order; do
     uid=${want[$n]}
     local item; item=$(jq -c --arg n "$n" '.items[] | select(.metadata.labels["hoss.dev/operator-name"]==$n)' <<<"$json")
     provision "$n" "$uid" "$item"
@@ -90,12 +101,12 @@ sync_once() {
 # (it has no DAC_OVERRIDE/FOWNER) after the one-time creation below.
 rebuild_accounts() {
   local n m=""
-  { cat /usr/share/hoss/passwd
+  { cat "$BASE"/passwd
     for n in "${!UIDS[@]}"; do echo "$n:x:${UIDS[$n]}:${UIDS[$n]}:operator $n:$DATA/home/$n:/bin/bash"; done; } > "$RUN/etc/.passwd" && mv "$RUN/etc/.passwd" "$RUN/etc/passwd"
-  { cat /usr/share/hoss/shadow
+  { cat "$BASE"/shadow
     for n in "${!UIDS[@]}"; do echo "$n:*:19000:0:99999:7:::"; done; } > "$RUN/etc/.shadow" && mv "$RUN/etc/.shadow" "$RUN/etc/shadow"
   for n in "${!UIDS[@]}"; do m="${m:+$m,}$n"; done
-  { grep -v '^hoss-operators:' /usr/share/hoss/group
+  { grep -v '^hoss-operators:' "$BASE/group"
     for n in "${!UIDS[@]}"; do echo "$n:x:${UIDS[$n]}:"; done
     echo "hoss-operators:x:$GID:$m"; } > "$RUN/etc/.group" && mv "$RUN/etc/.group" "$RUN/etc/group"
   chmod 0644 "$RUN/etc/passwd" "$RUN/etc/group"; chmod 0600 "$RUN/etc/shadow"
@@ -103,14 +114,14 @@ rebuild_accounts() {
 revoke() {
   local n=$1 uid=$2
   rm -f "$RUN/keys/$n"; rm -rf "$RUN/creds/$n"
-  unset "UIDS[$n]" "KCDONE[$n]" "KCFAIL[$n]"
+  unset "UIDS[$n]" "GEN[$n]" "KCDONE[$n]" "KCFAIL[$n]"
   rebuild_accounts
   pkill -KILL -u "$uid" 2>/dev/null || true
   log "operator $n revoked: keys removed, sessions killed"
 }
 provision() {
   local n=$1 uid=$2 item=$3 tmp k
-  if [ -z "${UIDS[$n]:-}" ]; then UIDS[$n]=$uid; rebuild_accounts; fi
+  if [ -z "${UIDS[$n]:-}" ]; then UIDS[$n]=$uid; GEN[$n]=${WANTGEN[$n]:-}; rebuild_accounts; fi
   # credentials: root-owned dir/files, group = the operator's own gid, so only that operator (and root) can read them
   mkdir -p "$RUN/creds/$n"; chown "0:$uid" "$RUN/creds/$n"; chmod 0750 "$RUN/creds/$n"
   jq -r '.data.token // "" | @base64d' <<<"$item" > "$RUN/creds/$n/token.new"
@@ -144,6 +155,10 @@ provision() {
 }
 revoke_all() { local n; for n in "${!UIDS[@]}"; do revoke "$n" "${UIDS[$n]}"; done; }
 
+# Test hook: sourcing with HOSS_SOURCE_ONLY=1 defines the functions (sync_once, provision, revoke, ...) without starting anything.
+if [ -n "${HOSS_SOURCE_ONLY:-}" ]; then return 0 2>/dev/null || exit 0; fi
+
+setup
 rebuild_accounts   # base accounts only (no operators yet) so sshd always has valid account files
 # First sync before sshd starts: the endpoint stays closed until at least the API answered once.
 until sync_once; do log "waiting for the Kubernetes API"; sleep 3; done

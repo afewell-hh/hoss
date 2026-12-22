@@ -3,6 +3,7 @@
 Source-level and fake-tool installer tests only. They are NOT runtime evidence (no real sshd/k3s/VM here); the
 container and k3s runtime tests are in test_jumpbox_runtime.py and the VM acceptance is run by the lead.
 """
+import base64
 import copy
 import hashlib
 import json
@@ -10,6 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -403,6 +405,104 @@ class BoundedReconcile(unittest.TestCase):
         self.assertLess(s.index("LAST_OK=$SECONDS   #"), s.index('revoke "$n" "${UIDS[$n]}"'))
         # revocation is applied before any provisioning in the sync pass
         self.assertLess(s.index('revoke "$n" "${UIDS[$n]}"'), s.index('provision "$n" "$uid" "$item"'))
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("setsid") and shutil.which("bash"), "jq/setsid/bash required")
+class SyncPath(unittest.TestCase):
+    """Runs the REAL entrypoint.sh sync_once/provision/revoke (sourced with HOSS_SOURCE_ONLY) against a fake kubectl/su/chown/pkill.
+
+    Unprivileged fixture (paths overridden into a tmpdir); not Flatcar or real-sshd evidence."""
+
+    SRC = os.path.join(JB, "image", "entrypoint.sh")
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-sync-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = os.path.join(self.t, "bin"); os.makedirs(self.bin)
+        self.log = os.path.join(self.t, "log"); open(self.log, "w").close()
+        self.block = os.path.join(self.t, "block"); open(self.block, "w").close()
+        self.base = os.path.join(self.t, "base"); os.makedirs(self.base)
+        open(os.path.join(self.base, "passwd"), "w").write("root:x:0:0:root:/root:/bin/sh\ndaemon:x:1:1:d:/:/sbin/nologin\n")
+        open(os.path.join(self.base, "group"), "w").write("root:x:0:\ndaemon:x:1:\n")
+        open(os.path.join(self.base, "shadow"), "w").write("root:*:19000:0:99999:7:::\n")
+        for d in ("run/etc", "run/keys", "run/creds", "data/home"):
+            os.makedirs(os.path.join(self.t, d))
+        self.run_dir, self.data = os.path.join(self.t, "run"), os.path.join(self.t, "data")
+
+        def tool(name, body):
+            p = os.path.join(self.bin, name)
+            open(p, "w").write("#!/bin/bash\n" + body)
+            os.chmod(p, 0o755)
+        tool("kubectl", 'cat "$FAKE_JSON"\n')
+        tool("chown", "exit 0\n")
+        # records what the operator's key file looked like at the moment sessions are killed
+        tool("pkill", f'echo "kill $* keys_alice=$([ -e "{self.run_dir}/keys/alice" ] && echo present || echo absent)" >> "{self.log}"\n')
+        tool("su", f'n=$3\nif grep -qx "$n" "{self.block}"; then exec sleep 299; fi\ntouch "{self.log}.kc.$n"\nexit 0\n')
+
+    @staticmethod
+    def secret(name, uid, gen, key, token):
+        b = lambda s: base64.b64encode(s.encode()).decode()
+        return {"metadata": {"uid": gen, "labels": {"hoss.dev/operator": "true", "hoss.dev/operator-name": name}},
+                "data": {"uid": b(f"{uid}\n"), "token": b(token), "ca.crt": b("CA"), "authorized_keys": b(key + "\n")}}
+
+    def snapshot(self, name, items):
+        p = os.path.join(self.t, name)
+        json.dump({"items": items}, open(p, "w"))
+        return p
+
+    def drive(self, body, timeout=60, **env):
+        e = dict(os.environ, PATH=self.bin + ":" + os.environ["PATH"], HOSS_SOURCE_ONLY="1", HOSS_RUN=self.run_dir,
+                 HOSS_DATA=self.data, HOSS_BASE=self.base, **env)
+        script = f'source "{self.SRC}"\nrebuild_accounts\n' + body
+        t0 = time.monotonic()
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=timeout, env=e)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return time.monotonic() - t0
+
+    def test_recreated_identity_revokes_old_session_before_publishing(self):
+        k1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIkeyone"
+        k2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIkeytwo"
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", k1, "TOKEN-ONE")])
+        j2 = self.snapshot("j2", [self.secret("alice", 20001, "gen-two-bbbb", k2, "TOKEN-TWO")])   # same name+uid, new Secret, new key
+        self.drive(f'FAKE_JSON="{j1}" sync_once\necho PHASE2 >> "{self.log}"\nFAKE_JSON="{j1}" sync_once\n'
+                   f'echo PHASE3 >> "{self.log}"\nFAKE_JSON="{j2}" sync_once\n')
+        lines = open(self.log).read().splitlines()
+        p2, p3 = lines.index("PHASE2"), lines.index("PHASE3")
+        self.assertEqual([l for l in lines[:p2] if l.startswith("kill")], [])
+        self.assertEqual([l for l in lines[p2:p3] if l.startswith("kill")], [], "same generation must not be revoked")
+        kills = [l for l in lines[p3:] if l.startswith("kill")]
+        self.assertEqual(len(kills), 1, lines)
+        self.assertIn("-u 20001", kills[0])
+        self.assertIn("keys_alice=absent", kills[0])   # old key already gone when sessions were killed
+        keys = open(os.path.join(self.run_dir, "keys", "alice")).read()
+        self.assertIn("keytwo", keys); self.assertNotIn("keyone", keys)
+        self.assertEqual(open(os.path.join(self.run_dir, "creds", "alice", "token")).read(), "TOKEN-TWO")
+
+    def test_removed_operator_is_revoked_and_others_untouched(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeya", "TA"),
+                                  self.secret("bob", 20002, "gen-one-bbbb", "ssh-ed25519 AAAAkeyb", "TB")])
+        j2 = self.snapshot("j2", [self.secret("bob", 20002, "gen-one-bbbb", "ssh-ed25519 AAAAkeyb", "TB")])
+        self.drive(f'FAKE_JSON="{j1}" sync_once\nFAKE_JSON="{j2}" sync_once\n')
+        kills = [l for l in open(self.log).read().splitlines() if l.startswith("kill")]
+        self.assertEqual(len(kills), 1); self.assertIn("-u 20001", kills[0])
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "keys", "alice")))
+        self.assertTrue(os.path.exists(os.path.join(self.run_dir, "keys", "bob")))
+
+    def test_blocked_earlier_operators_do_not_starve_a_healthy_later_one(self):
+        names = ["a1", "a2", "a3", "h"]
+        j = self.snapshot("j", [self.secret(n, 20001 + i, f"gen-{n}-0000", "ssh-ed25519 AAAAkey" + n, "T") for i, n in enumerate(names)])
+        open(self.block, "w").write("a1\na2\na3\n")
+        # pass budget 3s covers exactly the three blocked operators in pass 1; the healthy one must be served in pass 2
+        dt = self.drive(f'FAKE_JSON="{j}" sync_once\nFAKE_JSON="{j}" sync_once\n', timeout=60,
+                        HOSS_KUBECONFIG_TIMEOUT="1", HOSS_PASS_BUDGET="3", HOSS_KUBECONFIG_BACKOFF="600")
+        self.assertTrue(os.path.exists(self.log + ".kc.h"), "healthy later operator starved behind blocked ones")
+        for n in ("a1", "a2", "a3"):
+            self.assertFalse(os.path.exists(self.log + ".kc." + n))
+        self.assertLess(dt, 15)
+        self.assertEqual(subprocess.run(["pgrep", "-f", "sleep 299"], capture_output=True, text=True).stdout.strip(), "",
+                         "blocked children leaked")
+        for n in names:   # credentials and keys are published for everyone regardless of the kubeconfig budget
+            self.assertTrue(os.path.exists(os.path.join(self.run_dir, "keys", n)), n)
 
 
 if __name__ == "__main__":
