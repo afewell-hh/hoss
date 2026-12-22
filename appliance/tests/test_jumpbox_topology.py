@@ -140,7 +140,10 @@ case "$verb" in
     while [ $# -gt 0 ]; do case "$1" in -n) ns=$2; shift;; -l) sel=$2; shift;; --ignore-not-found) ;; *) name=$1;; esac; shift; done
     [ -e "$S/fail_delete_$kind" ] && exit 1
     case "$kind" in
-      pod) [ -e "$S/stuck_pods" ] && [ "$ns" = hoss-backend ] && exit 0; rm -f "$S/pods/$ns"/* ;;
+      pod) [ -e "$S/stuck_pods" ] && [ "$ns" = hoss-backend ] && exit 0; rm -f "$S/pods/$ns"/*
+           # fake Deployment controller: while spec.replicas > 0 a deleted front pod is immediately replaced by a Pending one
+           if [ "$ns" = hoss-front ] && [ -e "$S/deploy_replicas" ] && [ "$(cat "$S/deploy_replicas")" -gt 0 ]; then
+             mkdir -p "$S/pods/hoss-front"; touch "$S/pods/hoss-front/hoss-front-pending"; fi ;;
       secret) if [ -n "$sel" ]; then rm -f "$S/secrets/$ns"/*; else rm -f "$S/secrets/$ns/$name"; fi;;
       *) echo "$kind $name" >> "$S/deleted_other";;
     esac; exit 0;;
@@ -154,7 +157,17 @@ case "$verb" in
               case "$jp" in name) echo "pod/$(basename "$p")";; *) [ -e "$p.meta" ] && cut -d' ' -f2 "$p.meta";; esac; done; exit 0;;
       secrets) case "$jp" in *range*) for p in "$S/secrets/$ns"/*; do [ -e "$p" ] && echo "$(basename "$p")=$(cat "$p")"; done; exit 0;; esac; for p in "$S/secrets/$ns"/*; do [ -e "$p" ] && echo "secret/$(basename "$p")"; done; exit 0;;
       pod) [ -e "$S/pods/$ns/$name" ] && [ ! -e "$S/notready" ] && echo true; exit 0;;
+      deployment) [ -e "$S/fail_get_deploy" ] && exit 1
+                  [ -e "$S/deploy_replicas" ] || exit 0
+                  case "$jp" in name) echo "deployment.apps/hoss-front";; *) cat "$S/deploy_replicas";; esac; exit 0;;
     esac;;
+  scale)
+    [ -e "$S/fail_scale" ] && exit 1
+    r=""; for a in "$@"; do case "$a" in --replicas=*) r=${a#--replicas=};; esac; done
+    echo "scale $r" >> "$S/scales"; echo "$r" > "$S/deploy_replicas"
+    [ "$r" -gt 0 ] && mkdir -p "$S/pods/hoss-front" && touch "$S/pods/hoss-front/hoss-front-live"
+    [ "$r" = 0 ] && rm -f "$S/pods/hoss-front"/hoss-front-live   # controller stops its pods when scaled down (the stuck Pending one is deleted explicitly)
+    exit 0;;
 esac
 exit 0
 '''
@@ -374,6 +387,82 @@ class Lifecycle(unittest.TestCase):
         S.stage(spec, root=os.path.join(run, "hoss", "front"), base_dir=base, boundary=os.path.join(run, "hoss"),
                 owner_uid=os.getuid(), transport_gid=os.getgid(), ops_gid=20000)
         return spec
+
+    def test_frontend_reserved_accounts_refused_before_any_state_and_previous_bundle_stays_valid(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        r, out = self.build("before.json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        before = open(out, "rb").read()
+        idents, routes, calls = self.ident_dirs(), self.routes(), open(os.path.join(self.fake, "calls")).read()
+        # every account/group the real front base files define (incl. its own hbtrans) must be refused by the producer
+        base = self.mkbase()
+        names = {l.split(":")[0] for f in ("passwd", "group") for l in open(os.path.join(base, f)).read().splitlines()}
+        self.assertIn("hbtrans", names)
+        for n in sorted(names) + ["wheel", "tty", "sys", "disk"]:
+            with self.subTest(n):
+                r = self.run_topo(self.add(n, 20009))
+                self.assertNotEqual(r.returncode, 0, n)
+        self.assertEqual(self.ident_dirs(), idents)                       # nothing persisted
+        self.assertEqual(self.routes(), routes)
+        self.assertEqual(open(os.path.join(self.fake, "calls")).read(), calls)   # no teardown/withdrawal was even attempted
+        r, out = self.build("after.json")
+        self.assertEqual(open(out, "rb").read(), before)                  # snapshot unchanged and still accepted by the real consumer
+        self.stage_ok(out)
+
+    def deploy(self, n):
+        open(os.path.join(self.fake, "deploy_replicas"), "w").write(f"{n}\n")
+
+    def scales(self):
+        f = os.path.join(self.fake, "scales")
+        return open(f).read().split("\n")[:-1] if os.path.exists(f) else []
+
+    def test_remove_scales_front_to_zero_first_and_restores_replicas_after_publication(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        self.deploy(1)
+        r = self.run_topo("topo_remove alice\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.scales(), ["scale 0", "scale 1"])
+        self.assertEqual(open(os.path.join(self.fake, "deploy_replicas")).read().strip(), "1")
+        self.assertEqual(self.pods(), ["hjb-bob-20002"])
+        self.assertEqual(self.routes(), ["front-bundle"])
+        calls = open(os.path.join(self.fake, "calls")).read().splitlines()
+        z = next(i for i, c in enumerate(calls) if c.startswith("scale") and "--replicas=0" in c)
+        self.assertLess(z, next(i for i, c in enumerate(calls) if c.startswith("delete pod -n hoss-front")))
+        self.assertLess(z, next(i for i, c in enumerate(calls) if c.startswith("delete pod -n hoss-backend")))
+        self.assertGreater(max(i for i, c in enumerate(calls) if "--replicas=1" in c),
+                           max(i for i, c in enumerate(calls) if c.startswith("apply")))   # restored only after the snapshot was published
+
+    def test_running_controller_cannot_wedge_teardown_and_failed_scale_publishes_nothing(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        self.deploy(1)
+        open(os.path.join(self.fake, "fail_scale"), "w").close()
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.routes(), [])                               # withdrawn, nothing republished
+        self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])   # backends untouched: front teardown not verified
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "deleted_other")))
+        os.unlink(os.path.join(self.fake, "fail_scale"))
+        r = self.run_topo("topo_apply_all\n")                             # recovery: pending removal finished, then publish, then restore
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.pods(), ["hjb-bob-20002"])
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertEqual(open(os.path.join(self.fake, "deploy_replicas")).read().strip(), "1")
+        self.assertIn("hjb-alice-20001", open(os.path.join(self.fake, "deleted_other")).read())
+
+    def test_replicas_state_unread_and_api_error_fail_closed(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        self.deploy(1)
+        open(os.path.join(self.fake, "fail_get_deploy"), "w").close()
+        self.assertNotEqual(self.run_topo("topo_remove alice\n").returncode, 0)
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])
+
+    def test_uninstalled_zero_replicas_never_scaled_up(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        self.deploy(0)
+        self.assertEqual(self.run_topo("topo_remove alice\n").returncode, 0)
+        self.assertNotIn("scale 1", self.scales())
+        self.assertEqual(open(os.path.join(self.fake, "deploy_replicas")).read().strip(), "0")
 
     def test_bundle_is_consumed_by_the_real_stage_validator(self):
         self.assertEqual(self.run_topo(self.add("bob", 20002) + self.add("alice", 20001)).returncode, 0)

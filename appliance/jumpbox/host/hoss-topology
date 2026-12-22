@@ -24,7 +24,9 @@ export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
 LOCK_WAIT=${HOSS_TOPO_LOCK_WAIT:-600}
 FRONT_DIR=$TOPO_STATE/front
 BUNDLE_SECRET=front-bundle; BUNDLE_SCHEMA=hoss.front-bundle/v1; MAX_BUNDLE=262144
-RESERVED_RE='^(root|bin|daemon|adm|lp|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|ftp|sshd|games|ntp|guest|nobody|smmsp|xfs|at|core|hoss-operators)$'
+# Names the FRONT image reserves (users + groups of /usr/share/hoss/{passwd,group}, incl. its own hbtrans transport account); the consumer
+# (hoss_front_stage.py) rejects the WHOLE bundle if any identity name collides, so the producer must refuse them before persisting anything.
+RESERVED_RE='^(root|bin|daemon|sys|adm|tty|disk|lp|mem|kmem|wheel|floppy|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|console|audio|cdrom|dialout|ftp|sshd|input|tape|video|netdev|kvm|games|shadow|www-data|users|ntp|abuild|utmp|ping|nogroup|guest|nobody|smmsp|locate|xfs|at|core|hbtrans|hoss-operators)$'
 KEY_RE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?$'
 TORN=0
 # fd 9 (the state lock) is closed for kubectl children so an orphaned child can never keep the lock alive.
@@ -60,8 +62,36 @@ wait_gone() {   # ns selector
 
 # Withdraw every front route, then recycle the front AND every backend session pod, verifying each is gone. No replacement is
 # published here; on any failure the caller must not publish anything.
+topo_front_scale_zero() {
+  # The Deployment controller would immediately recreate a deleted front pod (possibly Pending forever), so the controller is stopped
+  # FIRST: remember the intended replica count durably (only when > 0; never overwritten by 0), scale to zero, verify it took.
+  local present cur
+  present=$(kc get deployment hoss-front -n "$NSF" --ignore-not-found -o name) || { tlog "cannot query the front Deployment"; return 1; }
+  [ -n "$present" ] || return 0
+  cur=$(kc get deployment hoss-front -n "$NSF" -o 'jsonpath={.spec.replicas}') || { tlog "cannot read front replicas"; return 1; }
+  [[ ${cur:-0} =~ ^[0-9]+$ ]] || { tlog "front replicas unreadable"; return 1; }
+  if [ "${cur:-0}" -gt 0 ]; then
+    mkdir -p "$FRONT_DIR" && { printf '%s\n' "$cur" > "$FRONT_DIR/replicas.new" && sync && mv -f "$FRONT_DIR/replicas.new" "$FRONT_DIR/replicas" && sync; } \
+      || { tlog "cannot persist intended front replicas"; return 1; }
+  fi
+  kc scale deployment hoss-front -n "$NSF" --replicas=0 >/dev/null || { tlog "cannot scale the front to zero"; return 1; }
+  cur=$(kc get deployment hoss-front -n "$NSF" -o 'jsonpath={.spec.replicas}') || { tlog "cannot verify front scale-down"; return 1; }
+  [ "${cur:-0}" = 0 ] || { tlog "front Deployment still wants replicas"; return 1; }
+}
+
+# After a verified publication: give the front back its intended replicas (if it had any). Never done before publication.
+topo_front_restore() {
+  local f=$FRONT_DIR/replicas r present
+  [ -e "$f" ] || return 0
+  r=$(cat "$f") && [[ $r =~ ^[1-9][0-9]*$ ]] || { tlog "intended front replicas state corrupt"; return 1; }
+  present=$(kc get deployment hoss-front -n "$NSF" --ignore-not-found -o name) || return 1
+  [ -n "$present" ] || return 0
+  kc scale deployment hoss-front -n "$NSF" --replicas="$r" >/dev/null || { tlog "cannot restore front replicas"; return 1; }
+}
+
 topo_teardown_all() {
   kc delete secret -n "$NSF" -l hoss.dev/front=true --ignore-not-found >/dev/null || { tlog "cannot delete front routes"; return 1; }
+  topo_front_scale_zero || return 1
   kc delete pod -n "$NSF" -l app=hoss-front --ignore-not-found >/dev/null || { tlog "cannot delete front pods"; return 1; }
   wait_gone "$NSF" app=hoss-front || return 1
   kc delete pod -n "$NSB" -l app=hoss-backend --ignore-not-found >/dev/null || { tlog "cannot delete backend pods"; return 1; }
@@ -267,6 +297,7 @@ topo_apply_all() {
   [ "$fail" -eq 0 ] || { rm -rf "$t"; tlog "backends not ready: nothing published"; return 1; }
   if [ "$chg" -eq 1 ]; then
     topo_publish_bundle "$t/bundle.json" "$sum" || { rm -rf "$t"; tlog "bundle publication failed; retry pending"; return 1; }
+    topo_front_restore || { rm -rf "$t"; tlog "front replicas not restored; retry pending"; return 1; }
     { rm -f "$df" && sync; } || { rm -rf "$t"; return 1; }
   fi
   rm -rf "$t"
