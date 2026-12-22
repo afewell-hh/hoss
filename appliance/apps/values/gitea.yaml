@@ -7,6 +7,7 @@ valkey-cluster: {enabled: false}
 valkey: {enabled: false}
 test: {enabled: false}
 checkDeprecation: false
+strategy: {type: Recreate}   # single SQLite volume; the installer patches ROOT_URL after apply (second rollout)
 gitea:
   admin:
     existingSecret: gitea-admin

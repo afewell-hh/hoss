@@ -114,6 +114,16 @@ class RealRenderTests(unittest.TestCase):
         self.assertRegex(self.out["gitea"], r"(?i)COOKIE_SECURE.{0,6}true")
         self.assertIn("cookie_secure = true", self.out["grafana"])
 
+    def test_single_writer_pvc_deployments_recreate_instead_of_rolling(self):
+        # The installer patches the root URL after apply (second rollout); RollingUpdate would run two Grafana pods on one
+        # SQLite volume, neither becoming Ready (actual runtime failure, run 50994229347).
+        import yaml
+        for name in ("grafana", "gitea"):
+            deps = [d for d in yaml.safe_load_all(self.out[name]) if d and d.get("kind") == "Deployment"]
+            self.assertTrue(deps, name)
+            for d in deps:
+                self.assertEqual((d["spec"].get("strategy") or {}).get("type"), "Recreate", f"{name}/{d['metadata']['name']}")
+
     def test_every_service_is_cluster_internal_and_has_no_management_endpoint(self):
         import yaml
         for name, text in self.out.items():
