@@ -1,0 +1,101 @@
+# UNINSTALLED per-identity backend objects, rendered by hoss-topology. Placeholders: @NAME@ @UID@ @GEN@ (validated by the renderer).
+# One pod per identity in ns hoss-backend. Mounts ONLY: its own bounded home slot (and /tmp inside that same slot), its own
+# credential Secret (root-only 0400). No ServiceAccount token, no shared writable path, no control state, no other identity.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: hjb-home-@UID@
+  labels:
+    hoss.dev/uid: "@UID@"
+spec:
+  capacity:
+    storage: 128Mi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: hoss-backend-home
+  volumeMode: Filesystem
+  local:
+    path: /var/lib/hoss/jumpbox-home/mnt/@NAME@.@UID@
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/os, operator: In, values: [linux]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hjb-home-@UID@
+  namespace: hoss-backend
+  labels:
+    hoss.dev/uid: "@UID@"
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: hoss-backend-home
+  volumeName: hjb-home-@UID@
+  resources:
+    requests:
+      storage: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hjb-@NAME@-@UID@
+  namespace: hoss-backend
+  labels:
+    hoss.dev/uid: "@UID@"
+spec:
+  selector:
+    hoss.dev/uid: "@UID@"
+  ports:
+    - {name: ssh, port: 2200, targetPort: 2200, protocol: TCP}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hjb-@NAME@-@UID@
+  namespace: hoss-backend
+  labels:
+    app: hoss-backend
+    hoss.dev/uid: "@UID@"
+    hoss.dev/generation: "@GEN@"
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  hostPID: false
+  hostNetwork: false
+  hostIPC: false
+  shareProcessNamespace: false
+  restartPolicy: Always
+  securityContext:
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: backend
+      image: localhost/hoss-jumpbox:appliance
+      imagePullPolicy: Never
+      # image-side backend mode is the next checkpoint: this command does not exist yet, so the pod fails closed (crash loop).
+      command: ["/usr/local/bin/hoss-backend-entry"]
+      ports: [{name: ssh, containerPort: 2200, protocol: TCP}]
+      securityContext:
+        privileged: false
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        runAsUser: 0
+        capabilities:
+          drop: ["ALL"]
+          add: ["CHOWN", "SETUID", "SETGID", "SYS_CHROOT"]
+      resources:
+        requests: {cpu: 100m, memory: 128Mi, ephemeral-storage: 16Mi}
+        limits: {cpu: 250m, memory: 384Mi, ephemeral-storage: 32Mi}
+      volumeMounts:
+        - {name: home, mountPath: /home/op}
+        - {name: home, mountPath: /tmp, subPath: .tmp}
+        - {name: cred, mountPath: /run/hoss/cred, readOnly: true}
+  volumes:
+    - name: home
+      persistentVolumeClaim:
+        claimName: hjb-home-@UID@
+    - name: cred
+      secret:
+        secretName: hjb-cred-@UID@
+        defaultMode: 256

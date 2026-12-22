@@ -1,0 +1,162 @@
+#!/bin/bash
+# UNINSTALLED (#83 topology slice 1): host-side orchestration for the front/per-identity-backend architecture.
+# Not called by hoss-jumpbox, the installer or any unit. Sourceable for tests with HOSS_TOPO_SOURCE_ONLY=1 (kc may be predefined).
+#   hoss-topology add NAME UID TOKEN_FILE CA_FILE AUTHORIZED_KEYS_FILE   generate per-generation keys, stage, start backend, publish route LAST
+#   hoss-topology remove NAME                                             withdraw, recycle front + ALL backends, verify gone, re-apply the rest
+#   hoss-topology reconcile                                               idempotent re-apply of desired state (no teardown)
+# State (root-only, outside every operator-writable path): $TOPO_STATE/ident/<name>/{uid,gen,authorized_keys,relay,relay.pub,hostkey,hostkey.pub}
+# Contract: ordering is checked step by step; ANY failure returns non-zero and nothing is published after a failed teardown.
+set -uo pipefail
+umask 077
+TOPO_STATE=${HOSS_TOPO_STATE:-/var/lib/hoss/topology}
+ASSETS=${HOSS_JUMPBOX_ASSETS:-/etc/hoss/jumpbox}
+K3S=${HOSS_K3S:-/var/lib/hoss/bin/k3s}
+NSF=hoss-front; NSB=hoss-backend
+MAX_IDENTITIES=${HOSS_TOPO_MAX_IDENTITIES:-8}
+WAIT=${HOSS_TOPO_WAIT:-90}; READY_WAIT=${HOSS_TOPO_READY_WAIT:-120}
+NAME_RE='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$'
+export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
+declare -F kc >/dev/null || kc() { timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl "$@"; }
+tlog() { echo "hoss-topology: $*" >&2; }
+
+valid_ident() { [[ $1 =~ $NAME_RE ]] && [[ $2 =~ ^[1-9][0-9]{4,9}$ ]] && [ "$2" -ge 20001 ]; }
+
+# wait (bounded) until `get pods` of the selector is empty; any API error counts as NOT verified
+wait_gone() {   # ns selector
+  local i out
+  for ((i = 0; i < WAIT; i++)); do
+    if out=$(kc get pods -n "$1" -l "$2" -o name) && [ -z "$out" ]; then return 0; fi
+    sleep 1
+  done
+  tlog "pods in $1 ($2) not verified gone within ${WAIT}s"; return 1
+}
+
+# Withdraw every front route, then recycle the front AND every backend session pod, verifying each is gone. No replacement is
+# published here; on any failure the caller must not publish anything.
+topo_teardown_all() {
+  kc delete secret -n "$NSF" -l hoss.dev/front=true --ignore-not-found >/dev/null || { tlog "cannot delete front routes"; return 1; }
+  kc delete pod -n "$NSF" -l app=hoss-front --ignore-not-found >/dev/null || { tlog "cannot delete front pods"; return 1; }
+  wait_gone "$NSF" app=hoss-front || return 1
+  kc delete pod -n "$NSB" -l app=hoss-backend --ignore-not-found >/dev/null || { tlog "cannot delete backend pods"; return 1; }
+  wait_gone "$NSB" app=hoss-backend || return 1
+  local left
+  left=$(kc get secrets -n "$NSF" -l hoss.dev/front=true -o name) || { tlog "cannot verify front routes gone"; return 1; }
+  [ -z "$left" ] || { tlog "front routes still present"; return 1; }
+}
+
+render() {   # name uid gen > file
+  valid_ident "$1" "$2" && [[ $3 =~ ^[A-Za-z0-9-]{8,64}$ ]] || return 1
+  sed -e "s#@NAME@#$1#g" -e "s#@UID@#$2#g" -e "s#@GEN@#$3#g" "$ASSETS/backend.yaml.tmpl"
+}
+
+secret_apply() {   # ns name label=value file... (name=path pairs follow)
+  local ns=$1 nm=$2 lab=$3; shift 3
+  local t; t=$(mktemp -d) || return 1
+  kc create secret generic "$nm" -n "$ns" "$@" --dry-run=client -o yaml > "$t/a.yaml" && [ -s "$t/a.yaml" ] \
+    && kc label --local -f "$t/a.yaml" "$lab" -o yaml > "$t/b.yaml" && [ -s "$t/b.yaml" ] \
+    && kc apply -f "$t/b.yaml" >/dev/null
+  local rc=$?; rm -rf "$t"; return $rc
+}
+
+ident_field() { cat "$TOPO_STATE/ident/$1/$2"; }
+
+# Start (idempotent) one identity's backend; refuse while ANY pod of that uid exists (old generation must be verified gone first).
+topo_apply_backend() {   # name
+  local n=$1 uid gen t out
+  uid=$(ident_field "$n" uid) && gen=$(ident_field "$n" gen) || return 1
+  out=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o name) || return 1
+  if [ -n "$out" ]; then
+    local cur; cur=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o jsonpath='{.items[0].metadata.labels.hoss\.dev/generation}') || return 1
+    [ "$cur" = "$gen" ] || { tlog "old-generation pod for uid $uid still present; refusing replacement"; return 1; }
+    return 0
+  fi
+  t=$(mktemp) || return 1
+  render "$n" "$uid" "$gen" > "$t" && [ -s "$t" ] && kc apply -f "$t" >/dev/null
+  local rc=$?; rm -f "$t"; return $rc
+}
+
+backend_ready() {   # name
+  local n=$1 uid i
+  uid=$(ident_field "$n" uid) || return 1
+  for ((i = 0; i < READY_WAIT; i++)); do
+    [ "$(kc get pod "hjb-$n-$uid" -n "$NSB" -o jsonpath='{.status.containerStatuses[0].ready}' 2>/dev/null)" = true ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Route Secret is published LAST: relay key + strict pin of THIS generation's backend host key + front authorized key.
+topo_publish_route() {   # name
+  local n=$1 uid t pin
+  uid=$(ident_field "$n" uid) || return 1
+  t=$(mktemp -d) || return 1
+  pin=$(awk '{print $1, $2}' "$TOPO_STATE/ident/$n/hostkey.pub") || { rm -rf "$t"; return 1; }
+  [ -n "$pin" ] || { rm -rf "$t"; return 1; }
+  printf 'Host backend\n  HostName hjb-%s-%s.%s.svc\n  Port 2200\n  User op\n  IdentityFile /run/hoss/front/relay/%s.key\n  UserKnownHostsFile /run/hoss/front/relay/%s.kh\n  GlobalKnownHostsFile /dev/null\n  ConnectTimeout 8\n' \
+    "$n" "$uid" "$NSB" "$uid" "$uid" > "$t/conf" || { rm -rf "$t"; return 1; }
+  printf '[hjb-%s-%s.%s.svc]:2200 %s\n' "$n" "$uid" "$NSB" "$pin" > "$t/kh" || { rm -rf "$t"; return 1; }
+  secret_apply "$NSF" "front-$uid" hoss.dev/front=true --from-file=conf="$t/conf" --from-file=key="$TOPO_STATE/ident/$n/relay" \
+    --from-file=kh="$t/kh" --from-file=authorized_keys="$TOPO_STATE/ident/$n/authorized_keys"
+  local rc=$?; rm -rf "$t"; return $rc
+}
+
+# Re-create backends for all desired identities, wait ready, then publish their routes. Failure leaves routes unpublished.
+topo_apply_all() {
+  local d n fail=0
+  local -a names=()
+  for d in "$TOPO_STATE"/ident/*/; do [ -d "$d" ] || continue; names+=("$(basename "$d")"); done
+  [ "${#names[@]}" -le "$MAX_IDENTITIES" ] || { tlog "more than $MAX_IDENTITIES identities"; return 1; }
+  for n in "${names[@]}"; do topo_apply_backend "$n" || { tlog "backend apply failed for $n"; fail=$((fail+1)); }; done
+  for n in "${names[@]}"; do
+    backend_ready "$n" && topo_publish_route "$n" || { tlog "identity $n not published"; fail=$((fail+1)); }
+  done
+  [ "$fail" -eq 0 ]
+}
+
+topo_add() {   # name uid token ca authorized_keys
+  local n=$1 uid=$2 tok=$3 ca=$4 ak=$5 t gen cnt
+  valid_ident "$n" "$uid" || { tlog "invalid identity"; return 1; }
+  [ -s "$tok" ] && [ -s "$ca" ] && [ -s "$ak" ] || { tlog "missing token/ca/authorized_keys input"; return 1; }
+  mkdir -p "$TOPO_STATE/ident" && chmod 0700 "$TOPO_STATE" "$TOPO_STATE/ident" || return 1
+  [ ! -e "$TOPO_STATE/ident/$n" ] || { tlog "identity $n exists"; return 1; }
+  cnt=$(find "$TOPO_STATE/ident" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l) || return 1
+  [ "$cnt" -lt "$MAX_IDENTITIES" ] || { tlog "capacity: $MAX_IDENTITIES identities"; return 1; }
+  [ -z "$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o name)" ] || { tlog "uid $uid still has a pod"; return 1; }
+  gen=$(tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-24) && [ -n "$gen" ] || return 1
+  t=$(mktemp -d "$TOPO_STATE/ident/.new-XXXXXX") || return 1
+  { ssh-keygen -q -t ed25519 -N '' -C "hoss-relay-$uid" -f "$t/relay" && ssh-keygen -q -t ed25519 -N '' -C "hoss-backend-$uid" -f "$t/hostkey" \
+    && cp "$ak" "$t/authorized_keys" && printf '%s\n' "$uid" > "$t/uid" && printf '%s\n' "$gen" > "$t/gen"; } >/dev/null \
+    || { rm -rf "$t"; return 1; }
+  secret_apply "$NSB" "hjb-cred-$uid" hoss.dev/uid="$uid" --from-file=token="$tok" --from-file=ca.crt="$ca" \
+    --from-file=relay.pub="$t/relay.pub" --from-file=hostkey="$t/hostkey" --from-file=authorized_keys="$ak" || { rm -rf "$t"; return 1; }
+  sync && mv "$t" "$TOPO_STATE/ident/$n" && sync || { rm -rf "$t"; return 1; }
+  topo_apply_backend "$n" && backend_ready "$n" && topo_publish_route "$n"
+}
+
+topo_remove() {   # name
+  local n=$1 uid gone
+  [[ $n =~ $NAME_RE ]] && [ -d "$TOPO_STATE/ident/$n" ] || { tlog "no such identity"; return 1; }
+  uid=$(ident_field "$n" uid) || return 1
+  # 1. withdraw from desired state (rename, no new space); the dot-dir is ignored by apply_all and keeps the uid reserved
+  gone="$TOPO_STATE/ident/.removed-$n.$$"
+  mv "$TOPO_STATE/ident/$n" "$gone" || { tlog "cannot withdraw $n"; return 1; }
+  # 2. recycle front + ALL backends and VERIFY; on failure nothing is (re)published
+  topo_teardown_all || { tlog "teardown incomplete: no replacement or re-publication performed; rerun reconcile after fixing"; return 1; }
+  # 3. drop this identity's cluster objects (home slot data stays on the host; retired uid is never reused)
+  local ok=0
+  kc delete secret "hjb-cred-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
+  kc delete service "hjb-$n-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
+  kc delete pvc "hjb-home-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
+  kc delete pv "hjb-home-$uid" --ignore-not-found >/dev/null || ok=1
+  [ "$ok" -eq 0 ] || { tlog "identity object cleanup failed for $n; others not re-published"; return 1; }
+  # 4. only now bring the remaining identities back
+  topo_apply_all
+}
+
+if [ "${HOSS_TOPO_SOURCE_ONLY:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
+case "${1:-}" in
+  add) shift; [ $# -eq 5 ] || { tlog "usage: add NAME UID TOKEN CA AK"; exit 64; }; topo_add "$@";;
+  remove) shift; [ $# -eq 1 ] || { tlog "usage: remove NAME"; exit 64; }; topo_remove "$1";;
+  reconcile) topo_apply_all;;
+  *) tlog "usage: add|remove|reconcile"; exit 64;;
+esac

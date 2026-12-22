@@ -1,0 +1,151 @@
+# UNINSTALLED (#83 topology slice 1): static, secret-free base objects for the front/backend architecture.
+# Not referenced by the installer, payload, Makefile or any systemd unit. The shared single-pod manifests.yaml is unchanged.
+# __API_IP__ is replaced by the host agent at apply time (same as manifests.yaml).
+#
+# FAIL CLOSED: the front Deployment is applied with replicas 0. It must stay 0 until the frontend image can stage its control
+# material from the hoss-front route Secrets (image-side sync is the NEXT checkpoint; the production frontend image today reads
+# /run/hoss/front/* that something trusted must stage). Backend pods use a command that does not exist in the current image
+# (/usr/local/bin/hoss-backend-entry), so they crash instead of silently running an untested workload.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hoss-front
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hoss-backend
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hoss-front
+  namespace: hoss-front
+automountServiceAccountToken: false
+---
+# The ONLY API permission of the front: read route Secrets in its own namespace. No operator-token Secrets (those live in
+# hoss-backend, which the front cannot read), no pods/*, no create/update/delete/exec anywhere.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hoss-front-routes
+  namespace: hoss-front
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hoss-front-routes
+  namespace: hoss-front
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: hoss-front-routes}
+subjects: [{kind: ServiceAccount, name: hoss-front, namespace: hoss-front}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hoss-front
+  namespace: hoss-front
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: hoss-front
+  template:
+    metadata:
+      labels:
+        app: hoss-front
+    spec:
+      serviceAccountName: hoss-front
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostPID: false
+      shareProcessNamespace: false
+      restartPolicy: Always
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: front
+          image: localhost/hoss-front:appliance
+          imagePullPolicy: Never
+          ports: [{name: ssh, containerPort: 2200, hostPort: 22, protocol: TCP}]
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsUser: 0
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "SETUID", "SETGID", "SYS_CHROOT", "KILL"]
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 256Mi, ephemeral-storage: 64Mi}
+          volumeMounts:
+            - {name: run, mountPath: /run}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: run
+          emptyDir: {medium: Memory, sizeLimit: 16Mi}
+        - name: tmp
+          emptyDir: {sizeLimit: 8Mi}
+---
+# Front: ingress SSH only; egress to backends:2200, the API and DNS only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hoss-front
+  namespace: hoss-front
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports: [{protocol: TCP, port: 2200}]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: hoss-backend}}
+      ports: [{protocol: TCP, port: 2200}]
+    - to: [{ipBlock: {cidr: __API_IP__/32}}]
+      ports: [{protocol: TCP, port: 6443}]
+    - to: [{ipBlock: {cidr: 10.43.0.1/32}}]
+      ports: [{protocol: TCP, port: 443}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+# Backends: ingress 2200 ONLY from the front namespace (backends cannot reach each other or the front); egress API + DNS only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hoss-backend
+  namespace: hoss-backend
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: hoss-front}}
+      ports: [{protocol: TCP, port: 2200}]
+  egress:
+    - to: [{ipBlock: {cidr: __API_IP__/32}}]
+      ports: [{protocol: TCP, port: 6443}]
+    - to: [{ipBlock: {cidr: 10.43.0.1/32}}]
+      ports: [{protocol: TCP, port: 443}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+# Per-identity operator API access is unchanged (read nodes only).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: hoss-operator
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
