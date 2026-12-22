@@ -419,13 +419,15 @@ class Lifecycle(unittest.TestCase):
     def test_remove_scales_front_to_zero_first_and_restores_replicas_after_publication(self):
         self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
         self.deploy(1)
+        cpath = os.path.join(self.fake, "calls")
+        before = len(open(cpath).read().splitlines()) if os.path.exists(cpath) else 0   # offset: setup calls are not part of the remove
         r = self.run_topo("topo_remove alice\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.scales(), ["scale 0", "scale 1"])
         self.assertEqual(open(os.path.join(self.fake, "deploy_replicas")).read().strip(), "1")
         self.assertEqual(self.pods(), ["hjb-bob-20002"])
         self.assertEqual(self.routes(), ["front-bundle"])
-        calls = open(os.path.join(self.fake, "calls")).read().splitlines()
+        calls = open(cpath).read().splitlines()[before:]   # only the topo_remove operation
         z = next(i for i, c in enumerate(calls) if c.startswith("scale") and "--replicas=0" in c)
         self.assertLess(z, next(i for i, c in enumerate(calls) if c.startswith("delete pod -n hoss-front")))
         self.assertLess(z, next(i for i, c in enumerate(calls) if c.startswith("delete pod -n hoss-backend")))
