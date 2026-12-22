@@ -404,12 +404,25 @@ class FrontRuntime(unittest.TestCase):
         r = self.ssh(1, 'echo "[$RELAY_DIR][$HOSS_UID][$SSH_ORIGINAL_COMMAND]"; id -un',
                      extra=("-o", "SetEnv=RELAY_DIR=/x HOSS_UID=20002 SSH_ORIGINAL_COMMAND=evil"))
         self.assertEqual(r.stdout.split(), [b"[][][]", b"op1"], r)
+        # (a) a command that BEGINS with a dash. Observed real behaviour of the Alpine/busybox backend shell: sshd runs `sh -c <cmd>` and
+        # ash option-parses a dash-leading word that follows -c, so it prints "sh: illegal option -P" and exits 2 WITHOUT executing
+        # anything. That is backend-shell semantics for the operator's own shell, not an injection point: the contract proved here is that
+        # the word reaches only the backend (nothing runs, nothing is configured on the client or the front), see the /tmp checks below.
         r = self.ssh(1, "-oProxyCommand=touch /tmp/PWN; uid=20002 echo FORGED; id -un")
-        # sanitized diagnostics: return code and bounded output tails only (no keys/env). The backend shell runs the leading-dash word as
-        # a (failing) command, then `uid=20002 echo FORGED` and `id -un`; the authenticated identity must still be op1.
         diag = (r.returncode, r.stdout[-200:], r.stderr[-200:])
-        self.assertIn(b"op1", r.stdout, diag)
-        self.assertIn(b"FORGED", r.stdout, diag)
+        self.assertEqual(r.returncode, 2, diag)
+        self.assertIn(b"illegal option", r.stderr, diag)
+        self.assertNotIn(b"FORGED", r.stdout, diag)
+        self.assertNotIn(b"op", r.stdout, diag)
+        # (b) the SAME payload behind one harmless leading space is an ordinary command line for the backend shell: the whole string
+        # arrived as ONE argument (not split or re-parsed as ssh options), the leading word fails as an unknown command, the following
+        # statements run, and the authenticated identity is still op1 (the `uid=20002` in the payload is only an assignment).
+        r = self.ssh(1, " -oProxyCommand=touch /tmp/PWN; uid=20002 echo FORGED; id -un")
+        diag = (r.returncode, r.stdout[-200:], r.stderr[-200:])
+        self.assertEqual(r.stdout.split(), [b"FORGED", b"op1"], diag)
+        self.assertEqual(r.returncode, 0, diag)
+        # (c) authenticated uid selection independently proven by a valid command after the adversarial ones
+        self.assertEqual(self.ssh(1, "id -un").stdout.strip(), b"op1")
         self.assertEqual(sh("docker", "exec", type(self).front, "ls", "/tmp", timeout=30).stdout.strip(), b"")
         self.assertEqual(sh("docker", "exec", type(self).cl, "ls", "/tmp", timeout=30).stdout.strip(), b"", "client-side option injection")
         # a different authenticated identity's key does not authenticate as p1; unknown/root users are refused before any relay
