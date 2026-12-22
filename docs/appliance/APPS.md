@@ -331,3 +331,10 @@ external address. IPv4 only. In-cluster pods can still reach every backend (no N
 - Operators using the loopback `port-forward` over plain HTTP: browsers treat localhost as a secure context for `Secure` cookies; curl-based proofs use Basic auth and are unaffected.
 - 5010717328 (leaf not reissued when CA changes): the leaf is now also reissued when `openssl verify -CAfile <current CA>` fails. No dedicated regression added (unrun).
 - Still open, not fixed here: 5010689778 (front readiness check) and 5010717324 (chart-cache cleanup skips the ancestor check).
+
+### 12.1 Front readiness, CA/leaf and chart-cache cleanup (follow-up)
+
+- **Readiness.** `hoss-apps-health.sh` now also checks the front when the node profile config exists: for each configured port it makes a TLS request verified against the published CA (`ca.crt`). Prometheus and Loki must refuse an anonymous request (401), refuse a management path with a valid token (403) and answer the authorized route with 2xx. Gitea, Argo CD and Grafana must answer over verified TLS with a status below 500. Any failure prints `NOT-READY front <name> <reason>`, so overall READY is never reported from the backends alone. Every probe is bounded by the remaining deadline, and tokens go to curl on stdin, not argv. With no profile config the front is intentionally closed: nothing is probed or waited for. Tests: `FrontReadinessTests` (loopback TLS servers, not real Caddy).
+- **CA/leaf (5010717328).** Fixed in 3500e82 (the leaf is reissued when it does not verify against the current CA). Regression added: `test_leaf_is_reissued_when_only_the_ca_secret_was_lost`.
+- **Chart cache cleanup (5010717324).** `render.fetch_chart` now hashes and removes cached charts only through `safefs` (ancestor-checked directory fd). Tests: `ChartCacheCleanupTests`.
+- Not proven: real Caddy routing, real k3s, offline appliance run.

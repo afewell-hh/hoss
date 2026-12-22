@@ -108,3 +108,14 @@ def snapshot(dir_path, name, dest, svc="bundle"):
         return True
     finally:
         os.close(dfd)
+
+
+def unlink(dir_path, name, svc="bundle"):
+    """Remove cache entry `name` relative to an ancestor-checked pinned directory fd (never through a re-resolved path)."""
+    dfd = open_trusted_dir(dir_path, svc)
+    try:
+        os.unlink(name, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(dfd)

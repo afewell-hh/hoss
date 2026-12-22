@@ -43,14 +43,24 @@ def chart_path(svc, cache_dir):
 
 
 def fetch_chart(svc, cache_dir, offline):
-    """Return the verified chart path. Absent + offline -> service-specific error; wrong hash -> refused (and removed)."""
+    """Return the verified chart path. Absent + offline -> service-specific error; wrong hash -> refused (and removed).
+    Every cache access (hash, publish, removal) goes through an ancestor-checked directory fd; a redirected or replaceable
+    ancestor is refused before anything is read or deleted."""
     ch, name = svc["chart"], svc["name"]
     path = chart_path(svc, cache_dir)
-    if not os.path.exists(path):
+    cdir, base = os.path.dirname(path), os.path.basename(path)
+    with tempfile.TemporaryDirectory(prefix="hossapps-chk-") as chk:
+        present = os.path.isdir(cdir) and safefs.snapshot(cdir, base, os.path.join(chk, "chart.tgz"), name)
+        if present:
+            got = sha256_file(os.path.join(chk, "chart.tgz"))
+            if got != ch["sha256"]:
+                safefs.unlink(cdir, base, name)
+                raise AppsError(name, f"chart {ch['name']}-{ch['version']} sha256 mismatch (got {got[:12]}..., pinned {ch['sha256'][:12]}...); refused")
+    if not present:
         if offline:
             raise AppsError(name, f"chart {ch['name']}-{ch['version']} absent from cache and offline mode forbids fetching it")
         require_tool("helm", name)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.makedirs(cdir, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="hossapps-pull-") as td:
             r = subprocess.run(["helm", "pull", ch["name"], "--repo", ch["repo"], "--version", ch["version"], "--destination", td],
                                capture_output=True, text=True)
@@ -60,12 +70,7 @@ def fetch_chart(svc, cache_dir, offline):
             pgot = sha256_file(pulled)   # verify in the private dir; only pinned bytes ever reach the cache
             if pgot != ch["sha256"]:
                 raise AppsError(name, f"chart {ch['name']}-{ch['version']} sha256 mismatch (got {pgot[:12]}..., pinned {ch['sha256'][:12]}...); refused")
-            # pinned, ancestor-checked dir fd + O_EXCL temp + rename: never follows a symlink planted at the destination
-            safefs.publish(pulled, os.path.dirname(path), os.path.basename(path), name)
-    got = sha256_file(path)
-    if got != ch["sha256"]:
-        os.unlink(path)
-        raise AppsError(name, f"chart {ch['name']}-{ch['version']} sha256 mismatch (got {got[:12]}..., pinned {ch['sha256'][:12]}...); refused")
+            safefs.publish(pulled, cdir, base, name)
     return path
 
 

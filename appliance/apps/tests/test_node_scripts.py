@@ -497,6 +497,9 @@ class FrontTests(unittest.TestCase):
         for forbidden in ("/-/reload", "/-/quit", "/api/v1/admin", "/loki/api/v1/delete", "enable-lifecycle"):
             self.assertNotIn(forbidden, c)
         self.assertEqual(c.count('header Strict-Transport-Security "max-age=31536000"'), 5)   # HSTS on every listener
+        self.assertIn("path /api/v1/write /api/v1/query", c)
+        self.assertIn("/loki/api/v1/push", c)
+        self.assertIn("reverse_proxy gitea-http.gitea.svc.cluster.local:3000", c)   # UIs keep their own per-install login
 
     def test_advertised_urls_come_from_the_validated_profile_and_are_https(self):
         self.cfg()
@@ -505,9 +508,6 @@ class FrontTests(unittest.TestCase):
         self.assertIn(f"GITEA__server__ROOT_URL=https://192.0.2.10:{PORTS['gitea']}/", calls)
         self.assertIn(f"GF_SERVER_ROOT_URL=https://192.0.2.10:{PORTS['grafana']}/", calls)
         self.assertNotIn("http://192.0.2.10", calls)
-        self.assertIn("path /api/v1/write /api/v1/query", c)
-        self.assertIn("/loki/api/v1/push", c)
-        self.assertIn("reverse_proxy gitea-http.gitea.svc.cluster.local:3000", c)   # UIs keep their own per-install login
 
     def test_tokens_and_certificate_are_created_once_and_stable_across_reboots(self):
         self.cfg()
@@ -526,6 +526,21 @@ class FrontTests(unittest.TestCase):
         self.assertEqual(self.b.run().returncode, 0)
         self.assertNotEqual(h.slurp(os.path.join(self.sec, "monitoring.hoss-front-tls.tls.crt")), crt)
         self.assertIn("bind 192.0.2.77", self.caddyfile())
+
+    def test_leaf_is_reissued_when_only_the_ca_secret_was_lost(self):   # thread 5010717328
+        self.cfg()
+        self.assertEqual(self.b.run().returncode, 0)
+        old = h.slurp(os.path.join(self.sec, "monitoring.hoss-front-tls.tls.crt"))
+        for f in os.listdir(self.sec):
+            if f.startswith("monitoring.hoss-front-ca"):
+                os.unlink(os.path.join(self.sec, f))
+        self.assertEqual(self.b.run().returncode, 0)
+        self.assertNotEqual(h.slurp(os.path.join(self.sec, "monitoring.hoss-front-tls.tls.crt")), old)
+        leaf = os.path.join(self.tmp, "leaf2.crt")
+        with open(leaf, "w") as f:
+            f.write(h.slurp(os.path.join(self.sec, "monitoring.hoss-front-tls.tls.crt")))
+        v = subprocess.run(["openssl", "verify", "-CAfile", os.path.join(self.b.front_pub, "ca.crt"), leaf], capture_output=True, text=True)
+        self.assertIn("OK", v.stdout, v.stderr)
 
     def test_invalid_inputs_fail_closed_and_remove_the_front(self):
         bad = [dict(bind_address="not-an-address"), dict(bind_address="300.1.1.1"), dict(bind_address="1.2.3.4; evil"),
@@ -629,3 +644,120 @@ class FrontPackagingTests(unittest.TestCase):
         self.assertIn("docker.io/library/caddy:2.10.2-alpine", text)
         t2 = bundle.front_manifest_text(h.mutated(lambda d: [i.update(digest="sha256:" + "1" * 64) for i in d["images"] if i["name"] == "caddy"]) | {"_dir": inv["_dir"]})
         self.assertNotEqual(text, t2, "a digest-only repin must change the pod template so the front rolls")
+
+
+@unittest.skipUnless(h.have("jq") and h.have("curl") and h.have("openssl") and h.have("timeout"), "jq/curl/openssl/timeout missing: front readiness tests NOT run")
+class FrontReadinessTests(unittest.TestCase):
+    """Overall READY with a front profile requires the real TLS front (verified CA, 401/403/2xx behaviour); absent profile stays closed.
+    Local loopback TLS servers stand in for Caddy: this proves the health logic, not real Caddy/k3s behaviour."""
+    TOKEN = "T" * 32
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.pki("ca1")
+
+    def pki(self, tag):
+        d = os.path.join(self.tmp, tag)
+        os.makedirs(d)
+        run = lambda *a: subprocess.run(a, check=True, capture_output=True, cwd=d)
+        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.crt", "-days", "2", "-subj", "/CN=test-ca")
+        run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", "/CN=front")
+        with open(os.path.join(d, "ext"), "w") as f:
+            f.write("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
+        run("openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial", "-out", "leaf.crt", "-days", "2", "-extfile", "ext")
+        return d
+
+    def serve(self, pkidir, authed_status=200, anonymous_ok=False):
+        import ssl
+        tok = self.TOKEN
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(s):
+                if s.headers.get("Authorization") != f"Bearer {tok}":
+                    code = 200 if anonymous_ok else 401
+                elif s.path.startswith("/-/"):
+                    code = 403
+                else:
+                    code = authed_status
+                s.send_response(code)
+                s.end_headers()
+
+            def log_message(s, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(os.path.join(pkidir, "leaf.crt"), os.path.join(pkidir, "leaf.key"))
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
+
+    def health(self, ports=None, ca="ca1", with_config=True):
+        apps = os.path.join(self.tmp, "apps")
+        os.makedirs(apps, exist_ok=True)
+        with open(os.path.join(apps, "inventory.json"), "w") as f:
+            json.dump({"services": []}, f)
+        k3s = os.path.join(self.tmp, "k3s")
+        with open(k3s, "w") as f:   # stub: Secret read returns the base64 token
+            f.write('#!/bin/bash\nprintf %%s %s | base64 -w0\n' % self.TOKEN)
+        os.chmod(k3s, 0o755)
+        cfg = os.path.join(self.tmp, "apps-front.json")
+        if with_config:
+            with open(cfg, "w") as f:
+                json.dump({"bind_address": "127.0.0.1", "ports": ports}, f)
+        pub = os.path.join(self.tmp, "pub")
+        os.makedirs(pub, exist_ok=True)
+        shutil.copy(os.path.join(self.tmp, ca, "ca.crt"), os.path.join(pub, "ca.crt"))
+        return subprocess.run(["bash", os.path.join(SCRIPTS, "hoss-apps-health.sh")], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "HOSS_APPS_DIR": apps, "HOSS_K3S": k3s, "HOSS_FRONT_CONFIG": cfg, "HOSS_FRONT_PUBLIC_DIR": pub})
+
+    def all_ports(self, **kw):
+        d = os.path.join(self.tmp, "ca1")
+        return {n: self.serve(d, **kw) for n in ("gitea", "argocd", "grafana", "prometheus", "loki")}
+
+    def test_healthy_front_is_ready(self):
+        r = self.health(self.all_ports())
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.stdout.count("READY front "), 5, r.stdout)
+        self.assertNotIn(self.TOKEN, r.stdout + r.stderr)
+
+    def test_absent_profile_is_intentionally_closed_and_ready_without_probing(self):
+        r = self.health(with_config=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("front", r.stdout)
+
+    def test_dead_front_port_is_not_ready(self):
+        ports = self.all_ports()
+        s = socket_free_port()
+        ports["loki"] = s
+        r = self.health(ports)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("NOT-READY front loki", r.stdout)
+
+    def test_front_with_untrusted_ca_is_not_ready(self):
+        other = self.pki("ca2")
+        ports = {n: self.serve(other) for n in ("gitea", "argocd", "grafana", "prometheus", "loki")}
+        r = self.health(ports)   # published CA is ca1, servers present ca2-issued certificates
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(r.stdout.count("NOT-READY front "), 5, r.stdout)
+
+    def test_unready_backend_behind_the_front_is_not_ready(self):
+        r = self.health(self.all_ports(authed_status=502))   # front up, authorized route fails
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("NOT-READY front prometheus authorized route got 502", r.stdout)
+
+    def test_anonymous_access_that_is_not_refused_is_not_ready(self):
+        r = self.health(self.all_ports(anonymous_ok=True))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("anonymous request got 200, want 401", r.stdout)
+
+
+def socket_free_port():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p

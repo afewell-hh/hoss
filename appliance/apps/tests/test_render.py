@@ -316,6 +316,45 @@ class ImagePinStampTests(unittest.TestCase):
         self.assertEqual(self.stamp(self.inv), self.stamp(inv2))
 
 
+class ChartCacheCleanupTests(unittest.TestCase):
+    """A mismatching cached chart is removed only through an ancestor-checked directory fd (thread 5010717324)."""
+
+    def make(self, content):
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        cache = os.path.join(base, "cache")
+        svc = {"name": "demo", "chart": {"name": "demo", "version": "1.0.0", "repo": "https://example.invalid",
+                                         "sha256": hashlib.sha256(b"pinned").hexdigest()}}
+        os.makedirs(os.path.join(cache, "charts"))
+        with open(render.chart_path(svc, cache), "wb") as f:
+            f.write(content)
+        return base, cache, svc
+
+    def test_mismatching_chart_in_a_trusted_cache_is_removed_and_refused(self):
+        _, cache, svc = self.make(b"poisoned")
+        with self.assertRaises(AppsError) as c:
+            render.fetch_chart(svc, cache, offline=True)
+        self.assertIn("sha256 mismatch", str(c.exception))
+        self.assertFalse(os.path.exists(render.chart_path(svc, cache)))
+
+    def test_untrusted_ancestor_is_refused_before_anything_is_read_or_deleted(self):
+        base, cache, svc = self.make(b"poisoned")
+        os.chmod(base, 0o777)   # anyone could swap `cache` for a symlink
+        with self.assertRaises(AppsError) as c:
+            render.fetch_chart(svc, cache, offline=True)
+        self.assertIn("writable", str(c.exception))
+        self.assertTrue(os.path.exists(render.chart_path(svc, cache)), "nothing may be deleted via an untrusted ancestor")
+
+    def test_symlinked_charts_dir_is_refused_and_target_untouched(self):
+        base, cache, svc = self.make(b"poisoned")
+        other = os.path.join(base, "other")
+        os.rename(os.path.join(cache, "charts"), other)
+        os.symlink(other, os.path.join(cache, "charts"))
+        with self.assertRaises(AppsError):
+            render.fetch_chart(svc, cache, offline=True)
+        self.assertTrue(os.path.exists(os.path.join(other, "demo-1.0.0.tgz")))
+
+
 class ChartPublicationTests(unittest.TestCase):
     """An online chart pull publishes through a pinned dir fd; a symlink planted at the cache destination is never followed."""
 
