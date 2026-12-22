@@ -207,7 +207,7 @@ setup_front() {
   export PTOKEN LTOKEN
   jq -r --arg bind "$bind" --argjson ports "$ports_json" '
     def tok($n): if $n == "prometheus" then $ENV.PTOKEN else $ENV.LTOKEN end;
-    "{\n  admin off\n  auto_https off\n  persist_config off\n}\n",
+    "{\n  admin off\n  auto_https off\n  persist_config off\n  servers {\n    protocols h1 h2\n  }\n}\n",
     (.front.endpoints | to_entries[] | .key as $n | .value as $e |
       "https://:\($ports[$n]) {\n  bind \($bind)\n  tls /etc/hoss-front-tls/tls.crt /etc/hoss-front-tls/tls.key\n  header Strict-Transport-Security \"max-age=31536000\"\n" +
       (if $e.auth == "backend" then "  reverse_proxy \($e.upstream)\n"

@@ -279,7 +279,8 @@ class Runtime:
         keep = [ln for ln in out.splitlines() if re.match(r"^(hoss-apps|hoss-apps-health|READY|NOT-READY|PASS|FAIL|seeded|usage|proof-stage-failed)", ln)]
         if rc != 0:
             # bounded, redacted tail of unprefixed output (stderr is merged) so the next failure is actionable; no dumps
-            tail = [ln[:200] for ln in out.splitlines() if ln.strip() and ln not in keep][-8:]
+            # redact COMPLETE lines first, then truncate, so a credential straddling the cut cannot leave a partial prefix
+            tail = [self.redact(ln)[:200] for ln in out.splitlines() if ln.strip() and ln not in keep][-8:]
             keep += ["diag: " + ln for ln in tail]
         return rc, self.redact("\n".join(keep))
 

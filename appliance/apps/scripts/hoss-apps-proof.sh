@@ -21,7 +21,8 @@ cleanup() {
   local rc=$?
   [ "$rc" -eq 0 ] || [ -z "$STAGE" ] || echo "proof-stage-failed: $STAGE (exit $rc)" >&2
   if [ -n "$PF_PID" ]; then kill "$PF_PID" 2>/dev/null || true; wait "$PF_PID" 2>/dev/null || true; fi
-  rm -f "$PF_LOG"
+  if [ -n "${LOKI_PF_PID:-}" ]; then kill "$LOKI_PF_PID" 2>/dev/null || true; wait "$LOKI_PF_PID" 2>/dev/null || true; fi
+  rm -f "$PF_LOG" "${LOKI_PF_LOG:-}"
 }
 trap cleanup EXIT
 k() { "$K3S" kubectl "$@"; }
@@ -40,7 +41,24 @@ gitea_forward() {
 }
 GITEA=""
 prom_range() { k get --raw "$PROM_PROXY/api/v1/query_range?query=up%7Bjob%3D%22prometheus%22%7D&start=$1&end=$2&step=5"; }
-loki_push() { k create --raw "$LOKI_PROXY/loki/api/v1/push" -f - >/dev/null; }   # JSON body on stdin
+# `kubectl create --raw` does not let us set Content-Type, and Loki answered it with a bare 400 (kubectl: "the server rejected our
+# request for an unknown reason"). Push with curl and an explicit application/json through a second loopback-only port-forward.
+LOKI_PF_LOG=$(mktemp); LOKI_PF_PID=""; LOKI=""
+loki_forward() {
+  [ -z "$LOKI" ] || return 0
+  exec "$K3S" kubectl -n monitoring port-forward --address 127.0.0.1 svc/loki :3100 >"$LOKI_PF_LOG" 2>&1 & LOKI_PF_PID=$!
+  local port
+  for _ in $(seq 1 30); do
+    port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) ->.*/\1/p' "$LOKI_PF_LOG" | head -n1)
+    if [ -n "$port" ]; then LOKI=http://127.0.0.1:$port; return 0; fi
+    sleep 1
+  done
+  echo "cannot open the Loki port-forward" >&2; return 1
+}
+loki_push() { # JSON body on stdin
+  loki_forward || return 1
+  curl -sS --max-time 20 -o /dev/null -w '' --fail-with-body -X POST -H 'Content-Type: application/json' --data-binary @- "$LOKI/loki/api/v1/push"
+}
 loki_query() { # $1 = start ns, $2 = end ns
   k get --raw "$LOKI_PROXY/loki/api/v1/query_range?query=%7Bjob%3D%22hoss-proof%22%7D&start=$1&end=$2"
 }
@@ -73,7 +91,9 @@ spec:
   destination: {server: "https://kubernetes.default.svc", namespace: default}
   syncPolicy: {automated: {prune: true, selfHeal: true}}
 APP
-  stage "seed: loki push via apiserver proxy"
+  stage "seed: loki port-forward"
+  loki_forward   # main shell, so the forward pid is tracked and reaped by cleanup
+  stage "seed: loki push (POST /loki/api/v1/push, application/json)"
   marker=hoss-proof-$(date +%s)-$RANDOM; ts=$(date +%s)
   printf '{"streams":[{"stream":{"job":"hoss-proof"},"values":[["%s","%s"]]}]}' "$((ts*1000000000))" "$marker" | loki_push
   stage "seed: write proof state"

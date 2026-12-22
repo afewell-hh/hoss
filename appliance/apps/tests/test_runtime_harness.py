@@ -490,6 +490,16 @@ class ProofStageDiagnosticTests(unittest.TestCase):
         self.assertNotIn("hunter2-secret", text)
         self.assertIn("diag: noise <redacted>", text)
 
+    def test_credential_straddling_the_truncation_boundary_leaves_no_prefix(self):
+        rtm = rt.Runtime.__new__(rt.Runtime)
+        secret = "S3cretPrefixValue0123456789abcdef"
+        rtm.secrets = {secret}
+        rtm.apps = rtm.wrapper = rtm.kc = rtm.front_cfg = rtm.front_pub = rtm.proof_state = rtm.work = "/x"
+        rtm.ready_wait = 1
+        rtm.sh = lambda *a, **k: (1, "x" * 185 + secret + " tail\n")
+        rc, text = rtm.run_script("bin/hoss-apps-proof.sh", "seed", timeout=5)
+        self.assertNotIn(secret[:8], text)
+
 
 if __name__ == "__main__":
     unittest.main()

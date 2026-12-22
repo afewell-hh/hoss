@@ -52,6 +52,17 @@ class PrescanTests(unittest.TestCase):
         with self.assertRaises(AppsError):
             self.scan([("l", "link")])
 
+    def test_directory_with_nonzero_size_is_refused(self):
+        fd, p = tempfile.mkstemp(suffix=".tar")
+        os.close(fd)
+        self.addCleanup(os.unlink, p)
+        with tarfile.open(p, "w", format=tarfile.GNU_FORMAT) as t:
+            ti = tarfile.TarInfo("d")
+            ti.type, ti.size = tarfile.DIRTYPE, 512
+            t.addfile(ti)
+        with self.assertRaises(AppsError):
+            bundle._prescan_tar_headers(p, bad)
+
     def test_long_name_extended_header_is_refused(self):
         with self.assertRaises(AppsError):
             self.scan([("n" * 150, "file")], fmt=tarfile.GNU_FORMAT)

@@ -52,6 +52,8 @@ def _prescan_tar_headers(archive, bad):
                 size = int(h[124:136].split(b"\0")[0].strip() or b"0", 8)
             except ValueError:
                 raise bad("archive entry has a malformed size")
+            if (h[156:157] == b"5" or (h[156:157] == b"\0" and h[0:100].split(b"\0")[0].endswith(b"/"))) and size != 0:
+                raise bad("archive directory entry has a nonzero size (tarfile would not skip the payload; passes would desynchronize)")
             pos += 512 + (size + 511) // 512 * 512
             if pos > total + 511:
                 raise bad("archive entry runs past the end of the archive")

@@ -88,7 +88,7 @@ def publish(src, dir_path, name, svc="bundle", mode=0o644):
         os.close(dfd)
 
 
-DEFAULT_MAX_BYTES = 8 << 30   # generous ceiling for an image archive; callers pass tighter limits (index, chart)
+DEFAULT_MAX_BYTES = 2 << 30   # ceiling for one image archive (largest pinned image is far smaller); callers pass tighter limits
 
 
 def _bounded_copy(src, dst, limit):
@@ -112,7 +112,7 @@ def snapshot(dir_path, name, dest, svc="bundle", max_bytes=DEFAULT_MAX_BYTES):
     dfd = open_trusted_dir(dir_path, svc)
     try:
         try:
-            sfd = os.open(name, os.O_RDONLY | NOFOLLOW, dir_fd=dfd)
+            sfd = os.open(name, os.O_RDONLY | NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=dfd)
         except FileNotFoundError:
             return False
         except OSError as e:

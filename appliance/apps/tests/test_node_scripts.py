@@ -601,6 +601,7 @@ class FrontTests(unittest.TestCase):
         for forbidden in ("/-/reload", "/-/quit", "/api/v1/admin", "/loki/api/v1/delete", "enable-lifecycle"):
             self.assertNotIn(forbidden, c)
         self.assertEqual(c.count('header Strict-Transport-Security "max-age=31536000"'), 5)   # HSTS on every listener
+        self.assertIn("servers {\n    protocols h1 h2\n  }", c)   # HTTP/3 (quic-go CVEs) disabled
         self.assertIn("path /api/v1/write /api/v1/query", c)
         self.assertIn("/loki/api/v1/push", c)
         self.assertIn("reverse_proxy gitea-http.gitea.svc.cluster.local:3000", c)   # UIs keep their own per-install login
