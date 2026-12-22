@@ -270,6 +270,57 @@ class ChartSnapshotTests(unittest.TestCase):
         self.assertIn("changed in the cache after verification", str(c.exception))
         self.assertNotIn("path", self.seen, "helm must not run on unverified bytes")
 
+    def _swap_after_fetch(self, mutate):
+        real_fetch = render.fetch_chart
+
+        def swapping_fetch(*a, **k):
+            p = real_fetch(*a, **k)
+            mutate(p)
+            return p
+        render.fetch_chart = swapping_fetch
+        self.addCleanup(setattr, render, "fetch_chart", real_fetch)
+        self.fake_helm(swap_during=False)
+
+    def test_fifo_without_writer_swapped_in_is_refused_promptly(self):
+        def mk_fifo(p):
+            os.unlink(p)
+            os.mkfifo(p)
+        self._swap_after_fetch(mk_fifo)
+        import time
+        t0 = time.monotonic()
+        with self.assertRaises(AppsError) as c:
+            render.render(self.svc, self.inv, self.tmp, offline=True)   # a blocking open() would hang here forever
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertIn("regular file", str(c.exception))
+        self.assertNotIn("path", self.seen)
+
+    def test_symlink_swapped_in_is_refused_and_target_untouched(self):
+        victim = os.path.join(self.tmp, "victim")
+        with open(victim, "wb") as f:
+            f.write(self.GOOD)   # even pinned bytes behind a symlink must not be read
+
+        def mk_link(p):
+            os.unlink(p)
+            os.symlink(victim, p)
+        self._swap_after_fetch(mk_link)
+        with self.assertRaises(AppsError):
+            render.render(self.svc, self.inv, self.tmp, offline=True)
+        self.assertNotIn("path", self.seen)
+        with open(victim, "rb") as f:
+            self.assertEqual(f.read(), self.GOOD)
+
+    def test_entry_removed_after_verification_is_refused(self):
+        self._swap_after_fetch(os.unlink)
+        with self.assertRaises(AppsError) as c:
+            render.render(self.svc, self.inv, self.tmp, offline=True)
+        self.assertIn("changed in the cache after verification", str(c.exception))
+
+    def test_unchanged_verified_chart_returns_exact_bytes(self):
+        self.fake_helm(swap_during=False)
+        _, data = render.render(self.svc, self.inv, self.tmp, offline=True)
+        self.assertEqual(data, self.GOOD)
+        self.assertEqual(self.seen["bytes"], self.GOOD)
+
 
 if __name__ == "__main__":
     unittest.main()
