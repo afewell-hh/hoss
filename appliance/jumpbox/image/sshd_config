@@ -21,6 +21,9 @@ PermitTunnel no
 PrintMotd no
 LogLevel VERBOSE
 MaxAuthTries 3
+# Bound pre-auth root privsep children so unauthenticated floods cannot exhaust the uid-0 process budget (control capacity).
+MaxStartups 10:30:30
+MaxSessions 8
 LoginGraceTime 20
 ClientAliveInterval 60
 ClientAliveCountMax 3

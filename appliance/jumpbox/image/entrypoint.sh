@@ -257,13 +257,45 @@ home_slot_ok() {
   hd=$(stat -c %d "$h") && pd=$(stat -c %d "$DATA/home") && dd=$(stat -c %d "$DATA") || return 1
   { [ "$hd" != "$pd" ] && [ "$hd" != "$dd" ]; } || { log "operator $1 refused: its home is not a dedicated filesystem (quota isolation)"; return 1; }
 }
+# Slot-root permissions (fail closed). The container has CHOWN but NOT FOWNER, so once the slot root belongs to the operator this
+# process can no longer chmod it. Therefore the mode is forced to 0700 (and verified) while it is still root-owned, BEFORE ownership
+# transfers and before any key/credential is published. A slot already owned by the operator with any other mode, or owned by
+# someone else we cannot chmod, is refused (nothing published) rather than trusted.
+home_mode_ok() {
+  local h=$DATA/home/$1.$2 owner mode
+  owner=$(stat -c %u "$h") && mode=$(stat -c %a "$h") || { log "operator $1 refused: cannot stat its home slot"; return 1; }
+  if [ "$owner" != "$2" ]; then
+    chmod 0700 "$h" 2>/dev/null; mode=$(stat -c %a "$h") || return 1
+  fi
+  [ "$mode" = 700 ] || { log "operator $1 refused: home slot root has unsafe mode $mode (must be 0700; cannot be repaired once operator-owned)"; return 1; }
+}
+home_handover() {   # after the mode is 0700 and the identity is admitted: hand the slot root to the operator once
+  local h=$DATA/home/$1.$2
+  if [ "$(stat -c %u "$h")" != "$2" ]; then
+    chown "$2:$2" "$h" || { log "operator $1 refused: cannot hand over its home slot"; return 1; }
+    [ "$(stat -c %a "$h")" = 700 ] || { log "operator $1 refused: home slot mode changed during handover"; return 1; }
+  fi
+}
+# Per-identity process limit. RLIMIT_NPROC is enforced by the kernel against the number of processes owned by the REAL UID, so a
+# hard limit inherited from sshd bounds each operator uid separately (and uid 0 - sshd/sync - separately again: reserved control
+# capacity that no operator process can consume). Set as a HARD limit before sshd starts; operators cannot raise it (no
+# CAP_SYS_RESOURCE). Aggregate per-identity memory/CPU cannot be enforced without cgroups (see JUMPBOX.md).
+start_sshd_limited() {   # MUST be called in its own subshell: it execs sshd (so $! is sshd itself) and exits 1 if a limit cannot be set
+  ulimit -H -u "${HOSS_OP_NPROC:-256}" && ulimit -S -u "${HOSS_OP_NPROC:-256}" \
+    && ulimit -H -n "${HOSS_OP_NOFILE:-1024}" && ulimit -S -n "${HOSS_OP_NOFILE:-1024}" \
+    && ulimit -H -c 0 && ulimit -S -c 0 || { log "cannot apply per-identity limits; refusing to start sshd"; exit 1; }
+  exec /usr/sbin/sshd -D -e -f /etc/hoss/sshd_config
+}
 provision() {
   local n=$1 uid=$2 item=$3 tmp k
   home_slot_ok "$n" "$uid" || return 0   # nothing published for this operator until the host provides its bounded home
+  if [ ! -d "$DATA/home/$n.$uid" ]; then mkdir -p "$DATA/home/$n.$uid"; fi   # only reachable with HOSS_ALLOW_SHARED_HOME (fixtures)
+  home_mode_ok "$n" "$uid" || return 0   # before admission/publication
   if [ -z "${UIDS[$n]:-}" ]; then
     identity_admit "$n" "$uid" "${WANTGEN[$n]:-}" || return 0   # nothing published for this operator
     UIDS[$n]=$uid; GEN[$n]=${WANTGEN[$n]:-}; rebuild_accounts
   fi
+  home_handover "$n" "$uid" || return 0   # still before any key/credential is published
   # credentials: root-owned dir/files, group = the operator's own gid, so only that operator (and root) can read them
   mkdir -p "$RUN/creds/$n"; chown "0:$uid" "$RUN/creds/$n"; chmod 0750 "$RUN/creds/$n"
   jq -r '.data.token // "" | @base64d' <<<"$item" > "$RUN/creds/$n/token.new"
@@ -283,8 +315,7 @@ provision() {
   # Home is keyed by uid ($DATA/home/<name>.<uid>): a recreated identity (new uid) starts with an empty home; the old generation's
   # home stays on the volume owned by the retired uid, is never trusted/read/reused, and is purged by the admin (see JUMPBOX.md).
   # The slot's filesystem root starts root-owned: hand it to the operator once (never recreated here; no mkdir on shared storage).
-  if [ ! -d "$DATA/home/$n.$uid" ]; then mkdir -p "$DATA/home/$n.$uid"; fi   # only reachable with HOSS_ALLOW_SHARED_HOME (fixtures)
-  if [ "$(stat -c %u "$DATA/home/$n.$uid")" != "$uid" ]; then chown "$uid:$uid" "$DATA/home/$n.$uid"; chmod 0700 "$DATA/home/$n.$uid"; fi
+  # (mode 0700 + handover already done above, before publication)
   # Done once per process lifetime (entries are static: they point at root-managed token/ca files refreshed in place),
   # with a hard deadline and process-group kill, after revocation was already applied in this sync pass.
   local left=$((PASS_END - SECONDS)) lim=$KCTIMEOUT
@@ -310,7 +341,7 @@ rebuild_accounts   # base accounts only (no operators yet) so sshd always has va
 # First sync before sshd starts: the endpoint stays closed until at least the API answered once.
 until sync_once; do rc=$?; [ "$rc" -ne 70 ] || exit 70; log "waiting for the Kubernetes API"; sleep 3; done
 log "initial sync done: ${#UIDS[@]} operator(s)"
-/usr/sbin/sshd -D -e -f /etc/hoss/sshd_config &
+( start_sshd_limited ) &
 SSHD=$!
 trap 'kill "$SSHD" 2>/dev/null; exit 0' TERM INT
 while kill -0 "$SSHD" 2>/dev/null; do

@@ -749,6 +749,39 @@ class SyncPath(unittest.TestCase):
         self.assertFalse(self.published("alice-"))
         self.assertTrue(self.published("a"))
 
+    # --- slot-root mode must be 0700 BEFORE ownership transfer (CHOWN without FOWNER cannot chmod afterwards) -----------------------
+    def test_slot_mode_fixed_before_chown_and_before_publication(self):
+        slot = os.path.join(self.data, "home", "alice.20001")
+        os.makedirs(slot); os.chmod(slot, 0o755)          # freshly formatted ext4 root is 0755
+        # chown shim records the mode AND whether the key was already published at the moment ownership transfers
+        p = os.path.join(self.bin, "chown")
+        open(p, "w").write(f'#!/bin/bash\ncase "$2" in *home/alice.20001) echo "chown mode=$(stat -c %a "$2") key=$([ -e "{self.run_dir}/keys/alice" ] && echo present || echo absent)" >> "{self.log}";; esac\nexit 0\n')
+        os.chmod(p, 0o755)
+        j = self.snapshot("j", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "T")])
+        self.drive(f'FAKE_JSON="{j}" sync_once\n')
+        self.assertIn("chown mode=700 key=absent", open(self.log).read())
+        self.assertEqual(oct(os.stat(slot).st_mode & 0o777), "0o700")
+        self.assertTrue(self.published("alice"))
+
+    def test_unsafe_operator_owned_slot_is_refused(self):
+        slot = os.path.join(self.data, "home", "alice.20001")
+        os.makedirs(slot); os.chmod(slot, 0o755)
+        # stat shim: the slot already belongs to the operator (uid 20001) with mode 0755 -> cannot be repaired without FOWNER
+        p = os.path.join(self.bin, "stat")
+        real = shutil.which("stat")
+        open(p, "w").write(f'#!/bin/bash\ncase "$*" in *"%u"*alice.20001*) echo 20001;; *) exec {real} "$@";; esac\n')
+        os.chmod(p, 0o755)
+        j = self.snapshot("j", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "T")])
+        self.drive(f'FAKE_JSON="{j}" sync_once\n')
+        self.assertFalse(self.published("alice"))
+
+    def test_per_identity_process_limits_posture(self):
+        s = open(self.SRC).read()
+        self.assertIn("ulimit -H -u", s)
+        self.assertIn("( start_sshd_limited ) &", s)
+        self.assertIn("exec /usr/sbin/sshd", s)
+        self.assertIn("MaxStartups", open(os.path.join(JB, "image", "sshd_config")).read())
+
     def test_outage_failclosed_withdraws_then_restarts_without_retiring(self):
         j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
         self.drive(f'FAKE_JSON="{j1}" sync_once\nfail_closed_restart "API outage"\n')
