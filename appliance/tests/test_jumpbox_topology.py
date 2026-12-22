@@ -393,7 +393,17 @@ class Lifecycle(unittest.TestCase):
         txt = raw.decode()
         for banned in ("BEGIN CERTIFICATE", "token", "ca.crt", "kubeconfig"):            # no backend credential or cluster material
             self.assertNotIn(banned, txt)
-        self.assertNotIn(open(os.path.join(self.state, "ident", "alice", "hostkey")).read().split("\n")[1], txt)   # backend host PRIVATE key
+        # backend host PRIVATE key must not be carried. Line 1 of an OpenSSH key is the shared envelope header (also in the permitted
+        # front/relay keys), so compare the complete key against every decoded string value, and a unique body line against the text.
+        hk = open(os.path.join(self.state, "ident", "alice", "hostkey")).read()
+        vals = [v for i in b["identities"] for v in i.values() if isinstance(v, str)] + [b["host_key"]]
+        for v in vals:
+            self.assertNotEqual(v.strip(), hk.strip())
+            self.assertNotIn(hk.strip(), v)
+        body = [l for l in hk.split("\n") if l and not l.startswith("-----")]
+        self.assertGreaterEqual(len(body), 3)
+        for l in body[1:]:                                                                  # unique payload lines, not the shared header
+            self.assertNotIn(l, txt)
         spec = self.stage_ok(out)
         self.assertEqual([i["uid"] for i in spec["identities"]], [20001, 20002])
         self.assertTrue(os.path.exists(os.path.join(self.t, "run", "hoss", "front", "relay", "20001.conf")))
@@ -648,7 +658,13 @@ class StateLock(unittest.TestCase):
             self.fail("add never acquired the state lock")
         self.assertIsNone(p.poll())
         os.killpg(p.pid, signal.SIGKILL); p.wait()                                           # kill whole group: no child keeps the fd
-        self.assertEqual(subprocess.run(["flock", "-n", lock, "true"]).returncode, 0, "lock not released after kill")
+        # p.wait() only reaps the outer shell; the group's other members (lock subshell, command-substitution subshells) may still be
+        # dying. Bounded observable handshake: the lock must become free promptly; a real orphan holder would never release it.
+        end = time.monotonic() + 10
+        while subprocess.run(["flock", "-n", lock, "true"]).returncode != 0:
+            if time.monotonic() >= end:
+                self.fail("lock not released within 10s after kill (orphan holding the descriptor?)")
+            time.sleep(0.05)
         self.assertEqual(self.run_t("reconcile", HOSS_TOPO_LOCK_WAIT="5").returncode, 0)
 
     def test_lock_path_symlink_and_bad_wait_refused(self):
