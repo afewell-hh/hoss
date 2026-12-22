@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from helpers import ROOT
 
@@ -439,6 +440,24 @@ class ReplyFraming(unittest.TestCase):
         a.close()
         self.assertIsNone(B.read_reply(b, 5))
 
+    def test_strict_size_and_eof_with_real_socketpair(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close); self.addCleanup(b.close)
+        self.assertFalse(hasattr(b, "_hoss_buf"))                      # no attributes are ever set on the builtin socket
+        a.sendall(b"x" * (B.MAX_MSG + 10))
+        self.assertRaises(ValueError, B.read_reply, b, 5)              # no newline within the bound
+        c, d = socket.socketpair()
+        self.addCleanup(c.close); self.addCleanup(d.close)
+        c.sendall(b'{"ok": tr'); c.close()
+        self.assertRaises(ValueError, B.read_reply, d, 5)              # EOF inside a line
+        e, f = socket.socketpair()
+        self.addCleanup(e.close); self.addCleanup(f.close)
+        e.sendall(b"not json\n")
+        self.assertRaises(ValueError, B.read_reply, f, 5)
+        rd = B.ReplyReader(f)                                          # explicit reader works too
+        e.sendall(b'{"exit": 1}\n')
+        self.assertEqual(B.read_reply(rd, 5), {"exit": 1})
+
 
 _cspec = importlib.util.spec_from_file_location("hoss_front_client", os.path.join(JB, "image", "hoss_front_client.py"))
 C = importlib.util.module_from_spec(_cspec)
@@ -495,6 +514,25 @@ class FrontClient(unittest.TestCase):
         self.assertEqual(rep, {"ok": True})
         self.assertEqual(self.call()[0], 75)
 
+    def test_line_reader_real_socketpair_coalesced_fragmented_and_strict(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close); self.addCleanup(b.close)
+        r = C.LineReader(b)
+        a.sendall(b'{"ok": true}\n{"exit": 3}\n')
+        self.assertEqual(r.read(5), {"ok": True})
+        self.assertEqual(r.read(5), {"exit": 3})
+        a.sendall(b'{"exi'); a.sendall(b't": 0}\n')
+        self.assertEqual(r.read(5), {"exit": 0})
+        a.sendall(b"garbage\n")
+        self.assertIsNone(r.read(5))                                   # malformed
+        a.sendall(b"[1]\n")
+        self.assertIsNone(r.read(5))                                   # not an object
+        a.sendall(b"y" * (C.MAX_REPLY + 5))
+        self.assertIsNone(r.read(5))                                   # oversized, no newline
+        self.assertFalse(hasattr(b, "_hoss_buf"))
+        a.close()
+        self.assertIsNone(C.LineReader(b).read(5))                     # EOF
+
     def test_client_takes_no_arguments_and_sends_no_identity(self):
         self.assertEqual(C.main(["hoss-front", "-F", "x"]), 64)
         s = open(os.path.join(JB, "image", "hoss_front_client.py")).read()
@@ -502,6 +540,34 @@ class FrontClient(unittest.TestCase):
         for bad in ("getuid", "geteuid", "argv[1", "environ[\"", "getpass"):
             self.assertNotIn(bad, s)
         self.assertEqual(C.SOCK_PATH, B.SOCK_PATH)
+
+
+class RuntimeHarnessHelpers(unittest.TestCase):
+    """Docker-free checks of the opt-in runtime harness' own bookkeeping (the harness itself is skipped unless HOSS_BROKER_RUNTIME=1)."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("bro_rt", os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_jumpbox_broker_runtime.py"))
+        self.R = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.R)
+
+    def test_failed_docker_query_is_not_absence(self):
+        self.assertEqual(self.R.qc("true"), [])
+        self.assertRaises(self.R.QueryFailed, self.R.qc, "false")
+        self.assertRaises(OSError, self.R.qc, "/nonexistent/docker-binary")
+
+    def test_source_identity_mismatch_is_flagged(self):
+        with mock.patch.object(self.R, "git_head", return_value="a" * 40), mock.patch.dict(os.environ, {"GITHUB_SHA": "b" * 40}):
+            self.assertEqual(self.R.source_identity(), ("b" * 40, "MISMATCH"))
+        with mock.patch.object(self.R, "git_head", return_value="a" * 40), mock.patch.dict(os.environ, {"GITHUB_SHA": "a" * 40}):
+            self.assertEqual(self.R.source_identity(), ("a" * 40, "matched"))
+
+    def test_harness_posture(self):
+        s = open(self.R.__file__).read()
+        self.assertNotIn("BEHOST", s)                       # no global fixed backend name
+        self.assertIn("ownership collision", s)
+        for needle in ('"outcome"', '"installed": False', '"source"', "POPULATE_CAPS", '"--network", "none"'):
+            self.assertIn(needle, s)
+        self.assertNotIn("sh(*a, timeout=60).stdout.decode().split()", s)   # old unchecked query helper
 
 
 if __name__ == "__main__":

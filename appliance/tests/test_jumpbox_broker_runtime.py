@@ -38,7 +38,7 @@ CAPS_MASK = "00000000000000e1"
 BACKEND_CAPS = ("CHOWN", "SETUID", "SETGID", "SYS_CHROOT", "KILL")
 DEADLINE = 570
 CLIENT = "/usr/local/bin/hoss-front"
-BEHOST = "hossjb-broker-be"
+POPULATE_CAPS = ("CHOWN",)       # transient volume-population containers (trusted fixture tar only): nothing else, no network
 
 DOCKERFILE = """FROM %(base)s
 LABEL hossjb-broker=%(run)s
@@ -86,6 +86,37 @@ class _Deadline(Exception):
     pass
 
 
+class QueryFailed(Exception):
+    pass
+
+
+def qc(*a):
+    """Docker enumeration that MUST succeed: a failed query is never read as 'nothing there'."""
+    r = subprocess.run(a, capture_output=True, timeout=60)
+    if r.returncode != 0:
+        raise QueryFailed(" ".join(a[:3]))
+    return r.stdout.decode().split()
+
+
+def git_head():
+    try:
+        r = subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"], capture_output=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = r.stdout.decode().strip()
+    return out if r.returncode == 0 and len(out) == 40 else None
+
+
+def source_identity():
+    """(sha, check): GITHUB_SHA compared with the local checkout when git is available; a mismatch is a failed check."""
+    env, loc = os.environ.get("GITHUB_SHA", "").strip(), git_head()
+    if env and loc:
+        return env, ("matched" if env == loc else "MISMATCH")
+    if env or loc:
+        return env or loc, "unverified_single_source"
+    return None, "unavailable"
+
+
 @unittest.skipUnless(ON, "set HOSS_BROKER_RUNTIME=1 (needs docker, ssh-keygen)")
 class BrokerRuntime(unittest.TestCase):
     ev = {}
@@ -99,20 +130,43 @@ class BrokerRuntime(unittest.TestCase):
         cls.run_id = f"{os.getpid()}-{int(time.time())}"
         cls.lbl = f"hossjb-broker={cls.run_id}"
         cls.name = f"hossjb-broker-{os.getpid()}"
+        cls.behost = f"hossjb-broker-be-{os.getpid()}"          # per-run backend name (also its network alias)
         cls.image, cls.net = f"localhost/hossjb-broker-img:{os.getpid()}", f"hossjb-broker-net-{os.getpid()}"
-        cls.vol_ctl, cls.vol_be = f"hossjb-broker-ctl-{os.getpid()}", f"hossjb-broker-be-{os.getpid()}"
+        cls.vol_ctl, cls.vol_be = f"hossjb-broker-ctl-{os.getpid()}", f"hossjb-broker-vbe-{os.getpid()}"
         cls.tmp = tempfile.mkdtemp(prefix="hossjb-broker-")
         cls.procs = []
+        cls.created = set()          # objects THIS run created (only these are ever removed or asserted absent by name)
         cls.t0 = time.monotonic()
-        cls.ev = {"schema": "hoss.broker-runtime-evidence/v1", "base": BASE, "checks": {}, "hashes": {}, "cleanup": {}}
+        sha_, chk = source_identity()
+        cls.ev = {"schema": "hoss.broker-runtime-evidence/v2", "base": BASE, "checks": {}, "hashes": {}, "cleanup": {}, "tests": {},
+                  "source": {"sha": sha_, "sha_check": chk},
+                  "claims": {"component_only": True, "installed": False, "flatcar": False, "full_topology": False,
+                             "resource_isolation_accepted": False},
+                  "capabilities": {"broker": list(CAPS), "backend": list(BACKEND_CAPS), "volume_populate": list(POPULATE_CAPS)},
+                  "setup_complete": False}
         cls._old_alrm = signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(_Deadline("outer deadline")))
         cls._old_term = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
         signal.alarm(DEADLINE)
         try:
             cls._build()
+            cls.ev["setup_complete"] = True
         except BaseException:
-            cls._cleanup()
+            try:
+                cls._cleanup()              # still writes sanitized partial evidence; the original failure is what propagates
+            except AssertionError:
+                pass
             raise
+
+    def run(self, result=None):
+        result = result if result is not None else self.defaultTestResult()
+        before = len(result.failures) + len(result.errors)
+        skipped = len(result.skipped)
+        super().run(result)
+        if ON:
+            bad = len(result.failures) + len(result.errors) > before
+            type(self).ev.setdefault("tests", {})[self._testMethodName] = (
+                "fail" if bad else "skipped" if len(result.skipped) > skipped else "pass")
+        return result
 
     @classmethod
     def tearDownClass(cls):
@@ -129,11 +183,22 @@ class BrokerRuntime(unittest.TestCase):
             shutil.copy(os.path.join(JB, f), ctx)
         open(os.path.join(ctx, "inspect.py"), "w").write(INSPECT)
         open(os.path.join(ctx, "Dockerfile"), "w").write(DOCKERFILE % {"base": BASE, "run": cls.run_id})
+        # ownership preflight: refuse (touching nothing) if any object we are about to create already exists
+        for what, cmd in (("container", ("docker", "ps", "-aq", "--filter", f"name=^/{cls.name}$")),
+                          ("container", ("docker", "ps", "-aq", "--filter", f"name=^/{cls.behost}$")),
+                          ("volume", ("docker", "volume", "ls", "-q", "--filter", f"name=^{cls.vol_ctl}$")),
+                          ("volume", ("docker", "volume", "ls", "-q", "--filter", f"name=^{cls.vol_be}$")),
+                          ("network", ("docker", "network", "ls", "-q", "--filter", f"name=^{cls.net}$")),
+                          ("image", ("docker", "images", "-q", cls.image))):
+            if qc(*cmd):
+                raise AssertionError(f"ownership collision: a pre-existing {what} has this run's name; refusing to touch it")
         h = cls.ev["hashes"]
         h.update(broker_sha256=sha(os.path.join(JB, "hoss_broker.py")), client_sha256=sha(os.path.join(JB, "hoss_front_client.py")),
                  dockerfile_sha256=sha(os.path.join(ctx, "Dockerfile")), test_sha256=sha(os.path.abspath(__file__)),
                  base_ref=BASE)
         sh("docker", "network", "create", "--internal", "--label", cls.lbl, cls.net, timeout=60, check=True)
+        cls.created.add(("network", cls.net))
+        cls.created.add(("image", cls.image))
         r = sh("docker", "build", "-q", "--label", cls.lbl, "-t", cls.image, ctx, timeout=300)
         assert r.returncode == 0, "fixture image build failed"
         cls.ev["image_id"] = sh("docker", "image", "inspect", "--format", "{{.Id}}", cls.image, check=True).stdout.decode().strip()
@@ -159,24 +224,28 @@ class BrokerRuntime(unittest.TestCase):
         users = {20001: "op1", 20002: "op2", 20003: "op1"}
         for uid, user in users.items():
             kh_key = pub("wrongkey") if uid == 20003 else pub("hostkey")
-            conf = (f"Host backend\n  HostName {BEHOST}\n  Port 2200\n  User {user}\n  IdentityFile /run/hoss/front/relay/{uid}.key\n"
+            conf = (f"Host backend\n  HostName {cls.behost}\n  Port 2200\n  User {user}\n  IdentityFile /run/hoss/front/relay/{uid}.key\n"
                     f"  UserKnownHostsFile /run/hoss/front/relay/{uid}.kh\n  GlobalKnownHostsFile /dev/null\n  ConnectTimeout 8\n").encode()
             add(ctl, f"front/relay/{uid}.conf", conf, 0o640, 0, 19001)
             add(ctl, f"front/relay/{uid}.key", rd(f"r{uid}"), 0o640, 0, 19001)
-            add(ctl, f"front/relay/{uid}.kh", f"[{BEHOST}]:2200 {kh_key[0]} {kh_key[1]}\n".encode(), 0o640, 0, 19001)
+            add(ctl, f"front/relay/{uid}.kh", f"[{cls.behost}]:2200 {kh_key[0]} {kh_key[1]}\n".encode(), 0o640, 0, 19001)
         add(be, "ssh_host_ed25519_key", rd("hostkey"), 0o600)
         add(be, "ak_op1", ("".join(f"{p[0]} {p[1]}\n" for p in (pub("r20001"), pub("r20003")))).encode(), 0o644)
         add(be, "ak_op2", f"{pub('r20002')[0]} {pub('r20002')[1]}\n".encode(), 0o644)
         for vol, mnt, items in ((cls.vol_ctl, "/run/hoss", ctl), (cls.vol_be, "/etc/hoss-backend", be)):
             sh("docker", "volume", "create", "--label", cls.lbl, vol, check=True)
+            cls.created.add(("volume", vol))
             buf = io.BytesIO()
             with tarfile.open(fileobj=buf, mode="w") as tf:
                 for ti, data in items:
                     tf.addfile(ti, io.BytesIO(data) if data is not None else None)
-            r = sh("docker", "run", "--rm", "-i", "--label", cls.lbl, "-v", f"{vol}:{mnt}", cls.image, "tar", "-x", "-p", "-f", "-", "-C", mnt,
+            # explicit minimal capabilities (CHOWN only, for the trusted fixture tar), no network, read-only rootfs
+            r = sh("docker", "run", "--rm", "-i", "--label", cls.lbl, "--network", "none", "--read-only", "--cap-drop", "ALL",
+                   *[x for c in POPULATE_CAPS for x in ("--cap-add", c)], "--security-opt", "no-new-privileges", "--pids-limit", "32",
+                   "--memory", "128m", "-v", f"{vol}:{mnt}", cls.image, "tar", "-x", "-p", "-f", "-", "-C", mnt,
                    input=buf.getvalue(), timeout=60)
             assert r.returncode == 0, "populating control volume failed"
-        r = sh("docker", "run", "-d", "--name", BEHOST, "--label", cls.lbl, "--network", cls.net, "--read-only", "--tmpfs", "/run:size=4m",
+        r = sh("docker", "run", "-d", "--name", cls.behost, "--label", cls.lbl, "--network", cls.net, "--read-only", "--tmpfs", "/run:size=4m",
                "--tmpfs", "/tmp:size=4m", "--cap-drop", "ALL", *[x for c in BACKEND_CAPS for x in ("--cap-add", c)],
                "--security-opt", "no-new-privileges", "--pids-limit", "128", "--memory", "256m", "-v", f"{cls.vol_be}:/etc/hoss-backend:ro",
                cls.image, "/usr/sbin/sshd", "-D", "-e", "-p", "2200", "-h", "/etc/hoss-backend/ssh_host_ed25519_key",
@@ -194,27 +263,56 @@ class BrokerRuntime(unittest.TestCase):
                 p.wait(5)
             except subprocess.TimeoutExpired:
                 pass
-        q = lambda *a: sh(*a, timeout=60).stdout.decode().split()
-        for cid in q("docker", "ps", "-aq", "--filter", f"label={cls.lbl}") + [cls.name, BEHOST]:
+        failed = []
+
+        def q(label, *a):
+            """Successful enumeration or a recorded failure: an empty result is only believed when docker itself succeeded."""
+            try:
+                return qc(*a)
+            except (QueryFailed, OSError, subprocess.SubprocessError):
+                failed.append(label)
+                return None
+        # remove only objects this run owns: labelled ones, plus (if the label query failed) the names this run created
+        ids = q("list_containers", "docker", "ps", "-aq", "--filter", f"label={cls.lbl}")
+        for cid in (ids if ids is not None else [cls.name, cls.behost]):
             sh("docker", "rm", "-f", "-v", cid, timeout=60)
-        for v in (cls.vol_ctl, cls.vol_be):
-            sh("docker", "volume", "rm", "-f", v, timeout=60)
-        sh("docker", "network", "rm", cls.net, timeout=60)
-        sh("docker", "rmi", "-f", cls.image, timeout=60)
+        for kind, nm in sorted(getattr(cls, "created", ())):
+            if kind == "volume":
+                sh("docker", "volume", "rm", "-f", nm, timeout=60)
+            elif kind == "network":
+                sh("docker", "network", "rm", nm, timeout=60)
+            elif kind == "image":
+                sh("docker", "rmi", "-f", nm, timeout=60)
         shutil.rmtree(cls.tmp, ignore_errors=True)
-        c.update(containers_left=q("docker", "ps", "-aq", "--filter", f"label={cls.lbl}"),
-                 named_left=q("docker", "ps", "-aq", "--filter", f"name=hossjb-broker-{os.getpid()}", "--filter", f"name={BEHOST}"),
-                 volumes_left=q("docker", "volume", "ls", "-q", "--filter", f"label={cls.lbl}"),
-                 networks_left=q("docker", "network", "ls", "-q", "--filter", f"label={cls.lbl}"),
-                 images_left=q("docker", "images", "-q", cls.image), tmpdir_exists=os.path.exists(cls.tmp))
+        made = getattr(cls, "created", set())
+        left = lambda label, *a: (lambda r: r if r is not None else ["QUERY-FAILED"])(q(label, *a))
+        c.update(containers_left=left("containers", "docker", "ps", "-aq", "--filter", f"label={cls.lbl}"),
+                 volumes_left=left("volumes", "docker", "volume", "ls", "-q", "--filter", f"label={cls.lbl}"),
+                 networks_left=left("networks", "docker", "network", "ls", "-q", "--filter", f"label={cls.lbl}"),
+                 tmpdir_exists=os.path.exists(cls.tmp))
+        if ("image", cls.image) in made:
+            c["images_left"] = left("images", "docker", "images", "-q", cls.image)
+        if made:       # exact-name absence for objects this run created (never for a foreign object we refused to touch)
+            c["named_left"] = left("named", "docker", "ps", "-aq", "--filter", f"name=^/{cls.name}$") + \
+                left("named_be", "docker", "ps", "-aq", "--filter", f"name=^/{cls.behost}$")
+            c["volumes_named_left"] = [v for kind, v in made if kind == "volume" and
+                                       (left("vol_named", "docker", "volume", "ls", "-q", "--filter", f"name=^{v}$"))]
+        c["query_failures"] = failed
         cls.ev["elapsed_s"] = round(time.monotonic() - cls.t0, 1)
+        dirty = [k for k, v in c.items() if v]
+        names = [n for n in dir(cls) if n.startswith("test_")]
+        tests = cls.ev.get("tests", {})
+        ok = (not dirty and cls.ev.get("setup_complete") is True and bool(names)
+              and all(tests.get(n) == "pass" for n in names)
+              and cls.ev["source"]["sha_check"] != "MISMATCH")
+        cls.ev["outcome"] = "pass" if ok else "fail"
         out = os.environ.get("HOSS_BROKER_EVIDENCE") or os.path.join(tempfile.gettempdir(), f"hossjb-broker-evidence-{os.getpid()}.json")
         try:
-            json.dump(cls.ev, open(out, "w"), indent=1, sort_keys=True)
+            json.dump(cls.ev, open(out, "w"), indent=1, sort_keys=True)     # sanitized: ids/hashes/booleans only, no keys/env/log text
         except OSError:
             pass
-        left = [k for k, v in c.items() if v]
-        assert not left, f"fixture objects survived cleanup: {left}"       # independent absence assertions
+        assert not dirty, f"fixture objects survived cleanup or could not be verified absent: {dirty}"
+        assert cls.ev["source"]["sha_check"] != "MISMATCH", "GITHUB_SHA does not match the local checkout"
 
     # ---------------------------------------------------------------- per-test broker (fresh PID 1 each test)
     def setUp(self):

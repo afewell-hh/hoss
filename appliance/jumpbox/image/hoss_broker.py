@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import time
+import weakref
 
 MAX_MSG = 4096
 MAX_CMD = 2048
@@ -392,19 +393,49 @@ class Broker:
 
 
 # -- client helper (used by tests and by the future front ForceCommand helper) ----------------------------------------------------
+class ReplyReader:
+    """Explicit buffered line reader for a SOCK_STREAM socket (builtin sockets accept no extra attributes). SOCK_STREAM may deliver
+    several replies in one recv (e.g. {"ok"} and {"exit"} from a fast transport): bytes after the first newline stay in this object.
+    Strict: a line longer than `limit` or an EOF in the middle of a line raises ValueError; clean EOF returns None."""
+
+    def __init__(self, sock, limit=MAX_MSG):
+        self.sock, self.limit, self.buf = sock, limit, b""
+
+    def read_line(self, timeout):
+        self.sock.settimeout(timeout)
+        while b"\n" not in self.buf:
+            if len(self.buf) >= self.limit:
+                raise ValueError("reply too long")
+            c = self.sock.recv(256)
+            if not c:
+                if self.buf:
+                    self.buf = b""
+                    raise ValueError("EOF inside a reply")
+                return None
+            self.buf += c
+        line, _, self.buf = self.buf.partition(b"\n")
+        if len(line) > self.limit:
+            raise ValueError("reply too long")
+        return line
+
+    def read(self, timeout):
+        line = self.read_line(timeout)
+        if line is None or not line.strip():
+            return None
+        return json.loads(line.decode())
+
+
+_READERS = weakref.WeakKeyDictionary()      # socket -> ReplyReader (socket.socket supports weak references)
+
+
 def read_reply(sock, timeout=10.0):
-    """Read exactly ONE newline-delimited reply. SOCK_STREAM may deliver several replies in one recv (e.g. {"ok"} and {"exit"} from a
-    fast transport): bytes after the first newline are kept on the socket object for the next call."""
-    sock.settimeout(timeout)
-    buf = getattr(sock, "_hoss_buf", b"")
-    while b"\n" not in buf and len(buf) < MAX_MSG:
-        c = sock.recv(256)
-        if not c:
-            break
-        buf += c
-    line, nl, rest = buf.partition(b"\n")
-    sock._hoss_buf = rest if nl else b""
-    return json.loads(line.decode()) if line.strip() else None
+    """Read exactly ONE newline-delimited reply from `sock` (or from an explicit ReplyReader); buffering is per socket."""
+    if isinstance(sock, ReplyReader):
+        return sock.read(timeout)
+    r = _READERS.get(sock)
+    if r is None:
+        r = _READERS[sock] = ReplyReader(sock)
+    return r.read(timeout)
 
 
 def request(sock_path, cmd, tty, fds, raw=None, timeout=10.0):

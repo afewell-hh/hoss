@@ -135,6 +135,14 @@ Finding 5014839414 stays OPEN until the lead's integrated enforced-owner/lifecyc
 * Framing fix found while writing the client: `read_reply` could swallow two coalesced replies (`ok` + `exit`) from a fast transport; both
   the broker helper and the client now read exactly one newline-delimited reply and keep the remainder. The orphan-reap path now also
   removes process-group leftovers before releasing an owned child's admission. Ordinary regressions: `ReplyFraming`, `FrontClient`.
+  Correction: the first implementation stashed the buffer as an attribute on the builtin socket, which raises `AttributeError`. Now an
+  explicit `ReplyReader` (broker helper; per-socket registry for raw sockets) and `LineReader` (client) hold the buffer; sizes, EOF
+  inside a line and malformed JSON are strict. Tests use REAL `socket.socketpair()` (`ReplyFraming`, `FrontClient`).
+* Runtime harness hardening: docker enumeration must succeed (a failed query is never "absent"); the backend has a unique per-run name,
+  an ownership preflight refuses pre-existing same-named objects, and only objects this run created/labelled are removed. Volume-population
+  containers run with `--cap-drop ALL --cap-add CHOWN --network none --read-only`. Sanitized evidence (v2) carries the exact source SHA
+  (GITHUB_SHA vs local git), `claims` (component_only, installed=false, no Flatcar, no full topology, resource isolation not accepted),
+  the capability sets, per-test results and a final `outcome`; partial evidence is written on setup failure.
 * `appliance/tests/test_jumpbox_broker_runtime.py` (`HOSS_BROKER_RUNTIME=1`, never part of `make test`): local private image FROM
   `alpine:3.25.1@sha256:deacde40...cf9dc2e` (distro python3/openssh not individually pinned), broker as PID 1 (root, read-only rootfs,
   caps exactly CHOWN SETUID SETGID KILL, mask 0xe1), real OpenSSH transport as uid 19001, separate backend sshd on an `--internal` network.

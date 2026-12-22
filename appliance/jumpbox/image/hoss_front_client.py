@@ -24,24 +24,37 @@ MAX_CMD = 2048
 MAX_REPLY = 4096
 
 
-def _read_line(sock, timeout):
-    """One newline-delimited reply, bytes after the first newline preserved on the socket (SOCK_STREAM can coalesce replies)."""
-    sock.settimeout(timeout)
-    buf = getattr(sock, "_hoss_buf", b"")
-    while b"\n" not in buf and len(buf) < MAX_REPLY:
-        c = sock.recv(256)
-        if not c:
-            break
-        buf += c
-    line, nl, rest = buf.partition(b"\n")
-    sock._hoss_buf = rest if nl else b""
-    if not line.strip():
-        return None
-    try:
-        m = json.loads(line.decode())
-    except (ValueError, UnicodeDecodeError):
-        return None
-    return m if isinstance(m, dict) else None
+class LineReader:
+    """Explicit buffered reader (builtin sockets accept no extra attributes). SOCK_STREAM can coalesce replies: bytes after the first
+    newline stay in this object. Oversized line, EOF inside a line, malformed JSON or a non-object all yield None (strict); a socket
+    error propagates as OSError."""
+
+    def __init__(self, sock, limit=MAX_REPLY):
+        self.sock, self.limit, self.buf = sock, limit, b""
+
+    def read(self, timeout):
+        self.sock.settimeout(timeout)
+        while b"\n" not in self.buf:
+            if len(self.buf) >= self.limit:
+                self.buf = b""
+                return None
+            c = self.sock.recv(256)
+            if not c:
+                self.buf = b""
+                return None
+            self.buf += c
+        line, _, self.buf = self.buf.partition(b"\n")
+        if len(line) > self.limit or not line.strip():
+            return None
+        try:
+            m = json.loads(line.decode())
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return m if isinstance(m, dict) else None
+
+
+def _read_line(reader, timeout):
+    return reader.read(timeout)
 
 
 def run(sock_path=SOCK_PATH, cmd=None, tty=None, fds=(0, 1, 2), connect_timeout=CONNECT_TIMEOUT, reply_timeout=REPLY_TIMEOUT):
@@ -67,7 +80,8 @@ def run(sock_path=SOCK_PATH, cmd=None, tty=None, fds=(0, 1, 2), connect_timeout=
         s.connect(sock_path)
         msg = json.dumps({"v": 1, "cmd": cmd, "tty": bool(tty)}).encode()
         s.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", list(fds)))])
-        first = _read_line(s, reply_timeout)
+        reader = LineReader(s)
+        first = reader.read(reply_timeout)
     except (OSError, ValueError):
         if state["sig"]:
             return 128 + state["sig"]
@@ -85,7 +99,7 @@ def run(sock_path=SOCK_PATH, cmd=None, tty=None, fds=(0, 1, 2), connect_timeout=
     try:
         s.settimeout(None)
         while True:
-            m = _read_line(s, None)
+            m = reader.read(None)
             if m is None:
                 return 128 + state["sig"] if state["sig"] else 78
             if "exit" in m and type(m["exit"]) is int:
