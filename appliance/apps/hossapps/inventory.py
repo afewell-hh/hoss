@@ -69,9 +69,12 @@ def validate(doc):
                 raise AppsError(n, f"missing {k}")
         rd = s["readiness"]
         url = str(rd.get("url", ""))
-        # loopback HTTP, or "kube:/api/..." = an authenticated kube-apiserver request (used for ClusterIP-only services)
-        if not (rd.get("name") and (url.startswith("http://127.0.0.1:") or ".." not in url and re.match(r"^kube:/api/v1/namespaces/[a-z0-9-]+/services/[a-z0-9-]+:\d+/proxy/[A-Za-z0-9/_.-]*$", url)) and rd.get("expect")):
-            raise AppsError(n, "readiness needs name, a 127.0.0.1 or kube:/api/v1/... proxy url and expect")
+        # Every service is ClusterIP-only: no node port, no plaintext login endpoint on the node network. The only probe path
+        # is "kube:/api/v1/namespaces/<ns>/services/<svc>:<port>/proxy/<path>", an authenticated, TLS kube-apiserver request.
+        if s.get("internal_only") is not True:
+            raise AppsError(n, "internal_only must be true: services must not be reachable from the node network until an authenticated, transport-protected front is integrated")
+        if not (rd.get("name") and ".." not in url and re.match(r"^kube:/api/v1/namespaces/[a-z0-9-]+/services/[a-z0-9-]+:\d+/proxy/[A-Za-z0-9/_.-]*$", url) and rd.get("expect")):
+            raise AppsError(n, "readiness needs name, a kube:/api/v1/... service-proxy url and expect")
         for i in s.get("images") or []:
             if i not in images:
                 raise AppsError(n, f"references image {i!r} that is not in the image inventory")

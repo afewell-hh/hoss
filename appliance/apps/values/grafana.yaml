@@ -9,9 +9,8 @@ persistence:
   size: 1Gi
   storageClassName: local-path
 service:
-  type: NodePort
+  type: ClusterIP   # no NodePort (plaintext login): reached through the TLS + credential-protected kube-apiserver
   port: 3000
-  nodePort: 30300
 datasources:
   datasources.yaml:
     apiVersion: 1

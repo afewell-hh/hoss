@@ -27,10 +27,12 @@ case "$1" in
      case "$2" in
       --raw) exit 0;;
       nodes) echo True; exit 0;;
+      service) ns=$4; for f in "$S"/svc/"$ns".*; do [ -e "$f" ] && echo "$(basename "$f" | cut -d. -f2-) $(cat "$f")"; done; exit 0;;
      esac;;
    -n)
      ns=$2; shift 2
      case "$1" in
+      delete) [ "$2" = service ] && rm -f "$S/svc/$ns.$3"; exit 0;;
       get) [ -e "$S/secrets/$ns.$3" ] && exit 0 || exit 1;;
       create) name=$4; shift 4
         for a in "$@"; do case "$a" in --from-file=*) kv=${a#--from-file=}; k=${kv%%=*}; cat "${kv#*=}" > "$S/secrets/$ns.$name.$k";; esac; done
@@ -205,6 +207,52 @@ class InstallScriptTests(unittest.TestCase):
         self.assertEqual(h.slurp(os.path.join(sec, "gitea.gitea-admin.password")), gp)
         self.assertEqual(h.slurp(os.path.join(self.b.state, "calls")).count("apply --server-side"), calls1)
 
+    def seed_service(self, ns, name, typ):
+        os.makedirs(os.path.join(self.b.state, "svc"), exist_ok=True)
+        with open(os.path.join(self.b.state, "svc", f"{ns}.{name}"), "w") as f:
+            f.write(typ)
+
+    def svc_exists(self, ns, name):
+        return os.path.exists(os.path.join(self.b.state, "svc", f"{ns}.{name}"))
+
+    def test_legacy_loki_nodeport_is_removed_on_upgrade(self):
+        self.b.preload_images()
+        self.seed_service("monitoring", "loki-nodeport", "NodePort")   # left by the earlier bundle
+        self.seed_service("monitoring", "loki", "ClusterIP")
+        r = self.b.run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.svc_exists("monitoring", "loki-nodeport"))
+        self.assertTrue(self.svc_exists("monitoring", "loki"), "only the legacy Service is removed")
+
+    def test_legacy_loki_nodeport_is_removed_again_on_repeat_and_retry_installs(self):
+        self.b.preload_images()
+        self.assertEqual(self.b.run().returncode, 0)           # applies manifests, writes the once-per-bundle marker
+        self.seed_service("monitoring", "loki-nodeport", "NodePort")   # re-appears (e.g. an old manifest re-applied by hand)
+        r = self.b.run()                                       # marker present: manifests are NOT re-applied, cleanup must still run
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.svc_exists("monitoring", "loki-nodeport"))
+        self.assertEqual(h.slurp(os.path.join(self.b.state, "calls")).count("apply --server-side"), 6)
+        self.assertEqual(self.b.run().returncode, 0)           # and a run with nothing to remove is a clean no-op
+
+    def test_any_node_reachable_service_in_app_namespaces_fails_closed(self):
+        self.b.preload_images()
+        for ns, name, typ in (("gitea", "gitea-http", "NodePort"), ("argocd", "argocd-server", "LoadBalancer"), ("monitoring", "prometheus-server", "NodePort")):
+            with self.subTest(service=name):
+                shutil.rmtree(os.path.join(self.b.state, "svc"), ignore_errors=True)
+                self.seed_service(ns, name, typ)
+                r = self.b.run()
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(f"externally reachable Service(s) in namespace {ns}: {name}({typ})", r.stderr)
+                self.assertNotIn("HEALTH-STUB-RAN", r.stdout)   # never reports healthy while exposed
+
+    def test_cluster_ip_only_services_pass(self):
+        self.b.preload_images()
+        for ns, name in (("gitea", "gitea-http"), ("argocd", "argocd-server"), ("monitoring", "prometheus-server")):
+            self.seed_service(ns, name, "ClusterIP")
+        r = self.b.run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("HEALTH-STUB-RAN", r.stdout)
+
     def test_two_installs_get_different_credentials(self):
         pw = []
         for _ in range(2):
@@ -290,11 +338,17 @@ class HealthScriptTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("NOT-READY loki loki-ready", r.stdout)
 
-    def test_no_script_or_manifest_opens_a_loki_port_on_the_node(self):
-        for rel in ("scripts/hoss-apps-health.sh", "scripts/hoss-apps-proof.sh", "scripts/hoss-apps-install.sh", "inventory.yaml"):
+    def test_no_source_opens_a_node_port_or_plaintext_login_endpoint(self):
+        rels = ["scripts/hoss-apps-health.sh", "scripts/hoss-apps-proof.sh", "scripts/hoss-apps-install.sh", "inventory.yaml"] + \
+               [f"values/{n}.yaml" for n in ("gitea", "argocd", "grafana", "prometheus", "loki")]
+        for rel in rels:
             text = open(os.path.join(h.APPS, rel)).read()
-            self.assertNotIn("31000", text, rel)
-            self.assertNotIn("loki-nodeport", text, rel)
+            for port in ("31000", "30001", "30080", "30443", "30300", "30090"):
+                self.assertNotIn(port, text, f"{rel}: {port}")
+            self.assertNotIn("nodePort", text, rel)
+            if rel != "scripts/hoss-apps-install.sh":   # the installer names it only to delete it
+                self.assertNotIn("loki-nodeport", text, rel)
+            self.assertNotIn("enable-lifecycle", text.replace("web.enable-lifecycle (reload/quit)", ""), rel)
 
     def test_one_unready_service_fails_overall(self):
         r = self.run_health([("gitea", b'{"database":"ok"}'), ("loki", b"starting")])

@@ -7,9 +7,7 @@ global:
   domain: argocd.hoss.local
 configs:
   params:
-    server.insecure: true     # plaintext HTTP on the NodePort; TLS termination is out of scope for #84
+    server.insecure: true     # plaintext HTTP only on the cluster network; the Service is ClusterIP, never a node port
 server:
   service:
-    type: NodePort
-    nodePortHttp: 30080
-    nodePortHttps: 30443
+    type: ClusterIP           # no NodePort: reached through the TLS + credential-protected kube-apiserver

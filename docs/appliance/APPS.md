@@ -43,43 +43,58 @@ PostgreSQL-HA/Valkey); Argo CD = dex and notifications off; Prometheus = server 
 node-exporter, kube-state-metrics); Loki = single binary, filesystem storage, no gateway/caches/minio/canary.
 No NetBox, Tempo/Mimir, Fabric mutation or HA.
 
-## 3. Endpoints and readiness (named checks, run on the node via `bin/hoss-apps-health.sh`)
+## 3. Endpoints, access and readiness (named checks, run on the node via `bin/hoss-apps-health.sh`)
 
-Ports follow the labapp observed contract C2/C3 as *mechanism defaults* (NodePorts bound on all node addresses; plaintext
-HTTP, each with its own application login; put a firewall/TLS front in front if the node network is untrusted) for the four
-services that authenticate. **Loki is the exception: it has no authentication (`auth_enabled: false` is multi-tenancy
-off, not a login), so it is ClusterIP-only and has no port on the node network.**
+**All five services are ClusterIP-only. There is no NodePort, LoadBalancer, Ingress, `hostPort` or `hostNetwork`, so no raw
+backend and no plaintext login endpoint is on the node network.** (Earlier revisions exposed Gitea/Argo CD/Grafana/Prometheus as
+plaintext HTTP NodePorts and Loki on 31000; those were security findings and are removed, not documented away.)
 
-| Service | NodePort | Readiness check name | Probe |
+| Service | In-cluster Service | Readiness check name | Probe (through the kube-apiserver service proxy) |
 |---|---|---|---|
-| Gitea | 30001 | `gitea-api-healthz` | `GET /api/healthz` contains `"status":"pass"` |
-| Argo CD | 30080 | `argocd-server-healthz` | `GET /healthz` = `ok` |
-| Grafana | 30300 | `grafana-api-health` | `GET /api/health` contains `"database":"ok"` |
-| Prometheus | 30090 | `prometheus-ready` | `GET /-/ready` |
-| Loki | none (ClusterIP `loki.monitoring:3100`) | `loki-ready` | `GET /ready` through the kube-apiserver proxy |
+| Gitea | `gitea-http.gitea:3000` | `gitea-api-healthz` | `GET /api/healthz` contains `"status":"pass"` |
+| Argo CD | `argocd-server.argocd:80` | `argocd-server-healthz` | `GET /healthz` = `ok` |
+| Grafana | `grafana.monitoring:3000` | `grafana-api-health` | `GET /api/health` contains `"database":"ok"` |
+| Prometheus | `prometheus-server.monitoring:80` | `prometheus-ready` | `GET /-/ready` |
+| Loki | `loki.monitoring:3100` | `loki-ready` | `GET /ready` |
 
 Output is `READY <service> <check> chart=<v> app=<v>`; any `NOT-READY` makes the exit code non-zero.
-Grafana datasource uids `prometheus` and `loki` (contract T2); Prometheus has the remote-write receiver on (T2/T3).
-#### Loki access and credential flow (actual, enforced)
+Grafana datasource uids `prometheus` and `loki` (contract T2).
 
-- In-cluster: Grafana reads `http://loki.monitoring.svc.cluster.local:3100` (datasource uid `loki`); pods in the cluster
-  can push/query (the cluster network is the trust boundary; no NetworkPolicy is added in #84).
-- From the node: only through the kube-apiserver service proxy, which requires the node's kubeconfig credential
-  (`/etc/rancher/k3s/k3s.yaml`, root-only). Read: `k3s kubectl get --raw "/api/v1/namespaces/monitoring/services/loki:3100/proxy/loki/api/v1/query_range?query=..."`.
-  Push: `k3s kubectl create --raw /api/v1/namespaces/monitoring/services/loki:3100/proxy/loki/api/v1/push -f body.json`.
-  `hoss-apps-health.sh` (inventory url `kube:/api/v1/...`) and `hoss-apps-proof.sh` use exactly this; there is no Loki credential
-  to store, rotate or print. An unauthenticated or untrusted network request has nothing to connect to.
-- Enforcement: the Loki inventory entry has `internal_only: true`; `render.check_internal_only` refuses, at build time, any
-  rendered Service of type NodePort/LoadBalancer, any `nodePort`/`externalIPs`, Ingress/HTTPRoute, `hostPort` or
-  `hostNetwork` for it, and the bundle ships no static NodePort manifest. Tests: `tests/test_render.py::InternalOnlyTests`,
-  `RealRenderTests.test_loki_is_cluster_internal`, `tests/test_node_scripts.py` (kube-proxy probe; apiserver refusal means NOT-READY;
-  no script/inventory mentions port 31000), `tests/test_inventory.py`.
-- **Contract impact (for the lead / #83):** the labapp contract C3 (Loki push/query on node port 31000 from outside the node)
-  is **not met** by this change. Remote log shippers need an authenticated front (a pinned proxy image with credentials, or
-  Promtail/Alloy inside the cluster pushing to the ClusterIP). That needs an additional pinned image and a design decision, so it is
-  not added here; until then there is no remote push path, by design rather than by omission.
+### Actual access and credential flow (enforced)
 
-No course names, ports beyond the above, or credentials are baked in. The Grafana dashboard-loading sidecar (T1) is **not**
+- **In-cluster:** Grafana reads Prometheus and Loki by Service DNS; Argo CD reads Gitea at `gitea-http.gitea.svc.cluster.local:3000`.
+  Pods in the cluster can reach every Service (no NetworkPolicy in #84): the cluster network is the trust boundary.
+- **From the node (operator, root):** only through the kube-apiserver, which is TLS and requires the node's root-only kubeconfig
+  credential (`/etc/rancher/k3s/k3s.yaml`). Service proxy, e.g. `k3s kubectl get --raw /api/v1/namespaces/monitoring/services/prometheus-server:80/proxy/api/v1/query?query=up`,
+  `.../services/loki:3100/proxy/loki/api/v1/query_range?...`, and `k3s kubectl create --raw .../loki:3100/proxy/loki/api/v1/push -f body.json`.
+  For a login UI/API (Gitea, Grafana, Argo CD) use `k3s kubectl -n <ns> port-forward --address 127.0.0.1 svc/<name> <port>`
+  (loopback only, kubeconfig-authenticated, then the application's own per-install login, section 4).
+  `hoss-apps-health.sh` (inventory url `kube:/api/v1/...`) and `hoss-apps-proof.sh` use exactly these; there is no Loki or Prometheus credential to store or print.
+- **Anonymous / untrusted network clients** have nothing to connect to: no listener exists on the node network for these services.
+  Prometheus keeps `--web.enable-remote-write-receiver` (needed for the write path) but it is only reachable inside the cluster;
+  `--web.enable-lifecycle` (reload/quit) and the admin API are **not** enabled.
+- **Enforcement (three layers):**
+  1. Source: `inventory.validate` requires `internal_only: true` and a `kube:` probe for every service (loopback/NodePort probes refused);
+     `render.check_internal_only` refuses, at build time, any rendered NodePort/LoadBalancer Service, `nodePort`/`externalIPs`,
+     Ingress/HTTPRoute, `hostPort`, `hostNetwork`; `render.check_no_mutation_endpoints` refuses `web.enable-lifecycle`/`web.enable-admin-api`.
+  2. Install, every boot: `hoss-apps-install.sh` deletes the legacy `monitoring/loki-nodeport` Service (`kubectl apply` never prunes it),
+     idempotently and outside the once-per-bundle apply marker, so repeat/retry boots also remove it.
+  3. Install, every boot: after applying, it lists Services in `gitea`, `argocd`, `monitoring` and **fails closed** (no health `READY`)
+     if any is not `ClusterIP`. This also catches a stale Prometheus/Grafana/Gitea/Argo CD NodePort from an earlier bundle.
+- Tests: `tests/test_render.py` (`InternalOnlyTests`, `RealRenderTests.test_every_service_is_cluster_internal_and_has_no_management_endpoint`,
+  `test_probe_services_exist_with_the_inventoried_ports`), `tests/test_inventory.py`, `tests/test_node_scripts.py`
+  (legacy removal on upgrade and on repeat/retry; NodePort/LoadBalancer in any app namespace refused; ClusterIP-only passes;
+  no source mentions a node port).
+- **Pending (accepted #81 contracts C2/C3, T2/T3):** externally reachable Prometheus remote-write/query, Loki push/query, and the
+  Gitea/Argo CD/Grafana UIs on a configurable profile port are **not** delivered by this change; cluster-only isolation is an interim
+  security boundary, not completion. They need an authenticated, TLS-terminating front (for example a pinned reverse-proxy image
+  with per-install credentials and a per-install certificate) plus a firewall/profile port, which touches #83-owned
+  config/payload/installer files and adds a pinned image. Interface to hand to #83: the front runs as a Deployment in `monitoring`,
+  listens on the profile port via a node-bound Service (or hostPort) it alone owns, terminates TLS with a cert generated at install
+  time, requires HTTP Basic credentials stored in a `*-front-auth` Secret created once like `gitea-admin`, and forwards only
+  `/api/v1/write`, `/api/v1/query*`, `/loki/api/v1/push`, `/loki/api/v1/query*` to the ClusterIP Services. `internal_only` stays true for the backends.
+
+No course names or credentials are baked in. The Grafana dashboard-loading sidecar (T1) is **not**
 enabled in #84 (no dashboards are in scope; enabling it adds an image and is a follow-up).
 
 ## 4. Per-install credentials (nondisclosure)

@@ -14,8 +14,9 @@ services:
     app_version: "1.27.0"
     values: values/gitea.yaml
     release: gitea
+    internal_only: true
     images: [gitea]
-    readiness: {name: gitea-api-healthz, url: "http://127.0.0.1:30001/api/healthz", expect: '"status":"pass"'}
+    readiness: {name: gitea-api-healthz, url: "kube:/api/v1/namespaces/gitea/services/gitea-http:3000/proxy/api/healthz", expect: '"status":"pass"'}
     required_secrets: [gitea-admin]
     persistence: {pvc: gitea-shared-storage, size: 10Gi}
   - name: argocd
@@ -24,8 +25,9 @@ services:
     app_version: "v3.6.6"
     values: values/argocd.yaml
     release: argocd
+    internal_only: true
     images: [argocd, redis]
-    readiness: {name: argocd-server-healthz, url: "http://127.0.0.1:30080/healthz", expect: "ok"}
+    readiness: {name: argocd-server-healthz, url: "kube:/api/v1/namespaces/argocd/services/argocd-server:80/proxy/healthz", expect: "ok"}
     required_secrets: []
     persistence: {pvc: null, size: "0"}   # state lives in Kubernetes objects (k3s datastore on the state partition)
   - name: grafana
@@ -34,8 +36,9 @@ services:
     app_version: "12.3.1"
     values: values/grafana.yaml
     release: grafana
+    internal_only: true
     images: [grafana, busybox]
-    readiness: {name: grafana-api-health, url: "http://127.0.0.1:30300/api/health", expect: '"database": "ok"'}
+    readiness: {name: grafana-api-health, url: "kube:/api/v1/namespaces/monitoring/services/grafana:3000/proxy/api/health", expect: '"database": "ok"'}
     required_secrets: [grafana-admin]
     persistence: {pvc: grafana, size: 1Gi}
   - name: prometheus
@@ -44,8 +47,9 @@ services:
     app_version: "v3.17.0"
     values: values/prometheus.yaml
     release: prometheus
+    internal_only: true
     images: [prometheus, prometheus-config-reloader]
-    readiness: {name: prometheus-ready, url: "http://127.0.0.1:30090/-/ready", expect: "Ready"}
+    readiness: {name: prometheus-ready, url: "kube:/api/v1/namespaces/monitoring/services/prometheus-server:80/proxy/-/ready", expect: "Ready"}
     required_secrets: []
     persistence: {pvc: prometheus-server, size: 8Gi}
   - name: loki
@@ -54,7 +58,7 @@ services:
     app_version: "3.6.11"          # image tag the chart actually deploys (chart appVersion label is 3.6.20)
     values: values/loki.yaml
     release: loki
-    internal_only: true            # no auth in Loki: ClusterIP only, reached through the authenticated kube-apiserver proxy
+    internal_only: true            # ClusterIP only; reached through the authenticated kube-apiserver proxy
     images: [loki]
     readiness: {name: loki-ready, url: "kube:/api/v1/namespaces/monitoring/services/loki:3100/proxy/ready", expect: "ready"}
     required_secrets: []

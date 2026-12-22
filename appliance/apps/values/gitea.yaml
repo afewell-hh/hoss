@@ -16,7 +16,7 @@ gitea:
     session: {PROVIDER: memory}
     cache: {ADAPTER: memory}
     queue: {TYPE: level}
-    server: {ROOT_URL: "http://hoss-appliance:30001/"}
+    server: {ROOT_URL: "http://gitea-http.gitea.svc.cluster.local:3000/"}
     service: {DISABLE_REGISTRATION: true}
     metrics: {ENABLED: false}
 persistence:
@@ -26,8 +26,7 @@ persistence:
   annotations: {}
 service:
   http:
-    type: NodePort
+    type: ClusterIP   # no NodePort (plaintext login): reached through the TLS + credential-protected kube-apiserver
     port: 3000
-    nodePort: 30001
   ssh:
     type: ClusterIP

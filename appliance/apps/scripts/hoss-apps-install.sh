@@ -77,6 +77,14 @@ k apply -f "$APPS/manifests/00-namespaces.yaml" >/dev/null || fail "cannot creat
 ensure_secret gitea gitea-admin hoss-admin username password
 ensure_secret monitoring grafana-admin hoss-admin admin-user admin-password
 
+# ---- 4b. remove exposure left by an earlier bundle (idempotent; runs on EVERY boot, not once per bundle) ----
+# An earlier bundle created monitoring/loki-nodeport (unauthenticated Loki on a node port). `kubectl apply` never deletes
+# resources that a newer bundle no longer contains, so remove it explicitly. Absent is fine; any other failure is fatal.
+legacy_services=(monitoring/loki-nodeport)
+for legacy in "${legacy_services[@]}"; do
+  k -n "${legacy%%/*}" delete service "${legacy#*/}" --ignore-not-found >/dev/null || fail "cannot remove legacy exposed Service $legacy"
+done
+
 # ---- 5. apply the pinned, pre-rendered manifests once per bundle (reboots just restart the persisted workloads) ----
 marker="$APPS/.applied-$(sha256sum "$APPS/SHA256SUMS" | cut -c1-16)"
 if [ ! -e "$marker" ]; then
@@ -89,6 +97,14 @@ if [ ! -e "$marker" ]; then
   : > "$marker"
   say "manifests applied"
 fi
+
+# ---- 5b. fail closed: no Service in the appliance namespaces may be reachable from the node network ----
+# (every raw backend is ClusterIP-only; access is via the credential-protected kube-apiserver). Runs on every boot.
+for ns in gitea argocd monitoring; do
+  svcs=$(k get service -n "$ns" -o jsonpath='{range .items[*]}{.metadata.name} {.spec.type}{"\n"}{end}') || fail "cannot list Services in $ns"
+  bad=$(awk 'NF && $2 != "ClusterIP" {printf "%s(%s) ", $1, $2}' <<<"$svcs")
+  [ -z "$bad" ] || fail "externally reachable Service(s) in namespace $ns: $bad"
+done
 
 # ---- 6. named readiness of all five services ----
 exec "$APPS/bin/hoss-apps-health.sh" --wait "$READY_WAIT"

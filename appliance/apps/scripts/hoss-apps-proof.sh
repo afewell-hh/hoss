@@ -7,11 +7,29 @@ set -euo pipefail
 K3S=${HOSS_K3S:-/var/lib/hoss/bin/k3s}
 export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
 STATE=${HOSS_PROOF_STATE:-/var/lib/hoss/apps-proof.json}
-GITEA=http://127.0.0.1:30001 PROM=http://127.0.0.1:30090
-# Loki has no authentication and is ClusterIP-only: every call goes through the kube-apiserver service proxy, so it needs
-# the node's kubeconfig credential (root on the appliance). There is no Loki port on the node network.
+# Every service is ClusterIP-only. Prometheus and Loki are reached through the kube-apiserver service proxy (TLS, needs the
+# node's root-only kubeconfig credential). Gitea needs its own application login, and the apiserver proxy would consume the
+# Authorization header, so it is reached through a transient `kubectl port-forward` bound to 127.0.0.1 only (also
+# authenticated by the kubeconfig; stopped on exit). Nothing listens on the node network.
+PROM_PROXY=/api/v1/namespaces/monitoring/services/prometheus-server:80/proxy
 LOKI_PROXY=/api/v1/namespaces/monitoring/services/loki:3100/proxy
+PF_LOG=$(mktemp); PF_PID=""
+cleanup() { [ -z "$PF_PID" ] || kill "$PF_PID" 2>/dev/null || true; rm -f "$PF_LOG"; }
+trap cleanup EXIT
 k() { "$K3S" kubectl "$@"; }
+gitea_forward() {
+  [ -z "$GITEA" ] || return 0
+  k -n gitea port-forward --address 127.0.0.1 svc/gitea-http :3000 >"$PF_LOG" 2>&1 & PF_PID=$!
+  local port
+  for _ in $(seq 1 30); do
+    port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) ->.*/\1/p' "$PF_LOG" | head -n1)
+    if [ -n "$port" ]; then GITEA=http://127.0.0.1:$port; return 0; fi
+    sleep 1
+  done
+  echo "cannot open the Gitea port-forward" >&2; return 1
+}
+GITEA=""
+prom_range() { k get --raw "$PROM_PROXY/api/v1/query_range?query=up%7Bjob%3D%22prometheus%22%7D&start=$1&end=$2&step=5"; }
 loki_push() { k create --raw "$LOKI_PROXY/loki/api/v1/push" -f - >/dev/null; }   # JSON body on stdin
 loki_query() { # $1 = start ns, $2 = end ns
   k get --raw "$LOKI_PROXY/loki/api/v1/query_range?query=%7Bjob%3D%22hoss-proof%22%7D&start=$1&end=$2"
@@ -25,6 +43,7 @@ owner() { sec gitea gitea-admin username; }
 case "${1:-}" in
 seed)
   [ ! -e "$STATE" ] || { echo "proof state $STATE already exists; refusing to reseed" >&2; exit 1; }
+  gitea_forward   # main shell (not a $( ) subshell) so the forward and $GITEA persist
   o=$(owner); repo=hoss-proof-$(date +%s)
   gcurl -X POST -H 'Content-Type: application/json' -d "{\"name\":\"$repo\",\"auto_init\":true,\"default_branch\":\"main\",\"private\":false}" "$GITEA/api/v1/user/repos" >/dev/null
   cm=$(printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: hoss-proof, namespace: default}\ndata: {marker: persisted}\n' | base64 -w0)
@@ -46,13 +65,14 @@ APP
   chmod 600 "$STATE"; echo "seeded: repo=$o/$repo commit=${commit:0:12} loki_marker=$marker ts=$ts" ;;
 verify)
   [ -r "$STATE" ] || { echo "no proof state at $STATE; run seed first" >&2; exit 1; }
+  gitea_forward
   o=$(jq -r .owner "$STATE"); repo=$(jq -r .repo "$STATE"); want=$(jq -r .commit "$STATE")
   m=$(jq -r .loki_marker "$STATE"); ts=$(jq -r .ts "$STATE"); rc=0
   chk() { if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1"; rc=1; fi; }
   gitea_ok() { [ "$(gcurl "$GITEA/api/v1/repos/$o/$repo/commits?limit=50" | jq -r --arg c "$want" '[.[]|select(.sha==$c)]|length')" = 1 ]; }
   argo_ok()  { [ "$(k -n argocd get application hoss-proof -o jsonpath='{.status.sync.status}')" = Synced ] && [ "$(k -n default get cm hoss-proof -o jsonpath='{.data.marker}')" = persisted ]; }
   loki_ok()  { [ "$(loki_query "$(((ts-60)*1000000000))" "$(((ts+3600)*1000000000))" | jq -r --arg m "$m" '[.data.result[].values[]|select(.[1]==$m)]|length')" -ge 1 ]; }
-  prom_ok()  { [ "$(curl -fsS --max-time 20 -G "$PROM/api/v1/query_range" --data-urlencode 'query=up{job="prometheus"}' --data-urlencode "start=$((ts-30))" --data-urlencode "end=$((ts+30))" --data-urlencode step=5 | jq -r '[.data.result[].values[]]|length')" -ge 1 ]; }
+  prom_ok()  { [ "$(prom_range "$((ts-30))" "$((ts+30))" | jq -r '[.data.result[].values[]]|length')" -ge 1 ]; }
   chk "gitea repo $o/$repo has commit ${want:0:12}" gitea_ok
   chk "argo Application hoss-proof Synced, its ConfigMap present" argo_ok
   chk "loki log line survived (marker $m)" loki_ok

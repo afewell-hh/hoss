@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -107,6 +108,27 @@ class RealRenderTests(unittest.TestCase):
         self.assertIn("name: gitea-admin", self.out["gitea"])
         self.assertIn("grafana-admin", self.out["grafana"])
 
+    def test_every_service_is_cluster_internal_and_has_no_management_endpoint(self):
+        import yaml
+        for name, text in self.out.items():
+            for d in (x for x in yaml.safe_load_all(text) if x):
+                if d.get("kind") == "Service":
+                    self.assertEqual(d["spec"].get("type", "ClusterIP"), "ClusterIP", f"{name}/{d['metadata']['name']}")
+                    self.assertFalse(any("nodePort" in p for p in d["spec"]["ports"]), f"{name}/{d['metadata']['name']}")
+                self.assertNotIn(d.get("kind"), ("Ingress", "HTTPRoute"), name)
+            self.assertNotIn("web.enable-lifecycle", text, name)
+            self.assertNotIn("web.enable-admin-api", text, name)
+        self.assertIn("web.enable-remote-write-receiver", self.out["prometheus"])  # cluster-internal only (T2 write path)
+
+    def test_probe_services_exist_with_the_inventoried_ports(self):
+        import yaml
+        inv = inventory.load()
+        for s in inv["services"]:
+            m = re.match(r"^kube:/api/v1/namespaces/([^/]+)/services/([^:]+):(\d+)/proxy/", s["readiness"]["url"])
+            ports = [str(p["port"]) for d in yaml.safe_load_all(self.out[s["name"]]) if d and d.get("kind") == "Service"
+                     and d["metadata"]["name"] == m.group(2) for p in d["spec"]["ports"]]
+            self.assertIn(m.group(3), ports, s["name"])
+
     def test_loki_is_cluster_internal(self):
         import yaml
         docs = [d for d in yaml.safe_load_all(self.out["loki"]) if d]
@@ -152,16 +174,21 @@ class InternalOnlyTests(unittest.TestCase):
         self.refused({"kind": "StatefulSet", "spec": {"template": {"spec": {"containers": [{"ports": [{"containerPort": 3100, "hostPort": 3100}]}]}}}})
         self.refused({"kind": "StatefulSet", "spec": {"template": {"spec": {"hostNetwork": True}}}})
 
-    def test_check_rendered_enforces_it_only_for_internal_only_services(self):
+    def test_nodeport_or_lifecycle_in_any_service_refused(self):
         inv = inventory.load()
-        loki = next(s for s in inv["services"] if s["name"] == "loki")
-        self.assertTrue(loki.get("internal_only"))
-        ref = next(i["ref"] for i in inv["images"] if i["name"] == "loki")
-        with self.assertRaises(AppsError):
-            render.check_rendered(loki, [pod(ref), svc_doc(type="NodePort", ports=[{"port": 3100, "nodePort": 31000}])], inv)
-        for s in inv["services"]:  # the four authenticated services keep their documented NodePorts
-            if s["name"] != "loki":
-                self.assertFalse(s.get("internal_only"), s["name"])
+        for s in inv["services"]:
+            ref = [i["ref"] for i in inv["images"] if i["name"] in s["images"]]
+            base = [pod(r) for r in ref]
+            with self.assertRaises(AppsError, msg=s["name"]):
+                render.check_rendered(s, base + [svc_doc(type="NodePort", ports=[{"port": 80, "nodePort": 30000}])], inv)
+
+    def test_prometheus_mutation_flags_refused(self):
+        for flag in ("--web.enable-lifecycle", "--web.enable-admin-api", "web.enable-lifecycle"):
+            with self.assertRaises(AppsError) as c:
+                render.check_no_mutation_endpoints("prometheus", [{"kind": "Deployment", "spec": {"template": {"spec": {"containers": [{"args": ["--x", flag]}]}}}}])
+            self.assertIn("[prometheus]", str(c.exception))
+        render.check_no_mutation_endpoints("prometheus", [{"kind": "Deployment", "spec": {"template": {"spec": {"containers": [{"args": ["--web.enable-remote-write-receiver"]}]}}}}])
+
 
     def test_no_static_manifest_exposes_loki(self):
         from hossapps import bundle

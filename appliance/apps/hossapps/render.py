@@ -76,7 +76,7 @@ def find_images(node, out):
 
 
 def check_internal_only(name, docs):
-    """Services with no application-level authentication (Loki) must not be reachable from outside the cluster."""
+    """Every appliance service must not be reachable from outside the cluster."""
     def walk(n):
         if isinstance(n, dict):
             yield n
@@ -88,14 +88,35 @@ def check_internal_only(name, docs):
     for d in docs:
         kind = d.get("kind")
         if kind == "Ingress" or kind == "HTTPRoute":
-            raise AppsError(name, f"chart renders {kind}; this service has no authentication and must stay cluster-internal")
+            raise AppsError(name, f"chart renders {kind}; appliance services must stay cluster-internal until an authenticated, transport-protected front is integrated")
         if kind == "Service":
             sp = d.get("spec") or {}
             if sp.get("type", "ClusterIP") not in ("ClusterIP",) or sp.get("externalIPs") or any("nodePort" in p for p in sp.get("ports") or []):
-                raise AppsError(name, f"chart renders externally reachable Service {(d.get('metadata') or {}).get('name')!r}; this service has no authentication and must stay cluster-internal")
+                raise AppsError(name, f"chart renders externally reachable Service {(d.get('metadata') or {}).get('name')!r}; appliance services must stay cluster-internal until an authenticated, transport-protected front is integrated")
         for n in walk(d):
             if n.get("hostNetwork") or n.get("hostPort"):
-                raise AppsError(name, "chart exposes the service on the host network/port; this service has no authentication and must stay cluster-internal")
+                raise AppsError(name, "chart exposes the service on the host network/port; appliance services must stay cluster-internal until an authenticated, transport-protected front is integrated")
+
+
+FORBIDDEN_FLAGS = ("web.enable-lifecycle", "web.enable-admin-api")
+
+
+def check_no_mutation_endpoints(name, docs):
+    """Unauthenticated management endpoints (Prometheus reload/quit, TSDB admin API) must not be rendered for any service."""
+    def strings(n):
+        if isinstance(n, str):
+            yield n
+        elif isinstance(n, dict):
+            for v in n.values():
+                yield from strings(v)
+        elif isinstance(n, list):
+            for v in n:
+                yield from strings(v)
+    for d in docs:
+        for s in strings(d):
+            for f in FORBIDDEN_FLAGS:
+                if f in s:
+                    raise AppsError(name, f"chart renders --{f}: an unauthenticated management endpoint is not allowed")
 
 
 def check_rendered(svc, docs, inv):
@@ -117,6 +138,7 @@ def check_rendered(svc, docs, inv):
             for k, v in (d.get("stringData") or {}).items():
                 if LITERAL_CRED_RE.search(str(v)):
                     raise AppsError(name, f"rendered Secret {sn!r} key {k!r} contains a literal credential-like value")
+    check_no_mutation_endpoints(name, docs)
     if svc.get("internal_only"):
         check_internal_only(name, docs)
     extra, missing = got - want, want - got

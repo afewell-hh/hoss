@@ -7,12 +7,13 @@ server:
   retention: 7d
   retentionSize: 6GB
   extraFlags:
-    - web.enable-lifecycle
+    # Remote-write receiver is a mutation endpoint with no authentication: Prometheus is ClusterIP-only (below).
+    # web.enable-lifecycle (reload/quit) and the admin API are deliberately NOT enabled; the config reloader sidecar
+    # watches the mounted ConfigMap and does not need them.
     - web.enable-remote-write-receiver
   persistentVolume:
     enabled: true
     size: 8Gi
     storageClass: local-path
   service:
-    type: NodePort
-    nodePort: 30090
+    type: ClusterIP

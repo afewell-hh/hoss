@@ -51,10 +51,16 @@ class InventoryTests(unittest.TestCase):
     def test_readiness_must_be_loopback(self):
         self.bad(lambda d: d["services"][0]["readiness"].update(url="http://example.com/healthz"), "[gitea]")
 
-    def test_loki_probe_is_authenticated_kube_proxy_not_a_port(self):
-        loki = inventory.load()["services"][4]
-        self.assertTrue(loki["readiness"]["url"].startswith("kube:/api/v1/namespaces/monitoring/services/loki:3100/proxy/"))
-        self.assertTrue(loki["internal_only"])
+    def test_every_probe_is_an_authenticated_kube_proxy_not_a_port(self):
+        for s in inventory.load()["services"]:
+            self.assertTrue(s["readiness"]["url"].startswith(f"kube:/api/v1/namespaces/{s['namespace']}/services/"), s["name"])
+            self.assertIs(s["internal_only"], True, s["name"])
+
+    def test_node_network_probe_or_exposure_refused(self):
+        for i in range(5):
+            self.bad(lambda d, i=i: d["services"][i].update(internal_only=False), "internal_only must be true")
+            self.bad(lambda d, i=i: d["services"][i].pop("internal_only"), "internal_only must be true")
+            self.bad(lambda d, i=i: d["services"][i]["readiness"].update(url="http://127.0.0.1:30001/healthz"), "kube:/api/v1")
 
     def test_kube_probe_must_be_a_service_proxy_path(self):
         for url in ("kube:/api/v1/secrets", "kube:/api/v1/namespaces/a/services/b:1/proxy/../../x/y", "kube:/healthz", "kube:http://example.com"):
