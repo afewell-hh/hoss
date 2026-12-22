@@ -14,7 +14,15 @@ STATE=${HOSS_PROOF_STATE:-/var/lib/hoss/apps-proof.json}
 PROM_PROXY=/api/v1/namespaces/monitoring/services/prometheus-server:80/proxy
 LOKI_PROXY=/api/v1/namespaces/monitoring/services/loki:3100/proxy
 PF_LOG=$(mktemp); PF_PID=""
-cleanup() { if [ -n "$PF_PID" ]; then kill "$PF_PID" 2>/dev/null || true; wait "$PF_PID" 2>/dev/null || true; fi; rm -f "$PF_LOG"; }
+# Public stage label (never a credential): a failing command under `set -e` is reported as `proof-stage-failed: <stage>`.
+STAGE=""
+stage() { STAGE="$*"; }
+cleanup() {
+  local rc=$?
+  [ "$rc" -eq 0 ] || [ -z "$STAGE" ] || echo "proof-stage-failed: $STAGE (exit $rc)" >&2
+  if [ -n "$PF_PID" ]; then kill "$PF_PID" 2>/dev/null || true; wait "$PF_PID" 2>/dev/null || true; fi
+  rm -f "$PF_LOG"
+}
 trap cleanup EXIT
 k() { "$K3S" kubectl "$@"; }
 gitea_forward() {
@@ -45,11 +53,16 @@ owner() { sec gitea gitea-admin username; }
 case "${1:-}" in
 seed)
   [ ! -e "$STATE" ] || { echo "proof state $STATE already exists; refusing to reseed" >&2; exit 1; }
+  stage "seed: gitea port-forward"
   gitea_forward   # main shell (not a $( ) subshell) so the forward and $GITEA persist
+  stage "seed: read gitea admin username"
   o=$(owner); repo=hoss-proof-$(date +%s)
+  stage "seed: gitea create repository (POST /api/v1/user/repos)"
   gcurl -X POST -H 'Content-Type: application/json' -d "{\"name\":\"$repo\",\"auto_init\":true,\"default_branch\":\"main\",\"private\":false}" "$GITEA/api/v1/user/repos" >/dev/null
   cm=$(printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: hoss-proof, namespace: default}\ndata: {marker: persisted}\n' | base64 -w0)
-  commit=$(gcurl -X POST -H 'Content-Type: application/json' -d "{\"content\":\"$cm\",\"message\":\"proof\"}" "$GITEA/api/v1/repos/$o/$repo/contents/cm.yaml" | jq -r .commit.sha)
+  stage "seed: gitea create file commit (POST contents/cm.yaml)"
+  commit=$(gcurl -X POST -H 'Content-Type: application/json' -d "{\"content\":\"$cm\",\"message\":\"proof\"}" "$GITEA/api/v1/repos/$o/$repo/contents/cm.yaml" | jq -er .commit.sha)
+  stage "seed: kubectl apply Argo CD Application"
   k apply -f - >/dev/null <<APP
 apiVersion: argoproj.io/v1alpha1
 kind: Application
@@ -60,14 +73,18 @@ spec:
   destination: {server: "https://kubernetes.default.svc", namespace: default}
   syncPolicy: {automated: {prune: true, selfHeal: true}}
 APP
+  stage "seed: loki push via apiserver proxy"
   marker=hoss-proof-$(date +%s)-$RANDOM; ts=$(date +%s)
   printf '{"streams":[{"stream":{"job":"hoss-proof"},"values":[["%s","%s"]]}]}' "$((ts*1000000000))" "$marker" | loki_push
+  stage "seed: write proof state"
   sleep 20   # let Prometheus take at least one scrape after $ts
   jq -n --arg o "$o" --arg r "$repo" --arg c "$commit" --arg m "$marker" --argjson t "$ts" '{owner:$o,repo:$r,commit:$c,loki_marker:$m,ts:$t}' > "$STATE"
   chmod 600 "$STATE"; echo "seeded: repo=$o/$repo commit=${commit:0:12} loki_marker=$marker ts=$ts" ;;
 verify)
   [ -r "$STATE" ] || { echo "no proof state at $STATE; run seed first" >&2; exit 1; }
+  stage "verify: gitea port-forward"
   gitea_forward
+  stage "verify: read proof state"
   o=$(jq -r .owner "$STATE"); repo=$(jq -r .repo "$STATE"); want=$(jq -r .commit "$STATE")
   m=$(jq -r .loki_marker "$STATE"); ts=$(jq -r .ts "$STATE"); rc=0
   chk() { if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1"; rc=1; fi; }
@@ -79,6 +96,7 @@ verify)
   chk "argo Application hoss-proof Synced, its ConfigMap present" argo_ok
   chk "loki log line survived (marker $m)" loki_ok
   chk "prometheus has a pre-reboot sample of up{job=prometheus} around ts=$ts" prom_ok
+  stage "verify: storage usage report"
   echo "--- storage usage (restore inputs: see docs/appliance/APPS.md) ---"
   # Real appliance: /var/lib/hoss (a missing path there is a real failure). Host fixtures name their storage explicitly.
   df -h "${HOSS_STORAGE_PATH:-/var/lib/hoss}" | tail -n1

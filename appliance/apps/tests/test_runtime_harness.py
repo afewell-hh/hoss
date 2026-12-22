@@ -454,5 +454,42 @@ class StrictTlsTests(unittest.TestCase):
             rt.https(url, ssl.create_default_context())
 
 
+class ArgoRouteTests(unittest.TestCase):
+    def test_version_route_matches_argocd_v3_6_6_contract(self):
+        # server/version/version.proto (v3.6.6): VersionService.Version = GET /api/version; /api/v1/version is 404
+        self.assertEqual(rt.ARGO_VERSION_PATH, "/api/version")
+        src = open(rt.__file__).read()
+        self.assertNotIn('"/api/v1/version"', src)
+
+
+class ProofStageDiagnosticTests(unittest.TestCase):
+    def test_failure_names_public_stage_and_never_leaks_credentials(self):
+        tmp = tempfile.mkdtemp(prefix="proof-stage-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        stub = os.path.join(tmp, "k3s")
+        with open(stub, "w") as f:  # port-forward "succeeds"; every other kubectl call fails (secret read) with a secret-looking message
+            f.write('#!/bin/sh\ncase "$*" in *port-forward*) echo "Forwarding from 127.0.0.1:1 -> 3000"; sleep 30;;'
+                    ' *) echo "boom hunter2-secret" >&2; exit 1;; esac\n')
+        os.chmod(stub, 0o755)
+        env = dict(os.environ, HOSS_K3S=stub, KUBECONFIG=os.path.join(tmp, "kc"), HOSS_PROOF_STATE=os.path.join(tmp, "state.json"))
+        p = subprocess.run([os.path.join(h.APPS, "scripts", "hoss-apps-proof.sh"), "seed"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("proof-stage-failed: seed: read gitea admin username", p.stderr)
+        self.assertFalse(os.path.exists(env["HOSS_PROOF_STATE"]))
+
+    def test_runtime_keeps_stage_line_and_bounded_diag_tail(self):
+        rtm = rt.Runtime.__new__(rt.Runtime)
+        rtm.secrets = {"hunter2-secret"}
+        rtm.apps = rtm.wrapper = rtm.kc = rtm.front_cfg = rtm.front_pub = rtm.proof_state = rtm.work = "/x"
+        rtm.ready_wait = 1
+        out = "noise hunter2-secret\nproof-stage-failed: seed: loki push via apiserver proxy (exit 1)\n"
+        rtm.sh = lambda *a, **k: (1, out)
+        rc, text = rtm.run_script("bin/hoss-apps-proof.sh", "seed", timeout=5)
+        self.assertEqual(rc, 1)
+        self.assertIn("proof-stage-failed: seed: loki push", text)
+        self.assertNotIn("hunter2-secret", text)
+        self.assertIn("diag: noise <redacted>", text)
+
+
 if __name__ == "__main__":
     unittest.main()

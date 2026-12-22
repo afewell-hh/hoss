@@ -46,6 +46,10 @@ LIMITATIONS = [
 ]
 
 
+# Argo CD v3.6.6 server/version/version.proto: VersionService.Version is GET /api/version (NOT /api/v1/version, which is 404)
+ARGO_VERSION_PATH = "/api/version"
+
+
 class HarnessError(Exception):
     pass
 
@@ -272,7 +276,7 @@ class Runtime:
 
     def run_script(self, rel, *args, timeout):
         rc, out = self.sh([os.path.join(self.apps, rel), *args], timeout, self.script_env())
-        keep = [ln for ln in out.splitlines() if re.match(r"^(hoss-apps|hoss-apps-health|READY|NOT-READY|PASS|FAIL|seeded|usage)", ln)]
+        keep = [ln for ln in out.splitlines() if re.match(r"^(hoss-apps|hoss-apps-health|READY|NOT-READY|PASS|FAIL|seeded|usage|proof-stage-failed)", ln)]
         if rc != 0:
             # bounded, redacted tail of unprefixed output (stderr is merged) so the next failure is actionable; no dumps
             tail = [ln[:200] for ln in out.splitlines() if ln.strip() and ln not in keep][-8:]
@@ -505,7 +509,7 @@ class Runtime:
             self.want(self.req("argocd", "/api/v1/applications"), (401, 403), "argocd anonymous")
             tok = json.loads(self.want(self.req("argocd", "/api/v1/session", "POST", body={"username": "admin", "password": self.argo_pw}), (200,), "argocd login"))["token"]
             self.secrets.add(tok)
-            if not json.loads(self.want(self.req("argocd", "/api/v1/version", token=tok), (200,), "argocd version")).get("Version"):
+            if not json.loads(self.want(self.req("argocd", ARGO_VERSION_PATH, token=tok), (200,), "argocd version")).get("Version"):
                 raise HarnessError("argocd version empty")
             self.want(self.req("argocd", "/api/v1/applications", token=tok), (200,), "argocd applications")
         self.check("argocd: authenticated API + health through the TLS front", argo)
@@ -513,9 +517,12 @@ class Runtime:
     def proof(self, mode, retries=1):
         def once():
             rc, out = self.run_script("bin/hoss-apps-proof.sh", mode, timeout=300)
-            self.ev.setdefault("proof_output", {})[mode] = [l for l in out.splitlines() if l.startswith(("PASS", "FAIL", "seeded"))]
+            # PASS/FAIL/seeded plus the public stage label and the bounded, redacted `diag:` tail run_script keeps on failure
+            self.ev.setdefault("proof_output", {})[mode] = [l[:240] for l in out.splitlines()
+                                                           if l.startswith(("PASS", "FAIL", "seeded", "proof-stage-failed", "diag:"))][:20]
             if rc != 0:
-                raise HarnessError(f"hoss-apps-proof.sh {mode} failed")
+                stage = next((l for l in out.splitlines() if l.startswith("proof-stage-failed")), "no stage label")
+                raise HarnessError(f"hoss-apps-proof.sh {mode} failed: {stage[:160]}")
             return True
         last = None
         for i in range(retries):
