@@ -2,6 +2,7 @@
 host/hoss-topology against a fake kubectl (state in files). Fixture-level only: NOT k3s, NOT Flatcar, NOT installed (written unrun by the agent)."""
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -326,7 +327,10 @@ class StateLock(unittest.TestCase):
     def reap(self):
         for p in self.procs:
             if p.poll() is None:
-                p.kill()
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    p.kill()
             p.wait()
 
     def env(self, **kw):
@@ -339,8 +343,8 @@ class StateLock(unittest.TestCase):
         return ["add", n, str(uid), f"{self.t}/token", f"{self.t}/ca", f"{self.t}/ak"]
 
     def popen(self, *a, **kw):
-        p = subprocess.Popen(["bash", TOPO, *a], env=self.env(**kw), capture_output=False, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True)
+        p = subprocess.Popen(["bash", TOPO, *a], env=self.env(**kw), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=True)
         self.procs.append(p)
         return p
 
@@ -406,8 +410,20 @@ class StateLock(unittest.TestCase):
         self.assertEqual(self.run_t(*self.args("alice", 20001)).returncode, 0)
         self.assertNotEqual(self.run_t(*self.args("alice", 20001)).returncode, 0)             # failing add must release the lock
         self.assertEqual(self.run_t(*self.args("bob", 20002), HOSS_TOPO_LOCK_WAIT="2").returncode, 0)
-        p = self.popen(*self.args("carol", 20003))                                           # killed mid-flight: lock dies with it
-        p.kill(); p.wait()
+        # killed mid-flight WHILE HOLDING the lock: a slow kubectl keeps the add inside the critical section
+        slow = os.path.join(self.t, "slowk3s")
+        open(slow, "w").write("#!/bin/bash\nsleep 30\n"); os.chmod(slow, 0o755)
+        lock = os.path.join(self.state, ".lock")
+        p = self.popen(*self.args("carol", 20003), HOSS_K3S=slow)
+        for _ in range(100):
+            if os.path.exists(lock) and subprocess.run(["flock", "-n", lock, "true"]).returncode != 0:
+                break                                                                        # the add really holds the lock
+            time.sleep(0.1)
+        else:
+            self.fail("add never acquired the state lock")
+        self.assertIsNone(p.poll())
+        os.killpg(p.pid, signal.SIGKILL); p.wait()                                           # kill whole group: no child keeps the fd
+        self.assertEqual(subprocess.run(["flock", "-n", lock, "true"]).returncode, 0, "lock not released after kill")
         self.assertEqual(self.run_t("reconcile", HOSS_TOPO_LOCK_WAIT="5").returncode, 0)
 
     def test_lock_path_symlink_and_bad_wait_refused(self):
