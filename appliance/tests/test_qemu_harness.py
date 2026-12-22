@@ -1429,8 +1429,9 @@ class JumpboxModeWiringTests(Base):
     def test_make_seed_with_option_looking_password(self):
         if not all(shutil.which(t) for t in ("ssh-keygen", "mkfs.vfat", "mcopy", "openssl")):
             self.skipTest("seed tools not installed")
-        for pw in ("-starts-with-hyphen", "ordinary-pw"):
-            seed = self.lab.make_seed("pw", password=pw, operators=("alice",))
+        for i, pw in enumerate(("-starts-with-hyphen", "ordinary-pw")):
+            # distinct fixture namespace per case: make_seed refuses to overwrite an existing <name>.key (kept as is)
+            seed = self.lab.make_seed(f"pw{i}", password=pw, operators=("alice",))
             self.assertEqual(seed["password"], pw)
             self.assertTrue(seed["hash"].startswith("$6$"))
             self.assertEqual(sorted(seed["op_keys"]), ["alice"])
