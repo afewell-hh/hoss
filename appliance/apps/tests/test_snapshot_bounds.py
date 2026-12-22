@@ -147,7 +147,8 @@ class CumulativeBudgetTests(Base):
 
 class GrowthAndFifoTests(Base):
     def test_growth_during_copy_is_refused_cleaned_and_uncharged(self):
-        (open(os.path.join(self.images, "e.bin"), "wb")).write(b"x" * 100)
+        with open(os.path.join(self.images, "e.bin"), "wb") as fh:
+            fh.write(b"x" * 100)
         dest = os.path.join(self.snaps, "e.bin")
         b = safefs.Budget(1000)
         with mock.patch.object(safefs, "_bounded_copy", return_value=False):   # the source grew past what was admitted

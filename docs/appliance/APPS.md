@@ -455,7 +455,14 @@ plumbing evidence only. As of this change neither the harness nor those tests ha
   snapshot it holds until the bundle is sealed. Each admitted size (cache hit) or downloaded archive size (online fetch) is
   charged before allocation; discarding a bad online entry releases it. Exceeding it raises `... private snapshot budget ...
   refused`. On any failure the private directory is removed (`rmtree`).
-- **Downloads.** `assemble_oci_archive` refuses any blob larger than the size the verified manifest states.
+- **Downloads and transient stage.** After `skopeo copy ... dir:` the platform `manifest.json` is hash-checked against the pinned
+  index and gives a descriptor-derived bound. The downloaded tree is refused if it exceeds that bound. The budget is then charged
+  with one transient stage (download tree + assembled archive) BEFORE `assemble_oci_archive` allocates anything; the retained
+  snapshot is charged next, and the transient charge is released in `finally` (also on error). One image is staged at a time.
+  **Residual boundary:** skopeo's own download cannot be capped through its supported CLI, so that write is checked against the bound
+  only after it lands (in the builder-private `mkdtemp` directory, removed on every path); it is not pre-reserved. Concrete
+  constrained design if a hard cap is needed: run the download on a size-limited tmpfs/quota (`TMPDIR`). Not implemented here.
+  `assemble_oci_archive` also refuses any blob larger than the size the verified manifest states.
 - **Host estimate.** The nine pinned images total a few GiB; the builder additionally needs the output bundle (same size again) and the
   transient download stage, so plan about 3x the image total (the existing 25 GiB build-host estimate still applies). The 16 GiB
   budget covers the retained snapshots only.

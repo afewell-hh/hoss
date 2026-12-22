@@ -146,6 +146,11 @@ def archive_size_bound(f, total, index_raw, pin, svc="bundle", label="archive"):
         raise bad("manifest blob missing")
     if _sha(mraw) != plat:
         raise bad("manifest blob content hash mismatch")
+    return manifest_bound(mraw, bad)
+
+
+def manifest_bound(mraw, bad):
+    """Archive-size bound from already-verified platform manifest bytes (descriptor sizes + fixed tar overhead)."""
     try:
         m = json.loads(mraw)
         layers = list(m["layers"])
@@ -352,6 +357,31 @@ def _read_cached_index(im, images_dir, idx_name, work, svc):
     return raw if _sha(raw) == im["digest"] else None
 
 
+def _download_bound(dirdst, index_raw, pin, svc):
+    plat, _ = platform_descriptor(index_raw, pin, svc)
+    p = os.path.join(dirdst, "manifest.json")
+
+    def bad(why):
+        return AppsError(svc, f"downloaded image for pin {pin[:19]}... is unusable: {why}")
+    if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) > MAX_MANIFEST_BYTES:
+        raise bad("manifest.json is missing, not a plain file, or oversized")
+    with open(p, "rb") as f:
+        mraw = f.read()
+    if _sha(mraw) != plat:
+        raise bad("copied platform manifest is not the pinned linux/amd64 manifest")
+    return manifest_bound(mraw, bad)
+
+
+def _tree_size(root):
+    total = 0
+    for dp, _, fns in os.walk(root):
+        for fn in fns:
+            fp = os.path.join(dp, fn)
+            if not os.path.islink(fp):
+                total += os.path.getsize(fp)
+    return total
+
+
 def fetch_image(im, svc_names, cache_dir, offline, snap_dir=None, budget=None):
     """Return (archive_path, platform_digest, verified_index_bytes). The cache is untrusted: every use re-verifies the archive against the
     inventory pin via the raw index stored beside it (re-hashed against the pin), never against the archive's own claims.
@@ -416,13 +446,35 @@ def fetch_image(im, svc_names, cache_dir, offline, snap_dir=None, budget=None):
                                 f"docker://{repo}@{im['digest']}", f"dir:{dirdst}"], capture_output=True, text=True)
             if r.returncode != 0:
                 raise AppsError(svc, f"cannot fetch image {im['ref']}@{im['digest'][:19]}...")
-            assemble_oci_archive(dirdst, tmp, raw, im["digest"], im["ref"], svc)
-            plat = verify_archive(tmp, raw, im["digest"], svc)
+            # Descriptor-derived bound from the platform manifest (hash-checked against the pinned index) BEFORE assembling.
+            # Residual boundary: skopeo's own `dir:` download cannot be capped through its supported CLI, so the transient
+            # download is checked against the bound only after it lands; everything we ourselves allocate (the assembled
+            # archive, publication, retained snapshot) is reserved first.
+            bound = _download_bound(dirdst, raw, im["digest"], svc)
+            dsize = _tree_size(dirdst)
+            if dsize > bound:
+                raise safefs.SnapshotRefused(svc, f"downloaded image {im['ref']} occupies {dsize} bytes, over the {bound}-byte "
+                                                  f"limit derived from its pinned manifest; refused")
+            reserved = 0
+            if budget is not None:
+                # transient stage = download dir + assembled archive (one image at a time, released in finally);
+                # the retained snapshot is then charged separately below
+                reserved = bound + dsize
+                budget.reserve(reserved, svc, f"transient stage for {im['ref']}")
+            try:
+                assemble_oci_archive(dirdst, tmp, raw, im["digest"], im["ref"], svc)
+                plat = verify_archive(tmp, raw, im["digest"], svc)
+                asize = os.path.getsize(tmp)
+                if asize > bound:
+                    raise safefs.SnapshotRefused(svc, f"assembled archive for {im['ref']} is {asize} bytes, over the {bound}-byte limit; refused")
+                if not own and budget is not None:
+                    budget.reserve(asize, svc, f"retained snapshot of {im['ref']}")
+            finally:
+                if budget is not None:
+                    budget.release(reserved)
             _publish(os.path.join(stage, "index.json"), images_dir, idx_name, svc)
             _publish(tmp, images_dir, name, svc)
             if not own:
-                if budget is not None:
-                    budget.reserve(os.path.getsize(tmp), svc, f"downloaded image {im['ref']}")
                 shutil.move(tmp, snap)   # same private filesystem tree; mode 0600 from mkdtemp-owned skopeo output
                 os.chmod(snap, 0o600)
         finally:

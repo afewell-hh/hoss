@@ -313,10 +313,14 @@ class CacheBoundaryTests(unittest.TestCase):
     def test_oversized_cached_archive_is_refused(self):
         from unittest import mock
         from hossapps import safefs
-        with mock.patch.object(safefs.snapshot, "__defaults__", ("bundle", 16)):   # the image-archive ceiling, lowered for the test
+        # A valid pinned archive + verified index, but the descriptor-derived bound is forced below the real size.
+        snaps = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, snaps, True)
+        with mock.patch.object(bundle, "archive_size_bound", return_value=16):
             with self.assertRaises(AppsError) as c:
-                bundle.fetch_image(self.im, ["gitea"], self.cache, offline=True)
+                bundle.fetch_image(self.im, ["gitea"], self.cache, True, snaps, safefs.Budget(1 << 20))
         self.assertIn("limit", str(c.exception))
+        self.assertEqual(os.listdir(snaps), [], "no private snapshot may be left behind")
 
     def test_world_writable_ancestor_is_refused(self):
         os.chmod(self.base, 0o777)   # anyone could rename `cache` and plant a symlink
