@@ -411,3 +411,17 @@ plumbing evidence only. As of this change neither the harness nor those tests ha
   `restart_verified` is recorded in evidence only after the transition is observed.
 - **Lead-owned (5011615249):** in `.github/workflows/appliance-ci.yml` change the `sudo -n env PATH="$PATH" ...` runtime invocation to also pass
   `GITHUB_SHA="$GITHUB_SHA"` (e.g. `sudo -n env PATH="$PATH" GITHUB_SHA="$GITHUB_SHA" PYTHONPATH=... TMPDIR=...`).
+
+### 12.3 Review correction at cc5d4bc (installer deadlines, rollback, cache size bounds)
+
+- **Bounded API probes.** `hoss-apps-install.sh` runs the initial `/readyz` and node-Ready probes through `kt()`: `timeout -k 2` plus
+  `--request-timeout`, each limited to min(10s, time left to `HOSS_API_WAIT_SECONDS`), 1s floor. A stalled API fails with the
+  existing "not ready after Ns" message instead of blocking past the deadline.
+- **Rollback A->B->A.** What is deployed is recorded in the cluster (annotation `hoss.io/applied-bundle` on Secret
+  `monitoring/hoss-apps-state`, which holds no credential), written only after all manifests applied. The installer applies whenever
+  the current bundle id differs from that annotation, so a surviving per-bundle file can no longer skip a rollback. Old
+  `.applied-*` files are ignored.
+- **Cache size bounds.** `safefs.snapshot` checks `st_size` before copying and caps the copy while streaming (the file may grow);
+  oversized or growing entries are refused and the partial private snapshot removed. Limits: image archive 8 GiB, chart 64 MiB,
+  index 1 MiB; `load_verified_chart` caps its read too.
+- Tests added are unexecuted here (python is denied by auto mode); run `make -C appliance test-apps` on Linux.

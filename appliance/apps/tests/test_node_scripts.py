@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 import helpers as h
@@ -23,11 +24,12 @@ S=$STUB_STATE; mkdir -p "$S/secrets" "$S/images"
 echo "$*" >> "$S/calls"
 case "$1" in
  kubectl) shift
+  case "$1" in --request-timeout=*) shift;; esac
   case "$1" in
    get)
      case "$2" in
-      --raw) exit 0;;
-      nodes) echo True; exit 0;;
+      --raw) [ -z "${STUB_HANG_READYZ:-}" ] || exec sleep 30; exit 0;;
+      nodes) [ -z "${STUB_HANG_NODES:-}" ] || exec sleep 30; echo True; exit 0;;
       service) ns=$4; for f in "$S"/svc/"$ns".*; do [ -e "$f" ] && echo "$(basename "$f" | cut -d. -f2-) $(cat "$f")"; done; exit 0;;
      esac;;
    -n)
@@ -254,6 +256,39 @@ class InstallScriptTests(unittest.TestCase):
         self.assertFalse(self.svc_exists("monitoring", "loki-nodeport"))
         self.assertEqual(h.slurp(os.path.join(self.b.state, "calls")).count("apply --server-side"), 6)
         self.assertEqual(self.b.run().returncode, 0)           # and a run with nothing to remove is a clean no-op
+
+    def applies(self):
+        return h.slurp(os.path.join(self.b.state, "calls")).count("apply --server-side")
+
+    def test_rollback_a_b_a_reapplies_a_even_though_a_marker_files_survive(self):
+        self.b.preload_images()
+        self.assertEqual(self.b.run().returncode, 0)                 # bundle A
+        self.assertEqual(self.applies(), 6)
+        a_manifest = open(os.path.join(self.b.apps, "manifests", "loki.yaml"), "rb").read()
+        self.b.w("manifests/loki.yaml", b"kind: ConfigMap\nmetadata: {name: b}\n"); self.b.seal()
+        self.assertEqual(self.b.run().returncode, 0)                 # bundle B
+        self.assertEqual(self.applies(), 12)
+        self.b.w("manifests/loki.yaml", a_manifest); self.b.seal()   # restore A; any per-bundle file for A would still exist
+        open(os.path.join(self.b.apps, ".applied-stale"), "w").close()
+        r = self.b.run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.applies(), 18, "rolling back to A must apply A's manifests again")
+        self.assertEqual(self.b.run().returncode, 0)
+        self.assertEqual(self.applies(), 18, "an unchanged current bundle is not re-applied")
+
+    def test_stalled_readyz_is_bounded_by_the_api_deadline(self):
+        t = time.monotonic()
+        r = self.b.run({"STUB_HANG_READYZ": "1", "HOSS_API_WAIT_SECONDS": "2"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("k3s API not ready after 2s", r.stderr)
+        self.assertLess(time.monotonic() - t, 15, "a hung /readyz call must be killed, not wait for the stub's 30s sleep")
+
+    def test_stalled_node_ready_call_is_bounded_by_the_api_deadline(self):
+        t = time.monotonic()
+        r = self.b.run({"STUB_HANG_NODES": "1", "HOSS_API_WAIT_SECONDS": "2"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("node not Ready after 2s", r.stderr)
+        self.assertLess(time.monotonic() - t, 15)
 
     def test_any_node_reachable_service_in_app_namespaces_fails_closed(self):
         self.b.preload_images()

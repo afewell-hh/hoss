@@ -42,6 +42,9 @@ def chart_path(svc, cache_dir):
     return os.path.join(cache_dir, "charts", f"{ch['name']}-{ch['version']}.tgz")
 
 
+MAX_CHART_BYTES = 64 << 20   # an untrusted cache entry larger than this is refused before/while it is copied
+
+
 def fetch_chart(svc, cache_dir, offline):
     """Return the verified chart path. Absent + offline -> service-specific error; wrong hash -> refused (and removed).
     Every cache access (hash, publish, removal) goes through an ancestor-checked directory fd; a redirected or replaceable
@@ -50,7 +53,7 @@ def fetch_chart(svc, cache_dir, offline):
     path = chart_path(svc, cache_dir)
     cdir, base = os.path.dirname(path), os.path.basename(path)
     with tempfile.TemporaryDirectory(prefix="hossapps-chk-") as chk:
-        present = os.path.isdir(cdir) and safefs.snapshot(cdir, base, os.path.join(chk, "chart.tgz"), name)
+        present = os.path.isdir(cdir) and safefs.snapshot(cdir, base, os.path.join(chk, "chart.tgz"), name, max_bytes=MAX_CHART_BYTES)
         if present:
             got = sha256_file(os.path.join(chk, "chart.tgz"))
             if got != ch["sha256"]:
@@ -227,7 +230,9 @@ def load_verified_chart(svc, cache_dir, offline):
     ch, name = svc["chart"], svc["name"]
     path = fetch_chart(svc, cache_dir, offline)  # fetches when allowed; early hash check gives the cache-removal behaviour
     with open(path, "rb") as f:
-        data = f.read()
+        data = f.read(MAX_CHART_BYTES + 1)   # bounded: the path may have been swapped for something huge
+    if len(data) > MAX_CHART_BYTES:
+        raise AppsError(name, f"chart {ch['name']}-{ch['version']} changed in the cache after verification (over {MAX_CHART_BYTES} bytes); refused")
     got = hashlib.sha256(data).hexdigest()
     if got != ch["sha256"]:
         raise AppsError(name, f"chart {ch['name']}-{ch['version']} changed in the cache after verification (sha256 {got[:12]}..., pinned {ch['sha256'][:12]}...); refused")

@@ -182,11 +182,14 @@ def _fetch_index(im, svc, stage):
     return r.stdout
 
 
+MAX_INDEX_BYTES = 1 << 20      # an OCI index is a few KiB; anything bigger in the cache is not one
+
+
 def _read_cached_index(im, images_dir, idx_name, work, svc):
     """Snapshot the cached index into the private `work` dir; accept it only if it hashes to the inventory pin."""
     dest = os.path.join(work, "cached-index.json")
     try:
-        if not safefs.snapshot(images_dir, idx_name, dest, svc):
+        if not safefs.snapshot(images_dir, idx_name, dest, svc, max_bytes=MAX_INDEX_BYTES):
             return None
     except AppsError:
         return None

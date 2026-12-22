@@ -42,11 +42,16 @@ say "bundle verified"
 
 # ---- 2. wait for the k3s API ----
 deadline=$((SECONDS + API_WAIT))
-until k get --raw /readyz >/dev/null 2>&1; do
+# Every probe is killed after min(10s, time left to the deadline) (1s floor), so a stalled API cannot outlive API_WAIT.
+kt() {
+  local left=$((deadline - SECONDS)); [ "$left" -ge 1 ] || left=1; [ "$left" -le 10 ] || left=10
+  timeout -k 2 "$left" "$K3S" kubectl --request-timeout="${left}s" "$@"
+}
+until kt get --raw /readyz >/dev/null 2>&1; do
   [ "$SECONDS" -lt "$deadline" ] || fail "k3s API not ready after ${API_WAIT}s"
   sleep 3
 done
-until [ "$(k get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null | grep -c '^True$')" -ge 1 ]; do
+until [ "$(kt get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null | grep -c '^True$')" -ge 1 ]; do
   [ "$SECONDS" -lt "$deadline" ] || fail "node not Ready after ${API_WAIT}s"
   sleep 3
 done
@@ -85,16 +90,23 @@ for legacy in "${legacy_services[@]}"; do
   k -n "${legacy%%/*}" delete service "${legacy#*/}" --ignore-not-found >/dev/null || fail "cannot remove legacy exposed Service $legacy"
 done
 
-# ---- 5. apply the pinned, pre-rendered manifests once per bundle (reboots just restart the persisted workloads) ----
-marker="$APPS/.applied-$(sha256sum "$APPS/SHA256SUMS" | cut -c1-16)"
-if [ ! -e "$marker" ]; then
+# ---- 5. apply the pinned, pre-rendered manifests when the CURRENT bundle is not the one deployed (reboots just restart) ----
+# The record of what is deployed lives in the cluster (annotation on monitoring/hoss-apps-state), not in per-bundle files:
+# a surviving file for an older bundle must not make A->B->A skip the rollback to A. Recorded only after every apply succeeded.
+bundle_id=$(sha256sum "$APPS/SHA256SUMS" | cut -c1-16)
+applied_id=$(k -n monitoring get secret hoss-apps-state -o 'jsonpath={.metadata.annotations.hoss\.io/applied-bundle}' 2>/dev/null || true)
+if [ "$applied_id" != "$bundle_id" ]; then
   # Apply ONLY the explicit paths named by the (checksum-verified) inventory.json, never a directory glob.
   while read -r rel; do
     [[ "$rel" =~ ^manifests/[A-Za-z0-9._-]+\.yaml$ ]] || fail "manifest path '$rel' in the inventory is not an allowed bundle path"
     grep -qxF -- "$rel" <<<"$listed" || fail "manifest $rel is not covered by SHA256SUMS"
     k apply --server-side --force-conflicts -f "$APPS/$rel" >/dev/null || fail "applying $(basename "$rel") failed"
   done < <(jq -r '(.static_manifests[]?), (.services[].manifest)' "$INV")
-  : > "$marker"
+  if ! k -n monitoring get secret hoss-apps-state >/dev/null 2>&1; then
+    k -n monitoring create secret generic hoss-apps-state --from-file=note=<(printf 'deployment-state marker, holds no credential') >/dev/null \
+      || fail "cannot create the deployment-state marker"
+  fi
+  k -n monitoring annotate secret hoss-apps-state "hoss.io/applied-bundle=$bundle_id" --overwrite >/dev/null || fail "cannot record the applied bundle"
   say "manifests applied"
 fi
 

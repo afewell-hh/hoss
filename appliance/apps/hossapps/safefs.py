@@ -88,9 +88,27 @@ def publish(src, dir_path, name, svc="bundle", mode=0o644):
         os.close(dfd)
 
 
-def snapshot(dir_path, name, dest, svc="bundle"):
+DEFAULT_MAX_BYTES = 8 << 30   # generous ceiling for an image archive; callers pass tighter limits (index, chart)
+
+
+def _bounded_copy(src, dst, limit):
+    """Copy at most `limit` bytes; return False (without reading further) if the source has more (concurrent growth)."""
+    done = 0
+    while True:
+        chunk = src.read(min(1 << 20, limit - done + 1))
+        if not chunk:
+            return True
+        done += len(chunk)
+        if done > limit:
+            return False
+        dst.write(chunk)
+
+
+def snapshot(dir_path, name, dest, svc="bundle", max_bytes=DEFAULT_MAX_BYTES):
     """Copy cache entry `dir_path/name` into the private new file `dest` (0600, O_EXCL) through a pinned directory fd and an
-    O_NOFOLLOW file open. Returns False if the entry is absent. A symlink entry is refused (never read)."""
+    O_NOFOLLOW file open. Returns False if the entry is absent. A symlink entry is refused (never read).
+    The entry is untrusted: its st_size is checked before any copy, the copy itself is capped at `max_bytes` (the file may grow
+    while it is read), and a partial or refused snapshot is removed."""
     dfd = open_trusted_dir(dir_path, svc)
     try:
         try:
@@ -102,9 +120,22 @@ def snapshot(dir_path, name, dest, svc="bundle"):
         with os.fdopen(sfd, "rb") as s:
             if not stat.S_ISREG(os.fstat(s.fileno()).st_mode):
                 raise AppsError(svc, f"cache entry {name} is not a regular file; refused")
+            size = os.fstat(s.fileno()).st_size
+            if size > max_bytes:
+                raise AppsError(svc, f"cache entry {name} is {size} bytes, over the {max_bytes}-byte limit; refused")
             fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600)
-            with os.fdopen(fd, "wb") as d:
-                shutil.copyfileobj(s, d, 1 << 20)
+            ok = False
+            try:
+                with os.fdopen(fd, "wb") as d:
+                    ok = _bounded_copy(s, d, max_bytes)
+            finally:
+                if not ok:
+                    try:
+                        os.unlink(dest)
+                    except OSError:
+                        pass
+            if not ok:
+                raise AppsError(svc, f"cache entry {name} grew past the {max_bytes}-byte limit while being read; refused")
         return True
     finally:
         os.close(dfd)

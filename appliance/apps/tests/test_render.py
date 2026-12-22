@@ -368,6 +368,14 @@ class ChartCacheCleanupTests(unittest.TestCase):
         self.assertIn("sha256 mismatch", str(c.exception))
         self.assertFalse(os.path.exists(render.chart_path(svc, cache)))
 
+    def test_oversized_sparse_chart_is_refused_without_a_snapshot(self):
+        _, cache, svc = self.make(b"")
+        with open(render.chart_path(svc, cache), "wb") as f:
+            f.truncate(render.MAX_CHART_BYTES + 1)     # sparse: huge logical size, no blocks
+        with self.assertRaises(AppsError) as c:
+            render.fetch_chart(svc, cache, offline=True)
+        self.assertIn("over the", str(c.exception))
+
     def test_untrusted_ancestor_is_refused_before_anything_is_read_or_deleted(self):
         base, cache, svc = self.make(b"poisoned")
         os.chmod(base, 0o777)   # anyone could swap `cache` for a symlink

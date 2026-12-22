@@ -283,6 +283,40 @@ class CacheBoundaryTests(unittest.TestCase):
         with open(os.path.join(self.cache, "images", self.hexd + ".index.json"), "wb") as f:
             f.write(self.index)
 
+    def test_oversized_sparse_entry_is_refused_before_any_allocation(self):
+        from hossapps import safefs
+        big = os.path.join(self.cache, "images", "big.bin")
+        with open(big, "wb") as f:
+            f.truncate(5 << 20)          # sparse: 5 MiB logical, ~0 blocks
+        dest = os.path.join(self.base, "snap")
+        with self.assertRaises(AppsError) as c:
+            safefs.snapshot(os.path.join(self.cache, "images"), "big.bin", dest, "x", max_bytes=1 << 20)
+        self.assertIn("over the", str(c.exception))
+        self.assertFalse(os.path.exists(dest), "no private snapshot may be left behind")
+
+    def test_entry_that_grows_while_copied_is_cut_off_and_cleaned(self):
+        from hossapps import safefs
+        import io
+        dst = io.BytesIO()
+        self.assertFalse(safefs._bounded_copy(io.BytesIO(b"x" * 100), dst, 10))   # reports overflow
+        self.assertLessEqual(len(dst.getvalue()), 10)
+        self.assertTrue(safefs._bounded_copy(io.BytesIO(b"x" * 10), io.BytesIO(), 10))
+
+    def test_oversized_index_in_cache_is_ignored_and_offline_is_refused(self):
+        idx = os.path.join(self.cache, "images", self.hexd + ".index.json")
+        with open(idx, "wb") as f:
+            f.truncate(bundle.MAX_INDEX_BYTES + 1)
+        with self.assertRaises(AppsError):
+            bundle.fetch_image(self.im, ["gitea"], self.cache, offline=True)
+
+    def test_oversized_cached_archive_is_refused(self):
+        from unittest import mock
+        from hossapps import safefs
+        with mock.patch.object(safefs.snapshot, "__defaults__", ("bundle", 16)):   # the image-archive ceiling, lowered for the test
+            with self.assertRaises(AppsError) as c:
+                bundle.fetch_image(self.im, ["gitea"], self.cache, offline=True)
+        self.assertIn("limit", str(c.exception))
+
     def test_world_writable_ancestor_is_refused(self):
         os.chmod(self.base, 0o777)   # anyone could rename `cache` and plant a symlink
         with self.assertRaises(AppsError) as c:
