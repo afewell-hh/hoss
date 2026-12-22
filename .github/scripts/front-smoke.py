@@ -132,11 +132,13 @@ def main():
                 assert request(name, "/")[0] == 204, "UI proxy did not reach the local backend"
             print(json.dumps({"pinned_front_tls_auth_routes": "PASS", "telemetry_checks": checks, "ui_routes": 3, "upstreams": "local test backends", "full_appliance_acceptance": False}))
     finally:
-        command("docker", "rm", "-f", container, timeout=8)
-        backend.shutdown()
-        backend.server_close()
-        thread.join(timeout=5)
-        fixture.doCleanups()
+        try:
+            command("docker", "rm", "-f", container, timeout=8)
+        finally:
+            backend.shutdown()
+            backend.server_close()
+            thread.join(timeout=5)
+            fixture.doCleanups()
 
 
 if __name__ == "__main__":
