@@ -93,12 +93,10 @@ add() {
     printf '%s\n' "$k" >> "$d/authorized_keys"; cnt=$((cnt+1))
   done < "$f"
   [ "$cnt" -ge 1 ] || { rm -rf "$d"; die "no public key found"; }
-  if [ -s "$STATE/retired/$n.uid" ]; then
-    cp "$STATE/retired/$n.uid" "$d/uid"      # same name returns: same uid, so its persisted home stays accessible (and no one else's)
-  else
-    local next; next=$(cat "$STATE/next-uid" 2>/dev/null || echo 20001)
-    echo "$next" > "$d/uid"; echo $((next+1)) > "$STATE/next-uid"
-  fi
+  # Every onboarding gets a NEW unix uid, including a name that returns after `remove`: a recreated identity must never share
+  # a uid (credential ownership, home, leftover processes) with a previous generation. Retired uids are never reallocated.
+  local next; next=$(cat "$STATE/next-uid" 2>/dev/null || echo 20001)
+  echo "$next" > "$d/uid"; echo $((next+1)) > "$STATE/next-uid"
   mv "$d" "$OPS/$n"
   reconcile
 }

@@ -463,7 +463,7 @@ class SyncPath(unittest.TestCase):
         k1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIkeyone"
         k2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIkeytwo"
         j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", k1, "TOKEN-ONE")])
-        j2 = self.snapshot("j2", [self.secret("alice", 20001, "gen-two-bbbb", k2, "TOKEN-TWO")])   # same name+uid, new Secret, new key
+        j2 = self.snapshot("j2", [self.secret("alice", 20003, "gen-two-bbbb", k2, "TOKEN-TWO")])   # same name, new Secret, new key, NEW uid (host never reuses)
         self.drive(f'FAKE_JSON="{j1}" sync_once\necho PHASE2 >> "{self.log}"\nFAKE_JSON="{j1}" sync_once\n'
                    f'echo PHASE3 >> "{self.log}"\nFAKE_JSON="{j2}" sync_once\n')
         lines = open(self.log).read().splitlines()
@@ -507,6 +507,49 @@ class SyncPath(unittest.TestCase):
                          "blocked children leaked")
         for n in names:   # credentials and keys are published for everyone regardless of the kubeconfig budget
             self.assertTrue(os.path.exists(os.path.join(self.run_dir, "keys", n)), n)
+
+    # --- identity lifecycle: fixtures override uid_alive() to model survivors; no real processes, no fork loops ---
+    def _survivor_drive(self, body, alive_until, **env):
+        # uid_alive reports the old uid alive until the file `alive_until` is removed (bounded: KILLWAIT is 1 s)
+        pre = f'uid_alive() {{ [ "$1" = 20001 ] && [ -e "{alive_until}" ]; }}\n'
+        return self.drive(pre + body, timeout=30, HOSS_KILL_WAIT="1", **env)
+
+    def test_survivors_quarantine_name_then_publish_after_verified_gone(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE"),
+                                  self.secret("bob", 20002, "gen-one-bbbb", "ssh-ed25519 AAAAkeyb", "TB")])
+        j2 = self.snapshot("j2", [self.secret("alice", 20003, "gen-two-cccc", "ssh-ed25519 AAAAkeytwo", "TOKEN-TWO"),
+                                  self.secret("bob", 20002, "gen-one-bbbb", "ssh-ed25519 AAAAkeyb", "TB")])
+        alive = os.path.join(self.t, "alive"); open(alive, "w").close()
+        keys = os.path.join(self.run_dir, "keys", "alice"); tok = os.path.join(self.run_dir, "creds", "alice", "token")
+        body = (f'FAKE_JSON="{j1}" sync_once\n'
+                f'FAKE_JSON="{j2}" sync_once\n'                       # old uid still "alive": nothing may be published for alice
+                f'[ ! -e "{keys}" ] && [ ! -e "{tok}" ] && echo WITHHELD >> "{self.log}"\n'
+                f'[ -e "{self.run_dir}/keys/bob" ] && echo BOB_OK >> "{self.log}"\n'   # other operator unaffected
+                f'rm -f "{alive}"\n'                                    # survivors gone: verified on the next pass
+                f'FAKE_JSON="{j2}" sync_once\n')
+        dt = self._survivor_drive(body, alive)
+        lines = open(self.log).read().splitlines()
+        self.assertIn("WITHHELD", lines); self.assertIn("BOB_OK", lines)
+        self.assertLess(dt, 15)                                         # bounded: one KILLWAIT per pass, no unbounded wait
+        self.assertIn("keytwo", open(keys).read())
+        self.assertEqual(open(tok).read(), "TOKEN-TWO\n")
+        self.assertTrue(os.path.isdir(os.path.join(self.data, "home", "alice.20003")))   # fresh per-uid home
+        self.assertIn("alice:x:20003:20003:operator alice:" + self.data + "/home/alice.20003:", open(os.path.join(self.run_dir, "etc", "passwd")).read())
+
+    def test_recreated_identity_with_reused_uid_is_refused(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
+        j2 = self.snapshot("j2", [self.secret("alice", 20001, "gen-two-bbbb", "ssh-ed25519 AAAAkeytwo", "TOKEN-TWO")])
+        self.drive(f'FAKE_JSON="{j1}" sync_once\nFAKE_JSON="{j2}" sync_once\n', HOSS_KILL_WAIT="1")
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "keys", "alice")))
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "creds", "alice", "token")))
+
+    def test_lifecycle_source_posture(self):
+        s = open(self.SRC).read()
+        self.assertIn("reap_uid", s); self.assertIn("uid_alive", s); self.assertIn("/proc/[0-9]*/status", s)
+        self.assertIn("QUAR", s)
+        self.assertNotIn("pkill -KILL -u \"$uid\" 2>/dev/null || true\n  log", s)   # no bare one-shot signal in revoke
+        host = open(os.path.join(JB, "host", "hoss-jumpbox")).read()
+        self.assertNotIn('cp "$STATE/retired/$n.uid"', host)               # host never reuses a retired uid
 
 
 if __name__ == "__main__":

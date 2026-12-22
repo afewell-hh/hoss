@@ -48,6 +48,9 @@ KC
 declare -A UIDS=()   # active operator -> uid
 declare -A GEN=()    # active operator -> identity generation (the Secret's metadata.uid) it was provisioned from
 declare -A WANTGEN=() # per sync pass: operator -> generation currently in the cluster
+declare -A QUAR=()   # operator name -> retired uid whose processes could not be verified gone (nothing published for the name)
+declare -A REFUSE=() # operator name -> generation that reuses a retired uid (never published)
+KILLWAIT=${HOSS_KILL_WAIT:-5}
 declare -A KCFAIL=() # operator -> $SECONDS of the last failed/timed-out kubeconfig attempt
 LAST_OK=$SECONDS     # $SECONDS at the last successful API read (stamped inside sync_once, before any provisioning)
 PASS_END=0
@@ -84,7 +87,15 @@ sync_once() {
   # two polls): delete keys first (blocks new sessions), then kill live ones, then the account. Done before anything is published.
   local n
   for n in "${!UIDS[@]}"; do
-    if [ -z "${want[$n]:-}" ] || [ "${GEN[$n]:-}" != "${WANTGEN[$n]:-}" ] || [ "${UIDS[$n]}" != "${want[$n]}" ]; then revoke "$n" "${UIDS[$n]}"; fi
+    if [ -z "${want[$n]:-}" ] || [ "${GEN[$n]:-}" != "${WANTGEN[$n]:-}" ] || [ "${UIDS[$n]}" != "${want[$n]}" ]; then
+      # a new generation that keeps the old unix uid would inherit the old home/credential ownership: never publish it
+      [ -z "${want[$n]:-}" ] || [ "${UIDS[$n]}" != "${want[$n]}" ] || REFUSE[$n]=${WANTGEN[$n]}
+      revoke "$n" "${UIDS[$n]}"
+    fi
+  done
+  # retry verification for names whose old processes survived earlier; they stay withheld until a scan finds none
+  for n in "${!QUAR[@]}"; do
+    if reap_uid "${QUAR[$n]}"; then unset "QUAR[$n]"; log "operator $n: old identity verified gone"; fi
   done
   # Fair kubeconfig scheduling under the pass budget: never-attempted operators first, then the least recently failed one.
   # Operators still in backoff are skipped without consuming budget, so blocked earlier operators cannot starve later ones.
@@ -102,7 +113,7 @@ sync_once() {
 rebuild_accounts() {
   local n m=""
   { cat "$BASE"/passwd
-    for n in "${!UIDS[@]}"; do echo "$n:x:${UIDS[$n]}:${UIDS[$n]}:operator $n:$DATA/home/$n:/bin/bash"; done; } > "$RUN/etc/.passwd" && mv "$RUN/etc/.passwd" "$RUN/etc/passwd"
+    for n in "${!UIDS[@]}"; do echo "$n:x:${UIDS[$n]}:${UIDS[$n]}:operator $n:$DATA/home/$n.${UIDS[$n]}:/bin/bash"; done; } > "$RUN/etc/.passwd" && mv "$RUN/etc/.passwd" "$RUN/etc/passwd"
   { cat "$BASE"/shadow
     for n in "${!UIDS[@]}"; do echo "$n:*:19000:0:99999:7:::"; done; } > "$RUN/etc/.shadow" && mv "$RUN/etc/.shadow" "$RUN/etc/shadow"
   for n in "${!UIDS[@]}"; do m="${m:+$m,}$n"; done
@@ -111,16 +122,42 @@ rebuild_accounts() {
     echo "hoss-operators:x:$GID:$m"; } > "$RUN/etc/.group" && mv "$RUN/etc/.group" "$RUN/etc/group"
   chmod 0644 "$RUN/etc/passwd" "$RUN/etc/group"; chmod 0600 "$RUN/etc/shadow"
 }
+# True if any process still has $1 as real/effective/saved/fs uid (reads /proc; no privilege needed).
+uid_alive() {
+  local f
+  for f in /proc/[0-9]*/status; do
+    awk -v u="$1" '/^Uid:/ { for (i = 2; i <= 5; i++) if ($i == u) found = 1 } END { exit !found }' "$f" 2>/dev/null && return 0
+  done
+  return 1
+}
+# Kill every process of a retired uid and VERIFY none is left. Not a single signal: kill, rescan, repeat until a scan finds nothing
+# (bounded by KILLWAIT seconds). Returns 1 if survivors remain; the caller then withholds all replacement credentials.
+reap_uid() {
+  local i
+  for ((i = 0; i < KILLWAIT * 10; i++)); do
+    pkill -KILL -u "$1" 2>/dev/null || true
+    uid_alive "$1" || return 0
+    sleep 0.1
+  done
+  return 1
+}
+# Identity lifecycle (one transition, owned here): remove keys+creds+account -> kill+verify the old uid is gone -> only then can a
+# replacement identity be published. A recreated operator always has a NEW unix uid (the host agent never reuses one), so even a
+# survivor could neither read the new root:<newgid> credentials nor enter the new per-uid home. If survivors cannot be reaped within
+# KILLWAIT the operator name is quarantined (QUAR): nothing is published for that name until a later pass verifies the uid is gone.
+# Other operators are unaffected and the pass stays bounded.
 revoke() {
   local n=$1 uid=$2
   rm -f "$RUN/keys/$n"; rm -rf "$RUN/creds/$n"
   unset "UIDS[$n]" "GEN[$n]" "KCDONE[$n]" "KCFAIL[$n]"
   rebuild_accounts
-  pkill -KILL -u "$uid" 2>/dev/null || true
-  log "operator $n revoked: keys removed, sessions killed"
+  if reap_uid "$uid"; then unset "QUAR[$n]"; log "operator $n revoked: keys removed, sessions killed and verified gone"
+  else QUAR[$n]=$uid; log "operator $n revoked but old processes survive; replacement credentials withheld until they are gone"; fi
 }
 provision() {
   local n=$1 uid=$2 item=$3 tmp k
+  [ -z "${QUAR[$n]:-}" ] || { log "operator $n quarantined: old identity still running, not publishing"; return 0; }
+  [ "${REFUSE[$n]:-}" != "${WANTGEN[$n]:-}" ] || { log "operator $n refused: recreated identity reuses a retired uid"; return 0; }
   if [ -z "${UIDS[$n]:-}" ]; then UIDS[$n]=$uid; GEN[$n]=${WANTGEN[$n]:-}; rebuild_accounts; fi
   # credentials: root-owned dir/files, group = the operator's own gid, so only that operator (and root) can read them
   mkdir -p "$RUN/creds/$n"; chown "0:$uid" "$RUN/creds/$n"; chmod 0750 "$RUN/creds/$n"
@@ -138,7 +175,9 @@ provision() {
   # Home persists on the data volume. Created and chowned exactly once; afterwards only the operator touches it.
   # The `hoss` kubeconfig entries are (re)written AS the operator (su: needs SETUID/SETGID only); other contexts
   # (e.g. fabric-<name> added by the registration story) are preserved.
-  if [ ! -d "$DATA/home/$n" ]; then mkdir -p "$DATA/home/$n"; chown "$uid:$uid" "$DATA/home/$n"; chmod 0700 "$DATA/home/$n"; fi
+  # Home is keyed by uid ($DATA/home/<name>.<uid>): a recreated identity (new uid) starts with an empty home; the old generation's
+  # home stays on the volume owned by the retired uid, is never trusted/read/reused, and is purged by the admin (see JUMPBOX.md).
+  if [ ! -d "$DATA/home/$n.$uid" ]; then mkdir -p "$DATA/home/$n.$uid"; chown "$uid:$uid" "$DATA/home/$n.$uid"; chmod 0700 "$DATA/home/$n.$uid"; fi
   # Done once per process lifetime (entries are static: they point at root-managed token/ca files refreshed in place),
   # with a hard deadline and process-group kill, after revocation was already applied in this sync pass.
   local left=$((PASS_END - SECONDS)) lim=$KCTIMEOUT

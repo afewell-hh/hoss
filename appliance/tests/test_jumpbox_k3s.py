@@ -127,7 +127,7 @@ class K3s(unittest.TestCase):
         r = self.ssh(ip, "alice", "kubectl --kubeconfig /dev/null --server https://kubernetes.default.svc --certificate-authority /run/hoss/creds/alice/ca.crt --token=wrong get nodes")
         self.assertNotEqual(r.returncode, 0)
         self.assertTrue("Unauthorized" in r.stderr or "must be logged in" in r.stderr, r.stderr[-300:])
-        r = self.ssh(ip, "bob", "cat /run/hoss/creds/alice/token; cat /data/home/alice/.kube/config; cat /var/run/jumpbox-api/token; ls /var/run/secrets 2>&1")
+        r = self.ssh(ip, "bob", "cat /run/hoss/creds/alice/token; cat /data/home/alice.*/.kube/config; cat /var/run/jumpbox-api/token; ls /var/run/secrets 2>&1")
         self.assertNotIn("eyJ", r.stdout)
         # J4: egress limited (external address and the node's kubelet port are unreachable)
         r = self.ssh(ip, "alice", "nc -z -w 4 1.1.1.1 443; echo ext=$?; nc -z -w 4 %s 10250; echo kubelet=$?" % ip)

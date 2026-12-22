@@ -127,7 +127,7 @@ class Runtime(unittest.TestCase):
         rb = self.ssh(p1, "bob", "bob", "id -u")
         self.assertEqual(rb.stdout.strip(), "20002")
         # per-operator isolation: bob cannot read alice's token or home; nobody reads the pod's sync token
-        r = self.ssh(p1, "bob", "bob", "cat /run/hoss/creds/alice/token; ls /data/home/alice; cat /var/run/jumpbox-api/token; cat /run/hoss/sync.kubeconfig; touch /etc/x 2>&1")
+        r = self.ssh(p1, "bob", "bob", "cat /run/hoss/creds/alice/token; ls /data/home/alice.*; cat /var/run/jumpbox-api/token; cat /run/hoss/sync.kubeconfig; touch /etc/x 2>&1")
         self.assertNotIn("tok-alice", r.stdout); self.assertNotIn("sync-token", r.stdout)
         self.assertGreaterEqual(r.stderr.count("Permission denied") + r.stdout.count("Read-only"), 4, r.stdout + r.stderr)
         r = self.ssh(p1, "alice", "alice", "cat /run/hoss/creds/alice/token")

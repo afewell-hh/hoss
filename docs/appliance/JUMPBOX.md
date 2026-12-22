@@ -82,8 +82,14 @@ sudo /opt/bin/hoss-jumpbox remove alice          # revoke
 sudo /opt/bin/hoss-jumpbox list
 ```
 
-Removing an operator keeps their home directory (and uid, in `/var/lib/hoss/jumpbox/retired/`) so the same name can be re-onboarded
-without handing the old home to anyone else; delete `/data/home/<name>` in the PVC to purge it. Revocation: the SA, binding and Secret are deleted at once (token -> `Forbidden`, then `Unauthorized`); the jumpbox sync
+**Identity lifecycle.** Each onboarding (including re-adding a removed name) is a new identity with a new, never-reused unix uid
+and an empty home `/data/home/<name>.<uid>`. The previous generation's home stays on the PVC, owned by its retired uid; it is never
+read, migrated or trusted by the new identity (copy files out manually as admin if wanted, and delete `/data/home/<name>.<olduid>`
+to purge). The jumpbox changes identity in one ordered transition: remove key, credentials and account, then kill the old uid's
+processes and re-scan `/proc` until none remain (bounded by `HOSS_KILL_WAIT`, 5 s), and only then publish anything for the name.
+If processes cannot be reaped, that name is quarantined (nothing published, re-checked every poll) while other operators carry
+on; no jumpbox restart is needed in the normal case. Limits: this is a uid/`/proc` boundary inside one pod, not a cgroup; a
+per-identity pod or whole-jumpbox restart is the fallback if quarantine persists (restart drops all live sessions). Revocation: the SA, binding and Secret are deleted at once (token -> `Forbidden`, then `Unauthorized`); the jumpbox sync
 loop removes the key and kills that operator's live sessions within ~5 s (poll interval); other operators are unaffected. If the
 jumpbox cannot reach the API for 120 s it removes all operator keys (fail closed). Tokens expire after 1 h even if the host agent stops.
 
