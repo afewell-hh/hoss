@@ -190,6 +190,21 @@ def fetch_image(im, svc_names, cache_dir, offline, snap_dir=None):
             shutil.rmtree(work, ignore_errors=True)
 
 
+def render_front_manifest(inv):
+    return inv["front"]["manifest_template"]
+
+
+def front_manifest_text(inv):
+    """The front Deployment with the pinned image ref and an image-pin fingerprint (so a digest-only repin rolls the pod)."""
+    im = image_by_name(inv)[inv["front"]["image"]]
+    with open(os.path.join(inv["_dir"], inv["front"]["manifest_template"])) as f:
+        text = f.read()
+    pin = rnd.image_pin({"images": [im["name"]]}, inv)
+    if "__FRONT_IMAGE__" not in text or "__FRONT_PIN__" not in text:
+        raise AppsError("front", "front manifest template lacks its image/pin placeholders")
+    return text.replace("__FRONT_IMAGE__", im["ref"]).replace("__FRONT_PIN__", pin)
+
+
 def build(inv, out_dir, cache_dir, offline=False, with_images=True):
     """Write the bundle under out_dir (must not exist). Returns the BUNDLE.json dict."""
     if os.path.exists(out_dir):
@@ -199,6 +214,7 @@ def build(inv, out_dir, cache_dir, offline=False, with_images=True):
     for s in inv["services"]:
         for i in s["images"]:
             svc_of.setdefault(i, []).append(s["name"])
+    svc_of.setdefault(inv["front"]["image"], []).append("front")
     rendered = {}
     # Do all fallible, network-touching work before creating the output tree.
     for n, s in enumerate(inv["services"]):
@@ -229,6 +245,9 @@ def build(inv, out_dir, cache_dir, offline=False, with_images=True):
             with open(os.path.join(out_dir, "charts", f"{s['chart']['name']}-{s['chart']['version']}.tgz"), "wb") as f:
                 f.write(chart_bytes)
             manifests[s["name"]] = fn
+        front_manifest = render_front_manifest(inv)
+        with open(os.path.join(out_dir, front_manifest), "w") as f:
+            f.write(front_manifest_text(inv))
         images = {}
         for name, (path, _, raw) in archives.items():
             dst = os.path.join(out_dir, "images", name + ".tar")
@@ -250,6 +269,8 @@ def build(inv, out_dir, cache_dir, offline=False, with_images=True):
              "chart_version": s["chart"]["version"], "chart_sha256": s["chart"]["sha256"], "app_version": s["app_version"],
              "manifest": f"manifests/{manifests[s['name']]}", "images": s["images"], "readiness": s["readiness"],
              "required_secrets": s["required_secrets"]} for s in inv["services"]],
+            "front": {"manifest": front_manifest, "image": inv["front"]["image"], "config_path": inv["front"]["config_path"],
+                      "namespace": inv["front"]["namespace"], "endpoints": inv["front"]["endpoints"]},
             "images": {n: {"ref": byname[n]["ref"], "digest": byname[n]["digest"], **({"platform_manifest_digest": images[n]["platform_manifest_digest"], "archive": images[n]["archive"]} if n in images else {})} for n in byname}}
         with open(os.path.join(out_dir, "inventory.json"), "w") as f:
             json.dump(node_inv, f, indent=1, sort_keys=True)

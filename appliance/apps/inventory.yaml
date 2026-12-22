@@ -72,3 +72,23 @@ images:
   - {name: prometheus, ref: "quay.io/prometheus/prometheus:v3.17.0", digest: "sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438"}
   - {name: prometheus-config-reloader, ref: "quay.io/prometheus-operator/prometheus-config-reloader:v0.96.0", digest: "sha256:02d6d5a3370df886addab82bc6c117c7b103899964e886d919a12bdd3a775a2d"}
   - {name: loki, ref: "docker.io/grafana/loki:3.6.11", digest: "sha256:44148ad243c07957113baea950ee5ba9b0c8eff8d7e38ff3cc1c0af705790945"}
+  # External front proxy: Caddy official image, tag 2.10.2-alpine. Index digest read 2026-12-22 from registry-1.docker.io
+  # (library/caddy manifest list; its sha256 was recomputed over the returned bytes and matches; linux/amd64 entry present).
+  - {name: caddy, ref: "docker.io/library/caddy:2.10.2-alpine", digest: "sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d"}
+# Authenticated, TLS-terminating external front (#81 C2/C3/T2/T3). Backends stay ClusterIP-only. Listen address and ports come from the
+# NODE config file (never from Git/ISO), see docs/appliance/APPS.md section 12. `auth: backend` = the application's own per-install login
+# over the front's TLS; `auth: bearer` = the front requires a per-install bearer token (Prometheus and Loki have no login of their own).
+# Only the listed path prefixes are forwarded; everything else (reload/quit/admin/delete APIs) is refused at the front.
+front:
+  image: caddy
+  namespace: monitoring
+  manifest_template: manifests/15-front.yaml
+  config_path: /etc/hoss/apps-front.json
+  endpoints:
+    gitea:      {upstream: "gitea-http.gitea.svc.cluster.local:3000", auth: backend}
+    argocd:     {upstream: "argocd-server.argocd.svc.cluster.local:80", auth: backend}
+    grafana:    {upstream: "grafana.monitoring.svc.cluster.local:3000", auth: backend}
+    prometheus: {upstream: "prometheus-server.monitoring.svc.cluster.local:80", auth: bearer,
+                 paths: ["/api/v1/write", "/api/v1/query", "/api/v1/query_range", "/api/v1/series", "/api/v1/labels", "/api/v1/label/*"]}
+    loki:       {upstream: "loki.monitoring.svc.cluster.local:3100", auth: bearer,
+                 paths: ["/loki/api/v1/push", "/loki/api/v1/query", "/loki/api/v1/query_range", "/loki/api/v1/labels", "/loki/api/v1/label/*", "/loki/api/v1/series", "/ready"]}

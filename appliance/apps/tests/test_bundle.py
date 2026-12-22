@@ -33,7 +33,7 @@ class BundleTests(unittest.TestCase):
     def test_layout_and_checksums(self):
         for rel in ("BUNDLE.json", "SHA256SUMS", "inventory.json", "bin/hoss-apps-install.sh", "bin/hoss-apps-health.sh",
                     "systemd/hoss-apps.service", "manifests/00-namespaces.yaml",
-                    "manifests/20-gitea.yaml", "manifests/60-loki.yaml", "charts/gitea-12.7.0.tgz"):
+                    "manifests/20-gitea.yaml", "manifests/60-loki.yaml", "manifests/15-front.yaml", "charts/gitea-12.7.0.tgz"):
             self.assertTrue(os.path.exists(os.path.join(self.out, rel)), rel)
         r = subprocess.run(["sha256sum", "--check", "--quiet", "SHA256SUMS"], cwd=self.out, capture_output=True)
         self.assertEqual(r.returncode, 0)

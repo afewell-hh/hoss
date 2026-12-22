@@ -80,7 +80,9 @@ def validate(doc):
                 raise AppsError(n, f"references image {i!r} that is not in the image inventory")
         if not s.get("images"):
             raise AppsError(n, "must list at least one image")
-    used = {i for s in doc["services"] for i in s["images"]}
+    front = doc.get("front") or {}
+    validate_front(front, images)
+    used = {i for s in doc["services"] for i in s["images"]} | {front["image"]}
     unused = set(images) - used
     if unused:
         raise AppsError("inventory", f"images not used by any service: {sorted(unused)}")
@@ -88,3 +90,34 @@ def validate(doc):
 
 def image_by_name(doc):
     return {i["name"]: i for i in doc["images"]}
+
+
+FRONT_ENDPOINTS = SERVICES   # one external endpoint per service
+UPSTREAM_RE = re.compile(r"^[a-z0-9-]+\.[a-z0-9-]+\.svc\.cluster\.local:\d{1,5}$")
+FRONT_PATH_RE = re.compile(r"^/[A-Za-z0-9/_.*-]*$")
+# Paths that mutate or administer a backend must never be forwarded by the front.
+FRONT_FORBIDDEN_PATHS = ("/-/", "/api/v1/admin", "/loki/api/v1/delete", "/config", "/flush", "/ingester", "/compactor", "/api/v1/status")
+
+
+def validate_front(front, images):
+    """The external front: pinned image, cluster-internal upstreams, per-endpoint auth mode, explicit read/write path allowlists."""
+    if front.get("image") not in images:
+        raise AppsError("front", "front.image must name an image in the inventory")
+    if not re.match(r"^manifests/[A-Za-z0-9._-]+\.yaml$", str(front.get("manifest_template", ""))):
+        raise AppsError("front", "front.manifest_template must be a manifests/*.yaml path")
+    if not str(front.get("config_path", "")).startswith("/etc/"):
+        raise AppsError("front", "front.config_path must be an absolute node path under /etc/")
+    eps = front.get("endpoints") or {}
+    if tuple(eps) != FRONT_ENDPOINTS:
+        raise AppsError("front", f"front.endpoints must be exactly {list(FRONT_ENDPOINTS)} in order")
+    for n, e in eps.items():
+        if not UPSTREAM_RE.match(str(e.get("upstream", ""))):
+            raise AppsError("front", f"{n}: upstream must be a cluster-internal <svc>.<ns>.svc.cluster.local:<port>")
+        if e.get("auth") not in ("backend", "bearer"):
+            raise AppsError("front", f"{n}: auth must be backend or bearer")
+        paths = e.get("paths") or []
+        if e["auth"] == "bearer" and not paths:
+            raise AppsError("front", f"{n}: a bearer endpoint needs an explicit path allowlist (deny by default)")
+        for p in paths:
+            if not FRONT_PATH_RE.match(p) or ".." in p or any(p.startswith(f) for f in FRONT_FORBIDDEN_PATHS):
+                raise AppsError("front", f"{n}: path {p!r} is not allowed to be forwarded")

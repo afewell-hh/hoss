@@ -26,7 +26,7 @@ while read -r svc chart manifest; do
 done < <(jq -r '.services[] | "\(.name) \(.chart) \(.manifest)"' "$INV")
 while read -r svc img archive; do
   [ -n "$archive" ] && [ -f "$APPS/$archive" ] || { echo "hoss-apps: REFUSED: [$svc] required image $img is absent from the bundle" >&2; missing=1; }
-done < <(jq -r '. as $r | .services[] | .name as $s | .images[] | . as $i | "\($s) \($r.images[$i].ref) \($r.images[$i].archive // "")"' "$INV")
+done < <(jq -r '. as $r | ((.services[] | .name as $s | .images[] | {s: $s, i: .}), {s: "front", i: .front.image}) | . as $x | "\($x.s) \($r.images[$x.i].ref) \($r.images[$x.i].archive // "")"' "$INV")
 [ "$missing" -eq 0 ] || fail "bundle incomplete; nothing was installed"
 (cd "$APPS" && sha256sum --check --quiet SHA256SUMS) >/dev/null 2>&1 || fail "bundle integrity check failed (SHA256SUMS); nothing was installed"
 # `sha256sum --check` ignores files that are not listed, so also require the bundle tree to equal the checksum list exactly
@@ -60,7 +60,7 @@ while read -r svc name ref want archive; do
     have=$(ctr images ls "name==$ref" 2>/dev/null | awk -v r="$ref" '$1==r {print $3}' | head -n1)
     [ "$have" = "$want" ] || fail "[$svc] image $ref digest after import does not match the bundle pin"
   fi
-done < <(jq -r '. as $r | .services[] | .name as $s | .images[] | . as $i | "\($s) \($i) \($r.images[$i].ref) \($r.images[$i].platform_manifest_digest) \($r.images[$i].archive)"' "$INV")
+done < <(jq -r '. as $r | ((.services[] | .name as $s | .images[] | {s: $s, i: .}), {s: "front", i: .front.image}) | . as $x | "\($x.s) \($x.i) \($r.images[$x.i].ref) \($r.images[$x.i].platform_manifest_digest) \($r.images[$x.i].archive)"' "$INV")
 
 # ---- 4. per-install credentials: created once, in-cluster only, never rotated or overwritten here ----
 rand() { local v; v=$( (set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32) ); [ "${#v}" -eq 32 ] || fail "cannot generate a credential"; printf '%s' "$v"; }
@@ -105,6 +105,93 @@ for ns in gitea argocd monitoring; do
   bad=$(awk 'NF && ($2 != "ClusterIP" || NF > 2) {printf "%s(%s%s) ", $1, $2, (NF > 2 ? " externalIPs" : "")}' <<<"$svcs")
   [ -z "$bad" ] || fail "externally reachable Service(s) in namespace $ns: $bad"
 done
+
+# ---- 5c. external authenticated TLS front (#81 C2/C3/T2/T3); runs on EVERY boot ----
+# Listen address/ports come ONLY from the node config file (written by the installer from the profile, never from Git/ISO).
+# Absent config => the front Deployment is removed and nothing listens. Any invalid input => removed and REFUSED (fail closed).
+# Credentials (bearer tokens, CA key) are generated here, live only in Kubernetes Secrets, and are never printed.
+FRONT_CFG=${HOSS_FRONT_CONFIG:-$(jq -r '.front.config_path' "$INV")}
+FRONT_PUB=${HOSS_FRONT_PUBLIC_DIR:-/var/lib/hoss/apps-front}
+FRONT_TMP=""
+trap '[ -z "$FRONT_TMP" ] || rm -rf "$FRONT_TMP"' EXIT
+front_remove() { k -n monitoring delete deployment hoss-front --ignore-not-found >/dev/null 2>&1; }
+front_fail()   { front_remove || true; fail "front: $*"; }
+secret_field() { k -n monitoring get secret "$1" -o "jsonpath={.data.$2}" 2>/dev/null | base64 -d 2>/dev/null; }
+apply_stdin_secret() { k -n monitoring apply -f - >/dev/null || front_fail "cannot write a Secret"; }
+
+setup_front() {
+  [ -f "$FRONT_CFG" ] && [ ! -L "$FRONT_CFG" ] || front_fail "$FRONT_CFG is not a regular file"
+  read -r owner mode < <(stat -c '%u %a' "$FRONT_CFG")
+  [ "$owner" = "$(id -u)" ] && [ $((8#$mode & 8#022)) -eq 0 ] || front_fail "$FRONT_CFG must be owned by the installer user and not group/world-writable"
+  local bind ports_json
+  bind=$(jq -er '.bind_address' "$FRONT_CFG" 2>/dev/null) || front_fail "config lacks bind_address"
+  [[ "$bind" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || front_fail "bind_address must be an IPv4 address"
+  for o in ${bind//./ }; do [ "$o" -le 255 ] || front_fail "bind_address octet out of range"; done
+  ports_json=$(jq -ec '.ports' "$FRONT_CFG" 2>/dev/null) || front_fail "config lacks ports"
+  jq -e --argjson want "$(jq -c '.front.endpoints | keys' "$INV")" --argjson p "$ports_json" '
+      ($p | keys) == ($want | sort) and ([$p[]] | all(type == "number" and . == floor and . >= 1024 and . <= 65535)) and ([$p[]] | unique | length) == ($p | length)' \
+    "$INV" >/dev/null || front_fail "ports must give each of $(jq -r '.front.endpoints | keys | join(",")' "$INV") a distinct integer in 1024-65535"
+  command -v openssl >/dev/null || front_fail "openssl is required to create the per-install certificate"
+  local fm; fm=$(jq -r '.front.manifest' "$INV")
+  [[ "$fm" =~ ^manifests/[A-Za-z0-9._-]+\.yaml$ ]] || front_fail "front manifest path is not an allowed bundle path"
+  grep -qxF -- "$fm" <<<"$listed" || front_fail "front manifest $fm is not covered by SHA256SUMS"
+
+  # per-install bearer tokens for the endpoints that have no login of their own (created once)
+  if ! k -n monitoring get secret hoss-front-auth >/dev/null 2>&1; then
+    local pt lt; pt=$(rand) || exit 1; lt=$(rand) || exit 1
+    k -n monitoring create secret generic hoss-front-auth --from-file=prometheus-token=<(printf '%s' "$pt") --from-file=loki-token=<(printf '%s' "$lt") >/dev/null \
+      || front_fail "cannot create Secret monitoring/hoss-front-auth"
+    say "created per-install Secret monitoring/hoss-front-auth"
+  fi
+  # per-install CA (key stays in the Secret) and a leaf for the configured address; reissued on address change or near expiry
+  FRONT_TMP=$(umask 077; mktemp -d)
+  if ! k -n monitoring get secret hoss-front-ca >/dev/null 2>&1; then
+    ( umask 077; openssl req -x509 -newkey rsa:3072 -nodes -keyout "$FRONT_TMP/ca.key" -out "$FRONT_TMP/ca.crt" -days 3650 -subj "/CN=HOSS appliance front CA" >/dev/null 2>&1 ) \
+      || front_fail "cannot create the per-install CA"
+    k -n monitoring create secret tls hoss-front-ca --cert="$FRONT_TMP/ca.crt" --key="$FRONT_TMP/ca.key" >/dev/null || front_fail "cannot store the CA"
+    say "created per-install Secret monitoring/hoss-front-ca"
+  fi
+  secret_field hoss-front-ca 'tls\.crt' >"$FRONT_TMP/ca.crt"; ( umask 077; secret_field hoss-front-ca 'tls\.key' >"$FRONT_TMP/ca.key" )
+  local have_bind; have_bind=$(k -n monitoring get secret hoss-front-tls -o 'jsonpath={.metadata.annotations.hoss\.io/bind}' 2>/dev/null || true)
+  secret_field hoss-front-tls 'tls\.crt' >"$FRONT_TMP/leaf.crt" || true
+  if [ "$have_bind" != "$bind" ] || ! openssl x509 -in "$FRONT_TMP/leaf.crt" -noout -checkend 2592000 >/dev/null 2>&1; then
+    printf 'subjectAltName=IP:%s,DNS:hoss-front.local\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$bind" >"$FRONT_TMP/ext"
+    ( umask 077
+      openssl req -newkey rsa:3072 -nodes -keyout "$FRONT_TMP/leaf.key" -out "$FRONT_TMP/leaf.csr" -subj "/CN=hoss-front" >/dev/null 2>&1 &&
+      openssl x509 -req -in "$FRONT_TMP/leaf.csr" -CA "$FRONT_TMP/ca.crt" -CAkey "$FRONT_TMP/ca.key" -CAcreateserial -out "$FRONT_TMP/leaf.crt" -days 825 -extfile "$FRONT_TMP/ext" >/dev/null 2>&1
+    ) || front_fail "cannot issue the front certificate"
+    k -n monitoring create secret tls hoss-front-tls --cert="$FRONT_TMP/leaf.crt" --key="$FRONT_TMP/leaf.key" --dry-run=client -o yaml | apply_stdin_secret
+    k -n monitoring annotate secret hoss-front-tls "hoss.io/bind=$bind" --overwrite >/dev/null || front_fail "cannot record the bound address"
+    say "issued front certificate for $bind"
+  fi
+  # public trust anchor for clients (certificate only; the key never leaves the cluster)
+  if ! { mkdir -p "$FRONT_PUB" && install -m 0644 "$FRONT_TMP/ca.crt" "$FRONT_PUB/ca.crt"; }; then front_fail "cannot publish the CA certificate to $FRONT_PUB"; fi
+
+  # Caddyfile (contains the tokens, so it is a Secret); tokens go to jq through the environment, not argv
+  PTOKEN=$(secret_field hoss-front-auth prometheus-token) LTOKEN=$(secret_field hoss-front-auth loki-token)
+  [[ "$PTOKEN" =~ ^[A-Za-z0-9]{32}$ && "$LTOKEN" =~ ^[A-Za-z0-9]{32}$ ]] || front_fail "front auth Secret is malformed"
+  export PTOKEN LTOKEN
+  jq -r --arg bind "$bind" --argjson ports "$ports_json" '
+    def tok($n): if $n == "prometheus" then $ENV.PTOKEN else $ENV.LTOKEN end;
+    "{\n  admin off\n  auto_https off\n  persist_config off\n}\n",
+    (.front.endpoints | to_entries[] | .key as $n | .value as $e |
+      "https://:\($ports[$n]) {\n  bind \($bind)\n  tls /etc/hoss-front-tls/tls.crt /etc/hoss-front-tls/tls.key\n" +
+      (if $e.auth == "backend" then "  reverse_proxy \($e.upstream)\n"
+       else "  @authed header Authorization \"Bearer \(tok($n))\"\n  handle @authed {\n    @allowed path \($e.paths | join(" "))\n    handle @allowed {\n      reverse_proxy \($e.upstream) {\n        header_up -Authorization\n      }\n    }\n    handle {\n      respond \"forbidden\" 403\n    }\n  }\n  handle {\n    respond \"unauthorized\" 401\n  }\n" end) + "}\n")' "$INV" >"$FRONT_TMP/Caddyfile" \
+    || front_fail "cannot generate the front configuration"
+  unset PTOKEN LTOKEN
+  k -n monitoring create secret generic hoss-front-config --from-file=Caddyfile="$FRONT_TMP/Caddyfile" --dry-run=client -o yaml | apply_stdin_secret
+  k apply --server-side --force-conflicts -f "$APPS/$fm" >/dev/null || front_fail "applying the front manifest failed"
+  # roll the pod when its config or certificate changed (Secret volume updates are not picked up by Caddy on their own)
+  local h; h=$(cat "$FRONT_TMP/Caddyfile" "$FRONT_TMP/leaf.crt" | sha256sum | cut -c1-32)
+  k -n monitoring patch deployment hoss-front --type merge -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"hoss.io/front-config\":\"$h\"}}}}}" >/dev/null \
+    || front_fail "cannot record the front configuration fingerprint"
+  rm -rf "$FRONT_TMP"; FRONT_TMP=""
+  say "front: HTTPS on $bind ports $(jq -c '.' <<<"$ports_json"); CA certificate at $FRONT_PUB/ca.crt"
+}
+if [ -e "$FRONT_CFG" ]; then setup_front
+else front_remove || fail "cannot remove the front"; say "front: no $FRONT_CFG; external access stays closed"
+fi
 
 # ---- 6. named readiness of all five services ----
 exec "$APPS/bin/hoss-apps-health.sh" --wait "$READY_WAIT"

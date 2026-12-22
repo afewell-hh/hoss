@@ -33,9 +33,21 @@ case "$1" in
      ns=$2; shift 2
      case "$1" in
       delete) [ "$2" = service ] && rm -f "$S/svc/$ns.$3"; exit 0;;
-      get) [ -e "$S/secrets/$ns.$3" ] && exit 0 || exit 1;;
+      get) [ -e "$S/secrets/$ns.$3" ] || exit 1
+        if [ "$4" = -o ]; then
+          p=${5#jsonpath=\{.}; p=${p%\}}; p=${p//\\/}
+          case "$p" in
+            data.*) f="$S/secrets/$ns.$3.${p#data.}"; [ -e "$f" ] && base64 -w0 "$f";;
+            metadata.annotations.*) key=${p#metadata.annotations.}; f="$S/secrets/$ns.$3.anno.${key//\//_}"; [ -e "$f" ] && cat "$f";;
+          esac
+        fi; exit 0;;
+      annotate) kv=$4; key=${kv%%=*}; printf %s "${kv#*=}" > "$S/secrets/$ns.$3.anno.${key//\//_}"; exit 0;;
       create) name=$4; shift 4
-        for a in "$@"; do case "$a" in --from-file=*) kv=${a#--from-file=}; k=${kv%%=*}; cat "${kv#*=}" > "$S/secrets/$ns.$name.$k";; esac; done
+        for a in "$@"; do case "$a" in
+          --from-file=*) kv=${a#--from-file=}; k=${kv%%=*}; cat "${kv#*=}" > "$S/secrets/$ns.$name.$k";;
+          --cert=*) cat "${a#--cert=}" > "$S/secrets/$ns.$name.tls.crt";;
+          --key=*) cat "${a#--key=}" > "$S/secrets/$ns.$name.tls.key";;
+        esac; done
         : > "$S/secrets/$ns.$name"; exit 0;;
      esac;;
    apply) exit 0;;
@@ -72,7 +84,15 @@ class Bundle:
                          "app_version": "1.0", "manifest": f"manifests/{name}.yaml", "images": [name],
                          "readiness": {"name": f"{name}-ready", "url": "http://127.0.0.1:1/", "expect": "ok"}, "required_secrets": []})
         self.w("manifests/00-namespaces.yaml", b"kind: Namespace\n")
-        self.w("inventory.json", json.dumps({"schema": 1, "static_manifests": ["manifests/00-namespaces.yaml"], "services": svcs, "images": images}).encode())
+        self.w("manifests/15-front.yaml", b"kind: Deployment\n")
+        self.w("images/caddy.tar", b"img-caddy")
+        images["caddy"] = {"ref": "example.invalid/caddy:1.0", "digest": "sha256:" + "0" * 64,
+                           "platform_manifest_digest": "sha256:" + hashlib.sha256(b"caddy").hexdigest(), "archive": "images/caddy.tar"}
+        front = {"manifest": "manifests/15-front.yaml", "image": "caddy", "config_path": "/nonexistent/apps-front.json", "namespace": "monitoring",
+                 "endpoints": h.inv_doc()["front"]["endpoints"]}
+        self.front_cfg = os.path.join(tmp, "apps-front.json")
+        self.front_pub = os.path.join(tmp, "apps-front-public")
+        self.w("inventory.json", json.dumps({"schema": 1, "static_manifests": ["manifests/00-namespaces.yaml"], "services": svcs, "images": images, "front": front}).encode())
         for s in ("hoss-apps-health.sh",):
             self.w("bin/" + s, b"#!/bin/bash\necho HEALTH-STUB-RAN\n")
             os.chmod(os.path.join(self.apps, "bin", s), 0o755)
@@ -91,7 +111,7 @@ class Bundle:
 
     def run(self, extra_env=None):
         env = {**os.environ, "HOSS_APPS_DIR": self.apps, "HOSS_K3S": self.stub, "STUB_STATE": self.state,
-               "HOSS_API_WAIT_SECONDS": "5", "HOSS_READY_WAIT_SECONDS": "1", "KUBECONFIG": "/nonexistent", **(extra_env or {})}
+               "HOSS_API_WAIT_SECONDS": "5", "HOSS_READY_WAIT_SECONDS": "1", "KUBECONFIG": "/nonexistent", "HOSS_FRONT_CONFIG": self.front_cfg, "HOSS_FRONT_PUBLIC_DIR": self.front_pub, **(extra_env or {})}
         return subprocess.run(["bash", os.path.join(SCRIPTS, "hoss-apps-install.sh")], env=env, capture_output=True, text=True, timeout=60)
 
     def preload_images(self):
@@ -396,3 +416,198 @@ class ProofPortForwardTests(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertFalse(os.path.exists(f"/proc/{pid}"), "the actual port-forward process must not outlive the proof script")
+
+
+PORTS = {"gitea": 9443, "argocd": 9444, "grafana": 9445, "prometheus": 9446, "loki": 9447}
+
+
+@unittest.skipUnless(h.have("jq") and h.have("openssl"), "jq/openssl not installed: front tests NOT run")
+class FrontTests(unittest.TestCase):
+    """The authenticated TLS front: closed without inputs, fail closed on bad inputs, per-install credentials, deny-by-default routes."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.b = Bundle(self.tmp)
+        self.b.preload_images()
+        self.sec = os.path.join(self.b.state, "secrets")
+
+    def cfg(self, **over):
+        doc = {"schema": 1, "bind_address": "192.0.2.10", "ports": dict(PORTS), **over}
+        with open(self.b.front_cfg, "w") as f:
+            json.dump(doc, f)
+        os.chmod(self.b.front_cfg, 0o600)
+
+    def calls(self):
+        return h.slurp(os.path.join(self.b.state, "calls"))
+
+    def caddyfile(self):
+        return h.slurp(os.path.join(self.sec, "monitoring.hoss-front-config.Caddyfile"))
+
+    def test_no_config_means_nothing_listens_and_front_is_removed(self):
+        r = self.b.run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("delete deployment hoss-front", self.calls())
+        self.assertNotIn("15-front.yaml", self.calls())
+        self.assertFalse(os.path.exists(os.path.join(self.sec, "monitoring.hoss-front-tls")))
+
+    def test_valid_config_applies_front_with_per_install_tls_and_tokens(self):
+        self.cfg()
+        r = self.b.run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("15-front.yaml", self.calls())
+        pt = h.slurp(os.path.join(self.sec, "monitoring.hoss-front-auth.prometheus-token"))
+        lt = h.slurp(os.path.join(self.sec, "monitoring.hoss-front-auth.loki-token"))
+        self.assertEqual((len(pt), len(lt)), (32, 32))
+        self.assertNotEqual(pt, lt)
+        for tok in (pt, lt):
+            self.assertNotIn(tok, r.stdout + r.stderr)
+            self.assertNotIn(tok, self.calls(), "tokens must not appear in any kubectl argument")
+        # the public CA is published; the CA private key never leaves the Secret
+        ca = h.slurp(os.path.join(self.b.front_pub, "ca.crt"))
+        self.assertIn("BEGIN CERTIFICATE", ca)
+        self.assertNotIn("PRIVATE KEY", ca)
+        self.assertFalse(os.path.exists(os.path.join(self.b.front_pub, "ca.key")))
+        leaf = os.path.join(self.tmp, "leaf.crt")
+        with open(leaf, "w") as f:
+            f.write(h.slurp(os.path.join(self.sec, "monitoring.hoss-front-tls.tls.crt")))
+        v = subprocess.run(["openssl", "verify", "-CAfile", os.path.join(self.b.front_pub, "ca.crt"), leaf], capture_output=True, text=True)
+        self.assertIn("OK", v.stdout, v.stderr)
+        txt = subprocess.run(["openssl", "x509", "-in", leaf, "-noout", "-ext", "subjectAltName"], capture_output=True, text=True).stdout
+        self.assertIn("192.0.2.10", txt)
+
+    def test_caddyfile_is_tls_bound_deny_by_default_and_has_no_mutation_routes(self):
+        self.cfg()
+        self.assertEqual(self.b.run().returncode, 0)
+        c = self.caddyfile()
+        for name, port in PORTS.items():
+            self.assertIn(f"https://:{port} {{", c, name)
+        self.assertEqual(c.count("bind 192.0.2.10"), 5)
+        self.assertEqual(c.count("tls /etc/hoss-front-tls/tls.crt"), 5)
+        self.assertNotIn("http://", c)
+        self.assertIn("auto_https off", c)
+        self.assertIn("admin off", c)
+        pt = h.slurp(os.path.join(self.sec, "monitoring.hoss-front-auth.prometheus-token"))
+        lt = h.slurp(os.path.join(self.sec, "monitoring.hoss-front-auth.loki-token"))
+        self.assertIn(f'@authed header Authorization "Bearer {pt}"', c)
+        self.assertIn(f'@authed header Authorization "Bearer {lt}"', c)
+        self.assertEqual(c.count('respond "unauthorized" 401'), 2)   # Prometheus and Loki: no token, no access
+        self.assertEqual(c.count('respond "forbidden" 403'), 2)      # authed but not on the allowlist
+        self.assertIn("header_up -Authorization", c)                 # the front's credential is not forwarded to the backend
+        for forbidden in ("/-/reload", "/-/quit", "/api/v1/admin", "/loki/api/v1/delete", "enable-lifecycle"):
+            self.assertNotIn(forbidden, c)
+        self.assertIn("path /api/v1/write /api/v1/query", c)
+        self.assertIn("/loki/api/v1/push", c)
+        self.assertIn("reverse_proxy gitea-http.gitea.svc.cluster.local:3000", c)   # UIs keep their own per-install login
+
+    def test_tokens_and_certificate_are_created_once_and_stable_across_reboots(self):
+        self.cfg()
+        self.assertEqual(self.b.run().returncode, 0)
+        pt = h.slurp(os.path.join(self.sec, "monitoring.hoss-front-auth.prometheus-token"))
+        crt = h.slurp(os.path.join(self.sec, "monitoring.hoss-front-tls.tls.crt"))
+        self.assertEqual(self.b.run().returncode, 0)
+        self.assertEqual(h.slurp(os.path.join(self.sec, "monitoring.hoss-front-auth.prometheus-token")), pt)
+        self.assertEqual(h.slurp(os.path.join(self.sec, "monitoring.hoss-front-tls.tls.crt")), crt)
+
+    def test_changed_bind_address_reissues_the_certificate(self):
+        self.cfg()
+        self.assertEqual(self.b.run().returncode, 0)
+        crt = h.slurp(os.path.join(self.sec, "monitoring.hoss-front-tls.tls.crt"))
+        self.cfg(bind_address="192.0.2.77")
+        self.assertEqual(self.b.run().returncode, 0)
+        self.assertNotEqual(h.slurp(os.path.join(self.sec, "monitoring.hoss-front-tls.tls.crt")), crt)
+        self.assertIn("bind 192.0.2.77", self.caddyfile())
+
+    def test_invalid_inputs_fail_closed_and_remove_the_front(self):
+        bad = [dict(bind_address="not-an-address"), dict(bind_address="300.1.1.1"), dict(bind_address="1.2.3.4; evil"),
+               dict(ports={**PORTS, "loki": PORTS["prometheus"]}),            # duplicate port
+               dict(ports={**PORTS, "loki": 80}),                             # privileged port
+               dict(ports={**PORTS, "loki": "9447"}),                         # wrong type
+               dict(ports={k: v for k, v in PORTS.items() if k != "loki"}),   # missing endpoint
+               dict(ports={**PORTS, "extra": 9999})]                          # unknown endpoint
+        for over in bad:
+            self.cfg(**over)
+            r = self.b.run()
+            self.assertNotEqual(r.returncode, 0, over)
+            self.assertIn("REFUSED: front:", r.stderr, over)
+            self.assertIn("delete deployment hoss-front", self.calls(), over)
+        self.assertNotIn("15-front.yaml", self.calls())
+
+    def test_group_writable_config_is_refused(self):
+        self.cfg()
+        os.chmod(self.b.front_cfg, 0o660)
+        r = self.b.run()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not group/world-writable", r.stderr)
+
+    def test_symlinked_config_is_refused(self):
+        self.cfg()
+        link = os.path.join(self.tmp, "link.json")
+        os.symlink(self.b.front_cfg, link)
+        r = self.b.run({"HOSS_FRONT_CONFIG": link})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not a regular file", r.stderr)
+
+    def test_front_manifest_must_be_covered_by_checksums(self):
+        self.cfg()
+        os.unlink(os.path.join(self.b.apps, "manifests", "15-front.yaml"))
+        r = self.b.run()
+        self.assertNotEqual(r.returncode, 0)
+
+
+class FrontPackagingTests(unittest.TestCase):
+    """Pure (no cluster) checks of the inventory contract and the shipped Deployment template."""
+
+    def test_front_image_is_pinned_in_the_inventory(self):
+        inv = h.inv_doc()
+        im = {i["name"]: i for i in inv["images"]}[inv["front"]["image"]]
+        self.assertRegex(im["digest"], r"^sha256:[0-9a-f]{64}$")
+        self.assertNotIn(im["ref"].rsplit(":", 1)[1], ("latest", "stable"))
+
+    def test_backend_services_are_still_internal_and_every_endpoint_has_an_explicit_auth_mode(self):
+        inv = h.inv_doc()
+        self.assertTrue(all(s["internal_only"] for s in inv["services"]))
+        for n, e in inv["front"]["endpoints"].items():
+            self.assertIn(e["auth"], ("backend", "bearer"), n)
+        for n in ("prometheus", "loki"):
+            self.assertEqual(inv["front"]["endpoints"][n]["auth"], "bearer")   # no login of their own => token required
+
+    def test_inventory_refuses_unsafe_front_definitions(self):
+        from hossapps import inventory
+        from hossapps.errors import AppsError
+        cases = [lambda d: d["front"]["endpoints"]["loki"].update(paths=["/loki/api/v1/delete"]),
+                 lambda d: d["front"]["endpoints"]["prometheus"].update(paths=["/-/reload"]),
+                 lambda d: d["front"]["endpoints"]["prometheus"].update(paths=["/api/v1/admin/tsdb/delete_series"]),
+                 lambda d: d["front"]["endpoints"]["loki"].update(paths=[]),                                  # bearer without allowlist
+                 lambda d: d["front"]["endpoints"]["loki"].update(paths=["/../etc"]),
+                 lambda d: d["front"]["endpoints"]["loki"].update(upstream="evil.example.com:3100"),          # not cluster-internal
+                 lambda d: d["front"]["endpoints"]["loki"].update(auth="none"),
+                 lambda d: d["front"].update(image="nope"),
+                 lambda d: d["front"]["endpoints"].pop("gitea")]
+        for i, fn in enumerate(cases):
+            with self.assertRaises(AppsError, msg=f"case {i}"):
+                inventory.validate(h.mutated(fn))
+
+    def test_front_manifest_is_hostnetwork_without_service_and_hardened(self):
+        import yaml
+        docs = [d for d in yaml.safe_load_all(h.slurp(os.path.join(h.APPS, "manifests", "15-front.yaml"))) if d]
+        self.assertEqual([d["kind"] for d in docs], ["Deployment"])     # no Service: the raw-backend ClusterIP invariant is untouched
+        spec = docs[0]["spec"]["template"]["spec"]
+        c = spec["containers"][0]
+        self.assertTrue(spec["hostNetwork"])
+        self.assertEqual(spec["dnsPolicy"], "ClusterFirstWithHostNet")
+        self.assertFalse(spec["automountServiceAccountToken"])
+        self.assertTrue(c["securityContext"]["readOnlyRootFilesystem"])
+        self.assertEqual(c["securityContext"]["capabilities"]["drop"], ["ALL"])
+        self.assertEqual(docs[0]["spec"]["strategy"]["type"], "Recreate")
+        self.assertEqual({v["secret"]["secretName"] for v in spec["volumes"] if "secret" in v}, {"hoss-front-config", "hoss-front-tls"})
+        self.assertNotIn("hostPort", h.slurp(os.path.join(h.APPS, "manifests", "15-front.yaml")))
+
+    def test_bundle_front_manifest_carries_the_pinned_image_and_pin_fingerprint(self):
+        from hossapps import bundle, inventory
+        inv = inventory.load()
+        text = bundle.front_manifest_text(inv)
+        self.assertNotIn("__FRONT", text)
+        self.assertIn("docker.io/library/caddy:2.10.2-alpine", text)
+        t2 = bundle.front_manifest_text(h.mutated(lambda d: [i.update(digest="sha256:" + "1" * 64) for i in d["images"] if i["name"] == "caddy"]) | {"_dir": inv["_dir"]})
+        self.assertNotEqual(text, t2, "a digest-only repin must change the pod template so the front rolls")

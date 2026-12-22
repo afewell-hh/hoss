@@ -1,0 +1,37 @@
+# External authenticated TLS front (#81 C2/C3/T2/T3). Applied by hoss-apps-install.sh ONLY when the node front config exists and
+# validates; otherwise this Deployment is deleted, so nothing listens. It is deliberately NOT a Service: it binds the configured
+# node address with hostNetwork and the raw backends stay ClusterIP-only. The pod cannot start until the per-install Secrets
+# hoss-front-tls and hoss-front-config exist (deny until certificate/auth inputs exist). __FRONT_IMAGE__ and __FRONT_PIN__ are
+# replaced by the builder from the pinned inventory.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: hoss-front, namespace: monitoring, labels: {app.kubernetes.io/name: hoss-front}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}      # hostNetwork ports: the old pod must release them first
+  selector: {matchLabels: {app.kubernetes.io/name: hoss-front}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: hoss-front}
+      annotations: {hoss.io/image-pins: "__FRONT_PIN__"}
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: caddy
+          image: "__FRONT_IMAGE__"
+          args: ["caddy", "run", "--config", "/etc/hoss-front/Caddyfile", "--adapter", "caddyfile"]
+          env:
+            - {name: XDG_DATA_HOME, value: /tmp/xdg-data}
+            - {name: XDG_CONFIG_HOME, value: /tmp/xdg-config}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/hoss-front, readOnly: true}
+            - {name: tls, mountPath: /etc/hoss-front-tls, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: config, secret: {secretName: hoss-front-config, defaultMode: 0440}}
+        - {name: tls, secret: {secretName: hoss-front-tls, defaultMode: 0440}}
+        - {name: tmp, emptyDir: {}}

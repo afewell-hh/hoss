@@ -85,14 +85,9 @@ Grafana datasource uids `prometheus` and `loki` (contract T2).
   `test_probe_services_exist_with_the_inventoried_ports`), `tests/test_inventory.py`, `tests/test_node_scripts.py`
   (legacy removal on upgrade and on repeat/retry; NodePort/LoadBalancer in any app namespace refused; ClusterIP-only passes;
   no source mentions a node port).
-- **Pending (accepted #81 contracts C2/C3, T2/T3):** externally reachable Prometheus remote-write/query, Loki push/query, and the
-  Gitea/Argo CD/Grafana UIs on a configurable profile port are **not** delivered by this change; cluster-only isolation is an interim
-  security boundary, not completion. They need an authenticated, TLS-terminating front (for example a pinned reverse-proxy image
-  with per-install credentials and a per-install certificate) plus a firewall/profile port, which touches #83-owned
-  config/payload/installer files and adds a pinned image. Interface to hand to #83: the front runs as a Deployment in `monitoring`,
-  listens on the profile port via a node-bound Service (or hostPort) it alone owns, terminates TLS with a cert generated at install
-  time, requires HTTP Basic credentials stored in a `*-front-auth` Secret created once like `gitea-admin`, and forwards only
-  `/api/v1/write`, `/api/v1/query*`, `/loki/api/v1/push`, `/loki/api/v1/query*` to the ClusterIP Services. `internal_only` stays true for the backends.
+- **External access (#81 C2/C3, T2/T3):** delivered application-side by the authenticated TLS front in section 12; it is **unproven at
+  runtime** and its listen address/ports still have to be supplied by #83's installer integration (config file contract in section 12).
+  Until that config exists, nothing listens and external access is closed. The backends stay ClusterIP-only either way.
 
 No course names or credentials are baked in. The Grafana dashboard-loading sidecar (T1) is **not**
 enabled in #84 (no dashboards are in scope; enabling it adds an image and is a follow-up).
@@ -256,3 +251,59 @@ runner therefore proves less (the PR states which ran).
 - **NOT delivered: authenticated, transport-protected external access (accepted #81 C2/C3/T2/T3).** It needs a new pinned
   reverse-proxy image (digest to be resolved and recorded), install-time TLS and credential Secrets, and the configurable
   profile port from #83-owned `config.py`/`payload.py`/installer. Interface in section 3 is unchanged; this remains pending.
+
+## 12. External authenticated TLS front (#81 C2/C3/T2/T3)
+
+**What it is.** One Caddy Deployment (`monitoring/hoss-front`, image `docker.io/library/caddy:2.10.2-alpine`, index digest
+`sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d`, resolved 2026-12-22 from registry-1.docker.io; the sha256 of
+the returned index bytes was recomputed and matches, and it has a linux/amd64 entry). It is pinned and verified like every other image
+(same index/blob verification, imported and digest-checked by `hoss-apps-install.sh`). Nothing was published. The Deployment uses
+`hostNetwork` so it can bind the configured node address; it creates **no Service**, so the "no node-reachable Service in the app
+namespaces" boot check and the ClusterIP-only backends are unchanged. It runs non-root, read-only root filesystem, all capabilities
+dropped, no service-account token, `Recreate` strategy (the old pod must free the host ports).
+
+**Deny until inputs exist.** `hoss-apps-install.sh` (every boot) reads the node config `front.config_path` (default
+`/etc/hoss/apps-front.json`; `HOSS_FRONT_CONFIG` overrides). Absent: the Deployment is deleted and nothing listens. Present but invalid
+(not a regular file, not owned by the installer user or group/world-writable, bad address, missing/duplicate/privileged/non-integer
+port, openssl missing, manifest not covered by `SHA256SUMS`): the Deployment is deleted and the install **fails** (`REFUSED: front: ...`).
+The pod also cannot start without the Secrets `hoss-front-tls` and `hoss-front-config`.
+
+**Config schema (written by the #83 installer from the profile; never in Git/ISO):**
+
+```json
+{"schema": 1, "bind_address": "192.0.2.10",
+ "ports": {"gitea": 9443, "argocd": 9444, "grafana": 9445, "prometheus": 9446, "loki": 9447}}
+```
+
+`bind_address` is one IPv4 address (use the profile's node address; `0.0.0.0` is accepted only if the profile says so). Ports are distinct
+integers in 1024-65535, exactly these five keys.
+
+**Transport and trust.** Per install the script creates a CA (`monitoring/hoss-front-ca`, key only in that Secret) and a leaf certificate
+(`hoss-front-tls`, SAN = the bind address and `hoss-front.local`, 825 days) and reissues the leaf when the address changes or it is within
+30 days of expiry. The public CA certificate is written to `/var/lib/hoss/apps-front/ca.crt` (0644; `HOSS_FRONT_PUBLIC_DIR`) for
+distribution to clients; the private keys never leave the cluster. Clients must trust that CA (for example `curl --cacert ca.crt`).
+
+**Authentication.**
+- Gitea, Argo CD, Grafana: the application's own per-install login (section 4), now over TLS. The front forwards everything.
+- Prometheus and Loki have no login, so the front requires `Authorization: Bearer <token>`; the 32-character tokens are generated once
+  per install into `monitoring/hoss-front-auth` (`prometheus-token`, `loki-token`), differ per service and per install, are never printed,
+  and appear in no command line (jq receives them through the environment). They are read with the root kubeconfig, for example
+  `kubectl -n monitoring get secret hoss-front-auth -o jsonpath='{.data.loki-token}' | base64 -d`. The bearer comparison is Caddy's
+  header matcher, not a constant-time compare. The token is not forwarded to the backend. No token: `401`; token but path not on the
+  allowlist: `403`.
+
+**Allowlist (deny by default; from `inventory.yaml` `front.endpoints`).** Prometheus: `/api/v1/write`, `/api/v1/query`, `/api/v1/query_range`,
+`/api/v1/series`, `/api/v1/labels`, `/api/v1/label/*`. Loki: `/loki/api/v1/push`, `query`, `query_range`, `labels`, `label/*`, `series`, `/ready`.
+`/-/reload`, `/-/quit`, the Prometheus admin API and Loki delete/ring/flush endpoints are not forwarded, and `inventory.validate` refuses
+an inventory that lists them. Backend mutation flags stay disabled.
+
+**Integration interface for the lead / #83 (not applied here).** Only this: (1) write the JSON above to `front.config_path` with
+mode 0600 root-owned during install, taking `bind_address` and the five ports from the profile; (2) ship `/var/lib/hoss/apps-front/ca.crt`
+to clients that need to trust the front; (3) open the five ports on the host firewall only if the profile intends them reachable.
+No change to `config.py`/`build.py`/`payload.py` beyond emitting that file is required; the bundle already contains the manifest, image and
+node `inventory.json` `front` block.
+
+**Limits.** Not run against real k3s, Caddy or containerd (stub-k3s tests plus real `openssl` only). hostNetwork port binding, Caddyfile
+acceptance by Caddy 2.10.2 and header-matcher behaviour are unverified at runtime. The Caddyfile Secret contains the tokens (it is a Secret,
+root-readable through the API). Gitea's `ROOT_URL` is still the static placeholder, so Gitea-generated absolute links may not match the
+external address. IPv4 only. In-cluster pods can still reach every backend (no NetworkPolicy). Tokens are not rotated automatically.
