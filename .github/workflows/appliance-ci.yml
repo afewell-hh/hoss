@@ -12,6 +12,11 @@ on:
       - '.github/workflows/appliance-ci.yml'
   workflow_dispatch:
     inputs:
+      backend_runtime:
+        description: Run bounded real backend SSH and k3s component diagnostic
+        required: false
+        default: false
+        type: boolean
       front_runtime:
         description: Run bounded uninstalled production frontend image SSH diagnostic
         required: false
@@ -46,6 +51,85 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  jumpbox-backend-runtime:
+    name: jumpbox backend component diagnostic
+    needs: appliance-tests
+    if: github.event_name == 'workflow_dispatch' && inputs.backend_runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install verified real tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml openssh-client
+          mkdir -p "$RUNNER_TEMP/hoss-backend-tools"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/hoss-backend-tools/kubectl"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://github.com/githedgehog/fabric/releases/download/v0.148.2/hhfctl-linux-amd64-v0.148.2.tar.gz \
+            -o "$RUNNER_TEMP/hoss-backend-tools/hhfctl.tar.gz"
+          printf '%s  %s\n' \
+            9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c "$RUNNER_TEMP/hoss-backend-tools/kubectl" \
+            838da285e1a170cfad4678cc7f23ddd0cb22633d432257d77ae1b26834c37c8f "$RUNNER_TEMP/hoss-backend-tools/hhfctl.tar.gz" | sha256sum --check --strict
+          python3 - "$RUNNER_TEMP/hoss-backend-tools" <<'PY'
+          import pathlib, sys, tarfile
+          root = pathlib.Path(sys.argv[1])
+          with tarfile.open(root / "hhfctl.tar.gz") as archive:
+              files = [m for m in archive if m.isfile() and pathlib.PurePosixPath(m.name).name == "hhfctl"]
+              assert len(files) == 1, "release archive must contain exactly one regular hhfctl"
+              with archive.extractfile(files[0]) as source:
+                  (root / "hhfctl").write_bytes(source.read())
+          PY
+          printf '%s  %s\n' 36fb8aa8d9e48349e09013e5fa4f08f253d0de6a8076947fafa1c12172eafc3f "$RUNNER_TEMP/hoss-backend-tools/hhfctl" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/hoss-backend-tools/kubectl" "$RUNNER_TEMP/hoss-backend-tools/hhfctl"
+          printf '%s\n' "$RUNNER_TEMP/hoss-backend-tools" >> "$GITHUB_PATH"
+      - name: Real backend diagnostic without skips
+        working-directory: appliance/tests
+        env:
+          HOSS_BACKEND_RUNTIME: '1'
+          HOSS_BACKEND_HHFCTL: ${{ runner.temp }}/hoss-backend-tools/hhfctl
+          HOSS_BACKEND_EVIDENCE: ${{ runner.temp }}/hoss-backend-runtime.json
+        run: |
+          set -Eeuo pipefail
+          timeout --kill-after=15s 900s python3 - <<'PYTEST'
+          import json, os, sys, unittest
+          suite = unittest.defaultTestLoader.loadTestsFromName('test_jumpbox_backend_runtime')
+          result = unittest.TextTestRunner(verbosity=2, failfast=True).run(suite)
+          ok = result.wasSuccessful() and result.testsRun and not result.skipped
+          p = os.environ['HOSS_BACKEND_EVIDENCE']
+          if os.path.isfile(p):
+              ev = json.load(open(p))
+              ok = ok and ev['source']['sha'] == os.environ['GITHUB_SHA']
+              ok = ok and ev['hhfctl']['placeholder'] is False
+              ok = ok and not any(ev['cleanup']['remaining_labelled_objects'].values())
+          else:
+              ok = False
+          sys.exit(0 if ok else 1)
+          PYTEST
+      - name: Independent task cleanup and absence
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          for spec in 'container ls -aq' 'volume ls -q' 'network ls -q' 'image ls -q'; do
+            read -r -a args <<< "$spec"
+            kind=${args[0]}
+            ids=$(docker "${args[@]}" --filter label=hossjb-backend)
+            if [ -n "$ids" ]; then
+              if [ "$kind" = network ]; then docker network rm $ids; else docker "$kind" rm -f $ids; fi
+            fi
+            test -z "$(docker "${args[@]}" --filter label=hossjb-backend)"
+          done
+      - name: Preserve sanitized backend evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hoss-backend-runtime-${{ github.sha }}
+          path: ${{ runner.temp }}/hoss-backend-runtime.json
+          if-no-files-found: warn
+          retention-days: 3
   jumpbox-front-runtime:
     name: jumpbox frontend component diagnostic
     if: github.event_name == 'workflow_dispatch' && inputs.front_runtime
