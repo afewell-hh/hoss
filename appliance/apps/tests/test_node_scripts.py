@@ -7,6 +7,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -482,8 +483,17 @@ class FrontTests(unittest.TestCase):
         self.assertIn("CRL Sign", cat)
         self.assertIn("Subject Key Identifier", cat)
         lt = subprocess.run(["openssl", "x509", "-in", leaf, "-noout", "-ext", "keyUsage,extendedKeyUsage,subjectKeyIdentifier,authorityKeyIdentifier,basicConstraints"], capture_output=True, text=True).stdout
-        for want in ("Digital Signature", "TLS Web Server Authentication", "Subject Key Identifier", "keyid:", "CA:FALSE"):
+        for want in ("Digital Signature", "TLS Web Server Authentication", "Subject Key Identifier", "Authority Key Identifier", "CA:FALSE"):
             self.assertIn(want, lt)
+
+        # OpenSSL versions differ in text layout (some print `keyid:` before the hex, some do not), so compare the values:
+        # the leaf's Authority Key Identifier must equal the CA's Subject Key Identifier.
+        def kid(text, label):
+            m = re.search(label + r"\s*:\s*(?:keyid:)?\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){7,})", text)
+            self.assertIsNotNone(m, f"no {label} value in: {text}")
+            return m.group(1).replace(":", "").upper()
+        self.assertEqual(kid(lt, "Authority Key Identifier"), kid(cat, "Subject Key Identifier"))
+        self.assertNotEqual(kid(lt, "Subject Key Identifier"), kid(cat, "Subject Key Identifier"))
 
     def test_old_prototype_ca_without_ca_extensions_fails_closed_with_replacement_guidance(self):
         self.cfg()
