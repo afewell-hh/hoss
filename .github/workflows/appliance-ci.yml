@@ -197,7 +197,7 @@ jobs:
           chmod 0755 "$tools_dir/kubectl"
           export PATH="$tools_dir:$PATH"
           kubectl version --client
-          sudo -n env PATH="$PATH" PYTHONPATH="$GITHUB_WORKSPACE/appliance/apps" TMPDIR="$RUNNER_TEMP/hoss-apps-runtime" \
+          sudo -n env GITHUB_SHA="$GITHUB_SHA" PATH="$PATH" PYTHONPATH="$GITHUB_WORKSPACE/appliance/apps" TMPDIR="$RUNNER_TEMP/hoss-apps-runtime" \
             timeout -k 30 3420 python3 -m hossapps.runtime "$RUNNER_TEMP/hoss-apps-real" \
             --outer-timeout 3300 --evidence "$RUNNER_TEMP/hoss-apps-runtime.json"
       - name: Clean up real application runtime resources
