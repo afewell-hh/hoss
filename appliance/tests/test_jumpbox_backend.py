@@ -157,6 +157,22 @@ class BackendEntry(unittest.TestCase):
         self.assertNotEqual(self.fn(shim + "validate_env; publish_creds").returncode, 0)
         self.assertEqual(open(os.path.join(d, "token")).read().strip(), TOKEN)
 
+    def test_blocked_kubeconfig_is_bounded_inside_operator_context(self):
+        # fake `su` runs the -c script as the current user (the unit tier cannot switch uid); the fake kubectl blocks forever.
+        # The deadline must come from `timeout` inside the script, not from the (capability-less) supervisor.
+        b = os.path.join(self.t, "bin2"); os.makedirs(b)
+        open(os.path.join(b, "su"), "w").write('#!/bin/bash\nexec bash -c "$4"\n')
+        open(os.path.join(b, "kubectl"), "w").write('#!/bin/bash\nexec sleep 300\n')
+        for n in ("su", "kubectl"):
+            os.chmod(os.path.join(b, n), 0o755)
+        os.makedirs(os.path.join(self.t, "h"))
+        t0 = __import__("time").monotonic()
+        r = self.fn("write_kubeconfig; echo rc=$?", PATH=b + os.pathsep + os.environ["PATH"], HOME=os.path.join(self.t, "h"),
+                    HOSS_KUBECONFIG_TIMEOUT="5")
+        self.assertNotIn("rc=0", r.stdout, r.stderr)
+        self.assertLess(__import__("time").monotonic() - t0, 20)
+        self.assertNotIn("run_bounded", open(ENTRY).read())
+
     def test_real_entry_requires_pid1(self):
         r = subprocess.run(["bash", ENTRY], capture_output=True, text=True, timeout=30,
                            env=dict(os.environ, HOSS_UID="20001", HOSS_GEN="gen-one-aaaa"))

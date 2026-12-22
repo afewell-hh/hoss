@@ -102,26 +102,22 @@ publish_creds() {
   done
 }
 
-run_bounded() {   # secs cmd... : own process group, hard deadline, group SIGKILL on timeout
-  local secs=$1 pid i; shift
-  setsid "$@" & pid=$!
-  for ((i = 0; i < secs * 10; i++)); do
-    kill -0 "$pid" 2>/dev/null || { wait "$pid"; return $?; }
-    sleep 0.1
-  done
-  kill -KILL -- "-$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null
-  wait "$pid" 2>/dev/null
-  return 124
-}
-
+# The root supervisor has NO CAP_KILL, so once `su` switches to the operator uid it can neither signal nor reliably poll that
+# process. The deadline is therefore enforced INSIDE the operator context: every operator-file-touching kubectl runs under
+# `timeout -s KILL` as the operator itself (same uid => signalling permitted, no extra capability). su/timeout exit when the
+# child dies, so the supervisor's plain wait returns; worst case ~5 x per-call limit (total ~= KCTIMEOUT).
 # the `hoss` context is (re)written AS the operator (needs SETUID/SETGID only); other contexts in ~/.kube/config are preserved
 write_kubeconfig() {
-  run_bounded "$KCTIMEOUT" su -s /bin/bash "$ACCT" -c '
+  local per=$((KCTIMEOUT / 5)); [ "$per" -ge 1 ] || per=1
+  su -s /bin/bash "$ACCT" -c '
+    T='"$per"'
+    kcx() { timeout -s KILL "$T" kubectl config --kubeconfig "$kc" "$@"; }
     set -e; umask 077; mkdir -p "$HOME/.kube"; kc="$HOME/.kube/config"; d=/run/hoss/etc/cred
-    kubectl config --kubeconfig "$kc" set-cluster hoss --server=https://kubernetes.default.svc:443 --certificate-authority="$d/ca.crt" >/dev/null
-    kubectl config --kubeconfig "$kc" set users.hoss.tokenFile "$d/token" >/dev/null
-    kubectl config --kubeconfig "$kc" set-context hoss --cluster=hoss --user=hoss >/dev/null
-    [ -n "$(kubectl config --kubeconfig "$kc" current-context 2>/dev/null)" ] || kubectl config --kubeconfig "$kc" use-context hoss >/dev/null
+    kcx set-cluster hoss --server=https://kubernetes.default.svc:443 --certificate-authority="$d/ca.crt" >/dev/null
+    kcx set users.hoss.tokenFile "$d/token" >/dev/null
+    kcx set-context hoss --cluster=hoss --user=hoss >/dev/null
+    cur=$(kcx current-context 2>/dev/null) || cur=""
+    [ -n "$cur" ] || kcx use-context hoss >/dev/null
     chmod 0600 "$kc"'
 }
 

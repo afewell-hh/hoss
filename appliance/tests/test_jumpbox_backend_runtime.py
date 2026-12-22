@@ -82,8 +82,8 @@ class BackendFixtureWiring(unittest.TestCase):
         self.assertLess(s.index('"container": ("rm", "-f", "-v")'), s.index("remaining_labelled_objects"))
 
     def test_slot_holder_tracked_before_start_and_outlives_backend_startup(self):
-        s = self.src()
-        body = s[s.index("def start(self"):s.index("def ssh(self")]
+        import inspect
+        body = inspect.getsource(BackendRuntime.start)
         self.assertLess(body.index('cls._track("container", hold)'), body.index('"-v", f"{slot}:/s"'))
         self.assertLess(body.index('"docker", "exec", hold, "mkdir"'), body.index('"--mount", f"type=volume,src={slot},dst=/home/op"'))
 
