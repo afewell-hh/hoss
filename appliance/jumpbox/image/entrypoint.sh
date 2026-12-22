@@ -163,6 +163,7 @@ require_private_pid_ns() {
 # Pre-ledger state (homes or a retired ledger but no $IDENT) is NOT trusted: refuse until the admin purges $DATA/home/* and
 # $DATA/retired-uids (see JUMPBOX.md), because the old homes cannot be associated with a generation.
 IDENT=$DATA/identities; IDENT_HDR='# hoss-jumpbox identities v1'; LEDGER_OK=""
+declare -A DURABLE=()   # operator -> "uid gen" whose ledger association was confirmed flushed by a successful barrier in this process
 ledger_bad() { log "identity state $1: refusing to publish any identity (fail closed)"; return 1; }
 ledger_init() {
   [ -z "$LEDGER_OK" ] || return 0
@@ -208,11 +209,20 @@ identity_admit() {
   rec=$(awk -v n="$n" '$1 == n {print $2, $3}' "$IDENT") || { ledger_bad "ledger unreadable"; return 1; }
   if [ -n "$rec" ]; then
     read -r ouid ogen <<<"$rec"
-    if [ "$ouid" = "$uid" ] && [ "$ogen" = "$gen" ]; then return 0; fi   # same published identity (e.g. container restart)
+    if [ "$ouid" = "$uid" ] && [ "$ogen" = "$gen" ]; then
+      # Matching association: it may be visible only because an earlier persist_replace renamed it but failed its final barrier (or
+      # it predates this process). Admit only after a successful barrier in THIS process, then latch that it is durable.
+      if [ "${DURABLE[$n]:-}" != "$uid $gen" ]; then
+        sync || { log "operator $n refused: identity association not confirmed durable (flush failed)"; return 1; }
+        DURABLE[$n]="$uid $gen"
+      fi
+      return 0
+    fi
     if [ "$ouid" = "$uid" ]; then log "operator $n refused: new generation arrived with the old uid (old home not trusted)"; return 1; fi
     retire_uid "$ouid" || { log "operator $n refused: cannot persist retirement of the previous uid"; return 1; }
   fi
   ledger_put "$n" "$uid" "$gen" || { log "operator $n refused: cannot persist identity association"; return 1; }
+  DURABLE[$n]="$uid $gen"
 }
 provision() {
   local n=$1 uid=$2 item=$3 tmp k

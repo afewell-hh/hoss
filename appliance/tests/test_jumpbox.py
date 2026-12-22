@@ -585,6 +585,24 @@ class SyncPath(unittest.TestCase):
         self.drive(f'FAKE_JSON="{j1}" sync_once\n')   # barrier works again: only now is the identity admitted
         self.assertTrue(self.published())
 
+    def test_persistent_post_rename_failure_never_admits_on_later_polls(self):
+        # Ledger initialised successfully; then the barrier after the association rename fails persistently. The association is
+        # visible in the ledger, but no poll may admit it (no keys, credentials or home) until a barrier succeeds.
+        j0 = self.snapshot("j0", [])
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
+        self.drive(f'FAKE_JSON="{j0}" sync_once\nls "{self.data}/identities" >/dev/null\n'
+                   f'touch "{self.t}/syncfail_post"\n'
+                   f'ledger_init\nFAKE_JSON="{j1}" sync_once\nFAKE_JSON="{j1}" sync_once\nFAKE_JSON="{j1}" sync_once\n')
+        self.assertIn("alice 20001 gen-one-aaaa", open(os.path.join(self.data, "identities")).read())
+        self.assertFalse(self.published())
+        self.assertEqual(os.listdir(os.path.join(self.data, "home")), [])
+        # a restarted container (fresh process) with the failure still present also refuses
+        self.drive(f'FAKE_JSON="{j1}" sync_once\n')
+        self.assertFalse(self.published())
+        os.unlink(os.path.join(self.t, "syncfail_post"))
+        self.drive(f'FAKE_JSON="{j1}" sync_once\n')   # recovery requires a successful barrier
+        self.assertTrue(self.published())
+
     def test_failed_retirement_write_fails_closed_across_restart(self):
         j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
         j2 = self.snapshot("j2", [self.secret("alice", 20003, "gen-two-bbbb", "ssh-ed25519 AAAAkeytwo", "TOKEN-TWO")])
