@@ -1194,7 +1194,3 @@ class RelayHelper(unittest.TestCase):
             self.skipTest("shellcheck not installed")
         r = subprocess.run([sc, "-S", "warning", self.SRC], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout)
-
-
-# #83 step 2: uninstalled admission broker component tests, imported so the existing test_jumpbox run exercises them.
-from test_jumpbox_broker import AdmissionTable, Schema, Live as BrokerLive, MainEntry as BrokerMainEntry  # noqa: E402,F401

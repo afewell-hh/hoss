@@ -12,6 +12,11 @@ on:
       - '.github/workflows/appliance-ci.yml'
   workflow_dispatch:
     inputs:
+      broker_runtime:
+        description: Test the uninstalled broker with real UID, PID namespace and SSH fixtures
+        required: false
+        default: false
+        type: boolean
       jumpbox_runtime:
         description: Run bounded real SSH container and local k3s jumpbox tests
         required: false
@@ -36,6 +41,71 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  jumpbox-broker-runtime:
+    name: jumpbox broker component runtime
+    if: github.event_name == 'workflow_dispatch' && inputs.broker_runtime
+    needs: appliance-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install broker fixture tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml jq openssh-client util-linux
+          python3 --version
+          docker version
+          git rev-parse HEAD
+      - name: Exercise isolated UID, PID 1 and actual SSH transport
+        working-directory: appliance/tests
+        env:
+          HOSS_BROKER_RUNTIME: '1'
+          HOSS_BROKER_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_JUMPBOX_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_BROKER_EVIDENCE: ${{ runner.temp }}/hoss-broker-runtime.json
+          TMPDIR: ${{ runner.temp }}/hoss-broker-work
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$TMPDIR"
+          chmod 0700 "$TMPDIR"
+          timeout --kill-after=20s 600s python3 - <<'PY'
+          import sys, unittest
+          suite = unittest.defaultTestLoader.loadTestsFromName('test_jumpbox_broker_runtime')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)
+          PY
+      - name: Remove broker fixture resources and verify absence
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          for name in $(docker ps -a --format '{{.Names}}'); do
+            case "$name" in hossjb-broker-*) docker rm -f -v "$name";; esac
+          done
+          for name in $(docker volume ls --format '{{.Name}}'); do
+            case "$name" in hossjb-broker-*) docker volume rm -f "$name";; esac
+          done
+          for name in $(docker network ls --format '{{.Name}}'); do
+            case "$name" in hossjb-broker-*) docker network rm "$name";; esac
+          done
+          for tag in $(docker image ls --format '{{.Repository}}:{{.Tag}}'); do
+            case "$tag" in hossjb-broker-*|localhost/hossjb-broker-*) docker image rm -f "$tag";; esac
+          done
+          test -z "$(docker ps -a --format '{{.Names}}' | awk '/^hossjb-broker-/ {print}')"
+          test -z "$(docker volume ls --format '{{.Name}}' | awk '/^hossjb-broker-/ {print}')"
+          test -z "$(docker network ls --format '{{.Name}}' | awk '/^hossjb-broker-/ {print}')"
+          test -z "$(docker image ls --format '{{.Repository}}:{{.Tag}}' | awk '/^(localhost\/)?hossjb-broker-/ {print}')"
+          rm -rf -- "$RUNNER_TEMP/hoss-broker-work"
+          test ! -e "$RUNNER_TEMP/hoss-broker-work"
+      - name: Retain sanitized broker component evidence
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-broker-runtime-${{ github.sha }}
+          path: ${{ runner.temp }}/hoss-broker-runtime.json
+          if-no-files-found: warn
+          retention-days: 3
   jumpbox-runtime:
     name: jumpbox SSH and k3s runtime
     if: github.event_name == 'workflow_dispatch' && inputs.jumpbox_runtime
