@@ -200,8 +200,12 @@ ledger_init() {
       # a host-mounted, still-empty per-operator home filesystem (distinct device, only lost+found) is not legacy state
       local e keep="" hdev; hdev=$(stat -c %d "$DATA/home") || { ledger_bad "cannot inspect homes"; return 1; }
       for e in $out; do
-        if [ -d "$DATA/home/$e" ] && [ "$(stat -c %d "$DATA/home/$e")" != "$hdev" ] \
-           && [ -z "$(find "$DATA/home/$e" -mindepth 1 -maxdepth 1 ! -name 'lost+found' | head -n 1)" ]; then continue; fi
+        if [ -d "$DATA/home/$e" ] && [ "$(stat -c %d "$DATA/home/$e")" != "$hdev" ]; then
+          # enumeration failure (e.g. an operator-owned 0700 surviving slot we cannot read) is NOT emptiness: fail closed
+          local fo; fo=$(find "$DATA/home/$e" -mindepth 1 -maxdepth 1 ! -name 'lost+found' 2>/dev/null); local frc=$?
+          [ "$frc" -eq 0 ] || { ledger_bad "cannot inspect surviving home slot (inaccessible); refusing to initialise a new ledger over it"; return 1; }
+          [ -z "$fo" ] && continue
+        fi
         keep="$keep $e"
       done
       out=${keep# }
@@ -281,9 +285,10 @@ home_handover() {   # after the mode is 0700 and the identity is admitted: hand 
 # capacity that no operator process can consume). Set as a HARD limit before sshd starts; operators cannot raise it (no
 # CAP_SYS_RESOURCE). Aggregate per-identity memory/CPU cannot be enforced without cgroups (see JUMPBOX.md).
 start_sshd_limited() {   # MUST be called in its own subshell: it execs sshd (so $! is sshd itself) and exits 1 if a limit cannot be set
-  ulimit -H -u "${HOSS_OP_NPROC:-256}" && ulimit -S -u "${HOSS_OP_NPROC:-256}" \
-    && ulimit -H -n "${HOSS_OP_NOFILE:-1024}" && ulimit -S -n "${HOSS_OP_NOFILE:-1024}" \
-    && ulimit -H -c 0 && ulimit -S -c 0 || { log "cannot apply per-identity limits; refusing to start sshd"; exit 1; }
+  # soft first, then hard: lowering the hard limit below an inherited higher soft limit fails with EINVAL
+  ulimit -S -u "${HOSS_OP_NPROC:-256}" && ulimit -H -u "${HOSS_OP_NPROC:-256}" \
+    && ulimit -S -n "${HOSS_OP_NOFILE:-1024}" && ulimit -H -n "${HOSS_OP_NOFILE:-1024}" \
+    && ulimit -S -c 0 && ulimit -H -c 0 || { log "cannot apply per-identity limits; refusing to start sshd"; exit 1; }
   exec /usr/sbin/sshd -D -e -f /etc/hoss/sshd_config
 }
 provision() {

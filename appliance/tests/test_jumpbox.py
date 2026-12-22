@@ -557,6 +557,34 @@ class SyncPath(unittest.TestCase):
         self.drive(f'ledger_init; echo "rc=$?" >> "{self.log}"\n')
         self.assertIn("rc=0", open(self.log).read())
 
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses the 0000 mode used to model an inaccessible slot")
+    def test_inaccessible_surviving_slot_blocks_ledger_initialisation(self):
+        # control PVC replaced (no ledger, no retired file) but an operator-owned unreadable slot survives on the home volume:
+        # enumeration failure must NOT be read as "empty"; nothing is initialised, so a same-uid Secret cannot inherit it.
+        slot = os.path.join(self.data, "home", "alice.20001")
+        os.makedirs(slot)
+        os.chmod(slot, 0o000)
+        self.addCleanup(os.chmod, slot, 0o700)
+        shim = 'stat() { if [ "$1 $2" = "-c %d" ] && [ "${3##*/}" = "alice.20001" ]; then echo 999999; else command stat "$@"; fi; }\n'
+        self.drive(shim + f'ledger_init; echo "rc=$?" >> "{self.log}"\n')
+        self.assertIn("rc=1", open(self.log).read())
+        self.assertFalse(os.path.exists(os.path.join(self.data, "identities")), "ledger must not be created over an uninspectable home")
+        j = self.snapshot("jr", [self.secret("alice", 20001, "gen-two-bbbb", "ssh-ed25519 AAAAnew", "TOKEN-NEW")])
+        self.drive(shim + f'FAKE_JSON="{j}" sync_once\n')
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "keys", "alice")), "UID reuse over a surviving home must publish nothing")
+
+    def test_limits_apply_with_inherited_high_soft_limits(self):
+        # soft limits are lowered before hard ones, so an inherited soft limit above the target cannot make the hard-limit drop fail
+        text = open(self.SRC).read()
+        start = text.index("start_sshd_limited() {")
+        body = text[start:text.index("exec /usr/sbin/sshd", start)]
+        script = ('log() { echo "$*"; }\nulimit -S -n "$(ulimit -Hn)" 2>/dev/null\n'   # soft raised to (inherited) hard: above the 512 target
+                  + body + '\n  echo "applied n=$(ulimit -Sn)/$(ulimit -Hn) u=$(ulimit -Su)/$(ulimit -Hu)"\n}\n( start_sshd_limited )\n')
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, HOSS_OP_NPROC="200", HOSS_OP_NOFILE="512"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("applied n=512/512 u=200/200", r.stdout)
+
     def test_home_exhaustion_does_not_block_control_records(self):
         # the ledger/retirement live under $DATA, not under $DATA/home: a refused home allocation (fixture: unwritable home) must not
         # stop the control ledger from being written
