@@ -21,9 +21,9 @@ test-build:
 	cd tests && $(PY) -m unittest test_build
 
 test-jumpbox:
-	cd tests && $(PY) -m unittest test_jumpbox test_jumpbox_host test_jumpbox_broker
-	bash -n jumpbox/host/hoss-jumpbox jumpbox/image/entrypoint.sh jumpbox/image/build-image.sh
-	@if command -v shellcheck >/dev/null 2>&1; then shellcheck -S warning jumpbox/host/hoss-jumpbox jumpbox/image/entrypoint.sh jumpbox/image/build-image.sh; \
+	cd tests && $(PY) -m unittest test_jumpbox test_jumpbox_host test_jumpbox_broker test_jumpbox_topology
+	bash -n jumpbox/host/hoss-topology jumpbox/host/hoss-jumpbox jumpbox/image/entrypoint.sh jumpbox/image/build-image.sh
+	@if command -v shellcheck >/dev/null 2>&1; then shellcheck -S warning jumpbox/host/hoss-topology jumpbox/host/hoss-jumpbox jumpbox/image/entrypoint.sh jumpbox/image/build-image.sh; \
 	else echo "NOTE: shellcheck is not installed; jumpbox shell lint NOT run"; fi
 
 lint-installer:
