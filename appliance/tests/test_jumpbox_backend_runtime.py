@@ -462,7 +462,7 @@ subjects: [{{kind: ServiceAccount, name: {cls.sa}, namespace: default}}]
 
     def test_blocked_kubeconfig_is_bounded_across_uid_transition(self):
         # a retained operator-owned ~/.kube/config that is a FIFO with no writer: the real `kubectl config` open() blocks forever
-        prep = f"mkdir /s/.kube && mkfifo /s/.kube/config && chown -R {UID}:{UID} /s/.kube && chmod 0700 /s/.kube && chmod 0600 /s/.kube/config"
+        prep = f"mkdir /s/.kube && mkfifo /s/.kube/config && chmod 0700 /s/.kube && chmod 0600 /s/.kube/config && chown {UID}:{UID} /s/.kube/config /s/.kube"
         t0 = time.time()
         nm = self.start("blk", env={"HOSS_KUBECONFIG_TIMEOUT": "50"}, prep=prep)     # per-call limit 10s
         entered, op_caps, sshd_seen = None, None, False
