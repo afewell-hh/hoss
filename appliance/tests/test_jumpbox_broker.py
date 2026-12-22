@@ -1,0 +1,339 @@
+"""#83 step 2: the (uninstalled) front admission broker `jumpbox/image/hoss_broker.py`.
+
+Benign library-level tests: real Unix sockets with real SO_PEERCRED, real descriptors, real owned children (sleep/cat/sh only).
+NOT proved here (needs lead's pinned-image/root test): root/UID separation between caller, broker and transport uid; PID-1 private
+namespace teardown on broker death; PR_SET_PDEATHSIG ordering after setuid; real OpenSSH transport. Same-uid fixtures cannot prove those.
+"""
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+from helpers import ROOT
+
+JB = os.path.join(ROOT, "jumpbox")
+SRC = os.path.join(JB, "image", "hoss_broker.py")
+_spec = importlib.util.spec_from_file_location("hoss_broker", SRC)
+B = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(B)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        return "Z" not in open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return False
+
+
+class AdmissionTable(unittest.TestCase):
+    def test_per_peer_and_identity_caps(self):
+        a = B.Admission(4, 8)
+        toks = [object() for _ in range(5)]
+        self.assertEqual([a.try_admit(1, t) for t in toks[:4]], [None] * 4)
+        self.assertEqual(a.try_admit(1, toks[4]), "busy")
+        a.release(1, toks[0])
+        self.assertIsNone(a.try_admit(1, toks[4]))
+        for u in range(2, 9):
+            self.assertIsNone(a.try_admit(u, object()))
+        self.assertEqual(len(a.live), 8)
+        self.assertEqual(a.try_admit(99, object()), "identities")
+        self.assertNotIn(99, a.live)
+
+
+class Schema(unittest.TestCase):
+    def test_valid_and_forged_messages(self):
+        ok = lambda m: B.validate_message(json.dumps(m).encode())
+        self.assertEqual(ok({"v": 1, "cmd": None, "tty": False}), (None, False, None))
+        self.assertEqual(ok({"v": 1, "cmd": "id", "tty": True}), ("id", True, None))
+        for bad in ({"v": 1, "cmd": None, "tty": False, "uid": 20001}, {"v": 1, "cmd": None, "tty": False, "target": "x"},
+                    {"v": 1, "cmd": None}, {"v": 2, "cmd": None, "tty": False}, {"v": True, "cmd": None, "tty": False},
+                    {"v": 1, "cmd": 5, "tty": False}, {"v": 1, "cmd": None, "tty": 1}, {"v": 1, "cmd": "a\0b", "tty": False},
+                    {"v": 1, "cmd": "x" * (B.MAX_CMD + 1), "tty": False}, [], "x", None):
+            self.assertIsNotNone(ok(bad)[2], bad)
+        self.assertEqual(B.validate_message(b"x" * (B.MAX_MSG + 1))[2], "too_large")
+        self.assertEqual(B.validate_message(b"{not json")[2], "bad_message")
+        self.assertEqual(B.validate_message(b"[" * 100000)[2] in ("bad_message", "too_large"), True)
+
+
+class Live(unittest.TestCase):
+    """A broker running in a thread on a socket under a private temp dir; transport = controlled sleep/cat/sh executables."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-broker-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.sock = os.path.join(self.t, "b.sock")
+        self.me = os.getuid()
+        self.script = ["/bin/sleep", "60"]
+        self.broker = None
+        self.th = None
+        self.socks = []
+        self.addCleanup(self.teardown)
+        self.seen = []
+
+    def start(self, allowed=None, **kw):
+        def argv_for(uid, cmd, tty):
+            self.seen.append((uid, cmd, tty))
+            return list(self.script)
+        kw.setdefault("grace", 1.0)
+        self.broker = B.Broker(self.sock, argv_for, allowed or (lambda u: u == self.me), min_uid=0, **kw)
+        self.th = threading.Thread(target=self.broker.run, daemon=True)
+        self.th.start()
+
+    def teardown(self):
+        for s in self.socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+        if self.broker:
+            self.broker.stop()
+            self.th.join(timeout=20)
+
+    def fds3(self):
+        pairs = [os.pipe(), os.pipe(), os.pipe()]
+        # transport side: stdin read end, stdout/stderr write ends; test keeps the other ends
+        child = [pairs[0][0], pairs[1][1], pairs[2][1]]
+        mine = [pairs[0][1], pairs[1][0], pairs[2][0]]
+        return child, mine
+
+    def open_session(self, cmd=None, tty=False):
+        child, mine = self.fds3()
+        try:
+            s, rep = B.request(self.sock, cmd, tty, child)
+        finally:
+            for fd in child:
+                os.close(fd)
+        self.socks.append(s)
+        return s, rep, mine
+
+    def wait_for(self, pred, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            if pred():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def pids(self):
+        return sorted(self.broker.children)
+
+    # -- identity / schema over the real socket -------------------------------------------------------------------------------
+    def test_peer_identity_comes_from_so_peercred_and_unlisted_uid_is_denied(self):
+        self.start(allowed=lambda u: u == self.me + 12345)
+        s, rep, mine = self.open_session()
+        self.assertEqual(rep, {"error": "denied"})
+        self.assertEqual(self.seen, [])
+        self.assertEqual(self.broker.children, {})
+        os.close  # descriptors we kept are plain pipe ends; close them
+        for fd in mine:
+            os.close(fd)
+
+    def test_forged_fields_and_bad_shapes_are_rejected_without_spawning(self):
+        self.start()
+        for raw in (json.dumps({"v": 1, "cmd": None, "tty": False, "uid": 0}).encode(),
+                    json.dumps({"v": 1, "cmd": None, "tty": False, "pid": 1, "target": "evil"}).encode(),
+                    b"{broken", b"x" * (B.MAX_MSG + 50)):
+            child, mine = self.fds3()
+            try:
+                s, rep = B.request(self.sock, None, False, child, raw=raw)
+            finally:
+                for fd in child + mine:
+                    os.close(fd)
+            s.close()
+            self.assertIn("error", rep, raw[:20])
+        self.assertEqual(self.seen, [])
+        self.assertEqual(self.broker.children, {})
+
+    def test_wrong_descriptor_counts_are_rejected_and_closed(self):
+        self.start()
+        for n in (0, 1, 2, 4, 5):
+            ps = [os.pipe() for _ in range(max(n, 1))]
+            fds = [p[0] for p in ps][:n]
+            before = len(os.listdir("/proc/self/fd"))
+            try:
+                if n == 0:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.connect(self.sock)
+                    s.send(json.dumps({"v": 1, "cmd": None, "tty": False}).encode())
+                    rep = B.read_reply(s)
+                else:
+                    s, rep = B.request(self.sock, None, False, fds)
+            finally:
+                s.close()
+            self.assertIn("error", rep, n)
+            for p in ps:
+                for fd in p:
+                    os.close(fd)
+            # the broker must not have leaked the received descriptors into its own table
+            self.assertTrue(self.wait_for(lambda: len(os.listdir("/proc/self/fd")) <= before + 2), n)
+        self.assertEqual(self.seen, [])
+
+    def test_pending_connections_are_bounded_and_time_out(self):
+        self.start()
+        idle = []
+        for _ in range(B.MAX_PENDING + 6):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(self.sock)
+            idle.append(s)
+            self.socks.append(s)
+        self.assertTrue(self.wait_for(lambda: len(self.broker.pending) <= B.MAX_PENDING))
+        old = B.PENDING_TIMEOUT
+        self.assertTrue(self.wait_for(lambda: len(self.broker.pending) == 0, timeout=B.PENDING_TIMEOUT + 10), "pending conns never expired")
+        self.assertEqual(old, B.PENDING_TIMEOUT)
+
+    # -- transport I/O, exit status -------------------------------------------------------------------------------------------
+    def test_descriptors_reach_the_owned_child_and_exit_status_is_returned(self):
+        self.script = ["/bin/sh", "-c", "cat; echo err >&2; exit 7"]
+        self.start()
+        s, rep, mine = self.open_session(cmd="whatever with spaces; $(id)", tty=False)
+        self.assertEqual(rep, {"ok": True})
+        self.assertEqual(self.seen, [(self.me, "whatever with spaces; $(id)", False)])
+        os.write(mine[0], b"hello\n")
+        os.close(mine[0])
+        self.assertEqual(os.read(mine[1], 100), b"hello\n")
+        end = B.read_reply(s)
+        self.assertEqual(end, {"exit": 7})
+        self.assertEqual(os.read(mine[2], 100), b"err\n")
+        self.assertTrue(self.wait_for(lambda: self.broker.adm.count(self.me) == 0))
+        for fd in mine[1:]:
+            os.close(fd)
+
+    # -- admission lifetime -----------------------------------------------------------------------------------------------------
+    def test_four_held_fifth_refused_then_slot_returns_only_after_child_is_gone(self):
+        self.start()
+        held = [self.open_session() for _ in range(4)]
+        for _, rep, _m in held:
+            self.assertEqual(rep, {"ok": True})
+        pids = self.pids()
+        self.assertEqual(len(pids), 4)
+        s5, rep5, m5 = self.open_session()
+        self.assertEqual(rep5, {"error": "busy"})
+        self.assertEqual(self.broker.adm.count(self.me), 4)
+        for p in pids:
+            self.assertTrue(alive(p))
+        # a client "release"-looking message is ignored: still 4, all alive
+        held[0][0].send(b'{"release": true}\n')
+        time.sleep(0.5)
+        self.assertEqual(self.broker.adm.count(self.me), 4)
+        # client EOF cancels exactly that transport; the slot returns only after the child is reaped
+        victim = pids[0]
+        held[1][0].close()
+        gone = [p for p in pids if not self.wait_for(lambda p=p: alive(p), 0.01)]
+        self.assertTrue(self.wait_for(lambda: self.broker.adm.count(self.me) == 3))
+        dead = [p for p in pids if not alive(p)]
+        self.assertEqual(len(dead), 1, (pids, dead))
+        for p in set(pids) - set(dead):
+            self.assertTrue(alive(p), "unrelated transport was terminated")
+        s6, rep6, m6 = self.open_session()
+        self.assertEqual(rep6, {"ok": True})
+        for m in [m5, m6] + [h[2] for h in held]:
+            for fd in m:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        del victim, gone
+
+    def test_disconnect_does_not_release_until_a_term_ignoring_transport_is_gone(self):
+        self.script = ["/bin/sh", "-c", "trap '' TERM; while :; do sleep 0.2; done"]
+        self.start(grace=1.5)
+        s, rep, mine = self.open_session()
+        self.assertEqual(rep, {"ok": True})
+        (pid,) = self.pids()
+        time.sleep(0.5)
+        s.close()
+        time.sleep(0.5)
+        self.assertTrue(alive(pid), "transport must outlive the disconnect until escalation")
+        self.assertEqual(self.broker.adm.count(self.me), 1, "slot released before the owned child exited")
+        self.assertTrue(self.wait_for(lambda: not alive(pid), 15))
+        self.assertTrue(self.wait_for(lambda: self.broker.adm.count(self.me) == 0))
+        for fd in mine:
+            os.close(fd)
+
+    def test_shutdown_terminates_only_owned_children(self):
+        self.start()
+        unrelated = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(lambda: (unrelated.kill(), unrelated.wait()))
+        a, ra, ma = self.open_session()
+        b, rb, mb = self.open_session()
+        pids = self.pids()
+        self.assertEqual(len(pids), 2)
+        self.broker.stop()
+        self.th.join(timeout=20)
+        self.assertFalse(self.th.is_alive())
+        for p in pids:
+            self.assertTrue(self.wait_for(lambda p=p: not alive(p), 5))
+        self.assertEqual(self.broker.children, {})
+        self.assertIsNone(unrelated.poll(), "an unrelated process was terminated")
+        for m in (ma, mb):
+            for fd in m:
+                os.close(fd)
+
+    def test_group_leftovers_are_removed_when_the_leader_exits(self):
+        marker = os.path.join(self.t, "grandchild.pid")
+        self.script = ["/bin/sh", "-c", f"sleep 61 & echo $! > {marker}; exit 0"]
+        self.start()
+        s, rep, mine = self.open_session()
+        self.assertEqual(B.read_reply(s), {"exit": 0})
+        gc = int(open(marker).read())
+        self.assertTrue(self.wait_for(lambda: not alive(gc), 5), "group member survived the transport leader")
+        for fd in mine:
+            os.close(fd)
+
+
+class MainEntry(unittest.TestCase):
+    def test_main_takes_no_arguments_and_refuses_outside_pid1(self):
+        r = subprocess.run([sys.executable, "-I", SRC, "--socket", "/tmp/x"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 64, r.stderr)
+        env = dict(os.environ, SOCK_PATH="/tmp/x", RELAY_DIR="/tmp", TRANSPORT_UID="0")
+        r = subprocess.run([sys.executable, "-I", SRC], capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(r.returncode, 78, r.stderr)        # this test process is not PID 1 of a private namespace
+        self.assertIn("PID 1", r.stderr)
+
+    def test_fixed_constants_no_overrides_and_not_installed(self):
+        s = open(SRC).read()
+        for c in ('CONTROL_ROOT = "/run/hoss/front"', 'SOCK_PATH = SOCK_DIR + "/broker.sock"', 'SSH_BIN = "/usr/bin/ssh"'):
+            self.assertIn(c, s)
+        main = s[s.index("def main("):]
+        self.assertNotIn("os.environ", main)
+        self.assertNotIn("socket.AF_INET", s)
+        for f in ("Containerfile", "sshd_config", "entrypoint.sh", "build-image.sh"):
+            self.assertNotIn("hoss_broker", open(os.path.join(JB, "image", f)).read(), f)
+        self.assertNotIn("hoss_broker", open(os.path.join(JB, "host", "manifests.yaml")).read())
+
+    def test_argv_for_is_fixed_and_command_is_one_argument(self):
+        argv = B.make_argv_for("/r", "/usr/bin/ssh")(20001, "-oProxyCommand=x; $(id)", False)
+        self.assertEqual(argv[-3:], ["--", "backend", "-oProxyCommand=x; $(id)"])
+        self.assertEqual(argv[1:3], ["-F", "/r/20001.conf"])
+        self.assertIn("StrictHostKeyChecking=yes", argv)
+        self.assertEqual(B.make_argv_for("/r", "/usr/bin/ssh")(20001, None, True)[-2:], ["--", "backend"])
+
+    def test_route_table_requires_control_owned_complete_triples(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.chmod(d, 0o755)
+            for u in ("20001", "20002"):
+                for e in ("conf", "key", "kh"):
+                    if u == "20002" and e == "kh":
+                        continue
+                    p = os.path.join(d, f"{u}.{e}")
+                    open(p, "w").write("x\n")
+                    os.chmod(p, 0o640)
+            self.assertEqual(B.load_routes(d, owner=os.getuid()), {20001})
+            os.chmod(os.path.join(d, "20001.key"), 0o644)
+            self.assertEqual(B.load_routes(d, owner=os.getuid()), set())
+            self.assertRaises(OSError, B.load_routes, d, os.getuid() + 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

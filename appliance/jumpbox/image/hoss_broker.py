@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""HOSS front admission broker (#83 step 2). NOT INSTALLED: not referenced by the Containerfile, entrypoint, sshd_config or manifests.
+installed=false; the resource-isolation architecture is INCOMPLETE (see docs/appliance/JUMPBOX-ARCHITECTURE-CHECKPOINT.md).
+
+The broker owns the real SSH transport child (standard OpenSSH, fixed argv) for each relayed session and releases a per-peer admission
+only after waitpid() confirmed that the child it spawned exited. Rules:
+
+* Peer identity = Unix SO_PEERCRED of the connecting socket. Nothing in the message (uid, route, target, path, pid) is trusted;
+  a message carrying any extra field is rejected.
+* The backend is selected only by the broker's own route table (loaded once from control-owned files); the caller supplies at most the
+  original command (one bounded string) and tty flag, plus exactly three descriptors (stdin, stdout, stderr).
+* Local IPC only: one SOCK_STREAM Unix socket under a checked fixed control root; one message (<= MAX_MSG bytes) carrying exactly NFDS
+  SCM_RIGHTS descriptors; no TCP. Pending (not yet read) connections are bounded and time out.
+* Admission: <= MAX_PER_PEER live transports per uid, <= MAX_IDENTITIES distinct uids with live transports. A client "release" is never
+  honoured; client EOF cancels its transport (SIGTERM to the owned process group, bounded escalation to SIGKILL) and the slot is freed
+  only after the child was reaped.
+* Lifecycle: production main() refuses to run unless it is PID 1 of a private PID namespace, so if the broker dies the kernel tears down
+  every transport before a restarted frontend can accept anything. PR_SET_PDEATHSIG (set AFTER the uid/gid change, parent re-checked)
+  is defence in depth only and is NOT relied on for accounting.
+
+Python 3 standard library only. Library classes take explicit fixture dependencies (getpeer, argv_for, allowed, confine); the production
+entry main() takes no arguments and reads no path/uid/target from argv or the environment.
+"""
+import array
+import ctypes
+import json
+import os
+import selectors
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+MAX_MSG = 4096
+MAX_CMD = 2048
+NFDS = 3
+MAX_PER_PEER = 4
+MAX_IDENTITIES = 8
+MAX_PENDING = 16
+PENDING_TIMEOUT = 5.0
+GRACE = 3.0
+MIN_UID = 20001
+
+# fixed production constants (main() uses ONLY these)
+CONTROL_ROOT = "/run/hoss/front"
+SOCK_DIR = CONTROL_ROOT + "/broker"
+SOCK_PATH = SOCK_DIR + "/broker.sock"
+RELAY_DIR = CONTROL_ROOT + "/relay"
+SSH_BIN = "/usr/bin/ssh"
+TRANSPORT_UID = 19001   # dedicated trusted transport uid, disjoint from operator/backend uids (provisioning is NOT done here)
+TRANSPORT_GID = 19001
+PR_SET_PDEATHSIG = 1
+
+
+def _close_all(fds):
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def peer_uid(conn):
+    """The ONLY source of caller identity: kernel-reported credentials of the connected socket."""
+    cred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    _pid, uid, _gid = __import__("struct").unpack("3i", cred)
+    return uid
+
+
+class Admission:
+    def __init__(self, per_peer=MAX_PER_PEER, identities=MAX_IDENTITIES):
+        self.per_peer, self.identities, self.live = per_peer, identities, {}
+
+    def try_admit(self, uid, token):
+        """None when admitted, else 'busy' (peer at its limit) or 'identities' (too many distinct identities)."""
+        s = self.live.get(uid)
+        if s is None:
+            if len(self.live) >= self.identities:
+                return "identities"
+            s = set()
+        if len(s) >= self.per_peer:
+            return "busy"
+        s.add(token)
+        self.live[uid] = s
+        return None
+
+    def release(self, uid, token):
+        s = self.live.get(uid)
+        if s is not None:
+            s.discard(token)
+            if not s:
+                del self.live[uid]
+
+    def count(self, uid):
+        return len(self.live.get(uid, ()))
+
+
+def validate_message(data):
+    """(cmd, tty, None) or (None, None, reason). Exact schema {"v":1,"cmd":null|str,"tty":bool}; bounded; nothing else accepted."""
+    if len(data) > MAX_MSG:
+        return None, None, "too_large"
+    try:
+        m = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None, None, "bad_message"
+    if not isinstance(m, dict) or set(m) != {"v", "cmd", "tty"}:
+        return None, None, "bad_schema"
+    if type(m["v"]) is not int or m["v"] != 1 or type(m["tty"]) is not bool:
+        return None, None, "bad_schema"
+    c = m["cmd"]
+    if c is not None and (not isinstance(c, str) or len(c) > MAX_CMD or "\0" in c):
+        return None, None, "bad_cmd"
+    return c, m["tty"], None
+
+
+def recv_request(conn):
+    """One bounded recvmsg: (data, fds, reason). Descriptors are always returned (or already closed) so the caller can close them."""
+    try:
+        data, anc, flags, _ = conn.recvmsg(MAX_MSG + 1, socket.CMSG_SPACE((NFDS + 1) * 4), socket.MSG_CMSG_CLOEXEC)
+    except OSError:
+        return b"", [], "io"
+    fds = []
+    for lvl, typ, d in anc:
+        if lvl == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+            a = array.array("i")
+            a.frombytes(d[:len(d) - (len(d) % a.itemsize)])
+            fds.extend(a)
+    if flags & socket.MSG_CTRUNC:       # more descriptors than allowed: the kernel closed the excess, close the rest
+        _close_all(fds)
+        return data, [], "too_many_fds"
+    if flags & socket.MSG_TRUNC or len(data) > MAX_MSG:
+        _close_all(fds)
+        return data, [], "too_large"
+    if not data:
+        _close_all(fds)
+        return data, [], "empty"
+    if len(fds) != NFDS:
+        _close_all(fds)
+        return data, [], "bad_fd_count"
+    return data, fds, None
+
+
+class _Child:
+    def __init__(self, proc, uid, conn):
+        self.proc, self.pid, self.uid, self.conn = proc, proc.pid, uid, conn
+        self.term_at = None
+        self.killed = False
+
+
+class Broker:
+    def __init__(self, sock_path, argv_for, allowed, getpeer=peer_uid, min_uid=MIN_UID, grace=GRACE, confine=None,
+                 reap_orphans=False, per_peer=MAX_PER_PEER, identities=MAX_IDENTITIES, listener=None):
+        """argv_for(uid, cmd, tty) -> fixed transport argv; allowed(uid) -> bool (the control-owned route table);
+        confine=(uid, gid) drops to the dedicated transport identity before exec (None in library tests)."""
+        self.argv_for, self.allowed, self.getpeer, self.min_uid, self.grace = argv_for, allowed, getpeer, min_uid, grace
+        self.confine, self.reap_orphans = confine, reap_orphans
+        self.adm = Admission(per_peer, identities)
+        self.children, self.pending = {}, {}
+        self.sel = selectors.DefaultSelector()
+        self._stop = False
+        self.pid = os.getpid()
+        if listener is None:
+            listener = self._listen(sock_path)
+        self.listener = listener
+        self.listener.setblocking(False)
+        self.sel.register(self.listener, selectors.EVENT_READ, ("accept", None))
+
+    @staticmethod
+    def _listen(path):
+        d = os.path.dirname(path)
+        if os.path.islink(d) or not os.path.isdir(d):
+            raise OSError("broker socket directory missing or a symlink")
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o000)
+        try:
+            s.bind(path)
+        finally:
+            os.umask(old)
+        os.chmod(path, 0o666)           # access is decided by SO_PEERCRED + route table, not by file mode
+        s.listen(MAX_PENDING)
+        return s
+
+    def stop(self):
+        self._stop = True
+
+    # -- reply ------------------------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _reply(conn, obj):
+        try:
+            conn.setblocking(False)
+            conn.send((json.dumps(obj) + "\n").encode())
+        except OSError:
+            pass
+
+    def _reject(self, conn, reason, fds=()):
+        _close_all(fds)
+        self._reply(conn, {"error": reason})
+        conn.close()
+
+    # -- accept / request -------------------------------------------------------------------------------------------------------
+    def _accept(self):
+        try:
+            conn, _ = self.listener.accept()
+        except (BlockingIOError, InterruptedError, OSError):
+            return
+        if len(self.pending) >= MAX_PENDING:
+            conn.close()
+            return
+        conn.setblocking(False)
+        self.pending[conn] = time.monotonic() + PENDING_TIMEOUT
+        self.sel.register(conn, selectors.EVENT_READ, ("pending", None))
+
+    def _expire_pending(self):
+        now = time.monotonic()
+        for conn, dl in list(self.pending.items()):
+            if now >= dl:
+                self._drop_pending(conn)
+                conn.close()
+
+    def _drop_pending(self, conn):
+        self.pending.pop(conn, None)
+        try:
+            self.sel.unregister(conn)
+        except (KeyError, ValueError):
+            pass
+
+    def _request(self, conn):
+        self._drop_pending(conn)
+        try:
+            uid = self.getpeer(conn)
+        except OSError:
+            conn.close()
+            return
+        data, fds, reason = recv_request(conn)
+        if reason:
+            return self._reject(conn, reason, fds)
+        cmd, tty, reason = validate_message(data)
+        if reason:
+            return self._reject(conn, reason, fds)
+        if uid < self.min_uid or not self.allowed(uid):
+            return self._reject(conn, "denied", fds)
+        token = object()
+        why = self.adm.try_admit(uid, token)
+        if why:
+            return self._reject(conn, why, fds)
+        try:
+            proc = self._spawn(uid, cmd, tty, fds)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.adm.release(uid, token)
+            return self._reject(conn, "spawn_failed", fds)
+        _close_all(fds)                  # the child owns its copies now
+        rec = _Child(proc, uid, conn)
+        rec.token = token
+        self.children[proc.pid] = rec
+        self._reply(conn, {"ok": True})
+        self.sel.register(conn, selectors.EVENT_READ, ("active", rec))
+
+    def _spawn(self, uid, cmd, tty, fds):
+        argv = self.argv_for(uid, cmd, tty)
+        env = {"PATH": "/usr/bin:/bin", "LANG": "C", "TERM": "xterm"}
+        parent, confine = self.pid, self.confine
+        libc = ctypes.CDLL(None, use_errno=True) if confine else None
+
+        def pre():
+            # order matters: drop identity first (setuid can clear PDEATHSIG), then arm PDEATHSIG, then re-check the parent
+            os.setgroups([])
+            os.setgid(confine[1])
+            os.setuid(confine[0])
+            libc.prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+            if os.getppid() != parent:
+                os._exit(127)
+        return subprocess.Popen(argv, stdin=fds[0], stdout=fds[1], stderr=fds[2], env=env, close_fds=True, start_new_session=True,
+                                preexec_fn=pre if confine else None)
+
+    # -- lifecycle ----------------------------------------------------------------------------------------------------------------
+    def _killpg(self, rec, sig):
+        try:
+            os.killpg(rec.pid, sig)     # only a process group this broker created (start_new_session) and has not yet reaped
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def cancel(self, rec):
+        if rec.term_at is None:
+            rec.term_at = time.monotonic()
+            self._killpg(rec, signal.SIGTERM)
+            try:
+                self.sel.unregister(rec.conn)
+            except (KeyError, ValueError):
+                pass
+
+    def _escalate(self):
+        now = time.monotonic()
+        for rec in self.children.values():
+            if rec.term_at is not None and not rec.killed and now - rec.term_at >= self.grace:
+                rec.killed = True
+                self._killpg(rec, signal.SIGKILL)
+
+    def _finish(self, rec, status):
+        self.children.pop(rec.pid, None)
+        code = os.waitstatus_to_exitcode(status)
+        rec.proc.returncode = code      # keep subprocess from ever waitpid()-ing this pid itself
+        self.adm.release(rec.uid, rec.token)   # release ONLY here, after waitpid confirmed the owned child exited
+        try:
+            self.sel.unregister(rec.conn)
+        except (KeyError, ValueError):
+            pass
+        self._reply(rec.conn, {"exit": code})
+        rec.conn.close()
+
+    def _reap(self):
+        for pid, rec in list(self.children.items()):
+            try:
+                r = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                self._finish(rec, 0)
+                continue
+            if r is None:
+                continue
+            self._killpg(rec, signal.SIGKILL)    # leader exited (not yet reaped, pgid still reserved): remove leftovers
+            try:
+                _, st = os.waitpid(pid, 0)
+            except ChildProcessError:
+                st = 0
+            self._finish(rec, st)
+        if self.reap_orphans:            # PID 1 duty: reap re-parented orphans, never the owned children's accounting
+            while True:
+                try:
+                    pid, st = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if pid == 0:
+                    break
+                rec = self.children.get(pid)
+                if rec:
+                    self._finish(rec, st)
+
+    def poll(self, timeout=0.1):
+        for key, _ in self.sel.select(timeout):
+            kind, rec = key.data
+            if kind == "accept":
+                self._accept()
+            elif kind == "pending":
+                self._request(key.fileobj)
+            elif kind == "active":
+                try:
+                    d = key.fileobj.recv(64)   # anything the client sends is ignored: it is never proof of anything
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    d = b""
+                if not d:
+                    self.cancel(rec)
+        self._expire_pending()
+        self._escalate()
+        self._reap()
+
+    def run(self):
+        while not self._stop:
+            self.poll()
+        self.shutdown()
+
+    def shutdown(self, deadline=None):
+        """Stop accepting, terminate ONLY owned process groups, escalate, wait for every owned child, then forget them."""
+        try:
+            self.sel.unregister(self.listener)
+        except (KeyError, ValueError):
+            pass
+        self.listener.close()
+        for conn in list(self.pending):
+            self._drop_pending(conn)
+            conn.close()
+        for rec in list(self.children.values()):
+            self.cancel(rec)
+        end = time.monotonic() + (deadline if deadline is not None else self.grace + 5)
+        while self.children and time.monotonic() < end:
+            self._escalate()
+            self._reap()
+            time.sleep(0.02)
+        for rec in list(self.children.values()):    # last resort
+            self._killpg(rec, signal.SIGKILL)
+        while self.children and time.monotonic() < end + 2:
+            self._reap()
+            time.sleep(0.02)
+
+
+# -- client helper (used by tests and by the future front ForceCommand helper) ----------------------------------------------------
+def read_reply(sock, timeout=10.0):
+    sock.settimeout(timeout)
+    buf = b""
+    while not buf.endswith(b"\n"):
+        c = sock.recv(256)
+        if not c:
+            break
+        buf += c
+    return json.loads(buf.decode()) if buf.strip() else None
+
+
+def request(sock_path, cmd, tty, fds, raw=None, timeout=10.0):
+    """Connect, send ONE message with the descriptors, return (socket, first reply). Caller keeps the socket for the session."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(sock_path)
+    data = raw if raw is not None else json.dumps({"v": 1, "cmd": cmd, "tty": tty}).encode()
+    s.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+    return s, read_reply(s, timeout)
+
+
+# -- production configuration (fixed paths only) ----------------------------------------------------------------------------------
+def check_path(p, owner, max_mode, kind):
+    """Not a symlink, right type, owned by `owner`, no mode bits beyond max_mode; files: single hard link."""
+    if os.path.islink(p):
+        return False
+    try:
+        st = os.stat(p)
+    except OSError:
+        return False
+    if st.st_uid != owner or (stat.S_IMODE(st.st_mode) & ~max_mode):
+        return False
+    if kind == "d":
+        return stat.S_ISDIR(st.st_mode)
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+
+
+def load_routes(relay_dir, owner=0, min_uid=MIN_UID):
+    """Immutable route table, loaded ONCE: uids that have a complete, control-owned <uid>.conf/.key/.kh triple."""
+    if not check_path(relay_dir, owner, 0o755, "d"):
+        raise OSError("relay directory missing or unsafe")
+    uids = set()
+    for name in os.listdir(relay_dir):
+        if name.endswith(".conf") and name[:-5].isdigit() and not name.startswith("0") and int(name[:-5]) >= min_uid:
+            u = name[:-5]
+            if all(check_path(f"{relay_dir}/{u}.{e}", owner, 0o640, "f") for e in ("conf", "key", "kh")):
+                uids.add(int(u))
+    return uids
+
+
+def make_argv_for(relay_dir, ssh_bin):
+    def argv_for(uid, cmd, tty):
+        a = [ssh_bin, "-F", f"{relay_dir}/{int(uid)}.conf", "-e", "none",
+             "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "BatchMode=yes",
+             "-o", "StrictHostKeyChecking=yes", "-o", "IdentitiesOnly=yes", "-o", "PermitLocalCommand=no",
+             "-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o", "SendEnv=-*", "-tt" if tty else "-T", "--", "backend"]
+        if cmd is not None:
+            a.append(cmd)               # ONE argument after the fixed destination; never evaluated here
+        return a
+    return argv_for
+
+
+def main(argv=None):
+    argv = sys.argv if argv is None else argv
+    if len(argv) != 1:
+        sys.stderr.write("hoss-broker: takes no arguments\n")
+        return 64
+    if os.getpid() != 1:
+        sys.stderr.write("hoss-broker: refusing to run: not PID 1 of a private PID namespace\n")
+        return 78
+    if os.geteuid() != 0 or not check_path(CONTROL_ROOT, 0, 0o755, "d") or not check_path(SOCK_DIR, 0, 0o711, "d"):
+        sys.stderr.write("hoss-broker: control root or socket directory missing/unsafe\n")
+        return 78
+    try:
+        routes = load_routes(RELAY_DIR)
+        b = Broker(SOCK_PATH, make_argv_for(RELAY_DIR, SSH_BIN), routes.__contains__, confine=(TRANSPORT_UID, TRANSPORT_GID),
+                   reap_orphans=True)
+    except OSError as e:
+        sys.stderr.write(f"hoss-broker: refusing to start: {e}\n")
+        return 78
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, lambda *_: b.stop())
+    b.run()
+    return 70                            # PID 1 exit: namespace teardown kills anything left
+
+
+if __name__ == "__main__":
+    sys.exit(main())

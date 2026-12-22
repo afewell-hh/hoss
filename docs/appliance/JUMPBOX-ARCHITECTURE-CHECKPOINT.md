@@ -114,3 +114,16 @@ Revert this document's commit; no runtime behavior changes.
 ## 12. Relay path trust (done in this step)
 
 `relay_run` now takes the fixed control root (`/run/hoss` in production) and refuses any route/lock directory whose canonical path differs from the given path (symlink anywhere), lies outside the root, or whose directory or any ancestor up to the root is not owned by the control owner or is group/other-writable. Fixtures cover symlinked and writable ancestors and outside-root paths. Rollback: revert the commit.
+
+## Step 2: admission broker component (installed=false; resource architecture INCOMPLETE)
+
+`appliance/jumpbox/image/hoss_broker.py` (Python 3 stdlib only, lead-approved for this component) is NOT wired into the Containerfile,
+entrypoint or manifests. It owns the real OpenSSH transport child per session; per-peer admission (4 per uid, 8 identities) is released
+only after `waitpid` confirmed that owned child exited. Peer identity is SO_PEERCRED only; messages are one bounded JSON object with the
+exact keys `v,cmd,tty` plus exactly 3 SCM_RIGHTS descriptors; anything else is rejected and descriptors closed. Client EOF/"release"
+text is never proof: EOF cancels (SIGTERM to the owned process group, SIGKILL after a grace period), the slot returns after reaping.
+Production `main()` takes no arguments, refuses (78) unless PID 1, and uses fixed paths under `/run/hoss/front`.
+
+Tests (`test_jumpbox_broker.py`, imported by `test_jumpbox.py`) are same-uid library fixtures. NOT proved: root/UID separation
+(caller vs broker vs transport uid 19001), PID-1 namespace teardown on broker death, PDEATHSIG ordering after setuid, real OpenSSH.
+Finding 5014839414 stays OPEN until the lead's integrated enforced-owner/lifecycle test passes.
