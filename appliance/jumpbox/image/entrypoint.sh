@@ -11,9 +11,12 @@ POLL=${HOSS_POLL:-5}; FAILCLOSED=${HOSS_FAILCLOSED_AFTER:-120}
 KEYRE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
 log() { printf 'hoss-jumpbox: %s\n' "$*"; }
 
+# emptyDir/PVC roots are created 0777; sshd StrictModes refuses keys under a group/world-writable parent.
+chmod 0755 /run /data
 mkdir -p "$RUN/etc" "$RUN/keys" "$RUN/creds" "$RUN/sshd" "$DATA/home" "$DATA/hostkeys"
-chmod 0755 "$RUN" "$RUN/etc" "$RUN/keys"; chmod 0700 "$RUN/creds" "$DATA/hostkeys"; chmod 0755 "$DATA/home"
-for f in passwd group shadow; do cp /usr/share/hoss/$f "$RUN/etc/$f"; done
+# creds is traverse-only; each <op> dir inside is root-owned, group = that operator's own gid, mode 0750
+chmod 0755 "$RUN" "$RUN/etc" "$RUN/keys" "$DATA/home"; chmod 0711 "$RUN/creds"; chmod 0700 "$DATA/hostkeys"
+for f in passwd group shadow; do cp /usr/share/hoss/$f "$RUN/etc/$f"; done   # base accounts (ssh-keygen needs uid 0 to resolve)
 chmod 0644 "$RUN/etc/passwd" "$RUN/etc/group"; chmod 0600 "$RUN/etc/shadow"
 
 # Per-instance SSH host key, generated on first start and persisted on the data volume. Never in the image.
@@ -42,7 +45,7 @@ sync_once() {
   while IFS=$'\t' read -r name uid; do
     [[ $name =~ ^[a-z][a-z0-9-]{0,30}$ ]] && [[ $uid =~ ^[0-9]+$ ]] && [ "$uid" -ge 20001 ] || { log "ignoring malformed operator entry"; continue; }
     want[$name]=$uid
-  done < <(jq -r '.items[] | [(.metadata.labels["hoss.dev/operator-name"]), (.data.uid // "" | @base64d)] | @tsv' <<<"$json")
+  done < <(jq -r '.items[] | [(.metadata.labels["hoss.dev/operator-name"]), (.data.uid // "" | @base64d | rtrimstr("\n"))] | @tsv' <<<"$json")
   # remove operators that are gone: delete keys first (blocks new sessions), then kill live ones, then the account
   local n
   for n in "${!UIDS[@]}"; do
@@ -55,45 +58,60 @@ sync_once() {
   done
   return 0
 }
+# Account files are rebuilt from the active set: a per-operator primary group (gid == uid) lets root-owned credential files be
+# readable by exactly one operator, so this root process never needs to read/write inside operator-owned directories
+# (it has no DAC_OVERRIDE/FOWNER) after the one-time creation below.
+rebuild_accounts() {
+  local n m=""
+  { cat /usr/share/hoss/passwd
+    for n in "${!UIDS[@]}"; do echo "$n:x:${UIDS[$n]}:${UIDS[$n]}:operator $n:$DATA/home/$n:/bin/bash"; done; } > "$RUN/etc/.passwd" && mv "$RUN/etc/.passwd" "$RUN/etc/passwd"
+  { cat /usr/share/hoss/shadow
+    for n in "${!UIDS[@]}"; do echo "$n:*:19000:0:99999:7:::"; done; } > "$RUN/etc/.shadow" && mv "$RUN/etc/.shadow" "$RUN/etc/shadow"
+  for n in "${!UIDS[@]}"; do m="${m:+$m,}$n"; done
+  { grep -v '^hoss-operators:' /usr/share/hoss/group
+    for n in "${!UIDS[@]}"; do echo "$n:x:${UIDS[$n]}:"; done
+    echo "hoss-operators:x:$GID:$m"; } > "$RUN/etc/.group" && mv "$RUN/etc/.group" "$RUN/etc/group"
+  chmod 0644 "$RUN/etc/passwd" "$RUN/etc/group"; chmod 0600 "$RUN/etc/shadow"
+}
 revoke() {
   local n=$1 uid=$2
   rm -f "$RUN/keys/$n"; rm -rf "$RUN/creds/$n"
-  sed -i "/^$n:/d" "$RUN/etc/passwd" "$RUN/etc/shadow" 2>/dev/null || true
-  pkill -KILL -u "$uid" 2>/dev/null || true
   unset "UIDS[$n]"
+  rebuild_accounts
+  pkill -KILL -u "$uid" 2>/dev/null || true
   log "operator $n revoked: keys removed, sessions killed"
 }
 provision() {
-  local n=$1 uid=$2 item=$3 tmp
-  if ! grep -q "^$n:" "$RUN/etc/passwd"; then
-    echo "$n:x:$uid:$GID:operator $n:$DATA/home/$n:/bin/bash" >> "$RUN/etc/passwd"
-    echo "$n:*:19000:0:99999:7:::" >> "$RUN/etc/shadow"
-  fi
-  UIDS[$n]=$uid
-  mkdir -p "$RUN/creds/$n" "$DATA/home/$n/.kube"
+  local n=$1 uid=$2 item=$3 tmp k
+  if [ -z "${UIDS[$n]:-}" ]; then UIDS[$n]=$uid; rebuild_accounts; fi
+  # credentials: root-owned dir/files, group = the operator's own gid, so only that operator (and root) can read them
+  mkdir -p "$RUN/creds/$n"; chown "0:$uid" "$RUN/creds/$n"; chmod 0750 "$RUN/creds/$n"
   jq -r '.data.token // "" | @base64d' <<<"$item" > "$RUN/creds/$n/token.new"
   jq -r '.data["ca.crt"] // "" | @base64d' <<<"$item" > "$RUN/creds/$n/ca.crt.new"
-  if [ -s "$RUN/creds/$n/token.new" ]; then mv "$RUN/creds/$n/token.new" "$RUN/creds/$n/token"; else rm -f "$RUN/creds/$n/token.new"; fi
-  if [ -s "$RUN/creds/$n/ca.crt.new" ]; then mv "$RUN/creds/$n/ca.crt.new" "$RUN/creds/$n/ca.crt"; else rm -f "$RUN/creds/$n/ca.crt.new"; fi
-  chown -R "$uid:$GID" "$RUN/creds/$n"; chmod 0700 "$RUN/creds/$n"; chmod 0400 "$RUN/creds/$n"/* 2>/dev/null || true
+  for k in token ca.crt; do
+    if [ -s "$RUN/creds/$n/$k.new" ]; then chown "0:$uid" "$RUN/creds/$n/$k.new"; chmod 0440 "$RUN/creds/$n/$k.new"; mv "$RUN/creds/$n/$k.new" "$RUN/creds/$n/$k"; else rm -f "$RUN/creds/$n/$k.new"; fi
+  done
   # authorized_keys: validated again here; restrict = no forwarding/agent/X11/user-rc; pty re-enabled for the shell.
   tmp=$RUN/keys/.$n.new; : > "$tmp"
-  local k
   while IFS= read -r k; do
     [[ $k =~ $KEYRE ]] && printf 'restrict,pty %s\n' "$k" >> "$tmp"
   done < <(jq -r '.data.authorized_keys // "" | @base64d' <<<"$item")
   if [ -s "$tmp" ]; then chmod 0644 "$tmp"; mv "$tmp" "$RUN/keys/$n"; else rm -f "$tmp" "$RUN/keys/$n"; fi
-  # Home persists on the data volume. Only the `hoss` entries of the kubeconfig are (re)written: other contexts
+  # Home persists on the data volume. Created and chowned exactly once; afterwards only the operator touches it.
+  # The `hoss` kubeconfig entries are (re)written AS the operator (su: needs SETUID/SETGID only); other contexts
   # (e.g. fabric-<name> added by the registration story) are preserved.
-  local kc=$DATA/home/$n/.kube/config
-  kubectl config --kubeconfig "$kc" set-cluster hoss --server=https://kubernetes.default.svc:443 --certificate-authority="$RUN/creds/$n/ca.crt" >/dev/null
-  kubectl config --kubeconfig "$kc" set users.hoss.tokenFile "$RUN/creds/$n/token" >/dev/null
-  kubectl config --kubeconfig "$kc" set-context hoss --cluster=hoss --user=hoss >/dev/null
-  grep -q '^current-context: .\+' "$kc" || kubectl config --kubeconfig "$kc" use-context hoss >/dev/null
-  chown -R "$uid:$GID" "$DATA/home/$n"; chmod 0700 "$DATA/home/$n"; chmod 0600 "$kc"
+  if [ ! -d "$DATA/home/$n" ]; then mkdir -p "$DATA/home/$n"; chown "$uid:$uid" "$DATA/home/$n"; chmod 0700 "$DATA/home/$n"; fi
+  su -s /bin/bash "$n" -c '
+    set -e; umask 077; mkdir -p "$HOME/.kube"; kc="$HOME/.kube/config"; d=/run/hoss/creds/'"$n"'
+    kubectl config --kubeconfig "$kc" set-cluster hoss --server=https://kubernetes.default.svc:443 --certificate-authority="$d/ca.crt" >/dev/null
+    kubectl config --kubeconfig "$kc" set users.hoss.tokenFile "$d/token" >/dev/null
+    kubectl config --kubeconfig "$kc" set-context hoss --cluster=hoss --user=hoss >/dev/null
+    [ -n "$(kubectl config --kubeconfig "$kc" current-context 2>/dev/null)" ] || kubectl config --kubeconfig "$kc" use-context hoss >/dev/null
+    chmod 0600 "$kc"' || log "could not update kubeconfig for $n"
 }
 revoke_all() { local n; for n in "${!UIDS[@]}"; do revoke "$n" "${UIDS[$n]}"; done; }
 
+rebuild_accounts   # base accounts only (no operators yet) so sshd always has valid account files
 # First sync before sshd starts: the endpoint stays closed until at least the API answered once.
 until sync_once; do log "waiting for the Kubernetes API"; sleep 3; done
 log "initial sync done: ${#UIDS[@]} operator(s)"

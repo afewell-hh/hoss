@@ -1,7 +1,7 @@
 # HOSS appliance SSH jumpbox (#83)
 
-Status: **implementation checkpoint.** Source-level and local container/k3s tests only; the offline QEMU/Flatcar install, reboot
-and two-instance acceptance runs are pending (lead-run). See "Evidence status" at the bottom.
+Status: **implementation + local tests.** Source-level, real-container and real-k3s (Docker) tests pass; the offline
+QEMU/Flatcar install, real reboot and two-VM acceptance runs are pending (lead-run). See "Tests" and "Evidence status" below.
 
 ## What the operator gets
 
@@ -40,7 +40,7 @@ Image (maintainer machine, nothing is pushed anywhere):
 appliance/jumpbox/image/build-image.sh PINS_FILE out/hoss-jumpbox-image.tar
 ```
 
-`PINS_FILE` holds `BASE_IMAGE=name@sha256:...`, and file + sha256 for `kubectl` and the Hedgehog CLI (`hhfctl`). The script
+`kubectl` and `hhfctl` must be static linux/amd64 binaries (or the base image must provide their libc). `PINS_FILE` holds `BASE_IMAGE=name@sha256:...`, and file + sha256 for `kubectl` and the Hedgehog CLI (`hhfctl`). The script
 refuses unpinned or mismatching inputs. The tar's own sha256 is the pin in `hossfab.yaml`. Distro packages (openssh, git, jq)
 come from the base distro's repo at image-build time and are NOT individually pinned: the tar digest is the pin.
 **This repository does not publish an image and contains no pins; the lead supplies them.**
@@ -82,7 +82,8 @@ sudo /opt/bin/hoss-jumpbox remove alice          # revoke
 sudo /opt/bin/hoss-jumpbox list
 ```
 
-Revocation: the SA, binding and Secret are deleted at once (token -> `Forbidden`, then `Unauthorized`); the jumpbox sync
+Removing an operator keeps their home directory (and uid, in `/var/lib/hoss/jumpbox/retired/`) so the same name can be re-onboarded
+without handing the old home to anyone else; delete `/data/home/<name>` in the PVC to purge it. Revocation: the SA, binding and Secret are deleted at once (token -> `Forbidden`, then `Unauthorized`); the jumpbox sync
 loop removes the key and kills that operator's live sessions within ~5 s (poll interval); other operators are unaffected. If the
 jumpbox cannot reach the API for 120 s it removes all operator keys (fail closed). Tokens expire after 1 h even if the host agent stops.
 
@@ -97,6 +98,19 @@ jumpbox cannot reach the API for 120 s it removes all operator keys (fail closed
 * The pod holds one namespaced credential (read Secrets in `hoss-jumpbox`), root-only (mode 0400, uid 0).
 * Pending runtime confirmation: whether kube-router NetworkPolicy enforcement matches the egress list on a real Flatcar VM.
 
+## Tests
+
+```
+cd appliance/tests
+python3 -m unittest test_jumpbox                       # config gate, payload, installer seed/Ignition, manifest posture, real ISO build
+HOSSFAB_EXTRACT_ROOT=<tmpfs> python3 -m unittest test_build test_installer   # existing suites (build tests need the bounded tmpfs)
+HOSS_JUMPBOX_RUNTIME=1 python3 -m unittest test_jumpbox_runtime   # real image + sshd in a container with the pod securityContext (docker)
+HOSS_JUMPBOX_K3S=1 python3 -m unittest test_jumpbox_k3s           # real k3s in Docker: host agent, RBAC, tokens, audit, hostPort 22, netpol, revoke
+```
+
+The last two are opt-in (Docker, ~20 s and ~60 s). They use an unpinned `alpine:3.20` base and a host `kubectl`
+(+`gcompat`), i.e. test fixtures, not the release image.
+
 ## Diagnostics
 
 | Symptom | Check |
@@ -109,5 +123,6 @@ jumpbox cannot reach the API for 120 s it removes all operator keys (fail closed
 
 ## Evidence status
 
-See the PR description for the acceptance-to-evidence map. Not yet run: offline QEMU install, reboot persistence,
-`hostPort: 22` on a real Flatcar VM, two real instances.
+See the PR description for the acceptance-to-evidence map. Not run: offline QEMU install, a real reboot, `hostPort: 22` on a
+real Flatcar VM (the Docker k3s test proves the hostPort DNAT on k3s's CNI only), two real instances (the container test proves
+distinct host keys for two volumes), and the egress policy on the real appliance kernel.

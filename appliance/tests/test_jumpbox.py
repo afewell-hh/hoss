@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -15,7 +16,7 @@ from unittest import mock
 import yaml
 
 import test_installer as TI
-from helpers import example_doc, run_cli, write_cfg, ROOT
+from helpers import Fixture, example_doc, have_build_tools, run_cli, write_cfg, ROOT
 from hossfab import payload
 
 JB = os.path.join(ROOT, "jumpbox")
@@ -200,6 +201,62 @@ for _n in dir(TI.StateBinding):
 
 def docs():
     return [d for d in yaml.safe_load_all(open(os.path.join(JB, "host", "manifests.yaml")).read().replace("__API_IP__", "10.0.0.5"))]
+
+
+@unittest.skipUnless(have_build_tools(), "build tools not installed")
+class BuildWithJumpbox(unittest.TestCase):
+    """Real xorriso/grub ISO build (tiny fixtures): jumpbox mode carries the pinned image + host assets, node-only is unchanged."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hossfab-jb-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    @staticmethod
+    def ignition(raw):
+        i = raw.index(b'{\n "ignition"')
+        return json.JSONDecoder().raw_decode(raw[i:].decode())[0]
+
+    def oem(self, fx, ver="0.1.0-dev"):
+        import gzip
+        iso = os.path.join(fx.out_dir(), f"hoss-appliance-{ver}.iso")
+        got = os.path.join(self.tmp, "oem.cpio.gz")
+        subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/hoss/oem.cpio.gz", got], check=True, capture_output=True)
+        return gzip.decompress(open(got, "rb").read()), iso
+
+    def test_jumpbox_build_and_node_only_build(self):
+        fx = Fixture(self.tmp)
+        code, out, err = run_cli("build", "-f", fx.cfg())
+        self.assertEqual(code, 0, out + err)
+        raw0, _ = self.oem(fx)
+        self.assertEqual([f["path"] for f in self.ignition(raw0)["storage"]["files"]], ["/opt/hoss/hoss-install.sh", "/opt/hoss/trust.json"])
+        man0 = json.load(open(os.path.join(fx.out_dir(), "hoss-appliance-0.1.0-dev.manifest.json")))
+        self.assertEqual(len(man0["artifacts"]), 3)
+        # jumpbox build from the same fixtures plus a pinned image tar
+        tar = os.path.join(fx.dl, "jb.tar")
+        open(tar, "wb").write(b"fixture jumpbox image tar")
+        doc = copy.deepcopy(fx.doc)
+        doc["jumpbox"]["mode"] = "container"
+        doc["versions"]["hoss_appliance"] = "0.1.1-dev"
+        doc["artifacts"].append({"name": "jumpbox-image", "source": "file://" + tar, "sha256": hashlib.sha256(open(tar, "rb").read()).hexdigest()})
+        fx.doc = doc
+        fx.files["jumpbox-image"] = "jb.tar"
+        fx.warm_cache()
+        code, out, err = run_cli("build", "-f", fx.cfg(doc))
+        self.assertEqual(code, 0, out + err)
+        raw1, iso = self.oem(fx, "0.1.1-dev")
+        files = {f["path"]: f for f in self.ignition(raw1)["storage"]["files"]}
+        for _, dest, _ in payload.JUMPBOX_ASSETS:
+            self.assertIn(dest, files)
+        from urllib.parse import unquote
+        trust = json.loads(unquote(files["/opt/hoss/trust.json"]["contents"]["source"][len("data:,"):]))
+        self.assertIs(trust["params"]["jumpbox"], True)
+        man = json.load(open(os.path.join(fx.out_dir(), "hoss-appliance-0.1.1-dev.manifest.json")))
+        self.assertEqual([a["name"] for a in man["artifacts"]], ["flatcar-image", "k3s-binary", "k3s-airgap-images", "jumpbox-image"])
+        self.assertIn("hoss/artifacts/hoss-jumpbox-image.tar", [a["path_in_iso"] for a in man["artifacts"]])
+        self.assertEqual(man["scan"]["result"], "clean")
+        got = os.path.join(self.tmp, "jb-out.tar")
+        subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/hoss/artifacts/hoss-jumpbox-image.tar", got], check=True, capture_output=True)
+        self.assertEqual(open(got, "rb").read(), b"fixture jumpbox image tar")
 
 
 class ManifestPosture(unittest.TestCase):

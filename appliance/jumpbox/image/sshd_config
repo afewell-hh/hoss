@@ -4,7 +4,6 @@ HostKey /data/hostkeys/ssh_host_ed25519_key
 PidFile /run/hoss/sshd/sshd.pid
 AuthorizedKeysFile /run/hoss/keys/%u
 StrictModes yes
-UsePAM no
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no

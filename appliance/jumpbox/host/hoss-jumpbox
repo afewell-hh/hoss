@@ -18,6 +18,7 @@ TOKEN_TTL=${HOSS_TOKEN_TTL:-1h}
 export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
 NAME_RE='^[a-z][a-z0-9-]{0,30}$'
 KEY_RE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
+TMPD=""; trap 'rm -rf "${TMPD:-}"' EXIT   # token/CA scratch dir (mode 0700) never outlives the process
 kc() { "$K3S" kubectl "$@"; }
 die() { echo "hoss-jumpbox: $*" >&2; exit 1; }
 
@@ -30,12 +31,17 @@ reconcile() {
   [ "$(id -u)" -eq 0 ] || die "must run as root"
   mkdir -p "$OPS"; chmod 0700 "$STATE" "$OPS"
   wait_api
-  local ip; ip=$(kc get endpoints kubernetes -n default -o jsonpath='{.subsets[0].addresses[0].ip}')
+  local ip; ip=$(kc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
   [[ $ip =~ ^[0-9.]+$ ]] || die "cannot determine API endpoint IP"
   sed "s#__API_IP__#$ip#g" "$ASSETS/manifests.yaml" | kc apply -f - >/dev/null
-  local ca; ca=$(kc get configmap kube-root-ca.crt -n kube-system -o jsonpath='{.data.ca\.crt}')
+  # kube-root-ca.crt is published per namespace by a controller shortly after the namespace exists
+  local ca _
+  for _ in $(seq 1 60); do
+    ca=$(kc get configmap kube-root-ca.crt -n "$NS" -o jsonpath='{.data.ca\.crt}' 2>/dev/null || true)
+    [ -n "$ca" ] && break; sleep 1
+  done
   [ -n "$ca" ] || die "cluster CA not available"
-  local tmp; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' RETURN
+  local tmp; tmp=$(mktemp -d); TMPD=$tmp
   local d n
   local -A have=()
   for d in "$OPS"/*/; do
@@ -85,8 +91,12 @@ add() {
     printf '%s\n' "$k" >> "$d/authorized_keys"; cnt=$((cnt+1))
   done < "$f"
   [ "$cnt" -ge 1 ] || { rm -rf "$d"; die "no public key found"; }
-  local next; next=$(cat "$STATE/next-uid" 2>/dev/null || echo 20001)
-  echo "$next" > "$d/uid"; echo $((next+1)) > "$STATE/next-uid"
+  if [ -s "$STATE/retired/$n.uid" ]; then
+    cp "$STATE/retired/$n.uid" "$d/uid"      # same name returns: same uid, so its persisted home stays accessible (and no one else's)
+  else
+    local next; next=$(cat "$STATE/next-uid" 2>/dev/null || echo 20001)
+    echo "$next" > "$d/uid"; echo $((next+1)) > "$STATE/next-uid"
+  fi
   mv "$d" "$OPS/$n"
   reconcile
 }
@@ -95,6 +105,7 @@ remove() {
   [ $# -eq 1 ] || die "usage: hoss-jumpbox remove NAME"
   [[ $1 =~ $NAME_RE ]] || die "invalid operator name"
   [ -d "$OPS/$1" ] || die "no such operator"
+  mkdir -p "$STATE/retired"; cp "$OPS/$1/uid" "$STATE/retired/$1.uid"   # uids are never reused for a different name
   rm -rf "${OPS:?}/$1"
   reconcile
 }
