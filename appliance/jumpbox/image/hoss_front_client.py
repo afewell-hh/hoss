@@ -95,7 +95,15 @@ def run(sock_path=SOCK_PATH, cmd=None, tty=None, fds=(0, 1, 2), connect_timeout=
             pass
         sys.stderr.write(f"hoss-front: refused ({why if isinstance(why, str) and len(why) < 40 else 'error'})\n")
         return 75 if why in ("busy", "identities") else 78
-    # admitted: wait (unbounded by design, the session is interactive) for the exit reply; a signal closes the socket
+    # admitted: forward terminal resizes (SIGWINCH reaches this process, not the transport that runs in its own session) as one
+    # byte; the broker maps it to the owned transport of THIS connection only.
+    def on_winch(_n, _f):
+        try:
+            s.send(b"W", socket.MSG_DONTWAIT)
+        except OSError:
+            pass
+    signal.signal(signal.SIGWINCH, on_winch)
+    # wait (unbounded by design, the session is interactive) for the exit reply; a signal closes the socket
     try:
         s.settimeout(None)
         while True:

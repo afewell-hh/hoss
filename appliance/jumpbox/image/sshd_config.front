@@ -15,7 +15,7 @@ PermitEmptyPasswords no
 UsePAM no
 PermitUserEnvironment no
 PermitUserRC no
-AcceptEnv
+# (no AcceptEnv: an argumentless AcceptEnv is a fatal parse error; the default accepts no environment variables)
 AllowGroups hoss-operators
 # the user's (normal, root-owned, read-only) login shell runs ONLY this fixed command; the original command is data for the client
 ForceCommand /usr/local/bin/hoss-front

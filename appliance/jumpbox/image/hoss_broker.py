@@ -421,6 +421,10 @@ class Broker:
                     d = b""
                 if not d:
                     self.cancel(rec)
+                elif b"W" in d and rec.term_at is None:
+                    # resize notification: the only accepted client byte. Signals ONLY this connection's owned transport group
+                    # (target is never client-supplied); everything else the client sends stays ignored.
+                    self._killpg(rec, signal.SIGWINCH)
         self._expire_pending()
         self._escalate()
         self._reap()

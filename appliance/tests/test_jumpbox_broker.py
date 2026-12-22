@@ -655,16 +655,25 @@ class FrontImagePlumbing(unittest.TestCase):
         for f in ("Containerfile", "entrypoint.sh", "sshd_config", "build-image.sh"):
             self.assertNotIn("hoss_front", self.rd(f), f)
 
+    def test_resize_forwarding_wiring_is_fixed_target_only(self):
+        # source-level wiring check only (NOT a PTY behavioural proof): client forwards one byte on SIGWINCH; broker signals only rec's group
+        b, c = self.rd("hoss_broker.py"), self.rd("hoss_front_client.py")
+        self.assertIn("signal.SIGWINCH, on_winch", c)
+        self.assertIn("self._killpg(rec, signal.SIGWINCH)", b)
+        self.assertIn("start_new_session=True", b)
+
     def test_front_sshd_config_authenticates_only(self):
         c = self.rd("sshd_config.front")
         for line in ("PasswordAuthentication no", "PermitRootLogin no", "AuthenticationMethods publickey", "UsePAM no", "StrictModes yes",
-                     "PermitUserEnvironment no", "PermitUserRC no", "AcceptEnv\n", "AllowTcpForwarding no", "AllowAgentForwarding no",
+                     "PermitUserEnvironment no", "PermitUserRC no", "AllowTcpForwarding no", "AllowAgentForwarding no",
                      "X11Forwarding no", "PermitTunnel no", "AllowGroups hoss-operators", "ForceCommand /usr/local/bin/hoss-front",
                      "AuthorizedKeysFile /run/hoss/front/keys/%u", "HostKey /run/hoss/front/sshd/ssh_host_ed25519_key", "Port 2200",
                      "MaxStartups 4:30:8", "MaxSessions 4"):
             self.assertIn(line, c)
         self.assertNotIn("Subsystem", c)
-        self.assertNotIn("/data/", c)                      # no operator home/state paths
+        # no AcceptEnv directive at all (argumentless AcceptEnv is a fatal sshd parse error; default accepts no env)
+        self.assertFalse([l for l in c.splitlines() if l.split("#")[0].strip().startswith("AcceptEnv")])
+        self.assertNotIn("/data/", c)                     # no operator home/state paths
         self.assertNotIn("AuthorizedKeysCommand", c)
 
     def test_main_front_fixed_paths_validation_before_listener_and_sshd(self):
