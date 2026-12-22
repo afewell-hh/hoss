@@ -80,6 +80,95 @@ def trusted_platform_digest(index_raw, pin, svc="bundle"):
     return cand[0]["digest"]
 
 
+class ArchiveBoundError(safefs.SnapshotRefused):
+    """The trusted size bound for a cached archive could not be established from the archive's pinned platform manifest."""
+
+
+# One pinned image's snapshot is bounded by its verified descriptor sizes; this is the explicit CUMULATIVE ceiling for every
+# snapshot build() holds at once (the nine pinned images are a few GiB in total; see docs/appliance/APPS.md section 12.5).
+DEFAULT_SNAPSHOT_BUDGET = 16 << 30
+
+
+def snapshot_budget_limit():
+    v = os.environ.get("HOSSAPPS_SNAPSHOT_BUDGET_BYTES")
+    try:
+        n = int(v) if v else DEFAULT_SNAPSHOT_BUDGET
+    except ValueError:
+        raise AppsError("bundle", "HOSSAPPS_SNAPSHOT_BUDGET_BYTES must be an integer byte count")
+    if n <= 0:
+        raise AppsError("bundle", "HOSSAPPS_SNAPSHOT_BUDGET_BYTES must be positive")
+    return n
+
+
+def _pad512(n):
+    return (n + 511) // 512 * 512
+
+
+def archive_size_bound(f, total, index_raw, pin, svc="bundle", label="archive"):
+    """Largest size an honest cached archive for `pin` can have, derived ONLY from trusted data.
+
+    `index_raw` hashes to the inventory pin, so the platform manifest digest (and its size) are trusted. The manifest bytes are
+    located by walking raw tar headers through the already-open, pinned, regular-file descriptor `f` (bounded: at most
+    MAX_ARCHIVE_MEMBERS headers, no payload is read except the one manifest member, at most MAX_MANIFEST_BYTES) and are accepted
+    only if they hash to the trusted platform digest. The config/layer sizes in that verified manifest then give the bound, plus a
+    fixed, strictly bounded tar overhead. Sizes claimed by the unverified archive are never used."""
+    plat, msize = platform_descriptor(index_raw, pin, svc)
+
+    def bad(why):
+        return ArchiveBoundError(svc, f"image archive {label} does not match pin {pin[:19]}...: {why}")
+    limit = msize if msize is not None else MAX_MANIFEST_BYTES
+    want = ("blobs/sha256/" + plat.split(":", 1)[1]).encode()
+    pos = count = 0
+    mraw = None
+    while pos + 512 <= total:
+        f.seek(pos)
+        h = f.read(512)
+        if len(h) < 512 or h == b"\0" * 512:
+            break
+        count += 1
+        if count > MAX_ARCHIVE_MEMBERS:
+            raise bad(f"more than {MAX_ARCHIVE_MEMBERS} archive entries")
+        if h[156:157] not in (b"0", b"\0", b"5") or h[124] & 0x80:
+            raise bad("archive has an unsupported entry type or size encoding")
+        try:
+            size = int(h[124:136].split(b"\0")[0].strip() or b"0", 8)
+        except ValueError:
+            raise bad("archive entry has a malformed size")
+        if h[0:100].split(b"\0")[0] == want:
+            if h[156:157] == b"5" or size > limit or (msize is not None and size != msize):
+                raise bad("platform manifest entry does not have the size the pinned index states")
+            mraw = f.read(size)
+            if len(mraw) != size:
+                raise bad("platform manifest entry is truncated")
+            break
+        pos += 512 + _pad512(size)
+    if mraw is None:
+        raise bad("manifest blob missing")
+    if _sha(mraw) != plat:
+        raise bad("manifest blob content hash mismatch")
+    try:
+        m = json.loads(mraw)
+        layers = list(m["layers"])
+        sizes = [d["size"] for d in [m["config"]] + layers]
+    except (ValueError, KeyError, TypeError):
+        raise bad("platform manifest has no usable config/layers/sizes")
+    if len(layers) > MAX_LAYERS or not all(type(s) is int and 0 <= s < (1 << 40) for s in sizes):
+        raise bad("platform manifest has too many layers or malformed descriptor sizes")
+    blobs = sum(512 + _pad512(s) for s in sizes)
+    overhead = (512 + _pad512(len(mraw))) + (512 + _pad512(MAX_INDEX_BYTES)) + 1024 + MAX_ARCHIVE_MEMBERS * 512 + 1024 + 10240
+    return blobs + overhead
+
+
+def platform_descriptor(index_raw, pin, svc="bundle"):
+    """(platform digest, its descriptor size or None) from the index bytes that hash to the pin."""
+    plat = trusted_platform_digest(index_raw, pin, svc)
+    doc = json.loads(index_raw)
+    for m in doc.get("manifests") or []:
+        if m.get("digest") == plat and type(m.get("size")) is int and 0 < m["size"] <= MAX_MANIFEST_BYTES:
+            return plat, m["size"]
+    return plat, None
+
+
 def verify_archive(archive, index_raw, pin, svc="bundle"):
     """Verify an oci-archive against the pinned index digest: its single manifest must be the pin's linux/amd64 entry and
     every blob (manifest, config, layers) must exist in the archive and hash to the digest named by that manifest.
@@ -210,6 +299,9 @@ def assemble_oci_archive(src_dir, dest, index_raw, pin, ref, svc="bundle"):
                 raise bad(f"blob {d[:19]}... missing from the download")
             ti = tarfile.TarInfo("blobs/sha256/" + hx)
             ti.size, ti.mode, ti.mtime = os.path.getsize(p), 0o644, 0
+            want_size = next((x.get("size") for x in descs if x.get("digest") == d), None)
+            if type(want_size) is not int or ti.size > want_size:   # a smaller blob cannot hash to its digest; verify_archive refuses it
+                raise bad(f"blob {d[:19]}... is {ti.size} bytes, over the {want_size} the verified manifest states")
             with open(p, "rb") as f:
                 t.addfile(ti, f)
 
@@ -260,7 +352,7 @@ def _read_cached_index(im, images_dir, idx_name, work, svc):
     return raw if _sha(raw) == im["digest"] else None
 
 
-def fetch_image(im, svc_names, cache_dir, offline, snap_dir=None):
+def fetch_image(im, svc_names, cache_dir, offline, snap_dir=None, budget=None):
     """Return (archive_path, platform_digest, verified_index_bytes). The cache is untrusted: every use re-verifies the archive against the
     inventory pin via the raw index stored beside it (re-hashed against the pin), never against the archive's own claims.
 
@@ -276,10 +368,23 @@ def fetch_image(im, svc_names, cache_dir, offline, snap_dir=None):
     work = make_stage(cache_dir, svc) if own else snap_dir
     snap = os.path.join(work, name)
     try:
-        raw, have = None, False
+        raw, have, snapped = None, False, False
         if os.path.isdir(images_dir):
             raw = _read_cached_index(im, images_dir, idx_name, work, svc)
-            have = safefs.snapshot(images_dir, name, snap, svc)   # unsafe ancestors / symlink entry -> AppsError (refused)
+            if raw is None:
+                # no trusted index => no trusted size bound: only probe for presence (nonblocking, regular file), copy nothing
+                have = safefs.snapshot(images_dir, name, None, svc)
+            else:
+                try:
+                    # unsafe ancestors / symlink entry -> AppsError (refused). The size limit is derived from the pinned
+                    # platform manifest through the same pinned descriptor, BEFORE any byte is copied or allocated.
+                    have = snapped = safefs.snapshot(
+                        images_dir, name, snap, svc, budget=budget,
+                        bound=lambda f, total: archive_size_bound(f, total, raw, im["digest"], svc, name))
+                except safefs.SnapshotRefused:
+                    if offline:
+                        raise
+                    have = True     # online: an oversize/ill-formed cache entry is discarded and refetched, like any bad entry
         if have:
             if raw is not None:
                 try:
@@ -289,7 +394,10 @@ def fetch_image(im, svc_names, cache_dir, offline, snap_dir=None):
                         raise
             elif offline:
                 raise AppsError(svc, f"cached image {im['ref']} has no verifiable pinned index beside it; offline mode forbids refetching")
-            os.unlink(snap)     # online: discard the unverifiable cache entry and refetch from the pinned digest
+            if snapped:         # online: discard the unverifiable cache entry and refetch from the pinned digest
+                if budget is not None:
+                    budget.release(os.path.getsize(snap))
+                os.unlink(snap)
         if offline:
             raise AppsError(svc, f"image {im['ref']} absent from cache and offline mode forbids fetching it")
         rnd.require_tool("skopeo", svc)
@@ -313,6 +421,8 @@ def fetch_image(im, svc_names, cache_dir, offline, snap_dir=None):
             _publish(os.path.join(stage, "index.json"), images_dir, idx_name, svc)
             _publish(tmp, images_dir, name, svc)
             if not own:
+                if budget is not None:
+                    budget.reserve(os.path.getsize(tmp), svc, f"downloaded image {im['ref']}")
                 shutil.move(tmp, snap)   # same private filesystem tree; mode 0600 from mkdtemp-owned skopeo output
                 os.chmod(snap, 0o600)
         finally:
@@ -356,10 +466,11 @@ def build(inv, out_dir, cache_dir, offline=False, with_images=True):
         rendered[s["name"]] = rnd.render(s, inv, cache_dir, offline)
     archives = {}
     snap_dir = make_stage(cache_dir, "bundle") if with_images else None   # private snapshots of the verified cache bytes
+    budget = safefs.Budget(snapshot_budget_limit())   # cumulative cap over every snapshot retained until the bundle is sealed
     try:
         if with_images:
             for name, im in byname.items():
-                archives[name] = fetch_image(im, svc_of[name], cache_dir, offline, snap_dir)
+                archives[name] = fetch_image(im, svc_of[name], cache_dir, offline, snap_dir, budget)
         os.makedirs(out_dir)
     except BaseException:
         if snap_dir:

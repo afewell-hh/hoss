@@ -104,7 +104,27 @@ def _bounded_copy(src, dst, limit):
         dst.write(chunk)
 
 
-def snapshot(dir_path, name, dest, svc="bundle", max_bytes=DEFAULT_MAX_BYTES):
+class SnapshotRefused(AppsError):
+    """A cache entry was refused for size/growth/bound reasons (as opposed to an unsafe path)."""
+
+
+class Budget:
+    """Explicit cumulative byte budget for private snapshots/staging held at the same time (e.g. all images inside build())."""
+
+    def __init__(self, limit):
+        self.limit, self.used = limit, 0
+
+    def reserve(self, n, svc="bundle", what="snapshot"):
+        if self.used + n > self.limit:
+            raise SnapshotRefused(svc, f"{what} needs {n} bytes but only {self.limit - self.used} of the {self.limit}-byte private "
+                                       f"snapshot budget remain; refused")
+        self.used += n
+
+    def release(self, n):
+        self.used = max(0, self.used - n)
+
+
+def snapshot(dir_path, name, dest, svc="bundle", max_bytes=DEFAULT_MAX_BYTES, bound=None, budget=None):
     """Copy cache entry `dir_path/name` into the private new file `dest` (0600, O_EXCL) through a pinned directory fd and an
     O_NOFOLLOW file open. Returns False if the entry is absent. A symlink entry is refused (never read).
     The entry is untrusted: its st_size is checked before any copy, the copy itself is capped at `max_bytes` (the file may grow
@@ -121,21 +141,32 @@ def snapshot(dir_path, name, dest, svc="bundle", max_bytes=DEFAULT_MAX_BYTES):
             if not stat.S_ISREG(os.fstat(s.fileno()).st_mode):
                 raise AppsError(svc, f"cache entry {name} is not a regular file; refused")
             size = os.fstat(s.fileno()).st_size
+            if dest is None:        # presence probe: the entry exists and is a regular file; nothing is copied or allocated
+                return True
+            if bound is not None:   # limit derived from TRUSTED metadata, read through this same pinned descriptor
+                max_bytes = bound(s, size)
+                s.seek(0)
             if size > max_bytes:
-                raise AppsError(svc, f"cache entry {name} is {size} bytes, over the {max_bytes}-byte limit; refused")
+                raise SnapshotRefused(svc, f"cache entry {name} is {size} bytes, over the {max_bytes}-byte limit; refused")
+            reserved = 0
+            if budget is not None:
+                budget.reserve(size, svc, f"cache entry {name}")   # charged BEFORE any byte is allocated
+                reserved = size
             fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600)
             ok = False
             try:
                 with os.fdopen(fd, "wb") as d:
-                    ok = _bounded_copy(s, d, max_bytes)
+                    ok = _bounded_copy(s, d, size)   # never more than what was charged: concurrent growth is refused
             finally:
                 if not ok:
                     try:
                         os.unlink(dest)
                     except OSError:
                         pass
+                    if budget is not None:
+                        budget.release(reserved)
             if not ok:
-                raise AppsError(svc, f"cache entry {name} grew past the {max_bytes}-byte limit while being read; refused")
+                raise SnapshotRefused(svc, f"cache entry {name} grew past the {size}-byte size it was admitted at (limit {max_bytes}) while being read; refused")
         return True
     finally:
         os.close(dfd)

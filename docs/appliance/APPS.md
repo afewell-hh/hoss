@@ -422,7 +422,7 @@ plumbing evidence only. As of this change neither the harness nor those tests ha
   the current bundle id differs from that annotation, so a surviving per-bundle file can no longer skip a rollback. Old
   `.applied-*` files are ignored.
 - **Cache size bounds.** `safefs.snapshot` checks `st_size` before copying and caps the copy while streaming (the file may grow);
-  oversized or growing entries are refused and the partial private snapshot removed. Limits: image archive 8 GiB, chart 64 MiB,
+  oversized or growing entries are refused and the partial private snapshot removed. Limits: image archive = verified descriptor bound (section 12.5), chart 64 MiB,
   index 1 MiB; `load_verified_chart` caps its read too.
 - Tests added are unexecuted here (python is denied by auto mode); run `make -C appliance test-apps` on Linux.
 
@@ -438,3 +438,27 @@ plumbing evidence only. As of this change neither the harness nor those tests ha
   Cases: oversized index, oversized manifest, lying header, gzip, symlink, device, sparse, duplicate, too many members, too many
   layers, missing index, and a refused archive leaving no private snapshot in `TMPDIR`.
 - Unexecuted by the author (python denied in the agent session); run `make -C appliance test-apps` on Linux.
+
+### 12.5 Verified per-image size bound and cumulative snapshot budget (thread 5012315188)
+
+- **Per image.** Before an image archive is copied into a private snapshot, `bundle.archive_size_bound` derives the largest size an
+  honest archive can have. The pinned index (which hashes to the inventory pin) supplies the trusted platform manifest digest and
+  size. The manifest bytes are found by walking at most 4096 raw tar headers through the **same** pinned, non-blocking, regular-file
+  descriptor the copy will use, read with a bound of the descriptor size (4 MiB cap), and accepted only if they hash to that
+  trusted digest. The verified manifest's config/layer `size` fields give the payload; the fixed overhead (tar headers/padding,
+  the 1 MiB index member, up to 4096 header blocks, trailer and 10 KiB record padding) is a constant. Sizes asserted by the
+  unverified archive are never used. An entry whose `st_size` exceeds the bound is refused before any byte is allocated; the copy is
+  also capped at the size it was admitted at, so concurrent growth is refused and the partial file removed.
+- **No index, no bound.** A cached archive without a pin-verified index beside it is only probed for presence (`snapshot(dest=None)`);
+  nothing is copied. Offline: refused. Online: discarded and refetched, as before.
+- **Cumulative.** `build()` creates one `safefs.Budget` (default 16 GiB, override `HOSSAPPS_SNAPSHOT_BUDGET_BYTES`) shared by every
+  snapshot it holds until the bundle is sealed. Each admitted size (cache hit) or downloaded archive size (online fetch) is
+  charged before allocation; discarding a bad online entry releases it. Exceeding it raises `... private snapshot budget ...
+  refused`. On any failure the private directory is removed (`rmtree`).
+- **Downloads.** `assemble_oci_archive` refuses any blob larger than the size the verified manifest states.
+- **Host estimate.** The nine pinned images total a few GiB; the builder additionally needs the output bundle (same size again) and the
+  transient download stage, so plan about 3x the image total (the existing 25 GiB build-host estimate still applies). The 16 GiB
+  budget covers the retained snapshots only.
+- **Special files.** Cache entries are opened `O_NONBLOCK|O_NOFOLLOW` and must be regular files, so a FIFO with no writer is refused at once.
+- Tests: `tests/test_snapshot_bounds.py` (tiny fixtures; limits lowered with `mock.patch`). Unexecuted by the author: python is
+  denied in the agent session. Run `make -C appliance test-apps` on Linux.
