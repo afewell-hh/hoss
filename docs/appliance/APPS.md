@@ -261,8 +261,18 @@ runner therefore proves less (the PR states which ran).
 the returned index bytes was recomputed and matches, and it has a linux/amd64 entry). It is pinned and verified like every other image
 (same index/blob verification, imported and digest-checked by `hoss-apps-install.sh`). Nothing was published. The Deployment uses
 `hostNetwork` so it can bind the configured node address; it creates **no Service**, so the "no node-reachable Service in the app
-namespaces" boot check and the ClusterIP-only backends are unchanged. It runs non-root, read-only root filesystem, all capabilities
-dropped, no service-account token, `Recreate` strategy (the old pod must free the host ports).
+namespaces" boot check and the ClusterIP-only backends are unchanged. It runs non-root (uid 65532), read-only root filesystem, all
+capabilities dropped except one, no service-account token, `Recreate` strategy (the old pod must free the host ports).
+
+**Runtime permission exception (CI job 157290657815).** `exec /usr/bin/caddy: operation not permitted` under uid 65532 + read-only +
+`no-new-privileges` + `cap-drop ALL`. Cause (from the official image build, `setcap cap_net_bind_service=+ep /usr/bin/caddy`; not
+re-inspected here because docker is denied to the agent): a file capability with the effective bit cannot be granted to a non-root
+process whose permitted set is empty under no-new-privileges, or when the cap is outside the bounding set, so exec returns EPERM even
+for ports above 1024. Minimal fix: `capabilities: {drop: [ALL], add: [NET_BIND_SERVICE]}` and `allowPrivilegeEscalation: true`; still
+non-root, not privileged, read-only rootfs. Matching docker validation flags (lead-owned workflow, not edited): replace
+`--security-opt no-new-privileges` with nothing and add `--cap-add NET_BIND_SERVICE` after `--cap-drop ALL`. Alternative if the
+exception is rejected: an init container that `cp`s the binary (xattrs not copied) to an emptyDir and runs that copy; unverified. Not
+yet run against the real image; no routing/k3s proof is claimed.
 
 **Deny until inputs exist.** `hoss-apps-install.sh` (every boot) reads the node config `front.config_path` (default
 `/etc/hoss/apps-front.json`; `HOSS_FRONT_CONFIG` overrides). Absent: the Deployment is deleted and nothing listens. Present but invalid

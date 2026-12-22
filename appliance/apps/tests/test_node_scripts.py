@@ -599,6 +599,15 @@ class FrontPackagingTests(unittest.TestCase):
         self.assertFalse(spec["automountServiceAccountToken"])
         self.assertTrue(c["securityContext"]["readOnlyRootFilesystem"])
         self.assertEqual(c["securityContext"]["capabilities"]["drop"], ["ALL"])
+        # Runtime compatibility: the official caddy binary has file cap cap_net_bind_service=+ep, so exec fails under
+        # drop-ALL + no-new-privileges. The ONLY accepted exception is that one capability; nothing broader.
+        sc = c["securityContext"]
+        self.assertEqual(sc["capabilities"]["add"], ["NET_BIND_SERVICE"])
+        self.assertTrue(sc["allowPrivilegeEscalation"])
+        self.assertFalse(sc["privileged"])
+        self.assertTrue(sc["runAsNonRoot"])
+        self.assertTrue(spec["securityContext"]["runAsNonRoot"])
+        self.assertNotEqual(spec["securityContext"]["runAsUser"], 0)
         self.assertEqual(docs[0]["spec"]["strategy"]["type"], "Recreate")
         self.assertEqual({v["secret"]["secretName"] for v in spec["volumes"] if "secret" in v}, {"hoss-front-config", "hoss-front-tls"})
         self.assertNotIn("hostPort", h.slurp(os.path.join(h.APPS, "manifests", "15-front.yaml")))

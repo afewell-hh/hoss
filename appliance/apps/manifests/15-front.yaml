@@ -26,7 +26,12 @@ spec:
           env:
             - {name: XDG_DATA_HOME, value: /tmp/xdg-data}
             - {name: XDG_CONFIG_HOME, value: /tmp/xdg-config}
-          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          # The official caddy image's /usr/bin/caddy carries the file capability cap_net_bind_service=+ep. A non-root process has
+          # an empty permitted set, so with no-new-privileges (allowPrivilegeEscalation: false) or without that cap in the
+          # bounding set the kernel refuses exec with EPERM ("exec /usr/bin/caddy: operation not permitted"), even on high ports.
+          # Minimal exception: keep non-root, read-only rootfs, drop ALL, and add back ONLY NET_BIND_SERVICE (bounding set), with
+          # allowPrivilegeEscalation true so the file capability can be applied. Not privileged, not root.
+          securityContext: {runAsNonRoot: true, privileged: false, allowPrivilegeEscalation: true, readOnlyRootFilesystem: true, capabilities: {drop: [ALL], add: [NET_BIND_SERVICE]}}
           volumeMounts:
             - {name: config, mountPath: /etc/hoss-front, readOnly: true}
             - {name: tls, mountPath: /etc/hoss-front-tls, readOnly: true}
