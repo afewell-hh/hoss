@@ -243,9 +243,53 @@ class Lifecycle(unittest.TestCase):
 
     def test_replacement_refused_while_old_generation_pod_exists(self):
         self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
-        r = self.run_topo(self.add("alice2", 20001))     # same uid still has a pod
+        r = self.run_topo(self.add("alice2", 20001))     # same uid is reserved by the active identity (and still has a pod)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("still has a pod", r.stderr)
+        self.assertIn("reserved", r.stderr)
+
+    def ident_dirs(self):
+        return sorted(os.listdir(os.path.join(self.state, "ident")))
+
+    def test_uid_not_reusable_after_remove_same_or_different_name(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        self.assertEqual(self.run_topo("topo_remove alice\n").returncode, 0)
+        self.assertEqual(self.pods(), ["hjb-bob-20002"])
+        before = self.ident_dirs()
+        bob_relay = open(os.path.join(self.state, "ident", "bob", "relay")).read()
+        for name in ("alice", "carol"):
+            r = self.run_topo(self.add(name, 20001))
+            self.assertNotEqual(r.returncode, 0, name)
+            self.assertIn("reserved", r.stderr)
+        self.assertEqual(self.ident_dirs(), before)                    # no staging dir, no new identity
+        self.assertEqual(self.pods(), ["hjb-bob-20002"])
+        self.assertEqual(self.routes(), ["front-20002"])               # surviving identity untouched
+        self.assertEqual(open(os.path.join(self.state, "ident", "bob", "relay")).read(), bob_relay)
+        # a fresh uid is still accepted
+        self.assertEqual(self.run_topo(self.add("alice", 20003)).returncode, 0)
+
+    def test_active_uid_collision_with_pod_absent(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        shutil.rmtree(os.path.join(self.fake, "pods"))                 # no pod exists for 20001 any more
+        r = self.run_topo(self.add("bob", 20001))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("reserved", r.stderr)
+        self.assertEqual(self.ident_dirs(), ["alice"])
+
+    def test_corrupt_or_unreadable_reservation_state_fails_closed(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        ident = os.path.join(self.state, "ident")
+        uidf = os.path.join(ident, "alice", "uid")
+        good = open(uidf).read()
+        open(uidf, "w").write("garbage\n")
+        self.assertNotEqual(self.run_topo(self.add("bob", 20002)).returncode, 0)
+        self.assertEqual(self.ident_dirs(), ["alice"])
+        os.unlink(uidf)
+        self.assertNotEqual(self.run_topo(self.add("bob", 20002)).returncode, 0)
+        self.assertEqual(self.ident_dirs(), ["alice"])
+        open(uidf, "w").write(good)
+        os.makedirs(os.path.join(ident, ".removed-ghost.1"))           # retired dir without a uid file
+        self.assertNotEqual(self.run_topo(self.add("bob", 20002)).returncode, 0)
+        self.assertEqual(self.ident_dirs(), [".removed-ghost.1", "alice"])
 
     def test_capacity_eight_identities(self):
         body = "".join(self.add(f"u{i}", 20001 + i) for i in range(8))

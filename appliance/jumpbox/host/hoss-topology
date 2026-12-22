@@ -140,6 +140,22 @@ topo_apply_all() {
   [ "$fail" -eq 0 ]
 }
 
+# A uid is reserved by ANY durable identity dir (active, or retained .removed-*), whether or not a pod exists. Unreadable/corrupt state
+# fails closed (return 2). Returns 0 = free, 1 = reserved, 2 = state unusable. .new-* staging dirs never published and are skipped.
+topo_uid_reserved() {   # uid
+  local d v b
+  for d in "$TOPO_STATE"/ident/* "$TOPO_STATE"/ident/.[!.]*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    b=$(basename "$d")
+    case "$b" in .new-*) continue;; esac
+    { [ -d "$d" ] && [ ! -L "$d" ]; } || { tlog "unexpected non-directory in identity state: $b"; return 2; }
+    [ -f "$d/uid" ] && [ ! -L "$d/uid" ] && v=$(cat "$d/uid") || { tlog "identity state unreadable: $b"; return 2; }
+    [[ $v =~ ^[1-9][0-9]{4,9}$ ]] || { tlog "identity state corrupt: $b"; return 2; }
+    [ "$v" != "$1" ] || return 1
+  done
+  return 0
+}
+
 topo_add() {   # name uid token ca authorized_keys
   local n=$1 uid=$2 tok=$3 ca=$4 ak=$5 t gen cnt out
   valid_ident "$n" "$uid" || { tlog "invalid identity"; return 1; }
@@ -149,6 +165,7 @@ topo_add() {   # name uid token ca authorized_keys
   topo_finish_pending || return 1
   cnt=$(find "$TOPO_STATE/ident" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l) || return 1
   [ "$cnt" -lt "$MAX_IDENTITIES" ] || { tlog "capacity: $MAX_IDENTITIES identities"; return 1; }
+  topo_uid_reserved "$uid"; case $? in 0) ;; 1) tlog "uid $uid is already reserved by an active or retired identity; refusing"; return 1;; *) return 1;; esac
   out=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o name) || { tlog "cannot query pods for uid $uid; refusing"; return 1; }
   [ -z "$out" ] || { tlog "uid $uid still has a pod"; return 1; }
   if [ -r /proc/sys/kernel/random/uuid ]; then gen=$(tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-24)
