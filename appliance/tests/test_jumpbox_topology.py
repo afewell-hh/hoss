@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 import yaml
@@ -302,6 +303,127 @@ class Lifecycle(unittest.TestCase):
         for n, u in (("Alice", 20001), ("alice-", 20001), ("alice", 20000), ("alice", "x")):
             self.assertNotEqual(self.run_topo(self.add(n, u)).returncode, 0, (n, u))
         self.assertEqual(self.pods(), [])
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("ssh-keygen") and shutil.which("flock"), "bash, ssh-keygen and flock required")
+class StateLock(unittest.TestCase):
+    """Public entry points (the real script, not sourced) are serialized by one bounded state lock. Fake kubectl; unrun by the agent."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-topolock-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.fake, self.state = os.path.join(self.t, "fake"), os.path.join(self.t, "state")
+        os.makedirs(self.fake)
+        k = os.path.join(self.t, "kubectl")
+        open(k, "w").write(FAKE); os.chmod(k, 0o755)
+        self.k3s = os.path.join(self.t, "k3s")        # stands in for `k3s kubectl ...`: drops the leading "kubectl"
+        open(self.k3s, "w").write(f'#!/bin/bash\nshift\nexec "{k}" "$@"\n'); os.chmod(self.k3s, 0o755)
+        for n in ("token", "ca", "ak"):
+            open(os.path.join(self.t, n), "w").write(n + "\n")
+        self.procs = []
+        self.addCleanup(self.reap)
+
+    def reap(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+    def env(self, **kw):
+        e = dict(os.environ, FAKE=self.fake, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_K3S=self.k3s,
+                 HOSS_TOPO_WAIT="2", HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_LOCK_WAIT="60")
+        e.update(kw)
+        return e
+
+    def args(self, n, uid):
+        return ["add", n, str(uid), f"{self.t}/token", f"{self.t}/ca", f"{self.t}/ak"]
+
+    def popen(self, *a, **kw):
+        p = subprocess.Popen(["bash", TOPO, *a], env=self.env(**kw), capture_output=False, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        self.procs.append(p)
+        return p
+
+    def run_t(self, *a, **kw):
+        return subprocess.run(["bash", TOPO, *a], env=self.env(**kw), capture_output=True, text=True, timeout=120)
+
+    def ident(self):
+        d = os.path.join(self.state, "ident")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_concurrent_adds_of_same_uid_admit_exactly_one(self):
+        ps = [self.popen(*self.args(n, 20001)) for n in ("alice", "bob", "carol")]
+        rcs = []
+        for p in ps:
+            p.communicate(timeout=120)
+            rcs.append(p.returncode)
+        self.assertEqual(sorted(rcs).count(0), 1, rcs)
+        self.assertEqual(len([d for d in self.ident() if not d.startswith(".")]), 1)
+        uids = {open(os.path.join(self.state, "ident", d, "uid")).read().strip() for d in self.ident() if not d.startswith(".")}
+        self.assertEqual(uids, {"20001"})
+        self.assertEqual(len(os.listdir(os.path.join(self.fake, "secrets", "hoss-front"))), 1)
+
+    def test_concurrent_adds_of_distinct_uids_all_succeed_with_coherent_state(self):
+        ps = [self.popen(*self.args(f"u{i}", 20001 + i)) for i in range(4)]
+        for p in ps:
+            _, err = p.communicate(timeout=120)
+            self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(len(os.listdir(os.path.join(self.fake, "secrets", "hoss-front"))), 4)
+        self.assertEqual([d for d in self.ident() if d.startswith(".new-")], [])
+
+    def test_concurrent_add_and_remove_and_reconcile_complete(self):
+        self.assertEqual(self.run_t(*self.args("keep", 20001)).returncode, 0)
+        self.assertEqual(self.run_t(*self.args("gone", 20002)).returncode, 0)
+        ps = [self.popen("remove", "gone"), self.popen(*self.args("new", 20003)), self.popen("reconcile")]
+        for p in ps:
+            p.communicate(timeout=120)
+            self.assertEqual(p.returncode, 0)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.fake, "secrets", "hoss-front"))), ["front-20001", "front-20003"])
+        self.assertTrue(os.path.exists(os.path.join(self.state, "ident", "keep", "uid")))
+
+    def hold_lock(self):
+        os.makedirs(self.state, exist_ok=True)
+        os.chmod(self.state, 0o700)
+        h = subprocess.Popen(["flock", os.path.join(self.state, ".lock"), "sleep", "30"])
+        self.procs.append(h)
+        for _ in range(50):          # wait until the holder really has the lock
+            r = subprocess.run(["flock", "-n", os.path.join(self.state, ".lock"), "true"])
+            if r.returncode != 0:
+                return h
+            time.sleep(0.1)
+        self.fail("lock holder did not start")
+
+    def test_lock_timeout_fails_closed_for_every_entry_without_side_effects(self):
+        self.hold_lock()
+        for a in (self.args("alice", 20001), ["remove", "alice"], ["reconcile"]):
+            r = self.run_t(*a, HOSS_TOPO_LOCK_WAIT="1")
+            self.assertNotEqual(r.returncode, 0, a)
+            self.assertIn("could not acquire", r.stderr)
+        self.assertEqual(self.ident(), [])
+        self.assertFalse(os.path.isdir(os.path.join(self.fake, "secrets")))
+
+    def test_lock_released_after_success_failure_and_kill(self):
+        self.assertEqual(self.run_t(*self.args("alice", 20001)).returncode, 0)
+        self.assertNotEqual(self.run_t(*self.args("alice", 20001)).returncode, 0)             # failing add must release the lock
+        self.assertEqual(self.run_t(*self.args("bob", 20002), HOSS_TOPO_LOCK_WAIT="2").returncode, 0)
+        p = self.popen(*self.args("carol", 20003))                                           # killed mid-flight: lock dies with it
+        p.kill(); p.wait()
+        self.assertEqual(self.run_t("reconcile", HOSS_TOPO_LOCK_WAIT="5").returncode, 0)
+
+    def test_lock_path_symlink_and_bad_wait_refused(self):
+        os.makedirs(self.state, mode=0o700)
+        os.symlink(os.path.join(self.t, "elsewhere"), os.path.join(self.state, ".lock"))
+        self.assertNotEqual(self.run_t("reconcile").returncode, 0)
+        os.unlink(os.path.join(self.state, ".lock"))
+        self.assertNotEqual(self.run_t("reconcile", HOSS_TOPO_LOCK_WAIT="x").returncode, 0)
+
+    def test_source_posture_single_lock_at_public_entries_only(self):
+        s = open(TOPO).read()
+        self.assertEqual(s.count("flock -w"), 1)
+        body = s[:s.index("topo_locked() {")]
+        self.assertNotIn("flock", body)                 # internal functions never lock (no recursion)
+        for e in ("topo_locked topo_add", "topo_locked topo_remove", "topo_locked topo_apply_all"):
+            self.assertIn(e, s)
 
 
 if __name__ == "__main__":

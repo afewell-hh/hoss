@@ -16,7 +16,9 @@ MAX_IDENTITIES=${HOSS_TOPO_MAX_IDENTITIES:-8}
 WAIT=${HOSS_TOPO_WAIT:-90}; READY_WAIT=${HOSS_TOPO_READY_WAIT:-120}
 NAME_RE='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$'
 export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
-declare -F kc >/dev/null || kc() { timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl "$@"; }
+LOCK_WAIT=${HOSS_TOPO_LOCK_WAIT:-600}
+# fd 9 (the state lock) is closed for kubectl children so an orphaned child can never keep the lock alive.
+declare -F kc >/dev/null || kc() { timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl "$@" 9>&-; }
 tlog() { echo "hoss-topology: $*" >&2; }
 
 valid_ident() { [[ $1 =~ $NAME_RE ]] && [[ $2 =~ ^[1-9][0-9]{4,9}$ ]] && [ "$2" -ge 20001 ]; }
@@ -194,10 +196,26 @@ topo_remove() {   # name
   topo_apply_all || { tlog "removal of $n pending: nothing published; rerun reconcile after fixing"; return 1; }
 }
 
+# ONE host-wide bounded lock, taken once per public entry (add/remove/reconcile) and held across validation + uid reservation,
+# pending-removal recovery, durable state mutation and cluster publication. Internal functions never take it (no nested-lock
+# deadlock). Fail closed: if the lock cannot be created/acquired within LOCK_WAIT seconds nothing runs. It is released when the
+# subshell (and so fd 9) ends.
+topo_locked() {   # cmd args...
+  (
+    [[ $LOCK_WAIT =~ ^[0-9]+$ ]] || { tlog "invalid lock wait"; exit 1; }
+    command -v flock >/dev/null 2>&1 || { tlog "flock unavailable; refusing"; exit 1; }
+    mkdir -p "$TOPO_STATE" && chmod 0700 "$TOPO_STATE" || { tlog "cannot create state dir"; exit 1; }
+    [ ! -L "$TOPO_STATE/.lock" ] || { tlog "lock path is a symlink; refusing"; exit 1; }
+    exec 9>>"$TOPO_STATE/.lock" || { tlog "cannot open state lock"; exit 1; }
+    flock -w "$LOCK_WAIT" 9 || { tlog "could not acquire the topology state lock within ${LOCK_WAIT}s"; exit 1; }
+    "$@"
+  )
+}
+
 if [ "${HOSS_TOPO_SOURCE_ONLY:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 case "${1:-}" in
-  add) shift; [ $# -eq 5 ] || { tlog "usage: add NAME UID TOKEN CA AK"; exit 64; }; topo_add "$@";;
-  remove) shift; [ $# -eq 1 ] || { tlog "usage: remove NAME"; exit 64; }; topo_remove "$1";;
-  reconcile) topo_apply_all;;
+  add) shift; [ $# -eq 5 ] || { tlog "usage: add NAME UID TOKEN CA AK"; exit 64; }; topo_locked topo_add "$@";;
+  remove) shift; [ $# -eq 1 ] || { tlog "usage: remove NAME"; exit 64; }; topo_locked topo_remove "$1";;
+  reconcile) topo_locked topo_apply_all;;
   *) tlog "usage: add|remove|reconcile"; exit 64;;
 esac
