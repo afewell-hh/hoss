@@ -16,7 +16,7 @@ K3S=${HOSS_K3S:-/var/lib/hoss/bin/k3s}
 NS=hoss-jumpbox
 TOKEN_TTL=${HOSS_TOKEN_TTL:-1h}
 export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
-NAME_RE='^[a-z][a-z0-9-]{0,30}$'
+NAME_RE='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$'
 RESERVED_RE='^(root|bin|daemon|adm|lp|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|ftp|sshd|games|ntp|guest|nobody|smmsp|xfs|at|core|hoss-operators)$'
 KEY_RE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
 TMPD=""; trap 'rm -rf "${TMPD:-}"' EXIT   # token/CA scratch dir (mode 0700) never outlives the process

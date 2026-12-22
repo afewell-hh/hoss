@@ -179,6 +179,7 @@ class InstallerJumpbox(TI.StateBinding):
     def test_bad_operator_input_refused_before_any_write(self):
         cases = {"name": OPSEED.replace("name: alice", "name: Alice;rm"),
                  "dup": OPSEED.replace("name: bob", "name: alice"),
+                 "hyphen": OPSEED.replace("name: alice", "name: alice-"),
                  "key": OPSEED.replace(KEY, 'command=\\"x\\" ' + KEY),
                  "nokey": OPSEED.replace('    ssh_authorized_keys:\n      - "' + KEY + '"\n', "")}
         for label, seed in cases.items():
@@ -435,6 +436,7 @@ class SyncPath(unittest.TestCase):
             os.chmod(p, 0o755)
         tool("kubectl", 'cat "$FAKE_JSON"\n')
         tool("chown", "exit 0\n")
+        tool("sync", f'[ -e "{self.t}/syncfail" ] && exit 1\nexit 0\n')   # touch syncfail => durable writes fail
         # records what the operator's key file looked like at the moment sessions are killed
         tool("pkill", f'echo "kill $* keys_alice=$([ -e "{self.run_dir}/keys/alice" ] && echo present || echo absent)" >> "{self.log}"\n')
         tool("su", f'n=$3\nif grep -qx "$n" "{self.block}"; then exec sleep 299; fi\ntouch "{self.log}.kc.$n"\nexit 0\n')
@@ -523,6 +525,78 @@ class SyncPath(unittest.TestCase):
         self.drive(f'FAKE_JSON="{j2}" sync_once\n')   # the restarted container still refuses the retired uid (ledger on the data volume)
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "keys", "alice")))
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "creds", "alice", "token")))
+
+    def published(self, name="alice"):
+        return os.path.exists(os.path.join(self.run_dir, "keys", name)) or os.path.exists(os.path.join(self.run_dir, "creds", name, "token"))
+
+    def test_secret_recreated_during_downtime_with_same_uid_is_refused(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
+        j2 = self.snapshot("j2", [self.secret("alice", 20001, "gen-two-bbbb", "ssh-ed25519 AAAAkeytwo", "TOKEN-TWO")])
+        self.drive(f'FAKE_JSON="{j1}" sync_once\n')
+        self.assertTrue(self.published())
+        # container stopped; Secret recreated from unchanged host state (same uid, new generation); fresh container lifetime
+        shutil.rmtree(os.path.join(self.run_dir, "keys")); os.makedirs(os.path.join(self.run_dir, "keys"))
+        shutil.rmtree(os.path.join(self.run_dir, "creds")); os.makedirs(os.path.join(self.run_dir, "creds"))
+        self.drive(f'FAKE_JSON="{j2}" sync_once\n')
+        self.assertFalse(self.published())
+        self.assertEqual(sorted(os.listdir(os.path.join(self.data, "home"))), ["alice.20001"])   # no new home adopted either
+
+    def test_same_identity_after_restart_is_republished(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
+        self.drive(f'FAKE_JSON="{j1}" sync_once\n')
+        shutil.rmtree(os.path.join(self.run_dir, "keys")); os.makedirs(os.path.join(self.run_dir, "keys"))
+        self.drive(f'FAKE_JSON="{j1}" sync_once\n')
+        self.assertTrue(self.published())
+
+    def test_replacement_during_downtime_with_new_uid_retires_old_uid(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
+        j2 = self.snapshot("j2", [self.secret("alice", 20003, "gen-two-bbbb", "ssh-ed25519 AAAAkeytwo", "TOKEN-TWO")])
+        self.drive(f'FAKE_JSON="{j1}" sync_once\n')
+        self.drive(f'FAKE_JSON="{j2}" sync_once\n')
+        self.assertEqual(open(os.path.join(self.data, "retired-uids")).read().split(), ["20001"])
+        self.assertIn("alice 20003 gen-two-bbbb", open(os.path.join(self.data, "identities")).read())
+        self.assertTrue(os.path.isdir(os.path.join(self.data, "home", "alice.20003")))
+
+    def test_failed_ledger_write_publishes_nothing(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
+        open(os.path.join(self.t, "syncfail"), "w").close()
+        self.drive(f'FAKE_JSON="{j1}" sync_once\n')
+        self.assertFalse(self.published())
+        self.assertEqual(os.listdir(os.path.join(self.data, "home")), [])
+
+    def test_failed_retirement_write_fails_closed_across_restart(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
+        j2 = self.snapshot("j2", [self.secret("alice", 20003, "gen-two-bbbb", "ssh-ed25519 AAAAkeytwo", "TOKEN-TWO")])
+        self.drive(f'FAKE_JSON="{j1}" sync_once\ntouch "{self.t}/syncfail"\nFAKE_JSON="{j2}" sync_once\n')   # retire append fails (reported)
+        self.assertFalse(self.published())
+        self.drive(f'FAKE_JSON="{j2}" sync_once\n')   # restarted container cannot persist the retirement: still nothing published
+        self.assertFalse(self.published())
+        os.unlink(os.path.join(self.t, "syncfail"))
+        self.drive(f'FAKE_JSON="{j2}" sync_once\n')   # persistence works again: only now the new generation is published
+        self.assertTrue(self.published())
+
+    def test_corrupt_or_legacy_state_fails_closed(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
+        ident = os.path.join(self.data, "identities")
+        for label, setup in (("garbage", lambda: open(ident, "w").write("not a ledger\n")),
+                             ("badline", lambda: open(ident, "w").write("# hoss-jumpbox identities v1\nalice twenty x\n")),
+                             ("dup", lambda: open(ident, "w").write("# hoss-jumpbox identities v1\nalice 20001 gen-one-aaaa\nbob 20001 gen-bbbb-1111\n")),
+                             ("legacy-home", lambda: os.makedirs(os.path.join(self.data, "home", "alice.20001"))),
+                             ("legacy-retired", lambda: open(os.path.join(self.data, "retired-uids"), "w").write("20009\n"))):
+            with self.subTest(label):
+                for p in (ident, os.path.join(self.data, "retired-uids")):
+                    if os.path.exists(p): os.unlink(p)
+                shutil.rmtree(os.path.join(self.data, "home")); os.makedirs(os.path.join(self.data, "home"))
+                setup()
+                self.drive(f'FAKE_JSON="{j1}" sync_once\n')
+                self.assertFalse(self.published())
+
+    def test_trailing_hyphen_and_one_char_names_at_runtime(self):
+        j = self.snapshot("j", [self.secret("alice-", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "T"),
+                                self.secret("a", 20002, "gen-one-aaab", "ssh-ed25519 AAAAkeytwo", "T")])
+        self.drive(f'FAKE_JSON="{j}" sync_once\n')
+        self.assertFalse(self.published("alice-"))
+        self.assertTrue(self.published("a"))
 
     def test_outage_failclosed_withdraws_then_restarts_without_retiring(self):
         j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])

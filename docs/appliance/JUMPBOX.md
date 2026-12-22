@@ -50,7 +50,7 @@ come from the base distro's repo at image-build time and are NOT individually pi
 ```yaml
 admin: {...unchanged...}
 operators:
-  - name: alice                       # ^[a-z][a-z0-9-]{0,30}$
+  - name: alice                       # ^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$ (no trailing hyphen)
     ssh_authorized_keys:
       - "ssh-ed25519 AAAA... alice@laptop"
 ```
@@ -86,6 +86,16 @@ sudo /opt/bin/hoss-jumpbox list
 and an empty home `/data/home/<name>.<uid>`. The previous generation's home stays on the PVC, owned by its retired uid; it is never
 read, migrated or trusted by the new identity (copy files out manually as admin if wanted, and delete `/data/home/<name>.<olduid>`
 to purge). The retired uid is recorded in a ledger on the data volume and is never published again.
+
+**Durable identity state (fail closed).** `/data/identities` (root-owned, outside operator homes) records `<name> <uid> <Secret
+generation>` for every published identity and is written *before* credentials or a home are created. At every container start and
+before every first publication the jumpbox validates it against the cluster: the same name/uid/generation after a restart is
+republished; a Secret recreated while the jumpbox was down is a new generation, so a same-uid replacement is refused (it would
+inherit the old home) and a new-uid replacement retires the old uid first. Missing, corrupt, unreadable or unwritable state
+(including a failed ledger or retirement write) means nothing is published for the affected identity (a corrupt ledger keeps the
+whole jumpbox from serving). **Migration:** a volume that has homes or `retired-uids` but no `identities` ledger (pre-ledger state)
+cannot be associated with a generation and is refused with a diagnostic; to proceed, copy out anything needed, then delete
+`/data/home/*` and `/data/retired-uids` and restart the pod. Operator names must end in a letter or digit (no trailing hyphen).
 
 **Lifecycle boundary (restart impact).** The jumpbox entrypoint is PID 1 of the container's private PID namespace (the pod sets
 `hostPID: false`, `shareProcessNamespace: false`; the entrypoint refuses to start, exit 78, if it is not PID 1). On a removal, an

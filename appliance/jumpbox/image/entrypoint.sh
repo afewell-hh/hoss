@@ -28,6 +28,8 @@ setup() {
   # emptyDir contents survive a container restart: drop every key/credential a previous container published, so only this
   # container's first successful sync can publish anything (fail closed if that is not possible).
   rm -rf -- "$RUN/keys/"* "$RUN/keys/".[!.]* "$RUN/creds/"* || { log "cannot clear stale keys/credentials; refusing to start"; exit 1; }
+  # Validate durable identity state at startup; missing/corrupt/legacy state keeps the jumpbox from serving at all.
+  ledger_init || exit 1
 
   # Per-instance SSH host key, generated on first start and persisted on the data volume. Never in the image.
   if [ ! -s "$DATA/hostkeys/ssh_host_ed25519_key" ]; then
@@ -81,7 +83,7 @@ sync_once() {
   WANTGEN=()
   while IFS=$'\t' read -r name uid gen; do
     ! reserved_name "$name" || { log "ignoring operator name that collides with an image account"; continue; }
-    [[ $name =~ ^[a-z][a-z0-9-]{0,30}$ ]] && [[ $uid =~ ^[0-9]+$ ]] && [ "$uid" -ge 20001 ] && [[ $gen =~ ^[A-Za-z0-9-]{8,64}$ ]] || { log "ignoring malformed operator entry"; continue; }
+    [[ $name =~ ^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$ ]] && [[ $uid =~ ^[0-9]+$ ]] && [ "$uid" -ge 20001 ] && [[ $gen =~ ^[A-Za-z0-9-]{8,64}$ ]] || { log "ignoring malformed operator entry"; continue; }
     want[$name]=$uid; WANTGEN[$name]=$gen
   done < <(jq -r '.items[] | [(.metadata.labels["hoss.dev/operator-name"]), (.data.uid // "" | @base64d | rtrimstr("\n")), (.metadata.uid // "")] | @tsv' <<<"$json")
   # Remove operators that are gone OR whose identity was recreated (different Secret uid / unix uid, e.g. remove+re-add between
@@ -134,7 +136,9 @@ rebuild_accounts() {
 withdraw() {
   local n=$1 uid=$2 retire=${3:-retire}   # retire=keep (API outage): the identity itself is unchanged, only its publication stops
   rm -f "$RUN/keys/$n"; rm -rf "$RUN/creds/$n"
-  [ "$retire" != retire ] || printf '%s\n' "$uid" >> "$RETIRED" 2>/dev/null || true
+  # Retirement write failures are reported, not hidden. The identities ledger still records this uid/generation, so the restarted
+  # container retires it (or refuses the name) before anything can be published again.
+  if [ "$retire" = retire ]; then retire_uid "$uid" || log "ERROR: could not persist retirement of uid $uid (ledger association remains; fails closed on restart)"; fi
   unset "UIDS[$n]" "GEN[$n]" "KCDONE[$n]" "KCFAIL[$n]"
   rebuild_accounts
   log "operator $n withdrawn: keys and credentials removed"
@@ -150,12 +154,69 @@ restart_boundary() {
 require_private_pid_ns() {
   [ "$$" = 1 ] || { log "refusing to start: not PID 1 of a private PID namespace (hostPID/shareProcessNamespace?)"; exit 78; }
 }
-# Published uids are never reused: a retired uid would inherit the old identity's home and credential ownership.
-retired_uid() { [ -s "$RETIRED" ] && grep -qx "$1" "$RETIRED"; }
+# Durable identity state on the data volume (root-owned, outside every operator home; operators cannot write $DATA/ itself):
+#   $IDENT   "<name> <unix uid> <Secret generation>" for every identity ever published (written BEFORE anything is published)
+#   $RETIRED unix uids that must never be published again
+# A restarted container (or one started after downtime) compares the cluster snapshot with $IDENT, so a Secret recreated while the
+# jumpbox was down (even with the same uid) is recognised as a new generation and never inherits the old uid/home.
+# Missing/corrupt/unreadable/unwritable state => fail closed (nothing published); never "treat as unretired".
+# Pre-ledger state (homes or a retired ledger but no $IDENT) is NOT trusted: refuse until the admin purges $DATA/home/* and
+# $DATA/retired-uids (see JUMPBOX.md), because the old homes cannot be associated with a generation.
+IDENT=$DATA/identities; IDENT_HDR='# hoss-jumpbox identities v1'; LEDGER_OK=""
+ledger_bad() { log "identity state $1: refusing to publish any identity (fail closed)"; return 1; }
+ledger_init() {
+  [ -z "$LEDGER_OK" ] || return 0
+  local rc out
+  if [ -e "$IDENT" ] || [ -L "$IDENT" ]; then
+    { [ -f "$IDENT" ] && [ ! -L "$IDENT" ] && [ -r "$IDENT" ]; } || { ledger_bad "ledger unreadable or not a regular file"; return 1; }
+    [ "$(head -n 1 "$IDENT" 2>/dev/null)" = "$IDENT_HDR" ] || { ledger_bad "ledger header missing/corrupt"; return 1; }
+    tail -n +2 "$IDENT" | grep -qvE '^[a-z]([a-z0-9-]{0,29}[a-z0-9])? [0-9]+ [A-Za-z0-9-]{8,64}$'; rc=$?
+    [ "$rc" -eq 1 ] || { ledger_bad "ledger has a malformed line (or is unreadable)"; return 1; }
+    out=$(tail -n +2 "$IDENT" | awk '{print "n" $1; print "u" $2}' | sort | uniq -d) || { ledger_bad "ledger unreadable"; return 1; }
+    [ -z "$out" ] || { ledger_bad "ledger has duplicate names/uids"; return 1; }
+    if [ -e "$RETIRED" ]; then
+      { [ -f "$RETIRED" ] && [ ! -L "$RETIRED" ] && [ -r "$RETIRED" ]; } || { ledger_bad "retired-uid ledger unreadable"; return 1; }
+      grep -qvE '^[0-9]+$' "$RETIRED"; rc=$?
+      [ "$rc" -eq 1 ] || { ledger_bad "retired-uid ledger malformed"; return 1; }
+    fi
+  else
+    if [ -d "$DATA/home" ]; then out=$(ls -A "$DATA/home") || { ledger_bad "cannot inspect homes"; return 1; }; else out=""; fi
+    if [ -n "$out" ] || [ -e "$RETIRED" ]; then
+      ledger_bad "found homes/retired uids from before the identity ledger existed and cannot associate them with a generation (purge per JUMPBOX.md)"; return 1
+    fi
+    { printf '%s\n' "$IDENT_HDR" > "$IDENT.new" && sync && mv -f "$IDENT.new" "$IDENT"; } || { rm -f "$IDENT.new"; ledger_bad "cannot initialise ledger"; return 1; }
+  fi
+  LEDGER_OK=1
+}
+ledger_put() {   # replace-or-add one association atomically; failure is reported to the caller
+  { awk -v n="$1" '$1 != n' "$IDENT" > "$IDENT.new" && printf '%s %s %s\n' "$1" "$2" "$3" >> "$IDENT.new" && sync && mv -f "$IDENT.new" "$IDENT"; } \
+    || { rm -f "$IDENT.new"; return 1; }
+}
+retire_uid() { printf '%s\n' "$1" >> "$RETIRED" && sync; }
+# 0 = retired, 1 = not retired, 2 = state unreadable
+retired_state() { [ -e "$RETIRED" ] || return 1; grep -qx "$1" "$RETIRED"; local rc=$?; [ "$rc" -le 1 ] && return "$rc"; return 2; }
+# Decide whether identity (name, uid, generation) may be published; persists the association BEFORE returning success.
+identity_admit() {
+  local n=$1 uid=$2 gen=$3 rec ouid ogen rc=0
+  ledger_init || return 1
+  retired_state "$uid" || rc=$?
+  case $rc in 0) log "operator $n refused: uid is retired (identity reuse)"; return 1;; 1) ;; *) ledger_bad "retired-uid ledger unreadable"; return 1;; esac
+  awk -v n="$n" -v u="$uid" '$2 == u && $1 != n {f = 1} END {exit !f}' "$IDENT" && { log "operator $n refused: uid belongs to another identity"; return 1; }
+  rec=$(awk -v n="$n" '$1 == n {print $2, $3}' "$IDENT") || { ledger_bad "ledger unreadable"; return 1; }
+  if [ -n "$rec" ]; then
+    read -r ouid ogen <<<"$rec"
+    if [ "$ouid" = "$uid" ] && [ "$ogen" = "$gen" ]; then return 0; fi   # same published identity (e.g. container restart)
+    if [ "$ouid" = "$uid" ]; then log "operator $n refused: new generation arrived with the old uid (old home not trusted)"; return 1; fi
+    retire_uid "$ouid" || { log "operator $n refused: cannot persist retirement of the previous uid"; return 1; }
+  fi
+  ledger_put "$n" "$uid" "$gen" || { log "operator $n refused: cannot persist identity association"; return 1; }
+}
 provision() {
   local n=$1 uid=$2 item=$3 tmp k
-  ! retired_uid "$uid" || { log "operator $n refused: uid is retired (identity reuse)"; return 0; }
-  if [ -z "${UIDS[$n]:-}" ]; then UIDS[$n]=$uid; GEN[$n]=${WANTGEN[$n]:-}; rebuild_accounts; fi
+  if [ -z "${UIDS[$n]:-}" ]; then
+    identity_admit "$n" "$uid" "${WANTGEN[$n]:-}" || return 0   # nothing published for this operator
+    UIDS[$n]=$uid; GEN[$n]=${WANTGEN[$n]:-}; rebuild_accounts
+  fi
   # credentials: root-owned dir/files, group = the operator's own gid, so only that operator (and root) can read them
   mkdir -p "$RUN/creds/$n"; chown "0:$uid" "$RUN/creds/$n"; chmod 0750 "$RUN/creds/$n"
   jq -r '.data.token // "" | @base64d' <<<"$item" > "$RUN/creds/$n/token.new"
