@@ -419,6 +419,39 @@ class ProofPortForwardTests(unittest.TestCase):
         self.assertFalse(os.path.exists(f"/proc/{pid}"), "the actual port-forward process must not outlive the proof script")
 
 
+class ProofStorageDiagnosticTests(unittest.TestCase):
+    def _verify(self, extra_env):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        k3s = os.path.join(tmp, "k3s")
+        with open(k3s, "w") as f:   # port-forward announces a port; secret reads succeed; every other call fails (all checks FAIL)
+            f.write('#!/bin/bash\ncase " $* " in *" port-forward "*) echo "Forwarding from 127.0.0.1:1 -> 3000"; exec sleep 300;;\n'
+                    '*" get secret "*) printf dXNlcg==; exit 0;; esac\nexit 1\n')
+        os.chmod(k3s, 0o755)
+        state = os.path.join(tmp, "state.json")
+        with open(state, "w") as f:
+            json.dump({"owner": "o", "repo": "r", "commit": "c", "loki_marker": "m", "ts": 1}, f)
+        env = {k: v for k, v in os.environ.items() if k != "HOSS_STORAGE_PATH"}
+        return tmp, subprocess.run(["bash", os.path.join(SCRIPTS, "hoss-apps-proof.sh"), "verify"], capture_output=True, text=True, timeout=120,
+                                   env={**env, "HOSS_K3S": k3s, "HOSS_PROOF_STATE": state, **extra_env})
+
+    def test_fixture_storage_path_is_used_and_persistence_failures_still_fail(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        _, r = self._verify({"HOSS_STORAGE_PATH": tmp})
+        self.assertIn("FAIL gitea", r.stdout)             # the (stubbed-broken) persistence checks still fail the proof
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("storage usage", r.stdout)
+        self.assertNotIn("df:", r.stderr)
+        self.assertRegex(r.stdout, r"\d+%")               # a df line with a Use% column was printed
+
+    def test_real_appliance_default_path_is_still_diagnosed(self):
+        _, r = self._verify({})
+        if not os.path.exists("/var/lib/hoss"):           # a missing real storage path is reported, not silently ignored
+            self.assertIn("/var/lib/hoss", r.stderr)
+        self.assertIn("storage usage", r.stdout)
+
+
 PORTS = {"gitea": 9443, "argocd": 9444, "grafana": 9445, "prometheus": 9446, "loki": 9447}
 
 

@@ -268,7 +268,7 @@ class Runtime:
     def script_env(self):
         return dict(os.environ, HOSS_APPS_DIR=self.apps, HOSS_K3S=self.wrapper, KUBECONFIG=self.kc, HOSS_FRONT_CONFIG=self.front_cfg,
                     HOSS_FRONT_PUBLIC_DIR=self.front_pub, HOSS_API_WAIT_SECONDS="300", HOSS_READY_WAIT_SECONDS=str(self.ready_wait),
-                    HOSS_PROOF_STATE=self.proof_state)
+                    HOSS_PROOF_STATE=self.proof_state, HOSS_STORAGE_PATH=self.work)
 
     def run_script(self, rel, *args, timeout):
         rc, out = self.sh([os.path.join(self.apps, rel), *args], timeout, self.script_env())
@@ -562,10 +562,21 @@ class Runtime:
                 self.check("re-install exits 0 and creates/imports/reissues nothing", lambda: must(rc == 0 and not bad, f"rc={rc} repeated actions={bad}"))
                 self.check("secrets unchanged by re-install (hashes equal)", lambda: must(self.secret_fingerprints() == self.fp1, "a Secret changed"))
             with self.step("container restart (NOT a Flatcar reboot)", 1700):
-                self.docker("stop", "-t", "90", self.name, timeout=150)
+                rc, _ = self.docker("stop", "-t", "90", self.name, timeout=150)
+                if rc != 0:
+                    raise HarnessError("docker stop failed: the container was not interrupted, no restart is claimed")
+                rc, out = self.docker("inspect", "-f", "{{.State.Running}} {{.State.StartedAt}}", self.name, timeout=20)
+                if rc != 0 or not out.strip().startswith("false"):
+                    raise HarnessError("container is not verified stopped after docker stop")
+                stopped_started_at = out.strip().split(" ", 1)[1] if " " in out.strip() else ""
                 rc, _ = self.docker("start", self.name, timeout=60)
                 if rc != 0:
                     raise HarnessError("test container did not restart")
+                rc, out = self.docker("inspect", "-f", "{{.State.Running}} {{.State.StartedAt}}", self.name, timeout=20)
+                parts = out.strip().split(" ", 1)
+                if rc != 0 or parts[0] != "true" or len(parts) < 2 or parts[1] == stopped_started_at:
+                    raise HarnessError("container restart transition not verified (not running, or start time unchanged)")
+                self.ev["restart_verified"] = True
                 self.eventually(lambda: "ok" in self.kube("get", "--raw", "/readyz", timeout=10), 300, "k3s API after restart")
                 ip = self.container_ip()
                 self.ev["container_ip_changed_after_restart"] = ip != self.bind
@@ -606,9 +617,11 @@ class Runtime:
             for v in self.volumes:
                 subprocess.run(["docker", "volume", "rm", "-f", v], capture_output=True, timeout=30)
             left = subprocess.run(["docker", "ps", "-a", "--filter", f"name=^{self.name}$", "-q"], capture_output=True, text=True, timeout=30)
-            vols = subprocess.run(["docker", "volume", "ls", "-q"], capture_output=True, text=True, timeout=30).stdout.split()
+            lsv = subprocess.run(["docker", "volume", "ls", "-q"], capture_output=True, text=True, timeout=30)
+            vols = lsv.stdout.split()
             res["container_absent"] = left.returncode == 0 and not left.stdout.strip()
-            res["volumes_absent"] = not any(v in vols for v in self.volumes)
+            # a failed enumeration proves nothing: require rc 0 AND no tracked volume listed
+            res["volumes_absent"] = lsv.returncode == 0 and not any(v in vols for v in self.volumes)
         except Exception as e:
             res["container_absent"] = False
             res["error"] = type(e).__name__

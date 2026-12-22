@@ -242,11 +242,30 @@ class BoundsAndCleanupTests(StubTools):
         self.assertEqual(r.exit_code(), 1)
 
     # ---- run()/main() level: the process verdict must be the FINAL post-cleanup result
-    def _main(self, env=None, mutate=None, rmtree_noop=False, fail_probe=False):
+    @staticmethod
+    def _docker_fake(stop_rc=0, stops_really=True):
+        """Stateful stand-in for Runtime.docker: `stop` may fail; `inspect` reports the running state and start time."""
+        st = {"running": True, "n": 0}
+
+        def fake(self_, *args, **kw):
+            if args[0] == "stop":
+                if stop_rc == 0 and stops_really:
+                    st["running"] = False
+                return stop_rc, ""
+            if args[0] == "start":
+                if not st["running"]:
+                    st["running"], st["n"] = True, st["n"] + 1
+                return 0, ""
+            if args[0] == "inspect" and "State.Running" in " ".join(args):
+                return 0, f"{'true' if st['running'] else 'false'} 2026-01-01T00:00:0{st['n']}Z"
+            return 0, ""
+        return fake
+
+    def _main(self, env=None, mutate=None, rmtree_noop=False, fail_probe=False, docker_fake=None):
         """Drive the real Runtime.run() through rt.main() with every step stubbed; only cleanup/finish/exit code are real."""
         dockerp = os.path.join(self.bin, "docker")
         with open(dockerp, "w") as f:
-            f.write('#!/bin/sh\ncase "$1" in ps) echo "$STUB_PS";; volume) [ "$2" = ls ] && echo "$STUB_VOLS";; esac\nexit 0\n')
+            f.write('#!/bin/sh\ncase "$1" in ps) echo "$STUB_PS";; volume) if [ "$2" = ls ]; then echo "$STUB_VOLS"; exit "${STUB_VLS_RC:-0}"; fi; [ "$2" = rm ] && exit "${STUB_VRM_RC:-0}";; esac\nexit 0\n')
         ev = os.path.join(self.tmp, "ev.json")
         for s in (rt.signal.SIGTERM, rt.signal.SIGINT, rt.signal.SIGHUP, rt.signal.SIGALRM):
             self.addCleanup(rt.signal.signal, s, rt.signal.getsignal(s))
@@ -276,7 +295,7 @@ class BoundsAndCleanupTests(StubTools):
                 mock.patch.object(rt.Runtime, "health", return_value=[]), \
                 mock.patch.object(rt.Runtime, "secret_fingerprints", return_value={}), \
                 mock.patch.object(rt.Runtime, "stable_fp", return_value={}), \
-                mock.patch.object(rt.Runtime, "docker", return_value=(0, "")), \
+                mock.patch.object(rt.Runtime, "docker", autospec=True, side_effect=docker_fake or self._docker_fake()), \
                 mock.patch.object(rt.Runtime, "kube", return_value="ok"), \
                 mock.patch.multiple(rt.Runtime, **{k: mock.DEFAULT for k in stubs}):
             with mock.patch.object(rt.Runtime, "bind", "10.0.0.9", create=True):
@@ -304,6 +323,29 @@ class BoundsAndCleanupTests(StubTools):
         self.assertEqual(code, 1)
         self.assertEqual(ev["result"], "fail")
         self.assertFalse(ev["cleanup"]["volumes_absent"])
+
+    def test_main_failed_volume_removal_and_failed_listing_is_not_proof_of_absence(self):
+        code, ev = self._main(env={"STUB_VOLS": "", "STUB_VLS_RC": "1", "STUB_VRM_RC": "1"})
+        self.assertEqual(code, 1)
+        self.assertEqual(ev["result"], "fail")
+        self.assertFalse(ev["cleanup"]["volumes_absent"])
+
+    def test_main_failed_docker_stop_cannot_claim_a_restart(self):
+        code, ev = self._main(docker_fake=self._docker_fake(stop_rc=1))
+        self.assertEqual(code, 1)
+        self.assertNotEqual(ev["result"], "pass")
+        self.assertNotIn("restart_verified", ev)
+        self.assertIn("docker stop failed", ev["error"])
+
+    def test_main_stop_that_leaves_the_container_running_is_refused(self):
+        code, ev = self._main(docker_fake=self._docker_fake(stop_rc=0, stops_really=False))
+        self.assertEqual(code, 1)
+        self.assertIn("not verified stopped", ev["error"])
+
+    def test_main_verified_stop_start_transition_is_recorded(self):
+        code, ev = self._main()
+        self.assertEqual(code, 0)
+        self.assertTrue(ev["restart_verified"])
 
     def test_main_failed_private_dir_removal_exits_nonzero(self):
         code, ev = self._main(rmtree_noop=True)

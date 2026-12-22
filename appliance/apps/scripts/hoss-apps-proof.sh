@@ -80,7 +80,8 @@ verify)
   chk "loki log line survived (marker $m)" loki_ok
   chk "prometheus has a pre-reboot sample of up{job=prometheus} around ts=$ts" prom_ok
   echo "--- storage usage (restore inputs: see docs/appliance/APPS.md) ---"
-  df -h /var/lib/hoss | tail -n1
+  # Real appliance: /var/lib/hoss (a missing path there is a real failure). Host fixtures name their storage explicitly.
+  df -h "${HOSS_STORAGE_PATH:-/var/lib/hoss}" | tail -n1
   du -sh /var/lib/hoss/k3s/storage/* 2>/dev/null || true
   du -sh /var/lib/hoss/k3s/server/db 2>/dev/null || true
   exit "$rc" ;;

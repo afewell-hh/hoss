@@ -263,15 +263,17 @@ def render_front_manifest(inv):
     return inv["front"]["manifest_template"]
 
 
-def front_manifest_text(inv):
-    """The front Deployment with the pinned image ref and an image-pin fingerprint (so a digest-only repin rolls the pod)."""
+def front_manifest_text(inv, plat=None):
+    """The front Deployment with the pinned image ref and an image-pin fingerprint (so a digest-only repin rolls the pod).
+    With `plat` ({image name: verified platform digest}) the image is digest-qualified (`repo@sha256:...`)."""
     im = image_by_name(inv)[inv["front"]["image"]]
+    image = rnd.digest_ref(im["ref"], plat[im["name"]]) if plat and im["name"] in plat else im["ref"]
     with open(os.path.join(inv["_dir"], inv["front"]["manifest_template"])) as f:
         text = f.read()
     pin = rnd.image_pin({"images": [im["name"]]}, inv)
     if "__FRONT_IMAGE__" not in text or "__FRONT_PIN__" not in text:
         raise AppsError("front", "front manifest template lacks its image/pin placeholders")
-    return text.replace("__FRONT_IMAGE__", im["ref"]).replace("__FRONT_PIN__", pin)
+    return text.replace("__FRONT_IMAGE__", image).replace("__FRONT_PIN__", pin)
 
 
 def build(inv, out_dir, cache_dir, offline=False, with_images=True):
@@ -305,8 +307,12 @@ def build(inv, out_dir, cache_dir, offline=False, with_images=True):
         for m in STATIC_MANIFESTS:
             shutil.copy(os.path.join(inv["_dir"], "manifests", m), os.path.join(out_dir, "manifests", m))
         manifests = {}
+        # Platform digests come from the verified pinned index (fetch_image's 2nd element), never from archive claims.
+        plat = {n: a[1] for n, a in archives.items()}
         for n, s in enumerate(inv["services"]):
             text, chart_bytes = rendered[s["name"]]
+            if plat:
+                text = rnd.qualify_image_refs(text, {byname[i]["ref"]: rnd.digest_ref(byname[i]["ref"], plat[i]) for i in s["images"]}, s["name"])
             fn = f"{20 + n * 10}-{s['name']}.yaml"
             with open(os.path.join(out_dir, "manifests", fn), "w") as f:
                 f.write(text)
@@ -316,7 +322,7 @@ def build(inv, out_dir, cache_dir, offline=False, with_images=True):
             manifests[s["name"]] = fn
         front_manifest = render_front_manifest(inv)
         with open(os.path.join(out_dir, front_manifest), "w") as f:
-            f.write(front_manifest_text(inv))
+            f.write(front_manifest_text(inv, plat))
         images = {}
         for name, (path, _, raw) in archives.items():
             dst = os.path.join(out_dir, "images", name + ".tar")

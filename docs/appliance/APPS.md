@@ -395,3 +395,19 @@ Limitations (also in the evidence `claims`/`limitations`): egress is **not** den
 is not proven; the restart is not a reboot; the front profile is a fixture, not #83 integration; CPU/RAM/storage are unmeasured. The harness itself
 is covered by `tests/test_runtime_harness.py` (stub `docker`/`kubectl`: encoding, wrapper routing, bounds, cleanup, redaction, strict TLS), which is
 plumbing evidence only. As of this change neither the harness nor those tests have been executed by the author (python is denied in the agent session).
+
+### Review corrections after e1bd9e5 (unexecuted by the author; python is denied in the agent session)
+
+- **Digest-qualified images (SEC 5011643852).** When a bundle includes images, `bundle.build` rewrites every inventoried `image:` in the rendered chart
+  manifests and the front Deployment to `repo@sha256:<platform manifest digest>`. The digest is derived from the verified pinned index (`fetch_image`),
+  never from the archive or the cache. The imported containerd image's target digest is that same platform digest (the installer already checks it after
+  import), so the runtime can only use verified bytes and cannot re-pull a mutable tag after image GC. `inventory.json` still carries the tag `ref` for
+  import; `qualify_image_refs` fails closed if an inventoried reference is not found. Bundles built without images keep tag refs. **Compatibility with
+  real containerd/CRI (that `repo@digest` resolves to the imported tagged image) is unproven** until the manual runtime run; the bundle must be rebuilt.
+- **Proof storage (5011615235).** `hoss-apps-proof.sh verify` prints `df` for `$HOSS_STORAGE_PATH`, default `/var/lib/hoss`; the harness sets it to its
+  private directory. On a real appliance a missing `/var/lib/hoss` is still an error.
+- **Cleanup (5011615240).** `volumes_absent` requires `docker volume ls` to exit 0 and list no tracked volume.
+- **Restart (5011615254).** A failed `docker stop`, a container not verified `Running=false`, or a start whose `StartedAt` did not change aborts the run;
+  `restart_verified` is recorded in evidence only after the transition is observed.
+- **Lead-owned (5011615249):** in `.github/workflows/appliance-ci.yml` change the `sudo -n env PATH="$PATH" ...` runtime invocation to also pass
+  `GITHUB_SHA="$GITHUB_SHA"` (e.g. `sudo -n env PATH="$PATH" GITHUB_SHA="$GITHUB_SHA" PYTHONPATH=... TMPDIR=...`).

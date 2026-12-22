@@ -184,6 +184,40 @@ def stamp_image_pins(svc, docs, inv):
     return yaml.safe_dump_all(docs, sort_keys=False)
 
 
+def _qualify(node, mapping, seen):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "image" and isinstance(v, str) and v in mapping:
+                node[k] = mapping[v]
+                seen.add(v)
+            else:
+                _qualify(v, mapping, seen)
+    elif isinstance(node, list):
+        for v in node:
+            _qualify(v, mapping, seen)
+
+
+def qualify_image_refs(text, mapping, name="bundle"):
+    """Rewrite every inventoried `image: <tag ref>` in rendered YAML to `repo@<verified platform manifest digest>`.
+
+    A tag-only reference lets kubelet/containerd re-pull whatever the tag currently names when the imported image is missing
+    (e.g. after image GC) on a node with egress, bypassing the archive and post-import digest checks. With a digest reference the
+    runtime can only use bytes that hash to the verified digest. `mapping` is {inventory ref: digest}, where the digest comes from
+    the verified index (never from the cache). Refs not in the mapping are left alone (check_rendered already rejects extras)."""
+    docs = [d for d in yaml.safe_load_all(text) if d]
+    seen = set()
+    for d in docs:
+        _qualify(d, mapping, seen)
+    if seen != set(mapping):
+        raise AppsError(name, f"image reference(s) not found to qualify: {sorted(set(mapping) - seen)}")
+    return yaml.safe_dump_all(docs, sort_keys=False)
+
+
+def digest_ref(ref, digest):
+    """`registry/repo:tag` + digest -> `registry/repo@digest`."""
+    return ref.rsplit(":", 1)[0] + "@" + digest
+
+
 def load_verified_chart(svc, cache_dir, offline):
     """Return the chart BYTES, read once and hashed in memory against the inventory pin.
 

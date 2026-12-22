@@ -275,6 +275,37 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class DigestQualifiedRefTests(unittest.TestCase):
+    REF = "docker.io/library/caddy:2.10.2-alpine"
+    DG = "sha256:" + "a" * 64
+
+    def test_digest_ref_drops_the_mutable_tag(self):
+        self.assertEqual(render.digest_ref(self.REF, self.DG), "docker.io/library/caddy@" + self.DG)
+        # a registry port must not be mistaken for a tag
+        self.assertEqual(render.digest_ref("reg:5000/a/b:1", self.DG), "reg:5000/a/b@" + self.DG)
+
+    def test_every_inventoried_image_is_qualified_and_no_tag_only_ref_remains(self):
+        import yaml
+        text = yaml.safe_dump_all([pod(self.REF), {"kind": "Job", "spec": {"template": {"spec": {"initContainers": [{"image": self.REF}]}}}}])
+        out = render.qualify_image_refs(text, {self.REF: render.digest_ref(self.REF, self.DG)})
+        self.assertNotIn(self.REF, out)
+        self.assertEqual(out.count("caddy@" + self.DG), 2)
+
+    def test_missing_reference_fails_closed(self):
+        import yaml
+        with self.assertRaises(AppsError):
+            render.qualify_image_refs(yaml.safe_dump(pod("other/img:1")), {self.REF: render.digest_ref(self.REF, self.DG)})
+
+    def test_front_manifest_uses_the_verified_platform_digest(self):
+        from hossapps import bundle
+        inv = inventory.load()
+        im = next(i for i in inv["images"] if i["name"] == inv["front"]["image"])
+        text = bundle.front_manifest_text(inv, {im["name"]: self.DG})
+        self.assertIn(im["ref"].rsplit(":", 1)[0] + "@" + self.DG, text)
+        self.assertNotIn(im["ref"], text)
+        self.assertIn(im["ref"], bundle.front_manifest_text(inv))  # without verified digests the tag ref is kept (no-image bundles)
+
+
 class ImagePinStampTests(unittest.TestCase):
     """Digest-only repin must change the pod template (and nothing else must), so Kubernetes rolls the workload."""
 
