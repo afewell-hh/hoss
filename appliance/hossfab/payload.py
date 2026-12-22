@@ -12,6 +12,11 @@ from .errors import HossfabError, ASSEMBLY
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALLER = os.path.join(HERE, "installer", "hoss-install.sh")
+JUMPBOX_HOST = os.path.join(HERE, "jumpbox", "host")
+# (file in appliance/jumpbox/host, path in the live/installer environment, mode)
+JUMPBOX_ASSETS = (("hoss-jumpbox", "/opt/hoss/jumpbox/hoss-jumpbox", 0o755),
+                  ("manifests.yaml", "/opt/hoss/jumpbox/manifests.yaml", 0o444),
+                  ("audit-policy.yaml", "/opt/hoss/jumpbox/audit-policy.yaml", 0o444))
 KERNEL_ARGS = "flatcar.first_boot=1 console=tty0 console=ttyS0,115200n8"
 
 UNIT = """[Unit]
@@ -53,12 +58,18 @@ def trust_bytes(artifacts, params):
 
 def live_ignition(trust):
     script = installer_bytes().decode()
+    extra = []
+    if json.loads(trust).get("params", {}).get("jumpbox") is True:
+        # Host-side jumpbox assets travel in the booted initrd (same trust path as the installer), never from the media volume.
+        for name, dest, mode in JUMPBOX_ASSETS:
+            with open(os.path.join(JUMPBOX_HOST, name), "rb") as f:
+                extra.append({"path": dest, "mode": mode, "overwrite": True, "contents": {"source": "data:," + quote(f.read().decode(), safe="")}})
     ign = {
         "ignition": {"version": "3.3.0"},
         "storage": {"files": [{"path": "/opt/hoss/hoss-install.sh", "mode": 0o755, "overwrite": True,
                                "contents": {"source": "data:," + quote(script, safe="")}},
                               {"path": "/opt/hoss/trust.json", "mode": 0o444, "overwrite": True,
-                               "contents": {"source": "data:," + quote(trust.decode(), safe="")}}]},
+                               "contents": {"source": "data:," + quote(trust.decode(), safe="")}}] + extra},
         "systemd": {"units": [{"name": "hoss-install.service", "enabled": True, "contents": UNIT}]},
     }
     return (json.dumps(ign, indent=1, sort_keys=True) + "\n").encode()

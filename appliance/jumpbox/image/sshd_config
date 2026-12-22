@@ -1,0 +1,27 @@
+# HOSS jumpbox sshd. Key-only, no forwarding, no password, no root. Container port 2200 (host port 22 via hostPort).
+Port 2200
+HostKey /data/hostkeys/ssh_host_ed25519_key
+PidFile /run/hoss/sshd/sshd.pid
+AuthorizedKeysFile /run/hoss/keys/%u
+StrictModes yes
+UsePAM no
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PermitEmptyPasswords no
+PermitUserEnvironment no
+AllowGroups hoss-operators
+AllowTcpForwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+GatewayPorts no
+X11Forwarding no
+PermitTunnel no
+PrintMotd no
+LogLevel VERBOSE
+MaxAuthTries 3
+LoginGraceTime 20
+ClientAliveInterval 60
+ClientAliveCountMax 3

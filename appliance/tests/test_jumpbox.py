@@ -1,0 +1,274 @@
+"""#83 jumpbox: config gate, payload/trust plumbing, installer seed+Ignition, static manifest posture.
+
+Source-level and fake-tool installer tests only. They are NOT runtime evidence (no real sshd/k3s/VM here); the
+container and k3s runtime tests are in test_jumpbox_runtime.py and the VM acceptance is run by the lead.
+"""
+import copy
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+import yaml
+
+import test_installer as TI
+from helpers import example_doc, run_cli, write_cfg, ROOT
+from hossfab import payload
+
+JB = os.path.join(ROOT, "jumpbox")
+IMG = {"name": "jumpbox-image", "source": "https://example.invalid/hoss-jumpbox-image.tar", "sha256": "ab" * 32}
+KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample alice@laptop"
+KEY2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIother bob@laptop"
+OPSEED = ('admin:\n  password_hash: "$6$salt$' + "a" * 86 + '"\n  ssh_authorized_keys:\n    - "ssh-ed25519 AAAAC3Nza admin"\n'
+          'operators:\n  - name: alice\n    ssh_authorized_keys:\n      - "' + KEY + '"\n'
+          '  - name: bob\n    ssh_authorized_keys:\n      - "' + KEY2 + '"\n')
+
+
+def check(doc):
+    with tempfile.TemporaryDirectory() as d:
+        return run_cli("validate", "-f", write_cfg(d, doc))
+
+
+class ConfigGate(unittest.TestCase):
+    def container(self):
+        d = copy.deepcopy(example_doc())
+        d["jumpbox"]["mode"] = "container"
+        d["artifacts"].append(copy.deepcopy(IMG))
+        return d
+
+    def test_container_with_pinned_image_valid(self):
+        code, out, _ = check(self.container())
+        self.assertEqual(code, 0, out)
+
+    def test_container_without_image_rejected(self):
+        d = self.container(); d["artifacts"].pop()
+        code, out, _ = check(d)
+        self.assertEqual((code, "jumpbox-image" in out), (3, True), out)
+
+    def test_image_without_container_mode_rejected(self):
+        d = self.container(); d["jumpbox"]["mode"] = "none"
+        self.assertEqual(check(d)[0], 3)
+
+    def test_unpinned_image_rejected(self):
+        d = self.container(); d["artifacts"][-1].pop("sha256")
+        self.assertEqual(check(d)[0], 3)
+
+    def test_other_modes_rejected(self):
+        for m in ("local_user", "host", "", None, ["container"]):
+            d = self.container(); d["jumpbox"]["mode"] = m
+            self.assertEqual(check(d)[0], 3, m)
+
+    def test_default_example_stays_node_only(self):
+        self.assertEqual(example_doc()["jumpbox"]["mode"], "none")
+
+
+class PayloadPlumbing(unittest.TestCase):
+    def ign(self, params):
+        trust = payload.trust_bytes([("k3s-binary", "hoss/artifacts/k3s", "0" * 64)], params)
+        return json.loads(payload.live_ignition(trust))
+
+    def test_node_only_ignition_unchanged(self):
+        paths = [f["path"] for f in self.ign({"state_min_gib": 40})["storage"]["files"]]
+        self.assertEqual(paths, ["/opt/hoss/hoss-install.sh", "/opt/hoss/trust.json"])
+
+    def test_jumpbox_assets_ride_in_live_ignition(self):
+        files = {f["path"] for f in self.ign({"state_min_gib": 40, "jumpbox": True})["storage"]["files"]}
+        for _, dest, _ in payload.JUMPBOX_ASSETS:
+            self.assertIn(dest, files)
+
+
+class InstallerJumpbox(TI.StateBinding):
+    """Real hoss-install.sh with fake disk tools, jumpbox build."""
+    PATHS4 = dict(TI.PATHS, **{"jumpbox-image": "hoss/artifacts/hoss-jumpbox-image.tar"})
+
+    def setUp(self):
+        super().setUp()
+        self.assets = os.path.join(self.t, "jbassets")
+        os.makedirs(self.assets)
+        for n in ("hoss-jumpbox", "manifests.yaml", "audit-policy.yaml"):
+            shutil.copyfile(os.path.join(JB, "host", n), os.path.join(self.assets, n))
+        self.payload = {n: (n + "-bytes").encode() for n in self.PATHS4}
+        self.write_media(self.payload)
+        self.write_trust(self.payload)
+        real = TI.subprocess.run
+
+        def run(cmd, *a, **kw):   # full_run() builds a clean env; inject the asset dir override into it
+            if kw.get("env") is not None:
+                kw["env"] = dict(kw["env"], HOSS_JUMPBOX_ASSETS=self.assets)
+            return real(cmd, *a, **kw)
+        patcher = mock.patch.object(TI.subprocess, "run", run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_media(self, payload):
+        shutil.rmtree(self.media, ignore_errors=True)
+        for n, p in self.PATHS4.items():
+            if n in payload:
+                os.makedirs(os.path.dirname(os.path.join(self.media, p)), exist_ok=True)
+                open(os.path.join(self.media, p), "wb").write(payload[n])
+
+    def write_trust(self, payload, jumpbox=True):
+        params = {"state_min_gib": 40, "state_partition_label": "HOSS-STATE", "hostname_default": "hoss-appliance"}
+        if jumpbox:
+            params["jumpbox"] = True
+        doc = {"schema": "hossfab.hoss.dev/trust/v1", "params": params,
+               "artifacts": [{"name": n, "path_in_iso": self.PATHS4[n], "sha256": TI.sha(payload[n])} for n in payload]}
+        json.dump(doc, open(self.trust, "w"))
+
+    def run_seed(self, seed):
+        return self.full_run(seed_text=seed, typed=hashlib.sha256(seed.encode()).hexdigest())
+
+    def state(self, *p):
+        return os.path.join(self.run_dir, "hoss-install", "state", *p)
+
+    def units(self, ign):
+        return {u["name"]: u for u in ign["systemd"]["units"]}
+
+    def test_operators_seeded_and_ignition_wired(self):
+        rc, log, guid, ign = self.run_seed(OPSEED)
+        self.assertEqual(rc, 0, log)
+        u = self.units(ign)
+        self.assertIn("ListenStream=2222", u["sshd.socket"]["dropins"][0]["contents"])
+        self.assertIn("ListenStream=\n", u["sshd.socket"]["dropins"][0]["contents"])   # resets 22 first
+        self.assertTrue(u["hoss-jumpbox-reconcile.timer"]["enabled"])
+        self.assertIn("audit-policy-file=/etc/hoss/audit-policy.yaml", u["hoss-k3s.service"]["contents"])
+        self.assertIn("audit-log-path=/var/lib/hoss/audit/audit.log", u["hoss-k3s.service"]["contents"])
+        self.assertIn("/opt/bin/hoss-jumpbox", {f["path"] for f in ign["storage"]["files"]})
+        # operator keys go to the state partition (public keys only), never into the Ignition payload
+        self.assertEqual(open(self.state("jumpbox/operators/alice/authorized_keys")).read(), KEY + "\n")
+        self.assertEqual(open(self.state("jumpbox/operators/alice/uid")).read().strip(), "20001")
+        self.assertEqual(open(self.state("jumpbox/operators/bob/uid")).read().strip(), "20002")
+        self.assertEqual(open(self.state("jumpbox/next-uid")).read().strip(), "20003")
+        self.assertEqual(open(self.state("k3s/agent/images/hoss-jumpbox-image.tar"), "rb").read(), b"jumpbox-image-bytes")
+        self.assertNotIn("alice@laptop", json.dumps(ign))
+        self.assertEqual(oct(os.stat(self.state("jumpbox/operators")).st_mode & 0o777), "0o700")
+
+    def test_ignition_secret_free(self):
+        rc, log, guid, ign = self.run_seed(OPSEED)
+        self.assertEqual(rc, 0, log)
+        blob = json.dumps(ign)
+        self.assertNotIn("PRIVATE KEY", blob)
+        self.assertNotIn("%22token%22", blob)      # no minted token or kubeconfig material is generated at install time
+        self.assertFalse([f for f in ign["storage"]["files"] if f["path"].endswith(("kubeconfig", "k3s.yaml"))])
+
+    def test_jumpbox_build_needs_an_operator(self):
+        rc, log, guid, ign = self.run_seed(TI.SEED)
+        self.assertNotEqual(rc, 0); self.assertIsNone(ign)
+        self.assertIn("at least one operator", log)
+
+    def test_operators_refused_on_node_only_build(self):
+        self.write_trust({n: self.payload[n] for n in TI.PATHS}, jumpbox=False)
+        rc, log, guid, ign = self.run_seed(OPSEED)
+        self.assertNotEqual(rc, 0); self.assertIsNone(ign)
+        self.assertIn("no jumpbox", log)
+
+    def test_bad_operator_input_refused_before_any_write(self):
+        cases = {"name": OPSEED.replace("name: alice", "name: Alice;rm"),
+                 "dup": OPSEED.replace("name: bob", "name: alice"),
+                 "key": OPSEED.replace(KEY, 'command=\\"x\\" ' + KEY),
+                 "nokey": OPSEED.replace('    ssh_authorized_keys:\n      - "' + KEY + '"\n', "")}
+        for label, seed in cases.items():
+            with self.subTest(label):
+                rc, log, guid, ign = self.run_seed(seed)
+                self.assertNotEqual(rc, 0, log); self.assertIsNone(ign, log)
+
+    def test_trust_with_three_artifacts_but_jumpbox_flag_refused(self):
+        self.write_trust({n: self.payload[n] for n in TI.PATHS}, jumpbox=True)
+        rc, log, guid, ign = self.run_seed(OPSEED)
+        self.assertNotEqual(rc, 0); self.assertIn("exactly the 4 payload artifacts", log)
+
+    def test_missing_host_asset_refused(self):
+        os.unlink(os.path.join(self.assets, "hoss-jumpbox"))
+        rc, log, guid, ign = self.run_seed(OPSEED)
+        self.assertNotEqual(rc, 0); self.assertIn("host asset missing", log)
+
+    def test_tampered_jumpbox_image_refused(self):
+        p = self.PATHS4["jumpbox-image"]
+        open(os.path.join(self.media, p), "wb").write(b"evil")
+        rc, log, guid, ign = self.run_seed(OPSEED)
+        self.assertNotEqual(rc, 0); self.assertIn("payload digest mismatch: jumpbox-image", log)
+
+
+# Only this class's own tests: do not re-run the inherited StateBinding/InstallerTrust suites here.
+for _n in dir(TI.StateBinding):
+    if _n.startswith("test") and _n not in InstallerJumpbox.__dict__:
+        setattr(InstallerJumpbox, _n, None)
+
+
+def docs():
+    return [d for d in yaml.safe_load_all(open(os.path.join(JB, "host", "manifests.yaml")).read().replace("__API_IP__", "10.0.0.5"))]
+
+
+class ManifestPosture(unittest.TestCase):
+    def kind(self, k):
+        return [d for d in docs() if d["kind"] == k]
+
+    def pod(self):
+        return self.kind("Deployment")[0]["spec"]["template"]["spec"]
+
+    def test_container_is_not_privileged_and_minimal(self):
+        c = self.pod()["containers"][0]
+        sc = c["securityContext"]
+        self.assertIs(sc["privileged"], False)
+        self.assertIs(sc["allowPrivilegeEscalation"], False)
+        self.assertIs(sc["readOnlyRootFilesystem"], True)
+        self.assertEqual(sc["capabilities"]["drop"], ["ALL"])
+        self.assertEqual(set(sc["capabilities"]["add"]), {"CHOWN", "SETUID", "SETGID", "SYS_CHROOT", "KILL"})
+        self.assertEqual(self.pod()["securityContext"]["seccompProfile"]["type"], "RuntimeDefault")
+        self.assertEqual(c["imagePullPolicy"], "Never")
+
+    def test_no_host_namespaces_or_hostpath(self):
+        p = self.pod()
+        for k in ("hostNetwork", "hostPID", "hostIPC"):
+            self.assertFalse(p.get(k))
+        self.assertFalse([v for v in p["volumes"] if "hostPath" in v])
+        self.assertIs(p["automountServiceAccountToken"], False)
+        self.assertEqual(p["containers"][0]["ports"][0]["hostPort"], 22)
+
+    def test_pod_token_is_projected_root_only(self):
+        api = [v for v in self.pod()["volumes"] if v["name"] == "api"][0]["projected"]
+        self.assertEqual(api["defaultMode"], 0o400)
+
+    def test_operator_role_is_read_nodes_only(self):
+        r = [d for d in self.kind("ClusterRole") if d["metadata"]["name"] == "hoss-operator"][0]["rules"]
+        self.assertEqual(r, [{"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list", "watch"]}])
+
+    def test_sync_role_namespaced_secret_read_only(self):
+        r = self.kind("Role")[0]
+        self.assertEqual(r["metadata"]["namespace"], "hoss-jumpbox")
+        self.assertEqual(r["rules"], [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get", "list"]}])
+
+    def test_no_cluster_admin_anywhere(self):
+        self.assertNotIn("cluster-admin", yaml.safe_dump(docs()))
+
+    def test_network_policy_limits_egress_to_api_and_dns(self):
+        np = self.kind("NetworkPolicy")[0]["spec"]
+        self.assertEqual(sorted(np["policyTypes"]), ["Egress", "Ingress"])
+        cidrs = [t["ipBlock"]["cidr"] for e in np["egress"] for t in e["to"] if "ipBlock" in t]
+        self.assertEqual(cidrs, ["10.0.0.5/32", "10.43.0.1/32"])
+        self.assertEqual(np["ingress"], [{"ports": [{"protocol": "TCP", "port": 2200}]}])
+
+    def test_image_and_manifests_carry_no_secret_material(self):
+        for rel in ("image/Containerfile", "image/entrypoint.sh", "image/sshd_config", "host/manifests.yaml"):
+            t = open(os.path.join(JB, rel)).read()
+            self.assertNotIn("PRIVATE KEY", t)
+            self.assertNotIn("k3s.yaml", t)
+        self.assertIn("rm -f /etc/ssh/ssh_host_*", open(os.path.join(JB, "image/Containerfile")).read())
+
+    def test_sshd_is_key_only_without_forwarding(self):
+        t = open(os.path.join(JB, "image/sshd_config")).read()
+        for line in ("PasswordAuthentication no", "PermitRootLogin no", "AuthenticationMethods publickey",
+                     "AllowTcpForwarding no", "PermitUserEnvironment no", "AllowGroups hoss-operators"):
+            self.assertIn(line, t)
+
+    def test_audit_policy_attributes_operators(self):
+        p = yaml.safe_load(open(os.path.join(JB, "host", "audit-policy.yaml")))
+        self.assertEqual(p["rules"][0]["userGroups"], ["system:serviceaccounts:hoss-jumpbox"])
+        self.assertNotIn("RequestResponse", json.dumps(p))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,108 @@
+#!/bin/bash
+# HOSS jumpbox host agent (runs as root on the appliance host; admin path is `ssh -p 2222 core@<host>`).
+#   hoss-jumpbox reconcile        make the cluster match /var/lib/hoss/jumpbox/operators (also run by a 10-minute timer)
+#   hoss-jumpbox add NAME KEYFILE onboard an operator (public key(s) only) and reconcile
+#   hoss-jumpbox remove NAME      revoke an operator and reconcile
+#   hoss-jumpbox list
+# Source of truth: /var/lib/hoss/jumpbox/operators/<name>/{authorized_keys,uid} on the state partition.
+# Per-operator Kubernetes identity = ServiceAccount op-<name> in hoss-jumpbox; its short-lived (1h) token is minted
+# here and refreshed every reconcile. No credential is ever printed. The host admin kubeconfig is never exposed to the pod.
+set -euo pipefail
+umask 077
+STATE=${HOSS_JUMPBOX_STATE:-/var/lib/hoss/jumpbox}
+OPS=$STATE/operators
+ASSETS=${HOSS_JUMPBOX_ASSETS:-/etc/hoss/jumpbox}
+K3S=${HOSS_K3S:-/var/lib/hoss/bin/k3s}
+NS=hoss-jumpbox
+TOKEN_TTL=${HOSS_TOKEN_TTL:-1h}
+export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
+NAME_RE='^[a-z][a-z0-9-]{0,30}$'
+KEY_RE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
+kc() { "$K3S" kubectl "$@"; }
+die() { echo "hoss-jumpbox: $*" >&2; exit 1; }
+
+wait_api() {
+  local _; for _ in $(seq 1 "${HOSS_API_WAIT:-300}"); do kc get --raw /readyz >/dev/null 2>&1 && return 0; sleep 1; done
+  die "Kubernetes API not ready"
+}
+
+reconcile() {
+  [ "$(id -u)" -eq 0 ] || die "must run as root"
+  mkdir -p "$OPS"; chmod 0700 "$STATE" "$OPS"
+  wait_api
+  local ip; ip=$(kc get endpoints kubernetes -n default -o jsonpath='{.subsets[0].addresses[0].ip}')
+  [[ $ip =~ ^[0-9.]+$ ]] || die "cannot determine API endpoint IP"
+  sed "s#__API_IP__#$ip#g" "$ASSETS/manifests.yaml" | kc apply -f - >/dev/null
+  local ca; ca=$(kc get configmap kube-root-ca.crt -n kube-system -o jsonpath='{.data.ca\.crt}')
+  [ -n "$ca" ] || die "cluster CA not available"
+  local tmp; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' RETURN
+  local d n
+  local -A have=()
+  for d in "$OPS"/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d"); [[ $n =~ $NAME_RE ]] || { echo "hoss-jumpbox: skipping invalid operator dir name" >&2; continue; }
+    [ -s "$d/authorized_keys" ] && [ -s "$d/uid" ] || { echo "hoss-jumpbox: skipping incomplete operator $n" >&2; continue; }
+    have[$n]=1
+    kc create serviceaccount "op-$n" -n "$NS" --dry-run=client -o yaml | kc apply -f - >/dev/null
+    kc create clusterrolebinding "hoss-op-$n" --clusterrole=hoss-operator --serviceaccount="$NS:op-$n" --dry-run=client -o yaml | kc apply -f - >/dev/null
+    kc create token "op-$n" -n "$NS" --duration="$TOKEN_TTL" > "$tmp/token"
+    printf '%s\n' "$ca" > "$tmp/ca.crt"
+    cp "$d/authorized_keys" "$tmp/authorized_keys"; cp "$d/uid" "$tmp/uid"
+    kc create secret generic "op-$n" -n "$NS" --from-file=token="$tmp/token" --from-file=ca.crt="$tmp/ca.crt" \
+      --from-file=authorized_keys="$tmp/authorized_keys" --from-file=uid="$tmp/uid" --dry-run=client -o yaml \
+      | kc label --local -f - hoss.dev/operator=true "hoss.dev/operator-name=$n" -o yaml | kc apply -f - >/dev/null
+  done
+  # revoke: anything in the cluster with no operator dir loses its binding, identity and Secret
+  local existing; existing=$(kc get secrets -n "$NS" -l hoss.dev/operator=true -o jsonpath='{range .items[*]}{.metadata.labels.hoss\.dev/operator-name}{"\n"}{end}')
+  for n in $existing; do
+    [ -n "${have[$n]:-}" ] && continue
+    [[ $n =~ $NAME_RE ]] || continue
+    kc delete clusterrolebinding "hoss-op-$n" --ignore-not-found >/dev/null
+    kc delete serviceaccount "op-$n" -n "$NS" --ignore-not-found >/dev/null
+    kc delete secret "op-$n" -n "$NS" --ignore-not-found >/dev/null
+    echo "hoss-jumpbox: revoked $n"
+  done
+  # SAs/bindings orphaned without a Secret (e.g. interrupted add)
+  for n in $(kc get serviceaccount -n "$NS" -o name | sed -n 's#^serviceaccount/op-##p'); do
+    [ -n "${have[$n]:-}" ] && continue
+    kc delete clusterrolebinding "hoss-op-$n" --ignore-not-found >/dev/null
+    kc delete serviceaccount "op-$n" -n "$NS" --ignore-not-found >/dev/null
+  done
+  echo "hoss-jumpbox: reconciled ${#have[@]} operator(s)"
+}
+
+add() {
+  [ $# -eq 2 ] || die "usage: hoss-jumpbox add NAME PUBKEY_FILE"
+  local n=$1 f=$2 k cnt=0
+  [[ $n =~ $NAME_RE ]] || die "operator name must match $NAME_RE"
+  [ -f "$f" ] || die "key file not found"
+  mkdir -p "$OPS"; chmod 0700 "$STATE" "$OPS"
+  [ ! -e "$OPS/$n" ] || die "operator $n already exists"
+  local d; d=$(mktemp -d "$OPS/.new-XXXXXX")
+  while IFS= read -r k || [ -n "$k" ]; do
+    case "$k" in ''|'#'*) continue;; esac
+    [[ $k =~ $KEY_RE ]] || { rm -rf "$d"; die "key file must contain only plain ssh-ed25519/ssh-rsa public keys (no options)"; }
+    printf '%s\n' "$k" >> "$d/authorized_keys"; cnt=$((cnt+1))
+  done < "$f"
+  [ "$cnt" -ge 1 ] || { rm -rf "$d"; die "no public key found"; }
+  local next; next=$(cat "$STATE/next-uid" 2>/dev/null || echo 20001)
+  echo "$next" > "$d/uid"; echo $((next+1)) > "$STATE/next-uid"
+  mv "$d" "$OPS/$n"
+  reconcile
+}
+
+remove() {
+  [ $# -eq 1 ] || die "usage: hoss-jumpbox remove NAME"
+  [[ $1 =~ $NAME_RE ]] || die "invalid operator name"
+  [ -d "$OPS/$1" ] || die "no such operator"
+  rm -rf "${OPS:?}/$1"
+  reconcile
+}
+
+list() { for d in "$OPS"/*/; do [ -d "$d" ] && basename "$d"; done || true; }
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  reconcile) reconcile;; add) add "$@";; remove) remove "$@";; list) list;;
+  *) die "usage: hoss-jumpbox reconcile|add NAME KEYFILE|remove NAME|list";;
+esac

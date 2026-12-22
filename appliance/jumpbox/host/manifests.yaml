@@ -1,0 +1,107 @@
+# Static, secret-free jumpbox manifests. Applied by `hoss-jumpbox reconcile` (host root) after k3s is up.
+# __API_IP__ is replaced with the API server endpoint IP at apply time.
+apiVersion: v1
+kind: Namespace
+metadata: {name: hoss-jumpbox}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: jumpbox-sync, namespace: hoss-jumpbox}
+automountServiceAccountToken: false
+---
+# The jumpbox's own identity: may only read the operator Secrets in its namespace (cannot touch anything else).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: jumpbox-sync, namespace: hoss-jumpbox}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: jumpbox-sync, namespace: hoss-jumpbox}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: jumpbox-sync}
+subjects: [{kind: ServiceAccount, name: jumpbox-sync, namespace: hoss-jumpbox}]
+---
+# What an operator may do through the `hoss` context: read nodes. Everything else (secrets, pods, mutations) is denied.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: hoss-operator}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: jumpbox-data, namespace: hoss-jumpbox}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: jumpbox, namespace: hoss-jumpbox}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: jumpbox}}
+  template:
+    metadata: {labels: {app: jumpbox}}
+    spec:
+      serviceAccountName: jumpbox-sync
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: jumpbox
+          image: localhost/hoss-jumpbox:appliance
+          imagePullPolicy: Never      # image is imported from the ISO-carried, digest-pinned tar; never pulled
+          ports: [{name: ssh, containerPort: 2200, hostPort: 22, protocol: TCP}]
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsUser: 0
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "SETUID", "SETGID", "SYS_CHROOT", "KILL"]
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          volumeMounts:
+            - {name: run, mountPath: /run}
+            - {name: tmp, mountPath: /tmp}
+            - {name: data, mountPath: /data}
+            - {name: api, mountPath: /var/run/jumpbox-api, readOnly: true}
+      volumes:
+        - {name: run, emptyDir: {medium: Memory, sizeLimit: 16Mi}}
+        - {name: tmp, emptyDir: {sizeLimit: 64Mi}}
+        - {name: data, persistentVolumeClaim: {claimName: jumpbox-data}}
+        - name: api
+          projected:
+            defaultMode: 256   # = 0400
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap: {name: kube-root-ca.crt, items: [{key: ca.crt, path: ca.crt}]}
+---
+# Ingress: SSH only. Egress: Kubernetes API (+ DNS). Nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: jumpbox, namespace: hoss-jumpbox}
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports: [{protocol: TCP, port: 2200}]
+  egress:
+    - to: [{ipBlock: {cidr: __API_IP__/32}}]
+      ports: [{protocol: TCP, port: 6443}]
+    - to: [{ipBlock: {cidr: 10.43.0.1/32}}]
+      ports: [{protocol: TCP, port: 443}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]

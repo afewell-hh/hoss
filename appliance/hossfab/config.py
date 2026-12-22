@@ -11,6 +11,9 @@ from .errors import HossfabError, INVALID, SECRET, USAGE
 API_VERSION = "hossfab.hoss.dev/v1alpha1"
 KIND = "ApplianceBuild"
 REQUIRED_ARTIFACTS = ("flatcar-live-iso", "flatcar-image", "k3s-binary", "k3s-airgap-images")
+JUMPBOX_ARTIFACT = "jumpbox-image"      # required iff jumpbox.mode == container, forbidden otherwise
+KNOWN_ARTIFACTS = REQUIRED_ARTIFACTS + (JUMPBOX_ARTIFACT,)
+JUMPBOX_MODES = ("none", "container")
 
 SKELETON = """\
 # hossfab.yaml: redacted skeleton. Replace every <...> placeholder; see docs/appliance/BUILD-AND-TEST.md.
@@ -55,7 +58,7 @@ identity:
     optional_keys: [hostname]
   secrets_in_iso: forbidden
 jumpbox:
-  mode: none                        # #83 owns the containerized jumpbox
+  mode: none                        # none | container (container needs a sha256-pinned jumpbox-image artifact; docs/appliance/JUMPBOX.md)
 services:
   gitops: {mode: none}
   telemetry: {mode: none}
@@ -211,7 +214,10 @@ def validate(doc, base_dir="."):
         errors.append(("versions.k3s", "must be an exact version like v1.37.3+k3s1 (or -k3s1)"))
 
     # unsupported modes (ADR §2.6, §8a, §9)
-    for path in ("app_pack.mode", "jumpbox.mode", "services.gitops.mode", "services.telemetry.mode"):
+    jb = _get(doc, "jumpbox.mode")
+    if jb not in JUMPBOX_MODES:
+        errors.append(("jumpbox.mode", "must be 'none' or 'container'" if jb is not None else "required: 'none' or 'container'"))
+    for path in ("app_pack.mode", "services.gitops.mode", "services.telemetry.mode"):
         val = _get(doc, path)
         if val != "none":
             errors.append((path, "only 'none' is supported" if val is None else "not supported in this release (only 'none')"))
@@ -252,8 +258,8 @@ def validate(doc, base_dir="."):
             if k not in ARTIFACT_KEYS:
                 errors.append((f"{p}.{k}", "unknown key"))
         n = a.get("name")
-        if n not in REQUIRED_ARTIFACTS:
-            errors.append((f"{p}.name", f"must be one of {', '.join(REQUIRED_ARTIFACTS)}"))
+        if n not in KNOWN_ARTIFACTS:
+            errors.append((f"{p}.name", f"must be one of {', '.join(KNOWN_ARTIFACTS)}"))
         elif n in names:
             errors.append((f"{p}.name", "duplicate artifact"))
         names.append(n)
@@ -285,6 +291,10 @@ def validate(doc, base_dir="."):
     for n in REQUIRED_ARTIFACTS:
         if n not in names:
             errors.append(("artifacts", f"missing required artifact {n}"))
+    if jb == "container" and JUMPBOX_ARTIFACT not in names:
+        errors.append(("artifacts", f"jumpbox.mode is container: missing required artifact {JUMPBOX_ARTIFACT} (sha256-pinned image tar)"))
+    if jb == "none" and JUMPBOX_ARTIFACT in names:
+        errors.append(("artifacts", f"{JUMPBOX_ARTIFACT} is only allowed with jumpbox.mode: container"))
 
     # pin <-> source consistency (fail closed on a pin that points at a different version)
     byname = {a.get("name"): a for a in arts if isinstance(a, dict) and isinstance(a.get("name"), str)}
@@ -311,7 +321,7 @@ def validate(doc, base_dir="."):
                 if not os.path.isfile(artifact_cache_path(cache, a["sha256"])):
                     errors.append((f"artifacts[{i}]", "offline: true but artifact is not in cache_dir"))
                 # Signature cache is keyed by name; only a known-valid name can be looked up.
-                if (isinstance(a.get("signature"), dict) and a.get("name") in REQUIRED_ARTIFACTS
+                if (isinstance(a.get("signature"), dict) and a.get("name") in KNOWN_ARTIFACTS
                         and not os.path.isfile(sig_cache_path(cache, a["name"], a["sha256"]))):
                     errors.append((f"artifacts[{i}].signature", "offline: true but signature is not in cache_dir"))
     return errors, secrets
