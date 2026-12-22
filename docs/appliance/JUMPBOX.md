@@ -209,3 +209,21 @@ byte-identical `hoss/artifacts/hoss-jumpbox-image.tar`; the guest's installed co
 
 * **/tmp.** The shared `/tmp` emptyDir was an operator-writable path outside every per-identity filesystem. It is now `0700` root-only (entrypoint refuses to start if that fails) and sshd forces `hoss-session`, which sets `TMPDIR=$HOME/.tmp` on the operator's own bounded home filesystem. Tools that hard-code `/tmp` fail (fail closed) instead of consuming shared space. Consequence: `sftp`/`scp` subsystems are bypassed by `ForceCommand` (not a supported feature).
 * **CPU/memory (finding 5013997469) remains OPEN.** `ulimit` bounds processes and files per uid only; it does not bound aggregate memory or CPU. Design proposed, not yet implemented: one pod per operator (own `resources.limits` cpu/memory, own PID namespace and `pids` bound via kubelet `podPidsLimit`), each running sshd on an internal port behind a small root-less front that routes by key/user, plus the existing control pod keeping the ledger and sync loop with reserved capacity. Blockers to decide: (1) the single `hostPort 22` can only belong to one pod, so a router/proxy pod (or per-operator ports) is needed; (2) the ledger/restart-boundary semantics must be re-derived per pod (a removal then restarts only that operator's pod, which would relax the current all-sessions-drop contract); (3) k3s `podPidsLimit` is a kubelet setting in the installer. No privileged cgroup workaround is used.
+
+### Front relay/admission helper (step 1 component) - NOT INSTALLED
+
+`appliance/jumpbox/image/hoss-relay` is the first component of the per-identity backend architecture
+(`JUMPBOX-ARCHITECTURE-CHECKPOINT.md`). **installed = false**: no Containerfile, `sshd_config`, manifest, installer or entrypoint references
+it, so current runtime behaviour is unchanged and **the CPU/memory/process resource finding (5013997469) remains OPEN**.
+
+* Production entry takes no arguments and has no environment/flag hooks: the authenticated `$UID` selects fixed control-owned files
+  (`/run/hoss/front/relay/<uid>.{conf,key,kh}`, `/run/hoss/front/admission/<uid>/slot1..4`). Owner (root), mode (<=0640 files, <=0755 dirs),
+  type, single hard link and no-symlink are validated; anything else is refused (exit 78). Tests call `relay_run` with explicit parameters.
+* `SSH_ORIGINAL_COMMAND` is a single data argument after `-- backend`; it never selects the target. Interactive sessions pass no command;
+  `-tt` only when stdin is a tty, otherwise `-T`. The ssh client runs with a cleared environment (validated `TERM` only), `-F` the route config,
+  forwarding/agent/ProxyCommand/SendEnv disabled. Exit status is propagated (128+n for a signal death).
+* Admission: 4 concurrent relays per uid via non-blocking `flock` on slot files; the parent keeps the descriptor and supervises the child, so
+  the slot is released only when the ssh child has exited (TERM forwarded, KILL after 3 s). A fifth relay exits 75 immediately.
+* Remaining wiring (later steps): Containerfile install + `ssh`/`flock` availability check on the pinned base, front sshd config, host agent
+  creating route/lock files and keys, backend pods, NetworkPolicy/RBAC, installer/podPidsLimit, QEMU acceptance.
+* Tests: `RelayHelper` in `appliance/tests/test_jumpbox.py` (stub ssh transport only; fixture files really owned by the test user).

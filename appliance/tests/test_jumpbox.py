@@ -931,3 +931,241 @@ class TempStorageIsolation(unittest.TestCase):
     def test_entrypoint_makes_tmp_root_only_and_fails_closed(self):
         s = open(os.path.join(JB, "image", "entrypoint.sh")).read()
         self.assertRegex(s, r"chmod 0700 /tmp \|\| \{[^}]*exit 1")
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("flock") and shutil.which("stat"), "bash/flock/stat required")
+class RelayHelper(unittest.TestCase):
+    """#83 step 1: the (uninstalled) front relay/admission helper `image/hoss-relay`.
+
+    Only the SSH transport binary is stubbed; the helper's own validation, flock admission and supervision run for real. Fixture files
+    are really owned by the current user and the helper is told (explicit parameter) that this is the expected control owner, so no Unix
+    ownership is faked. Benign sleeps only; no resource saturation. NOT Flatcar/real-ssh/backend evidence, and the helper is not installed."""
+
+    SRC = os.path.join(JB, "image", "hoss-relay")
+    UID = 20001
+    SCRIPT = 'source "$1"; relay_run "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"; exit $?'
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-relay-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.procs = []
+        self.addCleanup(self.reap)
+        self.owner = os.getuid()
+        self.rd, self.ld = os.path.join(self.t, "relay"), os.path.join(self.t, "lock")
+        self.out = os.path.join(self.t, "out"); os.makedirs(self.out)
+        os.makedirs(self.rd); os.chmod(self.rd, 0o755)
+        for ext in ("conf", "key", "kh"):
+            p = os.path.join(self.rd, f"{self.UID}.{ext}")
+            open(p, "w").write("fixture\n"); os.chmod(p, 0o640)
+        d = os.path.join(self.ld, str(self.UID))
+        os.makedirs(d); os.chmod(self.ld, 0o755); os.chmod(d, 0o755)
+        for i in range(1, 5):
+            p = os.path.join(d, f"slot{i}")
+            open(p, "w").close(); os.chmod(p, 0o640)
+        self.quick = self.stub("quick", f'printf "%s\\0" "$@" > "{self.out}/args.$$"; env > "{self.out}/env.$$"; exit 0')
+        self.n = 0
+
+    def reap(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+        subprocess.run(["pkill", "-KILL", "-f", self.t], capture_output=True)   # stub children carry the tmpdir in their argv/script path
+
+    def stub(self, name, body):
+        p = os.path.join(self.t, name)
+        open(p, "w").write("#!/bin/bash\n" + body + "\n"); os.chmod(p, 0o755)
+        return p
+
+    def argv(self, ssh, uid=None, cmd=None, owner=None, max_=4):
+        return ["bash", "-c", self.SCRIPT, "x", self.SRC, self.rd, self.ld, ssh, str(self.owner if owner is None else owner), str(max_),
+                str(self.UID if uid is None else uid), "0" if cmd is None else "1", cmd or ""]
+
+    def run_relay(self, ssh=None, timeout=30, stdin=subprocess.DEVNULL, env=None, **kw):
+        return subprocess.run(self.argv(ssh or self.quick, **kw), capture_output=True, text=True, timeout=timeout, stdin=stdin, env=env)
+
+    def start(self, ssh, **kw):
+        p = subprocess.Popen(self.argv(ssh, **kw), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.procs.append(p)
+        return p
+
+    def args(self):
+        fs = [f for f in os.listdir(self.out) if f.startswith("args.")]
+        self.assertEqual(len(fs), 1, fs)
+        return open(os.path.join(self.out, fs[0]), "rb").read().decode().split("\0")[:-1]
+
+    def wait_for(self, pred, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            if pred():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def hold_stub(self, extra=""):
+        # records its pid, closes every low descriptor (so only the supervising parent can hold the admission lock), then idles
+        return self.stub("hold", f'echo $$ > "{self.out}/hold.$$"\n{extra}for i in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do eval "exec $i>&-"; done\nexec sleep 60')
+
+    def holders(self):
+        return sorted(int(open(os.path.join(self.out, f)).read()) for f in os.listdir(self.out) if f.startswith("hold."))
+
+    # --- argument / command isolation -----------------------------------------------------------------------------------
+    def test_command_is_one_argument_after_option_terminator_and_fixed_destination(self):
+        cmd = "-oProxyCommand=touch /tmp/hoss-relay-pwn; $(id) `id` -p 1 evil-host"
+        r = self.run_relay(cmd=cmd)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        a = self.args()
+        self.assertEqual(a[-3:], ["--", "backend", cmd])
+        self.assertEqual(a[1:3], ["-F", os.path.join(self.rd, f"{self.UID}.conf")])
+        self.assertEqual(sum(1 for x in a if "evil-host" in x), 1)       # only inside the single command argument
+        self.assertIn("-T", a)                                            # stdin is not a tty
+        self.assertFalse(os.path.exists("/tmp/hoss-relay-pwn"))
+
+    def test_interactive_session_omits_the_command(self):
+        r = self.run_relay(cmd=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.args()[-2:], ["--", "backend"])
+
+    def test_tty_requested_when_stdin_is_a_tty(self):
+        m, s = os.openpty()
+        self.addCleanup(os.close, m)
+        try:
+            r = self.run_relay(cmd="id", stdin=s)
+        finally:
+            os.close(s)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        a = self.args()
+        self.assertIn("-tt", a)
+        self.assertNotIn("-T", a)
+        self.assertEqual(a[-3:], ["--", "backend", "id"])
+
+    def test_exit_status_and_signal_death_are_propagated(self):
+        self.assertEqual(self.run_relay(self.stub("rc7", "exit 7")).returncode, 7)
+        self.assertEqual(self.run_relay(self.stub("rc255", "exit 255")).returncode, 255)
+        self.assertEqual(self.run_relay(self.stub("sig", "kill -KILL $$")).returncode, 137)
+
+    def test_environment_is_cleared_and_term_is_validated(self):
+        env = dict(os.environ, SSH_AUTH_SOCK="/tmp/agent", HOSS_SECRET_PROBE="1", TERM="bad;term", SSH_ASKPASS="/tmp/x", LD_PRELOAD="/tmp/y")
+        r = self.run_relay(cmd="id", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fs = [f for f in os.listdir(self.out) if f.startswith("env.")]
+        e = open(os.path.join(self.out, fs[0])).read()
+        for bad in ("SSH_AUTH_SOCK", "HOSS_SECRET_PROBE", "SSH_ASKPASS", "LD_PRELOAD", "bad;term"):
+            self.assertNotIn(bad, e)
+        self.assertIn("TERM=xterm", e)
+
+    def test_hardening_options_present_and_no_caller_selected_target(self):
+        self.run_relay(cmd="id")
+        a = " ".join(self.args())
+        for o in ("ClearAllForwardings=yes", "ForwardAgent=no", "StrictHostKeyChecking=yes", "IdentitiesOnly=yes", "BatchMode=yes",
+                  "ProxyCommand=none", "ProxyJump=none", "-e none"):
+            self.assertIn(o, a)
+
+    # --- production entry: fixed paths, no flags, no hooks --------------------------------------------------------------
+    def test_production_entry_takes_no_arguments_and_ignores_env_selection(self):
+        r = subprocess.run(["bash", self.SRC, "-F", "/tmp/x", "evil"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 64, r.stderr)
+        env = dict(os.environ, RELAY_DIR=self.rd, LOCK_DIR=self.ld, SSH_BIN=self.quick, MAX_SESSIONS="1", RELAY_OWNER=str(self.owner),
+                   MIN_UID="1", SSH_ORIGINAL_COMMAND="id")
+        r = subprocess.run(["bash", self.SRC], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, env=env)
+        self.assertEqual(r.returncode, 78, r.stderr)          # fixed /run/hoss/... (absent here) and uid below the identity range
+        self.assertEqual([f for f in os.listdir(self.out) if f.startswith("args.")], [])
+
+    def test_fixed_constants_and_not_installed(self):
+        s = open(self.SRC).read()
+        for c in ("RELAY_DIR=/run/hoss/front/relay", "LOCK_DIR=/run/hoss/front/admission", "SSH_BIN=/usr/bin/ssh", "MAX_SESSIONS=4"):
+            self.assertIn(c, s)
+        for f in ("Containerfile", "sshd_config", "entrypoint.sh", "build-image.sh"):
+            self.assertNotIn("hoss-relay", open(os.path.join(JB, "image", f)).read(), f)
+        self.assertNotIn("hoss-relay", open(os.path.join(JB, "host", "manifests.yaml")).read())
+
+    # --- strict refusal ---------------------------------------------------------------------------------------------------
+    def refused(self, label, **kw):
+        for f in os.listdir(self.out):
+            os.unlink(os.path.join(self.out, f))
+        r = self.run_relay(**kw)
+        self.assertEqual(r.returncode, 78, (label, r.stderr))
+        self.assertEqual([f for f in os.listdir(self.out) if f.startswith("args.")], [], label)
+
+    def test_invalid_uid_refused(self):
+        for bad in ("abc", "0", "20000", "1;id", "020001", "", "-20001", "99999999999"):
+            self.refused("uid " + repr(bad), uid=bad)
+
+    def test_missing_wrong_owner_and_unsafe_routes_refused(self):
+        self.refused("wrong owner", owner=self.owner + 1)
+        conf = os.path.join(self.rd, f"{self.UID}.conf")
+        key = os.path.join(self.rd, f"{self.UID}.key")
+        kh = os.path.join(self.rd, f"{self.UID}.kh")
+        os.chmod(key, 0o644); self.refused("key other-readable"); os.chmod(key, 0o640)
+        os.chmod(conf, 0o660); self.refused("conf group-writable"); os.chmod(conf, 0o640)
+        os.chmod(self.rd, 0o775); self.refused("dir group-writable"); os.chmod(self.rd, 0o755)
+        os.rename(kh, kh + ".bak"); self.refused("missing known_hosts"); os.rename(kh + ".bak", kh)
+        os.rename(conf, conf + ".real"); os.symlink(conf + ".real", conf); self.refused("symlinked conf"); os.unlink(conf); os.rename(conf + ".real", conf)
+        os.link(key, key + ".link"); self.refused("hard-linked key"); os.unlink(key + ".link")
+        r = self.run_relay()                                           # all restored: the same fixture is accepted
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_unsafe_or_missing_admission_state_refused(self):
+        slot = os.path.join(self.ld, str(self.UID), "slot3")
+        os.unlink(slot); self.refused("missing slot"); open(slot, "w").close(); os.chmod(slot, 0o640)
+        os.chmod(slot, 0o666); self.refused("world-writable slot"); os.chmod(slot, 0o640)
+        shutil.rmtree(os.path.join(self.ld, str(self.UID))); self.refused("missing uid lock dir")
+
+    # --- admission ----------------------------------------------------------------------------------------------------------
+    def test_four_held_admissions_fifth_refused_promptly_and_released_after_child_exit(self):
+        hold = self.hold_stub()
+        held = [self.start(hold) for _ in range(4)]
+        self.assertTrue(self.wait_for(lambda: len(self.holders()) == 4), "four relays did not start")
+        t0 = time.monotonic()
+        r = self.run_relay()
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual([f for f in os.listdir(self.out) if f.startswith("args.")], [], "refused relay must not reach ssh")
+        pids = self.holders()
+        for p in pids:
+            os.kill(p, 0)                                              # all four children alive although they closed every low fd
+        held[0].terminate()
+        held[0].wait(timeout=15)
+        self.assertEqual(held[0].returncode, 143)
+        self.assertTrue(self.wait_for(lambda: sum(1 for p in pids if self._alive(p)) == 3))
+        self.assertEqual(self.run_relay().returncode, 0)               # slot free again after the child exited
+        for p in held[1:]:
+            p.terminate(); p.wait(timeout=15)
+        for p in pids:
+            self.assertTrue(self.wait_for(lambda p=p: not self._alive(p)), "backend ssh child survived its relay")
+
+    @staticmethod
+    def _alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        try:
+            return "Z" not in open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            return False
+
+    def test_slot_is_held_until_a_term_ignoring_child_actually_exits(self):
+        stub = self.stub("stubborn", f'echo $$ > "{self.out}/hold.$$"\ntrap "" TERM\nwhile :; do sleep 0.2; done')
+        p = self.start(stub, max_=1)
+        self.assertTrue(self.wait_for(lambda: len(self.holders()) == 1))
+        pid = self.holders()[0]
+        p.terminate()                                                   # relay forwards TERM; the stub ignores it
+        time.sleep(1)
+        self.assertTrue(self._alive(pid))
+        self.assertEqual(self.run_relay(max_=1).returncode, 75)         # still held while the child lives
+        p.wait(timeout=15)                                              # escalation to KILL after the grace period
+        self.assertEqual(p.returncode, 137)
+        self.assertTrue(self.wait_for(lambda: not self._alive(pid)))
+        self.assertEqual(self.run_relay(max_=1).returncode, 0)
+
+    def test_sequential_relays_reuse_a_single_slot(self):
+        for _ in range(3):
+            self.assertEqual(self.run_relay(max_=1).returncode, 0)
+
+    def test_helper_passes_shellcheck_when_available(self):
+        sc = shutil.which("shellcheck")
+        if not sc:
+            self.skipTest("shellcheck not installed")
+        r = subprocess.run([sc, "-S", "warning", self.SRC], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout)

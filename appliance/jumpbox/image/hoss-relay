@@ -1,0 +1,141 @@
+#!/bin/bash
+# HOSS front relay (#83 architecture checkpoint, step 1). NOT INSTALLED: not referenced by the Containerfile, manifests or sshd_config yet.
+#
+# Intended use: sshd "ForceCommand /usr/local/bin/hoss-relay" in the front pod. It relays the authenticated operator's session to that
+# operator's own backend with the STANDARD OpenSSH client. No custom protocol or crypto.
+#
+# Production entry (relay_main): takes NO arguments, reads no flags and no path/identity/target from the environment. The
+# authenticated numeric uid (bash $UID) selects fixed control-owned files under fixed directories:
+#   RELAY_DIR/<uid>.conf  ssh client config (HostName/User/Port/IdentityFile/UserKnownHostsFile of THAT backend only)
+#   RELAY_DIR/<uid>.key   relay private key       RELAY_DIR/<uid>.kh  pinned backend host key
+#   LOCK_DIR/<uid>/slot1..4  admission lock files
+# The caller controls only SSH_ORIGINAL_COMMAND, which is handed to the BACKEND sshd as one argument after the fixed destination.
+# It is never evaluated here and never selects a target.
+#
+# Admission: at most MAX_SESSIONS (4) simultaneous relays per uid, each holding a real non-blocking flock on its own slot file for as
+# long as the ssh child lives (the parent keeps the descriptor open and supervises the child, so the child closing descriptors or
+# failing to die promptly cannot release the slot early). A further relay is refused immediately (exit 75). MaxSessions in sshd is NOT
+# the per-uid limit. Exit codes: ssh's own status when it ran (128+n if killed by signal n), 75 busy, 78 route/lock state invalid,
+# 64 usage (arguments given).
+#
+# Tests source this file and call relay_run with explicit dependencies; the production main below only uses the constants.
+set -u
+umask 077
+
+RELAY_DIR=/run/hoss/front/relay
+LOCK_DIR=/run/hoss/front/admission
+SSH_BIN=/usr/bin/ssh
+MAX_SESSIONS=4
+MIN_UID=20001
+RELAY_OWNER=0   # control files are owned by root
+
+relay_log() { printf 'hoss-relay: %s\n' "$*" >&2; }
+
+# relay_check_path PATH OWNER_UID ALLOWED_MODE_OCTAL f|d : not a symlink, right type, owned by OWNER, no mode bits beyond ALLOWED.
+# Regular files must also have a single hard link.
+relay_check_path() {
+  local p=$1 owner=$2 allowed=$3 want=$4 out u m h kind
+  [ ! -L "$p" ] || return 1
+  out=$(stat -c '%u %a %h %F' -- "$p" 2>/dev/null) || return 1
+  read -r u m h kind <<<"$out"
+  [ "$u" = "$owner" ] || return 1
+  [[ $m =~ ^[0-7]{3,4}$ ]] || return 1
+  (( (8#$m & ~8#$allowed) == 0 )) || return 1
+  case $want in
+    f) { [ "$kind" = "regular file" ] || [ "$kind" = "regular empty file" ]; } && [ "$h" = 1 ] ;;
+    d) [ "$kind" = directory ] ;;
+    *) return 1 ;;
+  esac
+}
+
+relay_uid_ok() { [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 >= $2 )); }
+
+# relay_route_check RELAY_DIR OWNER MIN_UID UID
+relay_route_check() {
+  local dir=$1 owner=$2 min=$3 uid=$4 f
+  relay_uid_ok "$uid" "$min" || { relay_log "refused: invalid identity"; return 78; }
+  relay_check_path "$dir" "$owner" 755 d || { relay_log "refused: route directory missing or unsafe"; return 78; }
+  for f in conf key kh; do
+    relay_check_path "$dir/$uid.$f" "$owner" 640 f || { relay_log "refused: route $f missing or unsafe"; return 78; }
+  done
+}
+
+# relay_admit LOCK_DIR OWNER MAX UID : on success the slot's fd is RELAY_LOCK_FD (kept open => lock held).
+relay_admit() {
+  local ld=$1 owner=$2 max=$3 uid=$4 d i fd f
+  d=$ld/$uid
+  command -v flock >/dev/null 2>&1 || { relay_log "refused: flock unavailable"; return 78; }
+  relay_check_path "$ld" "$owner" 755 d && relay_check_path "$d" "$owner" 755 d || { relay_log "refused: admission directory missing or unsafe"; return 78; }
+  for ((i = 1; i <= max; i++)); do
+    relay_check_path "$d/slot$i" "$owner" 640 f || { relay_log "refused: admission slot missing or unsafe"; return 78; }
+  done
+  for ((i = 1; i <= max; i++)); do
+    f=$d/slot$i
+    exec {fd}<"$f" || { relay_log "refused: cannot open admission slot"; return 78; }
+    if flock -n "$fd"; then RELAY_LOCK_FD=$fd; return 0; fi
+    exec {fd}<&-
+  done
+  relay_log "refused: too many concurrent sessions for this identity (max $max)"
+  return 75
+}
+
+RELAY_CHILD=""; RELAY_KILLER=""
+relay_on_signal() {
+  [ -z "$RELAY_CHILD" ] || kill -TERM "$RELAY_CHILD" 2>/dev/null
+  if [ -z "$RELAY_KILLER" ] && [ -n "$RELAY_CHILD" ]; then
+    # the escalation timer must not hold the admission slot: it closes the lock descriptor first
+    ( eval "exec ${RELAY_LOCK_FD:-9}<&-"; sleep 3; kill -KILL "$RELAY_CHILD" 2>/dev/null ) >/dev/null 2>&1 3<&- &
+    RELAY_KILLER=$!
+  fi
+}
+relay_cleanup() {
+  [ -z "$RELAY_KILLER" ] || { kill "$RELAY_KILLER" 2>/dev/null; wait "$RELAY_KILLER" 2>/dev/null; RELAY_KILLER=""; }
+  if [ -n "$RELAY_CHILD" ] && kill -0 "$RELAY_CHILD" 2>/dev/null; then
+    kill -KILL "$RELAY_CHILD" 2>/dev/null; wait "$RELAY_CHILD" 2>/dev/null
+  fi
+  RELAY_CHILD=""
+}
+
+# relay_run RELAY_DIR LOCK_DIR SSH_BIN OWNER MAX UID CMD_SET(0|1) CMD
+relay_run() {
+  [ "$#" -eq 8 ] || { relay_log "internal usage error"; return 64; }
+  local dir=$1 ld=$2 ssh=$3 owner=$4 max=$5 uid=$6 cmd_set=$7 cmd=$8 rc term=xterm ttyflag=-T
+  relay_route_check "$dir" "$owner" "$MIN_UID" "$uid" || return $?
+  RELAY_LOCK_FD=""
+  relay_admit "$ld" "$owner" "$max" "$uid" || return $?
+  [[ ${TERM:-} =~ ^[A-Za-z0-9._+-]{1,32}$ ]] && term=$TERM
+  [ -t 0 ] && ttyflag=-tt
+  # Fixed destination "backend" is resolved ONLY by the control-owned config. Hardening repeated on the command line (it wins over
+  # the file). -F replaces the system and user ssh configs. Options end at `--`; the command, if any, follows the destination.
+  local -a argv=("$ssh" -F "$dir/$uid.conf" -e none
+    -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o BatchMode=yes -o StrictHostKeyChecking=yes
+    -o IdentitiesOnly=yes -o PermitLocalCommand=no -o ProxyCommand=none -o ProxyJump=none -o "SendEnv=-*"
+    "$ttyflag" -- backend)
+  [ "$cmd_set" != 1 ] || argv+=("$cmd")
+  RELAY_CHILD=""; RELAY_KILLER=""
+  trap 'relay_on_signal' TERM HUP INT QUIT
+  exec 3<&0
+  env -i PATH=/usr/bin:/bin TERM="$term" LANG=C "${argv[@]}" <&3 &
+  RELAY_CHILD=$!
+  exec 3<&-
+  while :; do
+    wait "$RELAY_CHILD"; rc=$?
+    kill -0 "$RELAY_CHILD" 2>/dev/null || break   # interrupted by a signal while the child is still alive: keep supervising
+  done
+  relay_cleanup
+  trap - TERM HUP INT QUIT
+  exec {RELAY_LOCK_FD}<&-   # slot released only now, after the child is gone
+  return "$rc"
+}
+
+relay_main() {
+  [ "$#" -eq 0 ] || { relay_log "no arguments are accepted"; return 64; }
+  local cmd_set=0
+  [ -z "${SSH_ORIGINAL_COMMAND:-}" ] || cmd_set=1
+  relay_run "$RELAY_DIR" "$LOCK_DIR" "$SSH_BIN" "$RELAY_OWNER" "$MAX_SESSIONS" "$UID" "$cmd_set" "${SSH_ORIGINAL_COMMAND:-}"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  relay_main "$@"
+  exit $?
+fi
