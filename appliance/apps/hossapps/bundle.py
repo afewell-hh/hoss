@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tarfile
+import tempfile
 
 from .errors import AppsError
 from . import render as rnd
@@ -87,14 +88,19 @@ def verify_archive(archive, index_raw, pin, svc="bundle"):
     return plat
 
 
-def _fetch_index(im, svc, path):
+def _fetch_index(im, svc, path, stage):
+    """Download + verify the pinned index. `stage` is a private (0700, random-name) directory made by the caller: nothing is
+    written to a predictable cache path, so a cache-controlled symlink is never followed/truncated. `os.replace` publishes
+    atomically and replaces (never follows) whatever is at `path`."""
     repo = im["ref"].rsplit(":", 1)[0]
     r = subprocess.run(["skopeo", "inspect", "--raw", f"docker://{repo}@{im['digest']}"], capture_output=True)
     if r.returncode != 0 or _sha(r.stdout) != im["digest"]:
         raise AppsError(svc, f"cannot fetch a verified index for image {im['ref']}@{im['digest'][:19]}...")
-    with open(path + ".part", "wb") as f:
+    part = os.path.join(stage, "index.json")
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
         f.write(r.stdout)
-    os.replace(path + ".part", path)
+    os.replace(part, path)
     return r.stdout
 
 
@@ -129,23 +135,21 @@ def fetch_image(im, svc_names, cache_dir, offline):
         raise AppsError(svc, f"image {im['ref']} absent from cache and offline mode forbids fetching it")
     rnd.require_tool("skopeo", svc)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    raw = _fetch_index(im, svc, idx_path)
-    tmp = path + ".part"
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-    repo = im["ref"].rsplit(":", 1)[0]
-    r = subprocess.run(["skopeo", "copy", "--quiet", "--override-os", "linux", "--override-arch", "amd64",
-                        f"docker://{repo}@{im['digest']}", f"oci-archive:{tmp}:{im['ref']}"], capture_output=True, text=True)
-    if r.returncode != 0:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise AppsError(svc, f"cannot fetch image {im['ref']}@{im['digest'][:19]}...")
+    # All staging happens in a fresh random-name 0700 directory (mkdtemp creates it exclusively), so no predictable,
+    # cache-controlled path (e.g. a planted `<digest>.tar.part` symlink) is ever opened for writing by us or by skopeo.
+    stage = tempfile.mkdtemp(prefix=".stage-", dir=os.path.dirname(path))
     try:
+        raw = _fetch_index(im, svc, idx_path, stage)
+        tmp = os.path.join(stage, "image.tar")
+        repo = im["ref"].rsplit(":", 1)[0]
+        r = subprocess.run(["skopeo", "copy", "--quiet", "--override-os", "linux", "--override-arch", "amd64",
+                            f"docker://{repo}@{im['digest']}", f"oci-archive:{tmp}:{im['ref']}"], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise AppsError(svc, f"cannot fetch image {im['ref']}@{im['digest'][:19]}...")
         plat = verify_archive(tmp, raw, im["digest"], svc)
-    except AppsError:
-        os.unlink(tmp)
-        raise
-    os.replace(tmp, path)
+        os.replace(tmp, path)   # atomic; replaces (does not follow) anything the cache holds at `path`
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     return path, plat, raw
 
 

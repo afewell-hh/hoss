@@ -14,12 +14,14 @@ STATE=${HOSS_PROOF_STATE:-/var/lib/hoss/apps-proof.json}
 PROM_PROXY=/api/v1/namespaces/monitoring/services/prometheus-server:80/proxy
 LOKI_PROXY=/api/v1/namespaces/monitoring/services/loki:3100/proxy
 PF_LOG=$(mktemp); PF_PID=""
-cleanup() { [ -z "$PF_PID" ] || kill "$PF_PID" 2>/dev/null || true; rm -f "$PF_LOG"; }
+cleanup() { if [ -n "$PF_PID" ]; then kill "$PF_PID" 2>/dev/null || true; wait "$PF_PID" 2>/dev/null || true; fi; rm -f "$PF_LOG"; }
 trap cleanup EXIT
 k() { "$K3S" kubectl "$@"; }
 gitea_forward() {
   [ -z "$GITEA" ] || return 0
-  k -n gitea port-forward --address 127.0.0.1 svc/gitea-http :3000 >"$PF_LOG" 2>&1 & PF_PID=$!
+  # exec the real binary in the background subshell so $! is the port-forward process itself (a `k` function wrapper would
+  # leave the child orphaned when only the wrapper shell is killed)
+  exec "$K3S" kubectl -n gitea port-forward --address 127.0.0.1 svc/gitea-http :3000 >"$PF_LOG" 2>&1 & PF_PID=$!
   local port
   for _ in $(seq 1 30); do
     port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) ->.*/\1/p' "$PF_LOG" | head -n1)

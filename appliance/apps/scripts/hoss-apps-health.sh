@@ -10,13 +10,16 @@ wait=0
 command -v jq >/dev/null && [ -r "$INV" ] || { echo "hoss-apps-health: inventory unavailable" >&2; exit 2; }
 deadline=$((SECONDS + wait))
 squash() { tr -d ' \t\r\n'; }
+# Every probe is bounded by min(5s, time left before the deadline), at least 1s so `--wait 0` still probes once.
+probe_budget() { local left=$((deadline - SECONDS)); [ "$left" -gt 5 ] && left=5; [ "$left" -lt 1 ] && left=1; echo "$left"; }
 while :; do
   bad=0; out=""
   while read -r svc check url expect chart app; do
     if [[ $url == kube:/* ]]; then  # ClusterIP-only service: authenticated via the node's kubeconfig through the apiserver proxy
-      body=$("${HOSS_K3S:-/var/lib/hoss/bin/k3s}" kubectl get --raw "${url#kube:}" 2>/dev/null | squash) || body=""
+      t=$(probe_budget)
+      body=$(timeout -k 1 "$t" "${HOSS_K3S:-/var/lib/hoss/bin/k3s}" kubectl --request-timeout="${t}s" get --raw "${url#kube:}" 2>/dev/null | squash) || body=""
     else
-      body=$(curl -fsS --max-time 5 "$url" 2>/dev/null | squash) || body=""
+      body=$(curl -fsS --max-time "$(probe_budget)" "$url" 2>/dev/null | squash) || body=""
     fi
     if [[ $body == *"$(printf '%s' "$expect" | squash)"* ]]; then
       out+="READY $svc $check chart=$chart app=$app"$'\n'

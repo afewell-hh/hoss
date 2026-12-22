@@ -101,8 +101,8 @@ fi
 # ---- 5b. fail closed: no Service in the appliance namespaces may be reachable from the node network ----
 # (every raw backend is ClusterIP-only; access is via the credential-protected kube-apiserver). Runs on every boot.
 for ns in gitea argocd monitoring; do
-  svcs=$(k get service -n "$ns" -o jsonpath='{range .items[*]}{.metadata.name} {.spec.type}{"\n"}{end}') || fail "cannot list Services in $ns"
-  bad=$(awk 'NF && $2 != "ClusterIP" {printf "%s(%s) ", $1, $2}' <<<"$svcs")
+  svcs=$(k get service -n "$ns" -o jsonpath='{range .items[*]}{.metadata.name} {.spec.type} {.spec.externalIPs}{"\n"}{end}') || fail "cannot list Services in $ns"
+  bad=$(awk 'NF && ($2 != "ClusterIP" || NF > 2) {printf "%s(%s%s) ", $1, $2, (NF > 2 ? " externalIPs" : "")}' <<<"$svcs")
   [ -z "$bad" ] || fail "externally reachable Service(s) in namespace $ns: $bad"
 done
 

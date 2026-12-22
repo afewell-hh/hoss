@@ -147,3 +147,39 @@ class ImageCacheTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OnlineStagingTests(unittest.TestCase):
+    """Online fetch must not write to predictable, cache-controlled paths (a planted `.part` symlink must not be followed)."""
+
+    def test_planted_part_symlinks_are_not_followed_or_truncated(self):
+        cache, tools = tempfile.mkdtemp(), tempfile.mkdtemp()
+        victim = os.path.join(tempfile.mkdtemp(), "victim")
+        for d in (cache, tools, os.path.dirname(victim)):
+            self.addCleanup(shutil.rmtree, d, True)
+        index, plat, blobs = make_image(b"net")
+        pin = sha(index)
+        hexd = pin.split(":")[1]
+        os.makedirs(os.path.join(cache, "images"))
+        with open(victim, "w") as f:
+            f.write("PRECIOUS")
+        for name in (hexd + ".index.json.part", hexd + ".tar.part"):   # the old predictable staging names
+            os.symlink(victim, os.path.join(cache, "images", name))
+        src = os.path.join(tools, "image.tar")
+        write_archive(src, plat, blobs)
+        idxf = os.path.join(tools, "index.json")
+        with open(idxf, "wb") as f:
+            f.write(index)
+        with open(os.path.join(tools, "skopeo"), "w") as f:   # offline stand-in: `inspect --raw` -> index, `copy ... oci-archive:<dst>:<ref>` -> archive
+            f.write('#!/bin/bash\nif [ "$1" = inspect ]; then cat "%s"; exit 0; fi\n'
+                    'for a in "$@"; do case "$a" in oci-archive:*) d=${a#oci-archive:}; d=${d%%%%:*}; cp "%s" "$d";; esac; done\n' % (idxf, src))
+        os.chmod(os.path.join(tools, "skopeo"), 0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = tools + os.pathsep + old
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+        im = {"name": "x", "ref": "example.invalid/x:1.0", "digest": pin}
+        path, got_plat, _ = bundle.fetch_image(im, ["gitea"], cache, offline=False)
+        self.assertEqual(got_plat, plat)
+        self.assertEqual(open(victim).read(), "PRECIOUS", "a cache-controlled symlink must never be written through")
+        self.assertFalse(os.path.islink(path))
+        self.assertEqual([n for n in os.listdir(os.path.join(cache, "images")) if n.startswith(".stage-")], [], "staging dir is removed")

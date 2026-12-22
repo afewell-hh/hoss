@@ -245,6 +245,14 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertIn(f"externally reachable Service(s) in namespace {ns}: {name}({typ})", r.stderr)
                 self.assertNotIn("HEALTH-STUB-RAN", r.stdout)   # never reports healthy while exposed
 
+    def test_clusterip_service_with_external_ips_fails_closed(self):
+        self.b.preload_images()
+        self.seed_service("monitoring", "loki-extra", 'ClusterIP ["192.0.2.10"]')   # jsonpath prints the externalIPs list
+        r = self.b.run()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("externally reachable Service(s) in namespace monitoring: loki-extra(ClusterIP externalIPs)", r.stderr)
+        self.assertNotIn("HEALTH-STUB-RAN", r.stdout)
+
     def test_cluster_ip_only_services_pass(self):
         self.b.preload_images()
         for ns, name in (("gitea", "gitea-http"), ("argocd", "argocd-server"), ("monitoring", "prometheus-server")):
@@ -311,7 +319,7 @@ class HealthScriptTests(unittest.TestCase):
         self.assertEqual(r.stdout.count("READY "), 5)
         self.assertIn("READY grafana grafana-ready chart=1.0.0 app=2.0", r.stdout)
 
-    def run_kube_health(self, k3s_body):
+    def run_kube_health(self, k3s_body, args=()):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         k3s = os.path.join(tmp, "k3s")
@@ -322,7 +330,7 @@ class HealthScriptTests(unittest.TestCase):
         with open(os.path.join(tmp, "inventory.json"), "w") as f:
             json.dump({"services": [{"name": "loki", "chart_version": "7.7.0", "app_version": "3.6.11",
                                      "readiness": {"name": "loki-ready", "url": url, "expect": "ready"}}]}, f)
-        r = subprocess.run(["bash", os.path.join(SCRIPTS, "hoss-apps-health.sh")],
+        r = subprocess.run(["bash", os.path.join(SCRIPTS, "hoss-apps-health.sh"), *args],
                            env={**os.environ, "HOSS_APPS_DIR": tmp, "HOSS_K3S": k3s}, capture_output=True, text=True, timeout=30)
         calls = open(os.path.join(tmp, "calls")).read() if os.path.exists(os.path.join(tmp, "calls")) else ""
         return r, calls
@@ -331,7 +339,15 @@ class HealthScriptTests(unittest.TestCase):
         r, calls = self.run_kube_health("echo ready")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("READY loki loki-ready chart=7.7.0 app=3.6.11", r.stdout)
-        self.assertEqual(calls.strip(), "kubectl get --raw /api/v1/namespaces/monitoring/services/loki:3100/proxy/ready")
+        self.assertRegex(calls.strip(), r"^kubectl --request-timeout=[1-5]s get --raw /api/v1/namespaces/monitoring/services/loki:3100/proxy/ready$")
+
+    def test_hung_apiserver_probe_is_bounded_by_the_deadline(self):
+        import time
+        t0 = time.monotonic()
+        r, _ = self.run_kube_health("sleep 60", args=("--wait", "0"))   # accepts the request, never answers
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NOT-READY loki loki-ready", r.stdout)
+        self.assertLess(time.monotonic() - t0, 10, "a hung probe must not outlive the readiness deadline")
 
     def test_loki_unready_when_apiserver_refuses_the_request(self):
         r, _ = self.run_kube_health("echo Unauthorized >&2; exit 1")  # no/invalid kube credential: no answer, so not ready
@@ -359,3 +375,24 @@ class HealthScriptTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProofPortForwardTests(unittest.TestCase):
+    def test_port_forward_process_is_terminated_when_the_proof_fails(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        k3s = os.path.join(tmp, "k3s")
+        with open(k3s, "w") as f:   # port-forward: record own pid, announce a port, then run; everything else (secret reads) fails
+            f.write('#!/bin/bash\ncase " $* " in *" port-forward "*) echo $$ > "%s/pf.pid"; echo "Forwarding from 127.0.0.1:41999 -> 3000"; exec sleep 300;; esac\nexit 1\n' % tmp)
+        os.chmod(k3s, 0o755)
+        r = subprocess.run(["bash", os.path.join(SCRIPTS, "hoss-apps-proof.sh"), "seed"], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "HOSS_K3S": k3s, "HOSS_PROOF_STATE": os.path.join(tmp, "state.json")})
+        self.assertNotEqual(r.returncode, 0)
+        pid = int(open(os.path.join(tmp, "pf.pid")).read())
+        self.addCleanup(lambda: os.path.exists(f"/proc/{pid}") and os.kill(pid, 9))
+        import time
+        for _ in range(50):   # the script has exited; allow init a moment to reap
+            if not os.path.exists(f"/proc/{pid}"):
+                break
+            time.sleep(0.1)
+        self.assertFalse(os.path.exists(f"/proc/{pid}"), "the actual port-forward process must not outlive the proof script")

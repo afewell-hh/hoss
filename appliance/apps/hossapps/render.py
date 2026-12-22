@@ -148,6 +148,31 @@ def check_rendered(svc, docs, inv):
         raise AppsError(name, f"inventory lists image(s) the chart no longer renders: {sorted(missing)}")
 
 
+PIN_ANNOTATION = "hoss.io/image-pins"
+ROLLOUT_KINDS = ("Deployment", "StatefulSet", "DaemonSet")
+
+
+def image_pin(svc, inv):
+    """Stable fingerprint of the (ref, digest) pins of every image the service uses."""
+    byname = image_by_name(inv)
+    lines = sorted(f"{byname[i]['ref']}={byname[i]['digest']}" for i in svc["images"])
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def stamp_image_pins(svc, docs, inv):
+    """Return YAML text in which every rollout-managed pod template carries the image-pin fingerprint.
+
+    A digest-only repin leaves the chart, values and image refs (tags) unchanged, so the rendered manifest would be identical and
+    Kubernetes would not roll the workload ("a rollout happens iff the pod template changes"). The annotation makes a repin
+    change the template. Jobs are skipped: their pod template is immutable."""
+    pin = image_pin(svc, inv)
+    for d in docs:
+        if isinstance(d, dict) and d.get("kind") in ROLLOUT_KINDS:
+            tmpl = d.setdefault("spec", {}).setdefault("template", {})
+            tmpl.setdefault("metadata", {}).setdefault("annotations", {})[PIN_ANNOTATION] = pin
+    return yaml.safe_dump_all(docs, sort_keys=False)
+
+
 def load_verified_chart(svc, cache_dir, offline):
     """Return the chart BYTES, read once and hashed in memory against the inventory pin.
 
@@ -188,4 +213,4 @@ def render(svc, inv, cache_dir, offline=False):
     except yaml.YAMLError:
         raise AppsError(name, "helm produced invalid YAML")
     check_rendered(svc, docs, inv)
-    return r.stdout, data
+    return stamp_image_pins(svc, docs, inv), data

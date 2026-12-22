@@ -11,6 +11,9 @@ server:
     # web.enable-lifecycle (reload/quit) and the admin API are deliberately NOT enabled; the config reloader sidecar
     # watches the mounted ConfigMap and does not need them.
     - web.enable-remote-write-receiver
+    # The chart's reloader sidecar can only trigger a reload through the lifecycle endpoint (disabled above), so Prometheus
+    # itself polls its config file and reloads on change: a config-only bundle upgrade still takes effect.
+    - config.auto-reload
   persistentVolume:
     enabled: true
     size: 8Gi

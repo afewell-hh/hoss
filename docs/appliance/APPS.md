@@ -222,3 +222,22 @@ runner therefore proves less (the PR states which ran).
 | Repo + Argo Application + metric + log survive reboot; record storage + restore inputs | `hoss-apps-proof.sh seed|verify` (shellcheck only), §6 | `seed`, reboot, `verify` on the real appliance |
 | No credentials/live data in ISO, Git, CI; useful service-specific error when image/chart absent | Render-time Secret/literal checks; install-time generation; stub-k3s tests for absent chart/image, tamper, digest mismatch, secrets once/unique/not printed; builder offline-cold-cache refusal | ISO scan after integration; real run |
 | Exact inventory + upgrade/rollback notes | §2, §7 | none |
+
+## 11. Review-correction notes (head after `36cd35a`)
+
+- **Digest-only repin rolls workloads.** `render.stamp_image_pins` adds `hoss.io/image-pins` (sha256 of the service's sorted
+  `ref=digest` pins) to every Deployment/StatefulSet/DaemonSet pod template, so a repin with an unchanged tag changes the
+  template and Kubernetes replaces the pods. Jobs are skipped (immutable templates).
+- **Prometheus reload without lifecycle.** `--config.auto-reload` (Prometheus v3.17.0 flag, checked against the pinned source)
+  replaces the reloader sidecar's HTTP reload; `web.enable-lifecycle` and the admin API stay off. The sidecar's own reload
+  call now fails harmlessly (it needs the disabled endpoint); Prometheus polls its config every 30s instead.
+- **Live `externalIPs`.** The every-boot refusal predicate now also rejects any Service in `gitea`/`argocd`/`monitoring` with
+  non-empty `spec.externalIPs`, whatever its type.
+- **Image-index staging.** Online fetches stage the index and archive in a fresh random-name 0700 directory inside the cache
+  (`mkdtemp`), open files `O_EXCL|O_NOFOLLOW`, and publish with `os.replace`; no predictable cache path is written.
+- **Proof port-forward.** The background process is `exec`'d so `$!` is the real `kubectl port-forward`; cleanup kills and reaps it.
+- **Health probes.** Every probe (kubectl and curl) is bounded by `min(5s, time left to the deadline)` (>=1s) with
+  `--request-timeout` and `timeout -k`.
+- **NOT delivered: authenticated, transport-protected external access (accepted #81 C2/C3/T2/T3).** It needs a new pinned
+  reverse-proxy image (digest to be resolved and recorded), install-time TLS and credential Secrets, and the configurable
+  profile port from #83-owned `config.py`/`payload.py`/installer. Interface in section 3 is unchanged; this remains pending.

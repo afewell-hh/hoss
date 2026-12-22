@@ -119,6 +119,8 @@ class RealRenderTests(unittest.TestCase):
             self.assertNotIn("web.enable-lifecycle", text, name)
             self.assertNotIn("web.enable-admin-api", text, name)
         self.assertIn("web.enable-remote-write-receiver", self.out["prometheus"])  # cluster-internal only (T2 write path)
+        self.assertIn("--config.auto-reload", self.out["prometheus"])  # reload without the lifecycle endpoint
+        self.assertIn(render.PIN_ANNOTATION, self.out["prometheus"])
 
     def test_probe_services_exist_with_the_inventoried_ports(self):
         import yaml
@@ -264,3 +266,42 @@ class ChartSnapshotTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ImagePinStampTests(unittest.TestCase):
+    """Digest-only repin must change the pod template (and nothing else must), so Kubernetes rolls the workload."""
+
+    def setUp(self):
+        import copy
+        import yaml
+        self.copy, self.yaml = copy.deepcopy, yaml
+        self.inv = inventory.load()
+        self.svc = self.inv["services"][4]  # loki
+        self.docs = lambda: [pod(self.inv["images"][-1]["ref"]),
+                             {"kind": "Job", "spec": {"template": {"spec": {}}}},
+                             {"kind": "Service", "spec": {}}]
+
+    def stamp(self, inv):
+        return list(self.yaml.safe_load_all(render.stamp_image_pins(self.svc, self.docs(), inv)))
+
+    def test_workloads_get_the_pin_and_jobs_and_services_do_not(self):
+        out = self.stamp(self.inv)
+        self.assertEqual(out[0]["spec"]["template"]["metadata"]["annotations"][render.PIN_ANNOTATION], render.image_pin(self.svc, self.inv))
+        self.assertNotIn("metadata", out[1]["spec"]["template"])   # Job pod templates are immutable
+        self.assertEqual(out[2], {"kind": "Service", "spec": {}})
+
+    def test_digest_only_repin_changes_the_pod_template(self):
+        inv2 = self.copy(self.inv)
+        byname = {i["name"]: i for i in inv2["images"]}
+        byname[self.svc["images"][0]]["digest"] = "sha256:" + "0" * 64   # same ref/tag, new digest
+        a, b = self.stamp(self.inv)[0], self.stamp(inv2)[0]
+        self.assertNotEqual(a["spec"]["template"], b["spec"]["template"])
+
+    def test_same_pins_render_identically(self):
+        self.assertEqual(self.stamp(self.inv), self.stamp(self.copy(self.inv)))
+
+    def test_unrelated_service_pin_does_not_roll_this_service(self):
+        inv2 = self.copy(self.inv)
+        other = next(i for i in inv2["images"] if i["name"] not in self.svc["images"])
+        other["digest"] = "sha256:" + "1" * 64
+        self.assertEqual(self.stamp(self.inv), self.stamp(inv2))
