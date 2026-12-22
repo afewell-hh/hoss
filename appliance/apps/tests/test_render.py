@@ -305,3 +305,54 @@ class ImagePinStampTests(unittest.TestCase):
         other = next(i for i in inv2["images"] if i["name"] not in self.svc["images"])
         other["digest"] = "sha256:" + "1" * 64
         self.assertEqual(self.stamp(self.inv), self.stamp(inv2))
+
+
+class ChartPublicationTests(unittest.TestCase):
+    """An online chart pull publishes through a pinned dir fd; a symlink planted at the cache destination is never followed."""
+
+    def test_planted_destination_symlink_is_replaced_not_written_through(self):
+        base, tools, outside = tempfile.mkdtemp(), tempfile.mkdtemp(), tempfile.mkdtemp()
+        for d in (base, tools, outside):
+            self.addCleanup(shutil.rmtree, d, True)
+        cache = os.path.join(base, "cache")
+        data = b"pinned chart bytes"
+        svc = {"name": "demo", "chart": {"name": "demo", "version": "1.0.0", "repo": "https://example.invalid",
+                                         "sha256": hashlib.sha256(data).hexdigest()}}
+        dest = render.chart_path(svc, cache)
+        victim = os.path.join(outside, "victim")
+        with open(victim, "w") as f:
+            f.write("PRECIOUS")
+        src = os.path.join(tools, "chart.tgz")
+        with open(src, "wb") as f:
+            f.write(data)
+        helm = os.path.join(tools, "helm")
+        with open(helm, "w") as f:   # while `helm pull` runs, the cache writer plants a symlink where the chart will be published
+            f.write('#!/bin/bash\nmkdir -p "%s"; ln -s "%s" "%s"\nwhile [ $# -gt 0 ]; do [ "$1" = --destination ] && d=$2; shift; done\ncp "%s" "$d/demo-1.0.0.tgz"\n'
+                    % (os.path.dirname(dest), victim, dest, src))
+        os.chmod(helm, 0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = tools + os.pathsep + old
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+        got = render.fetch_chart(svc, cache, offline=False)
+        self.assertEqual(open(victim).read(), "PRECIOUS", "the symlink target must not be overwritten")
+        self.assertFalse(os.path.islink(got))
+        with open(got, "rb") as f:
+            self.assertEqual(f.read(), data)
+
+    def test_world_writable_cache_ancestor_is_refused_for_publication(self):
+        base, tools = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for d in (base, tools):
+            self.addCleanup(shutil.rmtree, d, True)
+        os.chmod(base, 0o777)
+        data = b"x"
+        svc = {"name": "demo", "chart": {"name": "demo", "version": "1.0.0", "repo": "https://example.invalid",
+                                         "sha256": hashlib.sha256(data).hexdigest()}}
+        with open(os.path.join(tools, "helm"), "w") as f:
+            f.write('#!/bin/bash\nwhile [ $# -gt 0 ]; do [ "$1" = --destination ] && d=$2; shift; done\nprintf x > "$d/demo-1.0.0.tgz"\n')
+        os.chmod(os.path.join(tools, "helm"), 0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = tools + os.pathsep + old
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+        with self.assertRaises(AppsError) as c:
+            render.fetch_chart(svc, os.path.join(base, "cache"), offline=False)
+        self.assertIn("writable", str(c.exception))

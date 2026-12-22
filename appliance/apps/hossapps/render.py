@@ -10,6 +10,7 @@ import tempfile
 import yaml
 
 from .errors import AppsError
+from . import safefs
 from .inventory import image_by_name
 
 # Secrets the charts legitimately render. They may carry configuration/scripts but never credential material:
@@ -50,12 +51,17 @@ def fetch_chart(svc, cache_dir, offline):
             raise AppsError(name, f"chart {ch['name']}-{ch['version']} absent from cache and offline mode forbids fetching it")
         require_tool("helm", name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix="hossapps-pull-") as td:
             r = subprocess.run(["helm", "pull", ch["name"], "--repo", ch["repo"], "--version", ch["version"], "--destination", td],
                                capture_output=True, text=True)
             if r.returncode != 0:
                 raise AppsError(name, f"cannot fetch chart {ch['name']}-{ch['version']} from {ch['repo']}")
-            shutil.move(os.path.join(td, f"{ch['name']}-{ch['version']}.tgz"), path)
+            pulled = os.path.join(td, f"{ch['name']}-{ch['version']}.tgz")
+            pgot = sha256_file(pulled)   # verify in the private dir; only pinned bytes ever reach the cache
+            if pgot != ch["sha256"]:
+                raise AppsError(name, f"chart {ch['name']}-{ch['version']} sha256 mismatch (got {pgot[:12]}..., pinned {ch['sha256'][:12]}...); refused")
+            # pinned, ancestor-checked dir fd + O_EXCL temp + rename: never follows a symlink planted at the destination
+            safefs.publish(pulled, os.path.dirname(path), os.path.basename(path), name)
     got = sha256_file(path)
     if got != ch["sha256"]:
         os.unlink(path)

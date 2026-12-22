@@ -250,3 +250,57 @@ class PrivateStagingOutsideCacheTests(unittest.TestCase):
         finally:
             tempfile.tempdir = old
         self.assertEqual(os.listdir(cache), [], "refused staging directory is removed")
+
+
+class CacheBoundaryTests(unittest.TestCase):
+    """Untrusted cache ancestors are refused; verified bytes are snapshotted privately and never re-read from the cache."""
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.cache = os.path.join(self.base, "cache")
+        os.makedirs(os.path.join(self.cache, "images"))
+        self.index, self.plat, self.blobs = make_image(b"snap")
+        self.pin = sha(self.index)
+        self.hexd = self.pin.split(":")[1]
+        self.im = {"name": "x", "ref": "example.invalid/x:1.0", "digest": self.pin}
+        self.tar = os.path.join(self.cache, "images", self.hexd + ".tar")
+        write_archive(self.tar, self.plat, self.blobs)
+        with open(os.path.join(self.cache, "images", self.hexd + ".index.json"), "wb") as f:
+            f.write(self.index)
+
+    def test_world_writable_ancestor_is_refused(self):
+        os.chmod(self.base, 0o777)   # anyone could rename `cache` and plant a symlink
+        with self.assertRaises(AppsError) as c:
+            bundle.fetch_image(self.im, ["gitea"], self.cache, offline=True)
+        self.assertIn("writable", str(c.exception))
+
+    def test_symlinked_images_dir_is_refused_offline(self):
+        other = os.path.join(self.base, "other")
+        os.rename(os.path.join(self.cache, "images"), other)
+        os.symlink(other, os.path.join(self.cache, "images"))
+        with self.assertRaises(AppsError):
+            bundle.fetch_image(self.im, ["gitea"], self.cache, offline=True)
+
+    def test_symlinked_archive_entry_is_never_read(self):
+        secret_path = os.path.join(self.base, "secret")
+        with open(secret_path, "w") as f:
+            f.write("BUILDER-ONLY")
+        os.unlink(self.tar)
+        os.symlink(secret_path, self.tar)
+        snap = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, snap, True)
+        with self.assertRaises(AppsError):
+            bundle.fetch_image(self.im, ["gitea"], self.cache, offline=True, snap_dir=snap)
+        self.assertEqual(os.listdir(snap), [], "nothing from the symlink target was copied")
+
+    def test_returned_path_is_a_private_snapshot_outside_the_cache(self):
+        snap = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, snap, True)
+        path, plat, raw = bundle.fetch_image(self.im, ["gitea"], self.cache, offline=True, snap_dir=snap)
+        self.assertEqual(plat, self.plat)
+        self.assertTrue(os.path.realpath(path).startswith(os.path.realpath(snap) + os.sep))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        os.unlink(self.tar)                               # the cache path changes after verification...
+        os.symlink(os.path.join(self.base, "nowhere"), self.tar)
+        self.assertEqual(bundle.verify_archive(path, raw, self.pin), self.plat)   # ...the snapshot is still the verified bytes

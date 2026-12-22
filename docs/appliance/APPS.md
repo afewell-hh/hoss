@@ -234,9 +234,22 @@ runner therefore proves less (the PR states which ran).
 - **Live `externalIPs`.** The every-boot refusal predicate now also rejects any Service in `gitea`/`argocd`/`monitoring` with
   non-empty `spec.externalIPs`, whatever its type.
 - **Image-index staging.** Online fetches (skopeo and index) write only into a builder-private 0700 `mkdtemp` directory
-  OUTSIDE the cache tree (refused if `TMPDIR` is inside the cache). After verification the bytes are published by opening the
-  cache `images/` directory once with `O_NOFOLLOW`, creating an `O_EXCL` random-name file relative to that fd and `rename`-ing it
-  into place, so a cache parent that is writable or replaced by a symlink is never written through (the open fails closed).
+  OUTSIDE the cache tree (refused if `TMPDIR` is inside the cache). After verification the bytes are published through
+  `safefs.publish`: an `O_EXCL` random-name file relative to a pinned directory fd, then `rename` into place.
+- **Cache ancestors (finding 5010352710).** `safefs.open_trusted_dir` resolves the cache root once, then opens every component
+  from `/` with `O_NOFOLLOW`; the final `images/`/`charts/` component is never resolved. A component owned by a uid other than
+  root/the builder, or group/world-writable (unless sticky and root-owned, e.g. `/tmp`), is REFUSED, because its writer could
+  rename it and redirect later writes. Guarantee: the builder never writes into, nor reads from, a cache path that an
+  unprivileged user can replace. Consequence: a deliberately shared 0777 cache is rejected; use a builder-owned cache directory.
+  A writer inside a builder-owned `images/` is still handled by the pins (they can only supply bytes that verify).
+- **Chart publication (5010390992).** Online `helm pull` goes to a private `hossapps-pull-*` dir, the hash is checked there,
+  and only pinned bytes are published with `safefs.publish` (no `shutil.move`, so no cross-filesystem copy that follows a
+  symlink planted at the destination).
+- **Image copy from a private snapshot (5010402740).** Cache hits are read once through the pinned fd with `O_NOFOLLOW` into a
+  0600 file in a builder-private directory, and that snapshot is what is verified and then copied (0600 until the bundle is
+  sealed) into the bundle. The cache path is not reopened, so a symlink swapped in afterwards cannot disclose a builder-only
+  file or change the shipped bytes; a symlink cache entry is refused and never read.
+  Tests: `tests/test_images.py::CacheBoundaryTests`, `tests/test_render.py::ChartPublicationTests`.
 - **Proof port-forward.** The background process is `exec`'d so `$!` is the real `kubectl port-forward`; cleanup kills and reaps it.
 - **Health probes.** Every probe (kubectl and curl) is bounded by `min(5s, time left to the deadline)` (>=1s) with
   `--request-timeout` and `timeout -k`.

@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 
 from .errors import AppsError
+from . import safefs
 from . import render as rnd
 from .inventory import DIGEST_RE, image_by_name
 
@@ -99,26 +100,9 @@ def make_stage(cache_dir, svc="bundle"):
     return stage
 
 
-def _publish(src, images_dir, name):
-    """Copy the verified staged file `src` into the cache as `name`. The cache directory is opened once (no symlink following)
-    and every later operation is relative to that fd, so renaming/replacing the directory path afterwards cannot redirect it.
-    The copy goes to a new O_EXCL random-name file, then `rename` replaces (never follows) whatever is at `name`."""
-    dfd = os.open(images_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        tmpname = ".publish-" + os.urandom(8).hex()
-        fd = os.open(tmpname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644, dir_fd=dfd)
-        try:
-            with open(src, "rb") as s, os.fdopen(fd, "wb") as d:
-                shutil.copyfileobj(s, d, 1 << 20)
-            os.rename(tmpname, name, src_dir_fd=dfd, dst_dir_fd=dfd)
-        except BaseException:
-            try:
-                os.unlink(tmpname, dir_fd=dfd)
-            except OSError:
-                pass
-            raise
-    finally:
-        os.close(dfd)
+def _publish(src, images_dir, name, svc="bundle"):
+    """Publish verified private `src` into the cache via a pinned, ancestor-checked directory fd (see safefs)."""
+    safefs.publish(src, images_dir, name, svc)
 
 
 def _fetch_index(im, svc, stage):
@@ -134,54 +118,76 @@ def _fetch_index(im, svc, stage):
     return r.stdout
 
 
-def _read_cached_index(im, idx_path):
+def _read_cached_index(im, images_dir, idx_name, work, svc):
+    """Snapshot the cached index into the private `work` dir; accept it only if it hashes to the inventory pin."""
+    dest = os.path.join(work, "cached-index.json")
     try:
-        with open(idx_path, "rb") as f:
-            raw = f.read()
-    except OSError:
+        if not safefs.snapshot(images_dir, idx_name, dest, svc):
+            return None
+    except AppsError:
         return None
+    with open(dest, "rb") as f:
+        raw = f.read()
+    os.unlink(dest)
     return raw if _sha(raw) == im["digest"] else None
 
 
-def fetch_image(im, svc_names, cache_dir, offline):
+def fetch_image(im, svc_names, cache_dir, offline, snap_dir=None):
     """Return (archive_path, platform_digest, verified_index_bytes). The cache is untrusted: every use re-verifies the archive against the
-    inventory pin via the raw index stored beside it (re-hashed against the pin), never against the archive's own claims."""
+    inventory pin via the raw index stored beside it (re-hashed against the pin), never against the archive's own claims.
+
+    Cache bytes are read once, through a pinned directory fd (ancestors checked by safefs), into a private snapshot, and the
+    snapshot is what gets verified. With `snap_dir` (a builder-private directory) the returned path IS that verified snapshot, so
+    later copies never reopen a mutable cache path. Without it the cache path is returned (verification only)."""
     svc = svc_names[0]
     hexd = im["digest"].split(":")[1]
-    path = os.path.join(cache_dir, "images", hexd + ".tar")
-    idx_path = os.path.join(cache_dir, "images", hexd + ".index.json")
-    raw = _read_cached_index(im, idx_path)
-    if os.path.exists(path):
-        if raw is not None:
-            try:
-                return path, verify_archive(path, raw, im["digest"], svc), raw
-            except AppsError:
-                if offline:
-                    raise
-        elif offline:
-            raise AppsError(svc, f"cached image {im['ref']} has no verifiable pinned index beside it; offline mode forbids refetching")
-        os.unlink(path)     # online: discard the unverifiable cache entry and refetch from the pinned digest
-    if offline:
-        raise AppsError(svc, f"image {im['ref']} absent from cache and offline mode forbids fetching it")
-    rnd.require_tool("skopeo", svc)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    # All downloads go to a private 0700 directory OUTSIDE the cache tree; only verified bytes are published into the cache.
-    stage = make_stage(cache_dir, svc)
+    images_dir = os.path.join(cache_dir, "images")
+    name, idx_name = hexd + ".tar", hexd + ".index.json"
+    path = os.path.join(images_dir, name)
+    own = snap_dir is None
+    work = make_stage(cache_dir, svc) if own else snap_dir
+    snap = os.path.join(work, name)
     try:
-        raw = _fetch_index(im, svc, stage)
-        tmp = os.path.join(stage, "image.tar")
-        repo = im["ref"].rsplit(":", 1)[0]
-        r = subprocess.run(["skopeo", "copy", "--quiet", "--override-os", "linux", "--override-arch", "amd64",
-                            f"docker://{repo}@{im['digest']}", f"oci-archive:{tmp}:{im['ref']}"], capture_output=True, text=True)
-        if r.returncode != 0:
-            raise AppsError(svc, f"cannot fetch image {im['ref']}@{im['digest'][:19]}...")
-        plat = verify_archive(tmp, raw, im["digest"], svc)
-        images_dir = os.path.dirname(path)
-        _publish(os.path.join(stage, "index.json"), images_dir, os.path.basename(idx_path))
-        _publish(tmp, images_dir, os.path.basename(path))
+        raw, have = None, False
+        if os.path.isdir(images_dir):
+            raw = _read_cached_index(im, images_dir, idx_name, work, svc)
+            have = safefs.snapshot(images_dir, name, snap, svc)   # unsafe ancestors / symlink entry -> AppsError (refused)
+        if have:
+            if raw is not None:
+                try:
+                    return (path if own else snap), verify_archive(snap, raw, im["digest"], svc), raw
+                except AppsError:
+                    if offline:
+                        raise
+            elif offline:
+                raise AppsError(svc, f"cached image {im['ref']} has no verifiable pinned index beside it; offline mode forbids refetching")
+            os.unlink(snap)     # online: discard the unverifiable cache entry and refetch from the pinned digest
+        if offline:
+            raise AppsError(svc, f"image {im['ref']} absent from cache and offline mode forbids fetching it")
+        rnd.require_tool("skopeo", svc)
+        os.makedirs(images_dir, exist_ok=True)
+        # All downloads go to a private 0700 directory OUTSIDE the cache tree; only verified bytes are published into the cache.
+        stage = make_stage(cache_dir, svc)
+        try:
+            raw = _fetch_index(im, svc, stage)
+            tmp = os.path.join(stage, "image.tar")
+            repo = im["ref"].rsplit(":", 1)[0]
+            r = subprocess.run(["skopeo", "copy", "--quiet", "--override-os", "linux", "--override-arch", "amd64",
+                                f"docker://{repo}@{im['digest']}", f"oci-archive:{tmp}:{im['ref']}"], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise AppsError(svc, f"cannot fetch image {im['ref']}@{im['digest'][:19]}...")
+            plat = verify_archive(tmp, raw, im["digest"], svc)
+            _publish(os.path.join(stage, "index.json"), images_dir, idx_name, svc)
+            _publish(tmp, images_dir, name, svc)
+            if not own:
+                shutil.move(tmp, snap)   # same private filesystem tree; mode 0600 from mkdtemp-owned skopeo output
+                os.chmod(snap, 0o600)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        return (path if own else snap), plat, raw
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
-    return path, plat, raw
+        if own:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 def build(inv, out_dir, cache_dir, offline=False, with_images=True):
@@ -198,10 +204,16 @@ def build(inv, out_dir, cache_dir, offline=False, with_images=True):
     for n, s in enumerate(inv["services"]):
         rendered[s["name"]] = rnd.render(s, inv, cache_dir, offline)
     archives = {}
-    if with_images:
-        for name, im in byname.items():
-            archives[name] = fetch_image(im, svc_of[name], cache_dir, offline)
-    os.makedirs(out_dir)
+    snap_dir = make_stage(cache_dir, "bundle") if with_images else None   # private snapshots of the verified cache bytes
+    try:
+        if with_images:
+            for name, im in byname.items():
+                archives[name] = fetch_image(im, svc_of[name], cache_dir, offline, snap_dir)
+        os.makedirs(out_dir)
+    except BaseException:
+        if snap_dir:
+            shutil.rmtree(snap_dir, ignore_errors=True)
+        raise
     try:
         for sub in ("charts", "manifests", "images", "bin", "systemd"):
             os.makedirs(os.path.join(out_dir, sub))
@@ -220,7 +232,11 @@ def build(inv, out_dir, cache_dir, offline=False, with_images=True):
         images = {}
         for name, (path, _, raw) in archives.items():
             dst = os.path.join(out_dir, "images", name + ".tar")
-            shutil.copy(path, dst)
+            # `path` is the verified private snapshot, not the mutable cache; the copy is 0600 until the bundle is sealed.
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | safefs.NOFOLLOW, 0o600)
+            with open(path, "rb") as src, os.fdopen(fd, "wb") as out:
+                shutil.copyfileobj(src, out, 1 << 20)
+            os.chmod(dst, 0o644)
             # Re-verify the bytes actually shipped (closes the check/copy gap); the recorded platform digest is derived
             # from the index that hashes to the inventory pin, never from the archive.
             images[name] = {"archive": f"images/{name}.tar",
@@ -250,4 +266,7 @@ def build(inv, out_dir, cache_dir, offline=False, with_images=True):
     except BaseException:
         shutil.rmtree(out_dir, ignore_errors=True)
         raise
+    finally:
+        if snap_dir:
+            shutil.rmtree(snap_dir, ignore_errors=True)
     return meta
