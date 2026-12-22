@@ -415,10 +415,12 @@ class HostAgent(unittest.TestCase):
         self.assertEqual(self.secrets(), [])
         self.assertEqual(self.homes(), ["alice.20001"])                                          # retired home retained
         self.assertNotEqual(self.run_agent("add", "alice", self.keyf, FAKE_MAX_HOMES="1").returncode, 0)   # no free slot
+        # the refused admission reserved uid 20002 before the capacity check; that id stays burned (never recycled)
+        self.assertEqual(open(os.path.join(self.state, "next-uid")).read().strip(), "20003")
         r = self.run_agent("purge-home", "alice.20001", FAKE_MAX_HOMES="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.run_agent("add", "alice", self.keyf, FAKE_MAX_HOMES="1").returncode, 0)
-        self.assertEqual(self.uid("alice"), "20002")                                             # fresh uid, fresh slot
+        self.assertEqual(self.uid("alice"), "20003")                                             # fresh uid (20002 burned), fresh slot
 
     def test_purge_refuses_an_active_operators_home(self):
         self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)
