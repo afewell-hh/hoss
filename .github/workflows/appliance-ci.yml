@@ -14,6 +14,11 @@ on:
       - '.github/scripts/front-smoke.py'
   workflow_dispatch:
     inputs:
+      real_apps_bundle:
+        description: Build and replay the complete pinned application bundle with real OCI images
+        required: false
+        default: false
+        type: boolean
       real_flatcar_preflight:
         description: Verify and scan the pinned real Flatcar disk image and complete base ISO
         required: false
@@ -120,6 +125,57 @@ jobs:
             "$front_image" caddy validate --config /etc/hoss-front/Caddyfile --adapter caddyfile
       - name: Exercise real pinned front TLS, authentication and local backend routing
         run: timeout --kill-after=10s 180s python3 .github/scripts/front-smoke.py
+      - name: Build the complete application bundle and replay it without fetching
+        if: github.event_name == 'workflow_dispatch' && inputs.real_apps_bundle
+        working-directory: appliance/apps
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get install -y --no-install-recommends skopeo
+          skopeo --version
+          bundle_cache="$RUNNER_TEMP/hoss-apps-test-cache"
+          bundle_out="$RUNNER_TEMP/hoss-apps-real"
+          replay_out="$RUNNER_TEMP/hoss-apps-replay"
+          python3 -m hossapps --cache "$bundle_cache" bundle "$bundle_out"
+          python3 -m hossapps --cache "$bundle_cache" --offline bundle "$replay_out"
+          python3 - "$bundle_out" "$replay_out" "$RUNNER_TEMP" <<'PY'
+          import hashlib, json, pathlib, subprocess, sys
+          online, offline, temp = map(pathlib.Path, sys.argv[1:])
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+          entries = {}
+          for directory in ("charts", "images", "manifests"):
+              original = sorted(p.relative_to(online) for p in (online / directory).rglob("*") if p.is_file())
+              replayed = sorted(p.relative_to(offline) for p in (offline / directory).rglob("*") if p.is_file())
+              assert original == replayed, "offline replay changed bundle file inventory"
+              for relative in original:
+                  a, b = digest(online / relative), digest(offline / relative)
+                  assert a == b, "offline replay changed a pinned bundle artifact"
+                  entries[str(relative)] = a
+          assert (online / "inventory.json").read_bytes() == (offline / "inventory.json").read_bytes()
+          inventory = json.loads((online / "inventory.json").read_text())
+          assert len(inventory["services"]) == 5
+          assert all(i.get("archive") and i.get("platform_manifest_digest") for i in inventory["images"].values())
+          result = {"source_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                    "services": len(inventory["services"]), "real_images": len(inventory["images"]),
+                    "offline_replay_same_artifacts": True, "artifacts": entries,
+                    "runtime_acceptance": "pending", "published": False}
+          (temp / "hoss-apps-build-manifest.json").write_text(json.dumps(result, indent=2) + "\n")
+          print(json.dumps({k: v for k, v in result.items() if k != "artifacts"}, sort_keys=True))
+          PY
+          tar -C "$bundle_out" -cf "$RUNNER_TEMP/hoss-apps-bundle.tar" .
+          sha256sum "$RUNNER_TEMP/hoss-apps-bundle.tar" | tee "$RUNNER_TEMP/hoss-apps-bundle.sha256"
+      - name: Retain unpublished application test input and provenance
+        if: github.event_name == 'workflow_dispatch' && inputs.real_apps_bundle
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-apps-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/hoss-apps-bundle.tar
+            ${{ runner.temp }}/hoss-apps-bundle.sha256
+            ${{ runner.temp }}/hoss-apps-build-manifest.json
+          if-no-files-found: error
+          retention-days: 3
   appliance-tests:
     name: appliance tests
     # The repository's pinned actionlint predates the ubuntu-24.04 label.
