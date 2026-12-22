@@ -38,6 +38,23 @@ exit 0
 '''
 
 
+# Fake `hoss-jumpbox-home.sh`: slots are files in $FAKE/slots; admission refuses a NEW slot once FAKE_MAX_HOMES exist
+# (retired homes keep theirs); FAKE_HOME_FAIL=<name> makes `ensure` fail for that operator; `purge` deletes the slot file.
+HOMETOOL = r'''#!/bin/bash
+S=$FAKE/slots; mkdir -p "$S"
+echo "$*" >> "$FAKE/hometool"
+case "$1" in
+  ensure)
+    [ "${FAKE_HOME_FAIL:-}" = "$2" ] && exit 1
+    [ -e "$S/$2.$3" ] && exit 0
+    [ -n "${FAKE_MAX_HOMES:-}" ] && [ "$(ls "$S" | wc -l)" -ge "$FAKE_MAX_HOMES" ] && { echo "capacity exhausted" >&2; exit 1; }
+    : > "$S/$2.$3"; exit 0;;
+  purge) rm -f "$S/$2"; exit 0;;
+esac
+exit 2
+'''
+
+
 class HostAgent(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.mkdtemp(prefix="hossjb-host-")
@@ -53,9 +70,13 @@ class HostAgent(unittest.TestCase):
         os.chmod(self.k3s, 0o755)
         self.keyf = os.path.join(self.t, "key.pub")
         open(self.keyf, "w").write(KEY + "\n")
+        self.hometool = os.path.join(self.t, "home-tool")
+        open(self.hometool, "w").write(HOMETOOL)
+        os.chmod(self.hometool, 0o755)
 
     def env(self, **kw):
         e = dict(os.environ, HOSS_JUMPBOX_STATE=self.state, HOSS_JUMPBOX_ASSETS=self.assets, HOSS_K3S=self.k3s,
+                 HOSS_JUMPBOX_HOME_TOOL=self.hometool,
                  FAKE=self.fake, HOSS_JUMPBOX_TEST_NONROOT="1", HOSS_API_WAIT="2", HOSS_LOCK_WAIT="60", HOSS_ENDPOINT_WAIT="2")
         e.update(kw)
         return e
@@ -367,6 +388,51 @@ class HostAgent(unittest.TestCase):
         r = self.run_agent("add", "bob", self.keyf)
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(self.state, "operators", "bob")))
+
+    # --- per-operator home slots: bounded admission, retained retired homes, revocation unaffected --------------------------------
+    def homes(self):
+        d = os.path.join(self.fake, "slots")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_each_identity_gets_its_own_home_slot_before_publication(self):
+        self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)
+        self.assertEqual(self.run_agent("add", "bob", self.keyf).returncode, 0)
+        self.assertEqual(self.homes(), ["alice.20001", "bob.20002"])
+        self.assertEqual(self.secrets(), ["alice", "bob"])
+
+    def test_admission_refused_at_capacity_and_nothing_published(self):
+        self.assertEqual(self.run_agent("add", "alice", self.keyf, FAKE_MAX_HOMES="1").returncode, 0)
+        r = self.run_agent("add", "bob", self.keyf, FAKE_MAX_HOMES="1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("admission refused", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "operators", "bob")))
+        self.assertEqual(self.secrets(), ["alice"])
+        self.assertEqual([e for e in os.listdir(os.path.join(self.state, "operators")) if e.startswith(".new-")], [])
+
+    def test_retired_home_keeps_its_slot_and_counts_until_purged(self):
+        self.assertEqual(self.run_agent("add", "alice", self.keyf, FAKE_MAX_HOMES="1").returncode, 0)
+        self.assertEqual(self.run_agent("remove", "alice", FAKE_MAX_HOMES="1").returncode, 0)   # removal never needs home storage
+        self.assertEqual(self.secrets(), [])
+        self.assertEqual(self.homes(), ["alice.20001"])                                          # retired home retained
+        self.assertNotEqual(self.run_agent("add", "alice", self.keyf, FAKE_MAX_HOMES="1").returncode, 0)   # no free slot
+        r = self.run_agent("purge-home", "alice.20001", FAKE_MAX_HOMES="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.run_agent("add", "alice", self.keyf, FAKE_MAX_HOMES="1").returncode, 0)
+        self.assertEqual(self.uid("alice"), "20002")                                             # fresh uid, fresh slot
+
+    def test_purge_refuses_an_active_operators_home(self):
+        self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)
+        r = self.run_agent("purge-home", "alice.20001")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.homes(), ["alice.20001"])
+
+    def test_home_failure_blocks_credentials_but_not_revocation(self):
+        for n in ("alice", "bob"):
+            self.assertEqual(self.run_agent("add", n, self.keyf).returncode, 0)
+        r = self.run_agent("remove", "alice", FAKE_HOME_FAIL="bob")
+        self.assertNotEqual(r.returncode, 0)                      # bob's home is unavailable: reported
+        self.assertIn("home storage unavailable for bob", r.stderr)
+        self.assertNotIn("alice", self.secrets())                 # ...but alice was still revoked first
 
     def test_fresh_state_initialises_counter_once(self):
         self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)

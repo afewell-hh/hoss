@@ -1145,6 +1145,30 @@ def jumpbox_checks(lab, vm, jb, tag):
     rc, out = vm.run("findmnt -n -o SOURCE,FSTYPE,OPTIONS /var/lib/hoss/jumpbox-home/mnt; stat -c '%s %a %U' /var/lib/hoss/jumpbox-home/home.img", 60)
     lab.step(f"{tag}: host home mount is a root-only loop-mounted ext4 backing file (nosuid,nodev)",
              rc == 0 and "ext4" in out and "nosuid" in out and "nodev" in out and re.search(r"^1073741824 600 root$", out, re.M) is not None)
+    # Per-operator quota isolation: each identity's home is its OWN fixed-size, inode-limited loop filesystem (no exhaustion demo:
+    # the guarantee is read from the real mounts' statfs). Defaults: 128 MiB / 4096 inodes each, at most 8 slots incl. retired homes.
+    slot_ok = True
+    devs = {}
+    for me in ("alice", "bob"):
+        rc, out, err = jb.op(me, f"echo $(stat -c %d /data/home) $(stat -c %d /data) $(stat -c %d /data/home/{me}.{uid[me]}) "
+                                 f"$(stat -c %u /data/home/{me}.{uid[me]}); stat -f -c '%b %S %c' /data/home/{me}.{uid[me]}")
+        try:
+            ls = out.splitlines()
+            dpar, ddata, dme, owner = ls[0].split()
+            blocks, bsize, inodes = (int(x) for x in ls[1].split())
+            devs[me] = dme
+            slot_ok = slot_ok and rc == 0 and len({dpar, ddata, dme}) == 3 and owner == uid[me] \
+                and 0 < blocks * bsize <= 128 * 1048576 and 0 < inodes <= 4096
+        except (ValueError, IndexError):
+            slot_ok = False
+    slot_ok = slot_ok and len(devs) == 2 and devs["alice"] != devs["bob"]
+    lab.step(f"{tag}: each operator home is its own bounded filesystem (distinct device, <=128MiB, <=4096 inodes)", slot_ok)
+    rc, out, err = jb.op("alice", f"touch /data/home/bob.{uid['bob']}/x 2>&1; echo rc=$?")
+    lab.step(f"{tag}: an operator cannot write into another operator's home filesystem", "rc=0" not in out)
+    rc, out = vm.run("findmnt -n -o TARGET,SOURCE,FSTYPE,OPTIONS -R /var/lib/hoss/jumpbox-home/mnt; "
+                     "stat -c '%n %s %a %U' /var/lib/hoss/jumpbox-home/slots/*.img; ls /var/lib/hoss/jumpbox-home/slots/*.img | wc -l", 60)
+    lab.step(f"{tag}: slot backing files are root-only 128MiB images, loop-mounted nosuid,nodev, one per identity",
+             rc == 0 and len(re.findall(r"slots/\S+\.img 134217728 600 root", out)) >= 2 and out.count("nosuid") >= 3)
     rc, out, err = jb.op("alice", "cat /data/identities >/dev/null 2>&1; echo rc=$?")
     lab.step(f"{tag}: operators cannot read the control ledger", "rc=0" not in out)
     for me, other in (("alice", "bob"), ("bob", "alice")):

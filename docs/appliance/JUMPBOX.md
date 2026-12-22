@@ -90,7 +90,24 @@ Operators can write to their home, so homes must not share a filesystem with any
 * **Fail closed, no fallback:** if the loop mount, `fallocate`/`mkfs`, the size record or the allocation check fails, k3s does not start; if
   `/data/home` is missing or on the same device as `/data`, the jumpbox entrypoint refuses to start (exit 1). Homes are never silently
   placed on shared state. (`HOSS_ALLOW_SHARED_HOME=1` is a test-fixture-only escape and is never set by the manifests.)
+* **Per-operator quotas (block AND inode).** Every identity (`<name>.<uid>`) gets its **own** fixed-size, fully allocated, inode-limited
+  ext4 loop filesystem: backing file `/var/lib/hoss/jumpbox-home/slots/<name>.<uid>.img` (root-only 0600, on the state partition, outside
+  everything operators can write), mounted by the host (`nosuid,nodev`) at `.../mnt/<name>.<uid>` and seen by the pod through the home
+  volume with `mountPropagation: HostToContainer` (no extra capability, pod stays unprivileged). Defaults **128 MiB / 4096 inodes per
+  operator, at most 8 slots** (`HOSS_JUMPBOX_OPHOME_MIB`, `HOSS_JUMPBOX_OPHOME_INODES`, `HOSS_JUMPBOX_MAX_HOMES`, installer-time; recorded in
+  `jumpbox-home/limits`). Plain ext4 + loop is used instead of ext4 project quotas because it needs no quota tooling/kernel options on
+  Flatcar. One operator filling their own blocks/inodes yields `ENOSPC` only in their own home; peers, new onboarding and revocation are unaffected.
+* **Bounded admission.** `hoss-jumpbox add` (and `reconcile`) call `hoss-jumpbox-home.sh ensure NAME UID` *before* publishing the operator
+  or its credentials. It creates + mounts the slot idempotently and **refuses** when `slots/` already holds MAX_HOMES images
+  (**retired homes keep their slot** until purged) or the state partition cannot hold the new image (`fallocate` fails): nothing is
+  published and the uid stays burned. `hoss-jumpbox remove` needs no storage and is never blocked by it. Free a slot with
+  `sudo hoss-jumpbox purge-home NAME.UID` (refuses an active operator's home; deletes the retired home's data).
+* **Fail closed in the pod.** The entrypoint publishes nothing for an operator unless `/data/home/<name>.<uid>` exists and is a different
+  device than both the home parent and the control state; it never creates homes on shared storage. At boot `hoss-jumpbox-home.service`
+  verifies size and full allocation of the parent and every slot and mounts them before k3s; any failure keeps k3s from starting.
+* Persistence: slot images and size records live on the state partition and are remounted every boot; homes survive reboot/power-off.
 * When homes reach their limit, operators get `ENOSPC` in their home only; ledger/retirement writes and `hoss-jumpbox remove` keep working.
+* Limits: installs from before this change (shared parent only, no `slots/`) are not migrated; reinstall. `purge-home` deletes data irreversibly.
 * Resize/migration: the size is fixed at install. An install from before this change has homes on the shared state PVC and is **not**
   migrated; reinstall (homes were never a data of record) or copy files out manually.
 

@@ -55,6 +55,17 @@ class K3s(unittest.TestCase):
         wrap = os.path.join(cls.tmp, "k3s-wrap")
         open(wrap, "w").write(f"#!/bin/sh\nshift; exec docker exec -i {cls.id} kubectl \"$@\"\n"); os.chmod(wrap, 0o755)
         cls.wrap = wrap
+        # Stand-in for /opt/bin/hoss-jumpbox-home.sh `ensure`/`purge` (the real loop-image tool is covered by the installer and
+        # QEMU acceptance): runs inside the k3s container, binds a bounded tmpfs at mnt/<name>.<uid> (or a fresh bounded tmpfs).
+        ht = os.path.join(cls.tmp, "home-tool")
+        d = "/var/lib/hoss/jumpbox-home"
+        open(ht, "w").write(
+            '#!/bin/sh\n[ "$1" = ensure ] || exit 0\nid="$2.$3"\n'
+            f'exec docker exec -i {cls.id} sh -c "mkdir -p {d}/mnt/$id && (mountpoint -q {d}/mnt/$id || '
+            f'if [ -d {d}/store/$id ]; then mount --bind {d}/store/$id {d}/mnt/$id; '
+            f'else mount -t tmpfs -o size=8m,nr_inodes=512,mode=0755 tmpfs {d}/mnt/$id; fi)"\n')
+        os.chmod(ht, 0o755)
+        cls.hometool = ht
         cls.containers = []
 
     @classmethod
@@ -63,12 +74,12 @@ class K3s(unittest.TestCase):
             return
         sh("docker", "rm", "-f", "-v", cls.id)
         sh("docker", "rm", "-f", "-v", cls.keeper)
-        sh("docker", "volume", "rm", "-f", cls.home_vol)
+        sh("docker", "volume", "rm", "-f", cls.home_vol, cls.id + "-slot-alice", cls.id + "-slot-bob")
         sh("docker", "rmi", "-f", "localhost/hoss-jumpbox:appliance")
         sh("sudo", "-n", "rm", "-rf", cls.tmp)
 
     def agent(self, *a, timeout=300):
-        env = dict(HOSS_K3S=self.wrap, HOSS_JUMPBOX_STATE=os.path.join(self.state, "jumpbox"), HOSS_JUMPBOX_ASSETS=os.path.join(JB, "host"),
+        env = dict(HOSS_JUMPBOX_HOME_TOOL=self.hometool, HOSS_K3S=self.wrap,HOSS_JUMPBOX_STATE=os.path.join(self.state, "jumpbox"), HOSS_JUMPBOX_ASSETS=os.path.join(JB, "host"),
                    KUBECONFIG="/unused", HOSS_API_WAIT="240")
         return sh("sudo", "-n", "env", *[f"{k}={v}" for k, v in env.items()], "bash", os.path.join(JB, "host", "hoss-jumpbox"), *a, timeout=timeout)
 
@@ -111,15 +122,28 @@ class K3s(unittest.TestCase):
         r = sh("docker", "volume", "create", "--driver", "local", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
                "--opt", "o=size=64m,nr_inodes=4096,mode=0755", self.home_vol)
         self.assertEqual(r.returncode, 0, r.stderr)
-        r = sh("docker", "run", "-d", "--name", self.keeper, "--entrypoint", "/bin/sleep", "-v", f"{self.home_vol}:/keep", K3S_IMAGE, "3600")
+        # Per-operator slot stand-ins: one tiny size/inode-limited tmpfs volume per identity (distinct superblock = distinct device),
+        # also held by the keeper so it survives the restart; the host-tool stand-in below bind-mounts it at mnt/<name>.<uid>.
+        slot_mounts, keeper_slot_mounts = [], []
+        for sid in ("alice.20001", "bob.20002"):
+            vol = f"{self.id}-slot-{sid.split('.')[0]}"
+            r = sh("docker", "volume", "create", "--driver", "local", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
+                   "--opt", "o=size=8m,nr_inodes=512,mode=0755", vol)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            slot_mounts += ["-v", f"{vol}:/var/lib/hoss/jumpbox-home/store/{sid}"]
+            keeper_slot_mounts += ["-v", f"{vol}:/keep-{sid}"]
+        r = sh("docker", "run", "-d", "--name", self.keeper, "--entrypoint", "/bin/sleep", "-v", f"{self.home_vol}:/keep", *keeper_slot_mounts, K3S_IMAGE, "3600")
         self.assertEqual(r.returncode, 0, r.stderr)
         r = sh("docker", "run", "-d", "--name", self.id, "--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run",
-               "-v", f"{self.home_vol}:/var/lib/hoss/jumpbox-home/mnt", "-v", "/tmp:/tmp",
+               "-v", f"{self.home_vol}:/var/lib/hoss/jumpbox-home/mnt", *slot_mounts, "-v", "/tmp:/tmp",
                "-v", f"{self.tar}:/var/lib/rancher/k3s/agent/images/jb.tar:ro", "-v", f"{audit}:/etc/hoss/audit-policy.yaml:ro",
                K3S_IMAGE, "server", "--disable=servicelb", "--disable=traefik", "--disable=metrics-server",
                "--kube-apiserver-arg=audit-policy-file=/etc/hoss/audit-policy.yaml", "--kube-apiserver-arg=audit-log-path=/var/log/hoss-audit.log")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(self.wait(lambda: "Ready" in self.kc("get", "nodes").stdout, 240), sh("docker", "logs", "--tail", "30", self.id).stderr[-1500:])
+        # mounts the host makes under the home volume must reach the pod (the manifest uses mountPropagation: HostToContainer)
+        r = sh("docker", "exec", self.id, "mount", "--make-rshared", "/var/lib/hoss/jumpbox-home/mnt")
+        self.assertEqual(r.returncode, 0, r.stderr)
         r = self.agent("reconcile")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(self.wait(self.ready_pod, 240), self.kc("describe", "pod", "-n", "hoss-jumpbox").stdout[-2000:])
@@ -135,6 +159,16 @@ class K3s(unittest.TestCase):
         d_home, d_data = r.stdout.split("\n")[0].split()
         self.assertNotEqual(d_home, d_data, "home shares a filesystem with the control state")
         self.assertIn("65536", r.stdout, "home filesystem must show the configured (bounded) size")
+        # J1c: per-operator quota isolation: each home is its OWN bounded filesystem (distinct device, 8 MiB / 512 inodes here)
+        r = self.ssh(ip, "alice", "echo $(stat -c %d /data/home) $(stat -c %d /data/home/alice.20001) $(stat -c %d /data/home/bob.20002); "
+                                  "df -k /data/home/alice.20001 | tail -n 1; df -i /data/home/alice.20001 | tail -n 1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d_par, d_a, d_b = r.stdout.split("\n")[0].split()
+        self.assertEqual(len({d_par, d_a, d_b}), 3, "per-operator homes must be distinct filesystems")
+        self.assertIn("8192", r.stdout, "alice's home must show her own bounded size")
+        self.assertIn("512", r.stdout, "alice's home must show her own inode limit")
+        r = self.ssh(ip, "alice", "touch /data/home/bob.20002/x 2>&1; echo rc=$?")   # cannot even write into bob's home
+        self.assertNotIn("rc=0", r.stdout)
         r = self.ssh(ip, "alice", "cat /data/identities /data/hostkeys/ssh_host_ed25519_key >/dev/null 2>&1; echo rc=$?")   # control state unreadable
         self.assertNotIn("rc=0", r.stdout)
         # J2: distinct identities; RBAC denies everything but nodes; J3 negatives

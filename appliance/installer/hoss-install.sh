@@ -247,21 +247,77 @@ if [ "$JUMPBOX" = true ]; then
   # to storing homes on the shared state filesystem.
   cat > "$WORK/jb-home-mount.sh" <<'JBHOMEEOF'
 #!/bin/bash
+# hoss-jumpbox-home.sh [mount-all|ensure NAME UID|purge NAME.UID]
+# Shared home parent filesystem (home.img, mounted at mnt) + ONE fixed-size, fully allocated, inode-limited ext4 loop filesystem
+# per operator identity (slots/<name>.<uid>.img mounted at mnt/<name>.<uid>). The slot images live on the state partition,
+# outside everything operators can write, so one operator can exhaust only their own blocks/inodes. Retired homes keep their slot.
 set -euo pipefail
-B=/var/lib/hoss/jumpbox-home; IMG=$B/home.img; M=$B/mnt
+B=/var/lib/hoss/jumpbox-home; IMG=$B/home.img; M=$B/mnt; S=$B/slots
 fail() { echo "hoss-jumpbox-home: $*" >&2; exit 1; }
 for t in mount stat mountpoint; do command -v "$t" >/dev/null || fail "required tool missing: $t"; done
 mountpoint -q /var/lib/hoss || fail "state is not mounted"
-{ [ -f "$IMG" ] && [ ! -L "$IMG" ]; } || fail "home backing file missing"
-want=$(cat "$B/size-bytes") || fail "size record missing"
-[[ $want =~ ^[0-9]+$ ]] || fail "size record corrupt"
-[ "$(stat -c %s "$IMG")" = "$want" ] || fail "home backing file size changed"
-[ $(( $(stat -c %b "$IMG") * $(stat -c %B "$IMG") )) -ge "$want" ] || fail "home backing file is not fully allocated"
-mkdir -p "$M"
-mountpoint -q "$M" || mount -o loop,nosuid,nodev "$IMG" "$M" || fail "cannot loop-mount the home filesystem"
-mountpoint -q "$M" || fail "home filesystem is not mounted"
-[ "$(stat -c %d "$M")" != "$(stat -c %d /var/lib/hoss)" ] || fail "home shares a filesystem with the control state"
-chmod 0755 "$M"
+slot_re='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?\.[0-9]+$'
+mount_shared() {
+  { [ -f "$IMG" ] && [ ! -L "$IMG" ]; } || fail "home backing file missing"
+  want=$(cat "$B/size-bytes") || fail "size record missing"
+  [[ $want =~ ^[0-9]+$ ]] || fail "size record corrupt"
+  [ "$(stat -c %s "$IMG")" = "$want" ] || fail "home backing file size changed"
+  [ $(( $(stat -c %b "$IMG") * $(stat -c %B "$IMG") )) -ge "$want" ] || fail "home backing file is not fully allocated"
+  mkdir -p "$M"
+  mountpoint -q "$M" || mount -o loop,nosuid,nodev "$IMG" "$M" || fail "cannot loop-mount the home filesystem"
+  mountpoint -q "$M" || fail "home filesystem is not mounted"
+  [ "$(stat -c %d "$M")" != "$(stat -c %d /var/lib/hoss)" ] || fail "home shares a filesystem with the control state"
+  chmod 0755 "$M"
+}
+mount_slot() {   # fails closed: a slot that is missing, resized, sparse, or not a distinct filesystem is never used
+  local id=$1 img=$S/$1.img sz mp=$M/$1
+  [[ $id =~ $slot_re ]] || fail "invalid slot id"
+  { [ -f "$img" ] && [ ! -L "$img" ]; } || fail "slot backing file missing: $id"
+  sz=$(cat "$S/$id.size") || fail "slot size record missing: $id"
+  [[ $sz =~ ^[0-9]+$ ]] || fail "slot size record corrupt: $id"
+  [ "$(stat -c %s "$img")" = "$sz" ] || fail "slot backing file size changed: $id"
+  [ $(( $(stat -c %b "$img") * $(stat -c %B "$img") )) -ge "$sz" ] || fail "slot backing file is not fully allocated: $id"
+  mkdir -p "$mp"
+  mountpoint -q "$mp" || mount -o loop,nosuid,nodev "$img" "$mp" || fail "cannot mount slot $id"
+  mountpoint -q "$mp" || fail "slot $id is not mounted"
+  [ "$(stat -c %d "$mp")" != "$(stat -c %d "$M")" ] || fail "slot $id shares the parent filesystem"
+}
+mk_slot() {   # create a new slot atomically; refused (nothing left behind) at capacity
+  local id=$1 mib inodes max n tmp
+  read -r mib inodes max < "$B/limits" || fail "limits record missing"
+  [[ $mib =~ ^[0-9]+$ && $inodes =~ ^[0-9]+$ && $max =~ ^[0-9]+$ ]] || fail "limits record corrupt"
+  n=$(ls -1 "$S" 2>/dev/null | grep -c '\.img$' || true)
+  [ "$n" -lt "$max" ] || fail "home slot capacity exhausted ($n of $max slots incl. retired homes; purge a retired home)"
+  for t in fallocate mkfs.ext4 sync; do command -v "$t" >/dev/null || fail "required tool missing: $t"; done
+  tmp=$S/$id.img.new
+  rm -f "$tmp"
+  { fallocate -l "${mib}M" "$tmp" && chmod 0600 "$tmp" \
+    && mkfs.ext4 -q -F -m 0 -N "$inodes" -E nodiscard -L HOSS-OPHOME "$tmp" >/dev/null \
+    && fallocate -l "${mib}M" "$tmp" && sync; } || { rm -f "$tmp"; fail "cannot create the home filesystem for $id (state partition full?)"; }
+  [ $(( $(stat -c %b "$tmp") * $(stat -c %B "$tmp") )) -ge $((mib * 1048576)) ] || { rm -f "$tmp"; fail "home filesystem for $id is not fully allocated"; }
+  printf '%s\n' $((mib * 1048576)) > "$S/$id.size" && mv "$tmp" "$S/$id.img" && sync || { rm -f "$tmp" "$S/$id.size"; fail "cannot record home filesystem for $id"; }
+}
+cmd=${1:-mount-all}
+case "$cmd" in
+  mount-all)
+    mount_shared
+    mkdir -p "$S"; chmod 0700 "$S"
+    for f in "$S"/*.img; do [ -e "$f" ] || continue; id=$(basename "$f" .img); mount_slot "$id"; done;;
+  ensure)
+    [ $# -eq 3 ] || fail "usage: ensure NAME UID"
+    id="$2.$3"; [[ $id =~ $slot_re ]] || fail "invalid operator name or uid"
+    mountpoint -q "$M" || fail "home parent filesystem is not mounted"
+    mkdir -p "$S"; chmod 0700 "$S"
+    [ -f "$S/$id.img" ] || mk_slot "$id"
+    mount_slot "$id";;
+  purge)
+    [ $# -eq 2 ] || fail "usage: purge NAME.UID"
+    id=$2; [[ $id =~ $slot_re ]] || fail "invalid slot id"
+    if mountpoint -q "$M/$id"; then umount "$M/$id" || fail "cannot unmount $id (in use?)"; fi
+    rmdir "$M/$id" 2>/dev/null || true
+    rm -f "$S/$id.img" "$S/$id.size";;
+  *) fail "usage: mount-all|ensure NAME UID|purge NAME.UID";;
+esac
 JBHOMEEOF
   JB_HOME_SRC="data:,$(jq -rn --rawfile s "$WORK/jb-home-mount.sh" '$s|@uri')"
   K3S_EXTRA=" --kube-apiserver-arg=audit-policy-file=/etc/hoss/audit-policy.yaml --kube-apiserver-arg=audit-log-path=/var/lib/hoss/audit/audit.log --kube-apiserver-arg=audit-log-maxage=30 --kube-apiserver-arg=audit-log-maxbackup=5 --kube-apiserver-arg=audit-log-maxsize=50"
@@ -341,6 +397,25 @@ if [ "$JUMPBOX" = true ]; then
   read -r _blocks _bsz < <(stat -c '%b %B' "$jbh/home.img") || fail "cannot stat the jumpbox home filesystem"
   [ $((_blocks * _bsz)) -ge $((HOME_MIB * 1048576)) ] || fail "jumpbox home filesystem is not fully allocated after formatting"
   printf '%s\n' $((HOME_MIB * 1048576)) > "$jbh/size-bytes"
+  # Per-operator home filesystems (one fixed-size, fully allocated, inode-limited slot per identity; the boot-time tool mounts them).
+  # MAX_HOMES bounds admission INCLUDING retired homes (which are retained until an admin purges them).
+  OPHOME_MIB=${HOSS_JUMPBOX_OPHOME_MIB:-128}; OPHOME_INODES=${HOSS_JUMPBOX_OPHOME_INODES:-4096}; MAX_HOMES=${HOSS_JUMPBOX_MAX_HOMES:-8}
+  [[ $OPHOME_MIB =~ ^[1-9][0-9]*$ && $OPHOME_INODES =~ ^[1-9][0-9]*$ && $MAX_HOMES =~ ^[1-9][0-9]*$ ]] || fail "invalid per-operator home limits"
+  [ "${#OPNAMES[@]}" -le "$MAX_HOMES" ] || fail "more operators than home slots (HOSS_JUMPBOX_MAX_HOMES)"
+  mkdir -m 0700 "$jbh/slots"
+  printf '%s %s %s\n' "$OPHOME_MIB" "$OPHOME_INODES" "$MAX_HOMES" > "$jbh/limits"
+  slot_uid=20001
+  for i in "${!OPNAMES[@]}"; do
+    sid="${OPNAMES[$i]}.$slot_uid"; slot_uid=$((slot_uid+1)); simg="$jbh/slots/$sid.img"
+    fallocate -l "${OPHOME_MIB}M" "$simg" || fail "cannot preallocate the home filesystem for ${OPNAMES[$i]}"
+    chmod 0600 "$simg"
+    mkfs.ext4 -q -F -m 0 -N "$OPHOME_INODES" -E nodiscard -L HOSS-OPHOME "$simg" >>"$LOG" 2>&1 || fail "cannot create the home filesystem for ${OPNAMES[$i]}"
+    fallocate -l "${OPHOME_MIB}M" "$simg" || fail "cannot re-allocate the home filesystem for ${OPNAMES[$i]}"
+    sync
+    read -r _blocks _bsz < <(stat -c '%b %B' "$simg") || fail "cannot stat the home filesystem for ${OPNAMES[$i]}"
+    [ $((_blocks * _bsz)) -ge $((OPHOME_MIB * 1048576)) ] || fail "home filesystem for ${OPNAMES[$i]} is not fully allocated"
+    printf '%s\n' $((OPHOME_MIB * 1048576)) > "$jbh/slots/$sid.size"
+  done
 fi
 sync; umount "$WORK/state"
 rm -rf "$WORK/seed.yaml" "$WORK/seed.env"

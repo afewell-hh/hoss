@@ -197,6 +197,14 @@ ledger_init() {
     if [ -d "$DATA/home" ]; then
       out=$(ls -A "$DATA/home") || { ledger_bad "cannot inspect homes"; return 1; }
       out=$(printf '%s\n' "$out" | grep -vx 'lost+found' || true)   # a freshly made ext4 home filesystem has lost+found
+      # a host-mounted, still-empty per-operator home filesystem (distinct device, only lost+found) is not legacy state
+      local e keep="" hdev; hdev=$(stat -c %d "$DATA/home") || { ledger_bad "cannot inspect homes"; return 1; }
+      for e in $out; do
+        if [ -d "$DATA/home/$e" ] && [ "$(stat -c %d "$DATA/home/$e")" != "$hdev" ] \
+           && [ -z "$(find "$DATA/home/$e" -mindepth 1 -maxdepth 1 ! -name 'lost+found' | head -n 1)" ]; then continue; fi
+        keep="$keep $e"
+      done
+      out=${keep# }
     else out=""; fi
     if [ -n "$out" ] || [ -e "$RETIRED" ]; then
       ledger_bad "found homes/retired uids from before the identity ledger existed and cannot associate them with a generation (purge per JUMPBOX.md)"; return 1
@@ -240,8 +248,18 @@ identity_admit() {
   ledger_put "$n" "$uid" "$gen" || { log "operator $n refused: cannot persist identity association"; return 1; }
   DURABLE[$n]="$uid $gen"
 }
+# Per-operator quota isolation (fail closed): an identity's home must be its OWN fixed-size, inode-limited filesystem (mounted by the
+# host, never created here) - a different device than the shared home parent and the control state. Otherwise nothing is published.
+home_slot_ok() {
+  { [ "${HOSS_ALLOW_SHARED_HOME:-}" != 1 ] && [ "${HOSS_ALLOW_SHARED_SLOTS:-}" != 1 ]; } || return 0   # fixtures only, never in manifests
+  local h=$DATA/home/$1.$2 hd pd dd
+  [ -d "$h" ] || { log "operator $1 refused: no dedicated home filesystem for it (host has not provisioned the slot)"; return 1; }
+  hd=$(stat -c %d "$h") && pd=$(stat -c %d "$DATA/home") && dd=$(stat -c %d "$DATA") || return 1
+  { [ "$hd" != "$pd" ] && [ "$hd" != "$dd" ]; } || { log "operator $1 refused: its home is not a dedicated filesystem (quota isolation)"; return 1; }
+}
 provision() {
   local n=$1 uid=$2 item=$3 tmp k
+  home_slot_ok "$n" "$uid" || return 0   # nothing published for this operator until the host provides its bounded home
   if [ -z "${UIDS[$n]:-}" ]; then
     identity_admit "$n" "$uid" "${WANTGEN[$n]:-}" || return 0   # nothing published for this operator
     UIDS[$n]=$uid; GEN[$n]=${WANTGEN[$n]:-}; rebuild_accounts
@@ -264,7 +282,9 @@ provision() {
   # (e.g. fabric-<name> added by the registration story) are preserved.
   # Home is keyed by uid ($DATA/home/<name>.<uid>): a recreated identity (new uid) starts with an empty home; the old generation's
   # home stays on the volume owned by the retired uid, is never trusted/read/reused, and is purged by the admin (see JUMPBOX.md).
-  if [ ! -d "$DATA/home/$n.$uid" ]; then mkdir -p "$DATA/home/$n.$uid"; chown "$uid:$uid" "$DATA/home/$n.$uid"; chmod 0700 "$DATA/home/$n.$uid"; fi
+  # The slot's filesystem root starts root-owned: hand it to the operator once (never recreated here; no mkdir on shared storage).
+  if [ ! -d "$DATA/home/$n.$uid" ]; then mkdir -p "$DATA/home/$n.$uid"; fi   # only reachable with HOSS_ALLOW_SHARED_HOME (fixtures)
+  if [ "$(stat -c %u "$DATA/home/$n.$uid")" != "$uid" ]; then chown "$uid:$uid" "$DATA/home/$n.$uid"; chmod 0700 "$DATA/home/$n.$uid"; fi
   # Done once per process lifetime (entries are static: they point at root-managed token/ca files refreshed in place),
   # with a hard deadline and process-group kill, after revocation was already applied in this sync pass.
   local left=$((PASS_END - SECONDS)) lim=$KCTIMEOUT

@@ -108,7 +108,8 @@ spec:
             - {name: run, mountPath: /run}
             - {name: tmp, mountPath: /tmp}
             - {name: data, mountPath: /data}
-            - {name: home, mountPath: /data/home}
+            # per-operator home filesystems are mounted by the host UNDER this volume (possibly after the pod started)
+            - {name: home, mountPath: /data/home, mountPropagation: HostToContainer}
             - {name: api, mountPath: /var/run/jumpbox-api, readOnly: true}
       volumes:
         - {name: run, emptyDir: {medium: Memory, sizeLimit: 16Mi}}

@@ -25,6 +25,10 @@ KCTO=${HOSS_KC_TIMEOUT:-60}
 # fd 9 (the state lock) is closed for children, so an orphaned/wedged child can never keep the lock alive after this process dies.
 kc() { timeout -k 5 "$KCTO" "$K3S" kubectl "$@" 9>&-; }
 die() { echo "hoss-jumpbox: $*" >&2; exit 1; }
+# Per-operator home storage (block AND inode limited, one fixed-size loop filesystem per identity). The tool creates/mounts the
+# slot idempotently and REFUSES (admission) when the configured slot capacity is exhausted. Bounded, lock fd closed for it.
+HOMETOOL=${HOSS_JUMPBOX_HOME_TOOL:-/opt/bin/hoss-jumpbox-home.sh}
+ensure_home() { timeout -k 5 "${HOSS_HOME_TIMEOUT:-300}" "$HOMETOOL" ensure "$1" "$2" 9>&-; }
 WATCHDOG=""
 # Pure-bash /proc walk (no procps dependency): print every descendant pid of $1, deepest first, skipping $2 and its subtree.
 descendants() {
@@ -213,6 +217,8 @@ reconcile() {
   # 3. refresh the remaining operators; one operator's failure must not stop the others, and is reported by exit status.
   local failed=0
   for n in "${!have[@]}"; do
+    # the operator's dedicated home filesystem must exist and be mounted before its Secret (credentials) can be published
+    ensure_home "$n" "$(cat "$OPS/$n/uid")" || { echo "hoss-jumpbox: home storage unavailable for $n (not published)" >&2; failed=$((failed+1)); continue; }
     refresh_operator "$n" "$OPS/$n" "$ca" "$tmp" || { echo "hoss-jumpbox: refresh failed for $n" >&2; failed=$((failed+1)); }
   done
   [ "$failed" -eq 0 ] || die "$failed operator refresh(es) failed (revocations were already applied)"
@@ -239,8 +245,20 @@ add() {
   RESERVED=""
   reserve_uid || { rm -rf "$d"; die "uid reservation failed (nothing was onboarded)"; }
   printf '%s\n' "$RESERVED" > "$d/uid" || { rm -rf "$d"; die "cannot write uid"; }
+  # Bounded admission: the identity's own fixed-size home filesystem must be created BEFORE the operator is published; at capacity
+  # (retired homes are retained and count) onboarding is refused and nothing is published.
+  ensure_home "$n" "$RESERVED" || { rm -rf "$d"; die "home storage admission refused for $n (slot capacity exhausted or storage error; nothing was onboarded)"; }
   mv "$d" "$OPS/$n"
   reconcile
+}
+
+# Delete a RETIRED home (name.uid) to free its slot. Refuses an active operator's home.
+purge_home() {
+  [ $# -eq 1 ] || die "usage: hoss-jumpbox purge-home NAME.UID"
+  [[ $1 =~ ^([a-z]([a-z0-9-]{0,29}[a-z0-9])?)\.([0-9]+)$ ]] || die "invalid home id"
+  local pn=${BASH_REMATCH[1]} pu=${BASH_REMATCH[3]}
+  if [ -s "$OPS/$pn/uid" ] && [ "$(cat "$OPS/$pn/uid")" = "$pu" ]; then die "home $1 belongs to an active operator"; fi
+  timeout -k 5 "${HOSS_HOME_TIMEOUT:-300}" "$HOMETOOL" purge "$1" 9>&- || die "purge failed"
 }
 
 remove() {
@@ -269,14 +287,14 @@ list() { for d in "$OPS"/*/; do [ -d "$d" ] && basename "$d"; done || true; }
 
 cmd=${1:-}; shift || true
 case "$cmd" in
-  reconcile|add|remove)
+  reconcile|add|remove|purge-home)
     # One host-wide lock, taken once here (never inside add/remove/reconcile, so no nested-lock deadlock):
     # all state mutation and UID allocation is serialized.
     mkdir -p "$STATE"; chmod 0700 "$STATE"
     exec 9>"$STATE/.lock"
     flock -w "${HOSS_LOCK_WAIT:-600}" 9 || die "could not acquire the state lock"
     start_watchdog "$$"
-    "$cmd" "$@";;
+    "${cmd//-/_}" "$@";;
   list) list;;
-  *) die "usage: hoss-jumpbox reconcile|add NAME KEYFILE|remove NAME|list";;
+  *) die "usage: hoss-jumpbox reconcile|add NAME KEYFILE|remove NAME|purge-home NAME.UID|list";;
 esac

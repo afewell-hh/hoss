@@ -90,6 +90,8 @@ class InstallerJumpbox(TI.StateBinding):
     def setUp(self):
         super().setUp()
         self.home_mib = "2"
+        self.ophome_mib = "1"
+        self.max_homes = "8"
         self.assets = os.path.join(self.t, "jbassets")
         os.makedirs(self.assets)
         for n in ("hoss-jumpbox", "manifests.yaml", "audit-policy.yaml"):
@@ -101,7 +103,9 @@ class InstallerJumpbox(TI.StateBinding):
 
         def run(cmd, *a, **kw):   # full_run() builds a clean env; inject the asset dir override into it
             if kw.get("env") is not None:
-                kw["env"] = dict(kw["env"], HOSS_JUMPBOX_ASSETS=self.assets, HOSS_JUMPBOX_HOME_MIB=self.home_mib, HOSS_JUMPBOX_HOME_INODES="256")
+                kw["env"] = dict(kw["env"], HOSS_JUMPBOX_ASSETS=self.assets, HOSS_JUMPBOX_HOME_MIB=self.home_mib, HOSS_JUMPBOX_HOME_INODES="256",
+                                  HOSS_JUMPBOX_OPHOME_MIB=self.ophome_mib, HOSS_JUMPBOX_OPHOME_INODES="128",
+                                  HOSS_JUMPBOX_MAX_HOMES=self.max_homes)
             return real(cmd, *a, **kw)
         patcher = mock.patch.object(TI.subprocess, "run", run)
         patcher.start()
@@ -169,6 +173,32 @@ class InstallerJumpbox(TI.StateBinding):
         # control records are never on the home filesystem
         self.assertTrue(os.path.isdir(self.state("jumpbox", "operators")))
         self.assertFalse(os.path.exists(self.state("jumpbox-home", "operators")))
+
+    def test_each_operator_gets_its_own_fixed_inode_limited_slot(self):
+        rc, log, guid, ign = self.run_seed(OPSEED)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(open(self.state("jumpbox-home", "limits")).read().split(), ["1", "128", "8"])
+        for sid in ("alice.20001", "bob.20002"):
+            st = os.stat(self.state("jumpbox-home", "slots", sid + ".img"))
+            self.assertEqual(st.st_size, 1048576)
+            self.assertGreaterEqual(st.st_blocks * 512, st.st_size, "slot must be fully allocated")
+            self.assertEqual(oct(st.st_mode & 0o777), "0o600")
+            self.assertEqual(open(self.state("jumpbox-home", "slots", sid + ".size")).read().strip(), "1048576")
+        self.assertEqual(oct(os.stat(self.state("jumpbox-home", "slots")).st_mode & 0o777), "0o700")
+        # slot images are never inside the operator-visible parent mount
+        self.assertFalse(os.path.exists(self.state("jumpbox-home", "mnt")))
+
+    def test_more_operators_than_slots_refused(self):
+        self.max_homes = "1"
+        rc, log, guid, ign = self.run_seed(OPSEED)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("more operators than home slots", log)
+
+    def test_slot_tool_admission_and_mount_checks(self):
+        src = open(os.path.join(ROOT, "installer", "hoss-install.sh")).read()
+        for needle in ("capacity exhausted", "slot backing file is not fully allocated", "slot $id shares the parent filesystem",
+                       "mount-all|ensure NAME UID|purge NAME.UID", "mount -o loop,nosuid,nodev \"$img\" \"$mp\""):
+            self.assertIn(needle, src)
 
     def test_home_filesystem_creation_failure_fails_closed(self):
         # an unusable size must refuse the install rather than fall back to storing homes on the shared state filesystem
@@ -486,7 +516,8 @@ class SyncPath(unittest.TestCase):
 
     def drive(self, body, timeout=60, fake_restart=True, **env):
         e = dict(os.environ, PATH=self.bin + ":" + os.environ["PATH"], HOSS_SOURCE_ONLY="1", HOSS_RUN=self.run_dir,
-                 HOSS_DATA=self.data, HOSS_BASE=self.base, **env)
+                 HOSS_DATA=self.data, HOSS_BASE=self.base, HOSS_ALLOW_SHARED_SLOTS="1")
+        e.update(env)
         # Each drive() is one "container lifetime" (fresh shell state). restart_boundary is replaced by a recorder that RETURNS, so the
         # tests also prove sync_once itself stops (rc 70, nothing published) instead of relying on the real exit.
         fake = (f'restart_boundary() {{ echo "RESTART keys_alice=$([ -e "{self.run_dir}/keys/alice" ] && echo present || echo absent)'

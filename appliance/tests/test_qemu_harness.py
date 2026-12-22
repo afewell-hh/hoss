@@ -1271,6 +1271,14 @@ class JumpboxModeWiringTests(Base):
         self.assertIn("guest egress blocked", vn)
         self.assertIn("images imported from airgap tarball", vn)
 
+    def test_jumpbox_checks_verify_per_operator_home_filesystems(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "qemu_offline_boot_test.py")).read()
+        body = src[src.index("def jumpbox_checks("):src.index("def jumpbox_acceptance(")]
+        for frag in ("each operator home is its own bounded filesystem", "cannot write into another operator's home filesystem",
+                     "slot backing files are root-only 128MiB images", "len({dpar, ddata, dme}) == 3", "<= 4096"):
+            self.assertIn(frag, body)
+        self.assertNotIn("dd if=", body)   # no resource-exhaustion demonstration
+
     def test_jumpbox_mode_runs_t8_leak_scan_on_its_own_install(self):
         src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "qemu_offline_boot_test.py")).read()
         body = src[src.index("def jumpbox_acceptance("):src.index("def main(")]
