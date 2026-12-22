@@ -1,0 +1,290 @@
+"""Fault/wiring tests for the opt-in real-runtime harness (hossapps.runtime). No Docker or k3s is used here: `docker` and `kubectl`
+are stub executables, so these prove the harness' own plumbing, bounds, cleanup and redaction, NOT the real runtime."""
+import json
+import os
+import shutil
+import ssl
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest import mock
+
+import helpers as h  # noqa: F401  (puts appliance/apps on sys.path)
+from hossapps import runtime as rt
+
+
+def snappy_decode(b):
+    """Independent minimal decoder for literal-only snappy blocks."""
+    n = shift = i = 0
+    while True:
+        c = b[i]
+        i += 1
+        n |= (c & 0x7F) << shift
+        shift += 7
+        if not c & 0x80:
+            break
+    out = bytearray()
+    while i < len(b):
+        tag = b[i]
+        i += 1
+        assert tag & 3 == 0, "only literals expected"
+        ln = tag >> 2
+        if ln < 60:
+            ln += 1
+        elif ln == 60:
+            ln = b[i] + 1
+            i += 1
+        elif ln == 61:
+            ln = struct.unpack("<H", b[i:i + 2])[0] + 1
+            i += 2
+        else:
+            raise AssertionError("unexpected literal length form")
+        out += b[i:i + ln]
+        i += ln
+    assert len(out) == n
+    return bytes(out)
+
+
+class StubTools(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="rt-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        self.log = os.path.join(self.tmp, "calls.log")
+        for tool in ("docker", "kubectl"):
+            p = os.path.join(self.bin, tool)
+            with open(p, "w") as f:
+                f.write(f'#!/bin/sh\necho "{tool} $*" >> "$STUB_LOG"\nexit 0\n')
+            os.chmod(p, 0o755)
+        env = mock.patch.dict(os.environ, {"PATH": self.bin + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log})
+        env.start()
+        self.addCleanup(env.stop)
+        self.bundle = os.path.join(self.tmp, "bundle")
+        os.makedirs(self.bundle)
+        with open(os.path.join(self.bundle, "f"), "w") as f:
+            f.write("x")
+
+    def calls(self):
+        return open(self.log).read() if os.path.exists(self.log) else ""
+
+
+class EncodingTests(unittest.TestCase):
+    def test_snappy_literal_roundtrip_all_length_forms(self):
+        for n in (0, 1, 59, 60, 61, 255, 256, 257, 65535, 65536, 70000):
+            data = os.urandom(n)
+            self.assertEqual(snappy_decode(rt.snappy_block(data)), data, n)
+
+    def test_remote_write_body_carries_sorted_labels_and_sample(self):
+        raw = rt.remote_write_body("hoss_rt_marker", {"marker": "abc123", "job": "hoss-rt"}, 1, 1700000000123)
+        for s in (b"__name__", b"hoss_rt_marker", b"job", b"hoss-rt", b"marker", b"abc123"):
+            self.assertIn(s, raw)
+        self.assertLess(raw.index(b"__name__"), raw.index(b"job"))
+        self.assertLess(raw.index(b"job"), raw.index(b"marker"))
+        self.assertIn(b"\x09" + struct.pack("<d", 1.0), raw)
+        self.assertEqual(raw[0], 0x0A)  # WriteRequest.timeseries, length-delimited
+
+
+class WrapperTests(StubTools):
+    def test_wrapper_routes_kubectl_to_host_and_ctr_into_the_container(self):
+        name = "hossapps-rt-0123456789ab"
+        w = os.path.join(self.tmp, "k3s")
+        with open(w, "w") as f:
+            f.write(rt.wrapper_script(name))
+        os.chmod(w, 0o700)
+        subprocess.run([w, "kubectl", "-n", "x", "get", "pods"], check=True)
+        subprocess.run([w, "ctr", "-n", "k8s.io", "images", "ls"], check=True)
+        calls = self.calls().splitlines()
+        self.assertIn("kubectl -n x get pods", calls)
+        self.assertIn(f"docker exec -i {name} k3s ctr -n k8s.io images ls", calls)
+        self.assertEqual(subprocess.run([w, "server"], capture_output=True).returncode, 2)
+
+    def test_unsafe_container_name_is_refused(self):
+        for bad in ("x; rm -rf /", "hossapps-rt-ZZZ", "hossapps-rt-0123456789ab$(id)"):
+            with self.assertRaises(rt.HarnessError):
+                rt.wrapper_script(bad)
+
+
+class BoundsAndCleanupTests(StubTools):
+    def test_missing_required_tool_fails_instead_of_skipping(self):
+        r = rt.Runtime(self.bundle)
+        with mock.patch.dict(os.environ, {"PATH": self.bin}):
+            os.remove(os.path.join(self.bin, "kubectl"))
+            with self.assertRaisesRegex(rt.HarnessError, "required tool"):
+                r.preflight()
+
+    def test_incomplete_bundle_is_refused(self):
+        r = rt.Runtime(self.bundle)
+        for t in rt.REQUIRED_TOOLS:
+            p = os.path.join(self.bin, t)
+            if not os.path.exists(p):
+                with open(p, "w") as f:
+                    f.write("#!/bin/sh\nexit 0\n")
+                os.chmod(p, 0o755)
+        with self.assertRaisesRegex(rt.HarnessError, "complete bundle"):
+            r.preflight()
+
+    def test_hung_child_is_killed_with_its_process_group_at_the_step_bound(self):
+        r = rt.Runtime(self.bundle, outer=60)
+        pidfile = os.path.join(self.tmp, "pid")
+        t0 = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            with r.step("hang", 1):
+                r.sh(["sh", "-c", f"sleep 120 & echo $! > {pidfile}; wait"], timeout=60)
+        self.assertLess(time.monotonic() - t0, 10)
+        pid = int(open(pidfile).read())
+        for _ in range(40):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("grandchild survived the timeout")
+        self.assertTrue(r.ev["steps"][0]["outcome"].startswith("error"))
+
+    def test_outer_budget_bounds_every_command(self):
+        r = rt.Runtime(self.bundle, outer=1)
+        t0 = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            r.sh(["sleep", "60"], timeout=600)
+        self.assertLess(time.monotonic() - t0, 10)
+        time.sleep(1.2)
+        with self.assertRaises(rt.Aborted):
+            r.sh(["true"], timeout=5)
+
+    def test_signal_handler_raises_but_not_while_closing(self):
+        r = rt.Runtime(self.bundle)
+        with self.assertRaises(rt.Aborted):
+            r._interrupt(15, None)
+        r._closing = True
+        r._interrupt(15, None)  # must not abort an in-progress cleanup
+
+    def test_finish_always_removes_container_volumes_and_private_dir_and_writes_evidence(self):
+        out = os.path.join(self.tmp, "ev.json")
+        r = rt.Runtime(self.bundle, out)
+        r.work = tempfile.mkdtemp(prefix="hossapps-rt-")
+        r.volumes = ["vol1"]
+        r.src_tree = rt.tree_digest(self.bundle)
+        r.finish("error")
+        calls = self.calls()
+        self.assertIn(f"docker rm -f -v {r.name}", calls)
+        self.assertIn("docker volume rm -f vol1", calls)
+        self.assertFalse(os.path.exists(r.work))
+        ev = json.load(open(out))
+        self.assertEqual(ev["result"], "error")
+        self.assertTrue(ev["cleanup"]["container_absent"] and ev["cleanup"]["private_dir_removed"])
+        self.assertTrue(ev["source_bundle_unmodified"])
+        self.assertFalse(ev["claims"]["egress_denied"] or ev["claims"]["offline_runtime_proven"] or ev["claims"]["flatcar_reboot"]
+                         or ev["claims"]["full_appliance_acceptance"])
+
+    def test_cleanup_failure_is_reported_not_hidden(self):
+        with open(os.path.join(self.bin, "docker"), "w") as f:  # docker ps still lists the container
+            f.write('#!/bin/sh\ncase "$1" in ps) echo abc123;; esac\nexit 0\n')
+        out = os.path.join(self.tmp, "ev.json")
+        r = rt.Runtime(self.bundle, out)
+        r.src_tree = rt.tree_digest(self.bundle)
+        r.finish("pass")
+        ev = json.load(open(out))
+        self.assertFalse(ev["cleanup"]["container_absent"])
+        self.assertEqual(ev["result"], "fail")  # a pass with leaked resources is not a pass
+        self.assertEqual(r.exit_code(), 1)
+
+    def test_modified_source_bundle_turns_a_pass_into_a_fail(self):
+        r = rt.Runtime(self.bundle, os.path.join(self.tmp, "ev.json"))
+        r.src_tree = rt.tree_digest(self.bundle)
+        with open(os.path.join(self.bundle, "f"), "w") as f:
+            f.write("changed")
+        r.finish("pass")
+        self.assertEqual(r.exit_code(), 1)
+
+    def test_evidence_with_a_credential_is_withheld(self):
+        out = os.path.join(self.tmp, "ev.json")
+        r = rt.Runtime(self.bundle, out)
+        r.src_tree = rt.tree_digest(self.bundle)
+        r.secrets.add("S3cretPassw0rdValue")
+        r.ev["leak"] = "oops S3cretPassw0rdValue"
+        r.finish("pass")
+        text = open(out).read()
+        self.assertNotIn("S3cretPassw0rdValue", text)
+        self.assertIn("withheld", text)
+        self.assertEqual(r.exit_code(), 1)
+
+    def test_redact_and_probe_failure_never_keep_secrets(self):
+        r = rt.Runtime(self.bundle)
+        r.secrets.update({"tok-ABCDEF123456", "pw-ZZZZZZ999999"})
+
+        def boom():
+            raise rt.HarnessError("got tok-ABCDEF123456 and pw-ZZZZZZ999999")
+        r.check("probe", boom)
+        self.assertTrue(r.ev["probes"]["probe"].startswith("FAIL"))
+        self.assertNotIn("tok-ABCDEF123456", r.ev["probes"]["probe"])
+        self.assertNotIn("pw-ZZZZZZ999999", r.ev["probes"]["probe"])
+        self.assertEqual(r.failures, ["probe"])
+
+    def test_eventually_is_bounded_and_reports_the_reason(self):
+        r = rt.Runtime(self.bundle, outer=30)
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(rt.HarnessError, "never ready"):
+            r.eventually(lambda: False, 1, "never ready", interval=0.2)
+        self.assertLess(time.monotonic() - t0, 5)
+
+    def test_tree_digest_detects_change_and_refuses_symlinks(self):
+        a = rt.tree_digest(self.bundle)
+        self.assertEqual(a, rt.tree_digest(self.bundle))
+        with open(os.path.join(self.bundle, "g"), "w") as f:
+            f.write("y")
+        self.assertNotEqual(a, rt.tree_digest(self.bundle))
+        os.symlink("f", os.path.join(self.bundle, "l"))
+        with self.assertRaisesRegex(rt.HarnessError, "symlink"):
+            rt.tree_digest(self.bundle)
+
+
+class StrictTlsTests(unittest.TestCase):
+    def mkcert(self, d, name):
+        key, crt = os.path.join(d, name + ".key"), os.path.join(d, name + ".crt")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt, "-days", "1", "-subj", f"/CN={name}",
+                        "-addext", "subjectAltName=IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:TRUE",
+                        "-addext", "keyUsage=critical,digitalSignature,keyCertSign"], check=True, capture_output=True)
+        return key, crt
+
+    def test_verified_tls_accepts_the_right_ca_and_rejects_another(self):
+        d = tempfile.mkdtemp(prefix="rt-tls-")
+        self.addCleanup(shutil.rmtree, d, True)
+        key, crt = self.mkcert(d, "server")
+        _, other = self.mkcert(d, "other")
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *a):
+                pass
+
+        class S(HTTPServer):
+            def handle_error(self, *a):
+                pass
+        srv = S(("127.0.0.1", 0), H)
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(crt, key)
+        srv.socket = sctx.wrap_socket(srv.socket, server_side=True)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        url = f"https://127.0.0.1:{srv.server_address[1]}/"
+        self.assertEqual(rt.https(url, rt.strict_context(crt)), (200, b"ok"))
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            rt.https(url, rt.strict_context(other))
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            rt.https(url, ssl.create_default_context())
+
+
+if __name__ == "__main__":
+    unittest.main()

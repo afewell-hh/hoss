@@ -364,3 +364,34 @@ media type. `verify_archive` is unchanged and still re-hashes the manifest, conf
 changed and nothing is trusted from the download. Unproven: that `ctr images import` accepts a Docker-v2 descriptor inside an
 OCI layout and reports the platform manifest digest (the installer's post-import check will fail closed if not), and the exact
 `dir:` file naming of skopeo 1.21 (both `<hex>` and `sha256:<hex>` names are accepted). The lead's real-bundle run is authoritative.
+
+### 12.4 Opt-in real k3s module-runtime harness (`hossapps.runtime`)
+
+`cd appliance/apps && python3 -m hossapps.runtime BUNDLE_DIR --evidence OUT.json` (Linux; Docker, host `kubectl`, `jq`, `curl`, GNU
+`timeout`, `openssl`; bundle from `hossapps bundle`). It is **not** part of `unittest discover`; the lead wires and runs it. Missing tool,
+incomplete bundle or an unavailable probe **fails** (exit 1); nothing is skipped.
+
+What it does: verifies the source bundle (`SHA256SUMS`, nine images, five services) and records its tree/`SHA256SUMS`/`BUNDLE.json` hashes;
+copies it to a private 0700 directory; starts a fresh `hossapps-rt-<id>` privileged container from
+`rancher/k3s@sha256:80bfd663…b2956` (API published on `127.0.0.1` only; the front is reached on the container's private bridge address);
+runs the SHIPPED `hoss-apps-install.sh`, `hoss-apps-health.sh` and `hoss-apps-proof.sh` with `HOSS_K3S` pointing at a tiny wrapper (`k3s kubectl`
+→ host kubectl, `k3s ctr` → `docker exec`) and a fixture front profile through `HOSS_FRONT_CONFIG` / `HOSS_FRONT_PUBLIC_DIR`. Real
+Gitea/Argo CD/Grafana/Prometheus/Loki/Caddy run; nothing is mocked.
+
+Probes (strict TLS against the per-install CA only; an unrelated trust store must reject the certificate): all five services and five front
+endpoints READY; Prometheus/Loki anonymous, wrong-token and cross-token = 401; management paths with a valid token = 403; authorized
+Prometheus remote-write then query and Loki push then query of a unique marker; Gitea authenticated repo create/read; Grafana health, auth
+and dashboard save/read; Argo CD health, login and authenticated version/applications; shipped proof `seed`. Then an idempotent re-install
+(no Secret created, image imported or certificate reissued; Secret hashes equal), a **container restart** (`docker stop/start`; not a Flatcar
+reboot; if the bridge address changed the fixture profile is rewritten and the installer rerun, recorded in the evidence), health again,
+marker/repo/dashboard persistence and shipped proof `verify`.
+
+Bounds and cleanup: per-step and outer deadlines clamp every command (children run in their own process group and are killed on timeout or
+any exception); SIGTERM/SIGINT/SIGHUP/SIGALRM abort and `finish()` always removes the container, its anonymous volumes and the private directory,
+confirms absence, and re-hashes the source bundle (modified or leaked resources turn a pass into a fail). Credentials are read in memory only;
+evidence holds hashes, public chart/app versions and probe outcomes, is redacted, and is withheld if it would contain any credential.
+
+Limitations (also in the evidence `claims`/`limitations`): egress is **not** denied (the test k3s may fetch its own system images), so offline runtime
+is not proven; the restart is not a reboot; the front profile is a fixture, not #83 integration; CPU/RAM/storage are unmeasured. The harness itself
+is covered by `tests/test_runtime_harness.py` (stub `docker`/`kubectl`: encoding, wrapper routing, bounds, cleanup, redaction, strict TLS), which is
+plumbing evidence only. As of this change neither the harness nor those tests have been executed by the author (python is denied in the agent session).
