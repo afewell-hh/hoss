@@ -2,8 +2,8 @@
 PY ?= python3
 EXAMPLE := examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml
 
-.PHONY: test test-scan-disk test-extract-quota test-qemu-harness test-config test-build validate-example lint-installer
-test: test-config test-scan-disk test-extract-quota test-extract-quota test-qemu-harness test-installer test-build lint-installer validate-example
+.PHONY: test test-scan-disk test-extract-quota test-qemu-harness test-config test-build test-jumpbox validate-example lint-installer
+test: test-config test-scan-disk test-extract-quota test-qemu-harness test-installer test-build test-jumpbox lint-installer validate-example
 
 test-config:
 	cd tests && $(PY) -m unittest test_config test_artifacts
@@ -19,6 +19,12 @@ test-installer:
 
 test-build:
 	cd tests && $(PY) -m unittest test_build
+
+test-jumpbox:
+	cd tests && $(PY) -m unittest test_jumpbox
+	bash -n jumpbox/host/hoss-jumpbox jumpbox/image/entrypoint.sh jumpbox/image/build-image.sh
+	@if command -v shellcheck >/dev/null 2>&1; then shellcheck -S warning jumpbox/host/hoss-jumpbox jumpbox/image/entrypoint.sh jumpbox/image/build-image.sh; \
+	else echo "NOTE: shellcheck is not installed; jumpbox shell lint NOT run"; fi
 
 lint-installer:
 	bash -n installer/hoss-install.sh
