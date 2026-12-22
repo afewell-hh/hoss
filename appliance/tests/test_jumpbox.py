@@ -565,7 +565,12 @@ class SyncPath(unittest.TestCase):
         os.makedirs(slot)
         os.chmod(slot, 0o000)
         self.addCleanup(os.chmod, slot, 0o700)
-        shim = 'stat() { if [ "$1 $2" = "-c %d" ] && [ "${3##*/}" = "alice.20001" ]; then echo 999999; else command stat "$@"; fi; }\n'
+        # Model the surviving slot faithfully: a foreign-owned (uid 20001) 0700 mount root on its own device that this process cannot
+        # list. The real dir stays 0000 so enumeration really fails, but stat reports owner/mode/device so home_mode_ok cannot "repair"
+        # it (the runner owns the fixture dir and could chmod it, which a CHOWN-only container cannot do for an operator-owned slot).
+        shim = ('stat() { if [ "$1" = "-c" ] && [ "${3##*/}" = "alice.20001" ]; then\n'
+                '  case "$2" in %d) echo 999999;; %u) echo 20001;; %a) echo 700;; *) command stat "$@";; esac\n'
+                'else command stat "$@"; fi; }\n')
         self.drive(shim + f'ledger_init; echo "rc=$?" >> "{self.log}"\n')
         self.assertIn("rc=1", open(self.log).read())
         self.assertFalse(os.path.exists(os.path.join(self.data, "identities")), "ledger must not be created over an uninspectable home")
