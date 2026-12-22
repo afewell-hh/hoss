@@ -18,7 +18,10 @@ FAKE = r'''#!/bin/bash
 S=$FAKE/secrets; mkdir -p "$S"
 case "$1 $2" in
   "get --raw") [ -n "${FAIL_READYZ:-}" ] && exit 1; exit 0;;
-  "get endpointslices") [ -n "${NO_IP:-}" ] && exit 0; echo 10.0.0.5; exit 0;;
+  "get endpointslices") [ -n "${NO_IP:-}" ] && exit 0; [ -n "${SLICE_EMPTY:-}" ] && exit 0
+    if [ -n "${IP_AFTER:-}" ]; then c=$(cat "$FAKE/ipcount" 2>/dev/null || echo 0); echo $((c+1)) > "$FAKE/ipcount"; [ "$c" -lt "$IP_AFTER" ] && exit 0; fi
+    echo 10.0.0.5; exit 0;;
+  "get endpoints") [ -n "${NO_IP:-}" ] && exit 0; [ -n "${SLICE_EMPTY:-}" ] && echo 10.0.0.5; exit 0;;
   "get configmap") [ -n "${NO_CA:-}" ] && exit 0; echo CAPEM; exit 0;;
   "get secrets") [ -n "${HANG:-}" ] && exec sleep 300; [ -n "${FAIL_LIST_SECRETS:-}" ] && exit 1; ls "$S"; exit 0;;
   "get serviceaccount") [ -n "${FAIL_LIST_SA:-}" ] && exit 1; [ -f "$FAKE/sas" ] && cat "$FAKE/sas"; exit 0;;
@@ -53,7 +56,7 @@ class HostAgent(unittest.TestCase):
 
     def env(self, **kw):
         e = dict(os.environ, HOSS_JUMPBOX_STATE=self.state, HOSS_JUMPBOX_ASSETS=self.assets, HOSS_K3S=self.k3s,
-                 FAKE=self.fake, HOSS_JUMPBOX_TEST_NONROOT="1", HOSS_API_WAIT="2", HOSS_LOCK_WAIT="60")
+                 FAKE=self.fake, HOSS_JUMPBOX_TEST_NONROOT="1", HOSS_API_WAIT="2", HOSS_LOCK_WAIT="60", HOSS_ENDPOINT_WAIT="2")
         e.update(kw)
         return e
 
@@ -161,6 +164,26 @@ class HostAgent(unittest.TestCase):
 
     def test_unresolvable_api_ip_cannot_skip_revocation(self):
         self._revoke_with_setup_failure(NO_IP="1")
+
+    def test_endpoint_not_yet_published_is_retried(self):
+        r = self.run_agent("add", "alice", self.keyf, IP_AFTER="2", HOSS_ENDPOINT_WAIT="10")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.secrets(), ["alice"])
+        self.assertGreaterEqual(int(open(os.path.join(self.fake, "ipcount")).read()), 3)
+
+    def test_endpoints_object_fallback_when_slice_missing(self):
+        r = self.run_agent("add", "alice", self.keyf, SLICE_EMPTY="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.secrets(), ["alice"])
+
+    def test_permanently_missing_endpoint_is_bounded_with_diagnostic(self):
+        t0 = time.time()
+        r = self.run_agent("add", "alice", self.keyf, NO_IP="1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertLess(time.time() - t0, 60)
+        self.assertIn("cannot determine API endpoint IP after", r.stderr)
+        self.assertIn("diagnostic: endpointslices", r.stderr)
+        self.assertEqual(self.secrets(), [])
 
     def test_wedged_kubectl_is_bounded_and_releases_the_lock(self):
         self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)

@@ -1183,8 +1183,10 @@ def jumpbox_acceptance(lab, tar, expect_sha, source_root):
         m = re.fullmatch(r"([0-9a-f]{64})  " + re.escape(JB_IMAGE_IN_GUEST), out.strip()) if rc == 0 else None
         lab.step(f"J {name}: installed image on the state partition matches the pinned sha", bool(m) and m.group(1) == expect_sha)
         # real host-admin operation: converge the jumpbox now instead of waiting for the timer
-        rc, out = vm.run("/opt/bin/hoss-jumpbox reconcile 2>&1 | tail -n 3", 400)
-        lab.step(f"J {name}: host agent reconcile", rc == 0 and "reconciled" in out)
+        # the agent's own exit status is captured (a pipeline into tail would mask it); its output holds no credentials
+        rc, out = vm.run("/opt/bin/hoss-jumpbox reconcile >/run/jb-reconcile.log 2>&1; echo HOSS_RC=$?; tail -n 12 /run/jb-reconcile.log", 400)
+        lab.step(f"J {name}: host agent reconcile", rc == 0 and "HOSS_RC=0" in out and "reconciled" in out,
+                 detail=lab.redact(out)[-800:])
         wait_until(f"{name} jumpbox deployment ready", lambda: jb_pod_ready(vm), JB_READY_DEADLINE, 5)
         verify_node(lab, vm, f"J {name}")
         ids[name] = identity(vm)

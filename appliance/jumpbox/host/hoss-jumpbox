@@ -65,6 +65,16 @@ start_watchdog() {
 stop_watchdog() { [ -z "${WATCHDOG:-}" ] || { kill -TERM "$WATCHDOG" 2>/dev/null; wait "$WATCHDOG" 2>/dev/null; }; WATCHDOG=""; }
 trap 'rm -rf "${TMPD:-}"; stop_watchdog' EXIT
 
+# Prints the apiserver's endpoint IPv4 (EndpointSlice first, the core Endpoints object as supported fallback); empty if not yet published.
+api_endpoint_ip() {
+  local v
+  v=$(kc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].endpoints[0].addresses[0]}' 2>/dev/null) || v=""
+  if [[ $v =~ ^[0-9.]+$ ]]; then printf '%s\n' "$v"; return 0; fi
+  v=$(kc get endpoints kubernetes -n default -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null) || v=""
+  if [[ $v =~ ^[0-9.]+$ ]]; then printf '%s\n' "$v"; return 0; fi
+  return 1
+}
+
 wait_api() {
   local _; for _ in $(seq 1 "${HOSS_API_WAIT:-300}"); do kc get --raw /readyz >/dev/null 2>&1 && return 0; sleep 1; done
   die "Kubernetes API not ready"
@@ -178,9 +188,18 @@ reconcile() {
   # readiness is required only for the refresh below (die inside wait_api reports honestly; revocations were already applied)
   ( wait_api ) 2>/dev/null || die "Kubernetes API not ready (revocations were already applied)"
   # 2. refresh setup (API endpoint IP, manifests, CA). Fallible, but only AFTER revocation has been applied.
-  local ip; ip=$(kc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].endpoints[0].addresses[0]}') \
-    || die "cannot query API endpoint (revocations were already applied)"
-  [[ $ip =~ ^[0-9.]+$ ]] || die "cannot determine API endpoint IP (revocations were already applied)"
+  # The apiserver publishes default/kubernetes endpoints shortly AFTER the node is Ready, so discovery retries (bounded).
+  local ip="" _e
+  for _e in $(seq 1 "${HOSS_ENDPOINT_WAIT:-60}"); do
+    ip=$(api_endpoint_ip) && [ -n "$ip" ] && break
+    ip=""; sleep 1
+  done
+  if [ -z "$ip" ]; then
+    echo "hoss-jumpbox: diagnostic: endpointslices(kubernetes): $(kc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o wide --no-headers 2>&1 | head -n 3 | tr '\n' ';')" >&2
+    echo "hoss-jumpbox: diagnostic: endpoints(kubernetes): $(kc get endpoints kubernetes -n default --no-headers 2>&1 | head -n 3 | tr '\n' ';')" >&2
+    die "cannot determine API endpoint IP after ${HOSS_ENDPOINT_WAIT:-60}s (revocations were already applied)"
+  fi
+  [[ $ip =~ ^[0-9.]+$ ]] || die "API endpoint address is not an IPv4 address (revocations were already applied)"
   sed "s#__API_IP__#$ip#g" "$ASSETS/manifests.yaml" > "$TMPD/manifests.yaml" || die "cannot render manifests"
   kc apply -f "$TMPD/manifests.yaml" >/dev/null || die "manifest apply failed (revocations were already applied)"
   # kube-root-ca.crt is published per namespace by a controller shortly after the namespace exists
