@@ -224,6 +224,12 @@ class VM:
         return self.proc is not None and self.proc.poll() is None
 
 
+def passwd_hash(pw):
+    """SHA-512 crypt hash ($6$) of pw. The password goes over stdin, never argv: a leading '-' would be parsed as an option,
+    and argv (and CalledProcessError text) would expose it."""
+    return sh("openssl", "passwd", "-6", "-stdin", input=pw + "\n").strip()
+
+
 class Lab:
     def __init__(self, iso, out, kvm=True, disk_gib=60, mem=8192):
         self.iso, self.out, self.kvm, self.disk_gib, self.mem = iso, out, kvm, disk_gib, mem
@@ -256,7 +262,7 @@ class Lab:
     def make_seed(self, name, hostname=None, password=None, tamper=None, operators=()):
         pw = password or secrets.token_urlsafe(18)
         self.secrets_.append(pw)
-        h = sh("openssl", "passwd", "-6", pw).strip()
+        h = passwd_hash(pw)
         self.secrets_.append(h)
         key, pub = self.new_keypair(name)
         op_keys = {}
@@ -273,7 +279,7 @@ class Lab:
         open(p, "w").write(body)
         digest = sha256(p)
         if tamper in ("hash", "plant"):          # same keys, different password hash (ADR T3b iii)
-            h2 = sh("openssl", "passwd", "-6", "other-" + pw).strip()
+            h2 = passwd_hash("other-" + pw)
             self.secrets_.append(h2)
             open(p, "w").write(body.replace(h, h2))
         elif tamper == "newline":     # one trailing byte (T3b v)

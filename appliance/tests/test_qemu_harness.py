@@ -1397,6 +1397,51 @@ class JumpboxModeWiringTests(Base):
         plain = self.lab.make_seed("t")
         self.assertEqual(plain["op_keys"], {})
 
+    def test_password_hash_uses_stdin_not_argv(self):
+        from unittest import mock
+        real = subprocess.run
+        seen = []
+
+        def spy(cmd, *a, **kw):
+            seen.append((list(cmd), kw.get("input")))
+            return real(cmd, *a, **kw)
+        for pw in ("-leading-hyphen", "--stdin", "-6", "ordinary-Pass_123"):
+            seen.clear()
+            with mock.patch.object(gate.subprocess, "run", spy):
+                if not shutil.which("openssl"):
+                    self.skipTest("openssl not installed")
+                h = gate.passwd_hash(pw)
+            self.assertRegex(h, r"^\$6\$[^$]+\$[./0-9A-Za-z]{86}$")
+            for argv, inp in seen:
+                self.assertNotIn(pw, argv)
+                self.assertIn("-stdin", argv)
+                self.assertEqual(inp, pw + "\n")
+            # same salt + same password reproduces the hash (the password really was hashed, not an option)
+            salt = h.split("$")[2]
+            again = real(["openssl", "passwd", "-6", "-salt", salt, "-stdin"], input=pw + "\n", capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(h, again)
+
+    def test_make_seed_with_option_looking_password(self):
+        if not all(shutil.which(t) for t in ("ssh-keygen", "mkfs.vfat", "mcopy", "openssl")):
+            self.skipTest("seed tools not installed")
+        for pw in ("-starts-with-hyphen", "ordinary-pw"):
+            seed = self.lab.make_seed("pw", password=pw, operators=("alice",))
+            self.assertEqual(seed["password"], pw)
+            self.assertTrue(seed["hash"].startswith("$6$"))
+            self.assertEqual(sorted(seed["op_keys"]), ["alice"])
+
+    def test_make_seed_failure_does_not_leak_password_in_error(self):
+        from unittest import mock
+        pw = "-synthetic-secret-pw"
+
+        def boom(*a, **kw):
+            raise subprocess.CalledProcessError(1, list(a))
+        with mock.patch.object(gate, "sh", boom):
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                gate.passwd_hash(pw)
+        self.assertNotIn(pw, str(cm.exception))
+        self.assertNotIn(pw, repr(cm.exception.cmd))
+
     def test_source_tree_hash_changes_with_content(self):
         with tempfile.TemporaryDirectory() as d:
             open(os.path.join(d, "a"), "w").write("1")
