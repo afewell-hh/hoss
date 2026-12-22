@@ -53,6 +53,11 @@ spec:
       serviceAccountName: jumpbox-sync
       automountServiceAccountToken: false
       enableServiceLinks: false
+      # Lifecycle boundary: the entrypoint must be PID 1 of a private PID namespace; on removal/replacement/outage it exits and the
+      # kubelet restarts the container (the old PID namespace and all its sessions are gone). The entrypoint also refuses to start otherwise.
+      hostPID: false
+      shareProcessNamespace: false
+      restartPolicy: Always
       securityContext:
         seccompProfile: {type: RuntimeDefault}
       containers:

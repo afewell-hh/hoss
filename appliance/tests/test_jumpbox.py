@@ -402,9 +402,9 @@ class BoundedReconcile(unittest.TestCase):
         self.assertIn("--request-timeout", s)
         self.assertIn("SECONDS - LAST_OK", s)
         # outage clock is stamped at the API read, before revocation/provisioning
-        self.assertLess(s.index("LAST_OK=$SECONDS   #"), s.index('revoke "$n" "${UIDS[$n]}"'))
-        # revocation is applied before any provisioning in the sync pass
-        self.assertLess(s.index('revoke "$n" "${UIDS[$n]}"'), s.index('provision "$n" "$uid" "$item"'))
+        self.assertLess(s.index("LAST_OK=$SECONDS   #"), s.index('withdraw "$n" "${UIDS[$n]}"'))
+        # withdrawal + teardown request come before any provisioning in the sync pass
+        self.assertLess(s.index('withdraw "$n" "${UIDS[$n]}"'), s.index('provision "$n" "$uid" "$item"'))
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("setsid") and shutil.which("bash"), "jq/setsid/bash required")
@@ -450,10 +450,14 @@ class SyncPath(unittest.TestCase):
         json.dump({"items": items}, open(p, "w"))
         return p
 
-    def drive(self, body, timeout=60, **env):
+    def drive(self, body, timeout=60, fake_restart=True, **env):
         e = dict(os.environ, PATH=self.bin + ":" + os.environ["PATH"], HOSS_SOURCE_ONLY="1", HOSS_RUN=self.run_dir,
                  HOSS_DATA=self.data, HOSS_BASE=self.base, **env)
-        script = f'source "{self.SRC}"\nrebuild_accounts\n' + body
+        # Each drive() is one "container lifetime" (fresh shell state). restart_boundary is replaced by a recorder that RETURNS, so the
+        # tests also prove sync_once itself stops (rc 70, nothing published) instead of relying on the real exit.
+        fake = (f'restart_boundary() {{ echo "RESTART keys_alice=$([ -e "{self.run_dir}/keys/alice" ] && echo present || echo absent)'
+                f' tok_alice=$([ -e "{self.run_dir}/creds/alice/token" ] && echo present || echo absent)" >> "{self.log}"; }}\n') if fake_restart else ""
+        script = f'source "{self.SRC}"\nrebuild_accounts\n' + fake + body + "\ntrue\n"
         t0 = time.monotonic()
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=timeout, env=e)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -464,16 +468,23 @@ class SyncPath(unittest.TestCase):
         k2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIkeytwo"
         j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", k1, "TOKEN-ONE")])
         j2 = self.snapshot("j2", [self.secret("alice", 20003, "gen-two-bbbb", k2, "TOKEN-TWO")])   # same name, new Secret, new key, NEW uid (host never reuses)
+        # container lifetime 1: publish gen one, resync the same generation (no restart), then the replacement appears
         self.drive(f'FAKE_JSON="{j1}" sync_once\necho PHASE2 >> "{self.log}"\nFAKE_JSON="{j1}" sync_once\n'
-                   f'echo PHASE3 >> "{self.log}"\nFAKE_JSON="{j2}" sync_once\n')
+                   f'echo PHASE3 >> "{self.log}"\nFAKE_JSON="{j2}" sync_once; echo "rc=$?" >> "{self.log}"\n')
         lines = open(self.log).read().splitlines()
         p2, p3 = lines.index("PHASE2"), lines.index("PHASE3")
-        self.assertEqual([l for l in lines[:p2] if l.startswith("kill")], [])
-        self.assertEqual([l for l in lines[p2:p3] if l.startswith("kill")], [], "same generation must not be revoked")
-        kills = [l for l in lines[p3:] if l.startswith("kill")]
-        self.assertEqual(len(kills), 1, lines)
-        self.assertIn("-u 20001", kills[0])
-        self.assertIn("keys_alice=absent", kills[0])   # old key already gone when sessions were killed
+        self.assertEqual([l for l in lines[:p3] if l.startswith("RESTART")], [], "same generation must not restart the container")
+        restarts = [l for l in lines[p3:] if l.startswith("RESTART")]
+        self.assertEqual(len(restarts), 1, lines)
+        # teardown is requested only after the old key/token were withdrawn, and sync_once stops (rc 70) without publishing anything new
+        self.assertIn("keys_alice=absent", restarts[0]); self.assertIn("tok_alice=absent", restarts[0])
+        self.assertIn("rc=70", lines)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "keys", "alice")), "replacement published before the restart")
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "creds", "alice", "token")), "replacement token published before the restart")
+        open(self.log, "w").close()
+        # container lifetime 2 (fresh process state, new PID namespace in production): only now is the current snapshot published
+        self.drive(f'FAKE_JSON="{j2}" sync_once; echo "rc=$?" >> "{self.log}"\n')
+        self.assertEqual([l for l in open(self.log).read().splitlines() if l.startswith("RESTART")], [])
         keys = open(os.path.join(self.run_dir, "keys", "alice")).read()
         self.assertIn("keytwo", keys); self.assertNotIn("keyone", keys)
         # `jq -r` emits the decoded token plus exactly one terminal LF. client-go's tokenFile loader trims surrounding
@@ -486,11 +497,48 @@ class SyncPath(unittest.TestCase):
         j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeya", "TA"),
                                   self.secret("bob", 20002, "gen-one-bbbb", "ssh-ed25519 AAAAkeyb", "TB")])
         j2 = self.snapshot("j2", [self.secret("bob", 20002, "gen-one-bbbb", "ssh-ed25519 AAAAkeyb", "TB")])
-        self.drive(f'FAKE_JSON="{j1}" sync_once\nFAKE_JSON="{j2}" sync_once\n')
-        kills = [l for l in open(self.log).read().splitlines() if l.startswith("kill")]
-        self.assertEqual(len(kills), 1); self.assertIn("-u 20001", kills[0])
+        self.drive(f'FAKE_JSON="{j1}" sync_once\nFAKE_JSON="{j2}" sync_once; echo "rc=$?" >> "{self.log}"\n')
+        lines = open(self.log).read().splitlines()
+        self.assertEqual([l for l in lines if l.startswith("RESTART")], ["RESTART keys_alice=absent tok_alice=absent"])
+        self.assertIn("rc=70", lines)
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "keys", "alice")))
+        # documented contract: the restart drops ALL sessions (bob included); bob is served again by the next container lifetime
+        open(self.log, "w").close()
+        self.drive(f'FAKE_JSON="{j2}" sync_once\n')
         self.assertTrue(os.path.exists(os.path.join(self.run_dir, "keys", "bob")))
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "keys", "alice")))
+
+    def test_same_generation_refresh_never_restarts(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeya", "TOKEN-A")])
+        j2 = self.snapshot("j2", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeya", "TOKEN-B")])   # refreshed token, same Secret uid
+        self.drive(f'FAKE_JSON="{j1}" sync_once\nFAKE_JSON="{j2}" sync_once; echo "rc=$?" >> "{self.log}"\n')
+        lines = open(self.log).read().splitlines()
+        self.assertEqual([l for l in lines if l.startswith("RESTART")], []); self.assertIn("rc=0", lines)
+        self.assertEqual(open(os.path.join(self.run_dir, "creds", "alice", "token")).read(), "TOKEN-B\n")
+
+    def test_retired_uid_is_never_published_again(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
+        j2 = self.snapshot("j2", [self.secret("alice", 20001, "gen-two-bbbb", "ssh-ed25519 AAAAkeytwo", "TOKEN-TWO")])   # new generation, reused uid
+        self.drive(f'FAKE_JSON="{j1}" sync_once\nFAKE_JSON="{j2}" sync_once\n')
+        self.drive(f'FAKE_JSON="{j2}" sync_once\n')   # the restarted container still refuses the retired uid (ledger on the data volume)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "keys", "alice")))
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "creds", "alice", "token")))
+
+    def test_outage_failclosed_withdraws_then_restarts_without_retiring(self):
+        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
+        self.drive(f'FAKE_JSON="{j1}" sync_once\nfail_closed_restart "API outage"\n')
+        lines = open(self.log).read().splitlines()
+        self.assertEqual([l for l in lines if l.startswith("RESTART")], ["RESTART keys_alice=absent tok_alice=absent"])
+        open(self.log, "w").close()
+        self.drive(f'FAKE_JSON="{j1}" sync_once\n')   # same identity is republished once the API answers in the new container
+        self.assertTrue(os.path.exists(os.path.join(self.run_dir, "keys", "alice")))
+
+    def test_real_restart_boundary_exits_nonzero_and_pid1_is_required(self):
+        self.drive('( restart_boundary "t" >/dev/null ); echo "boundary_rc=$?" >> "$LOGF"\n'
+                   '( require_private_pid_ns >/dev/null ); echo "pid1_rc=$?" >> "$LOGF"\n', fake_restart=False, LOGF=self.log)
+        lines = open(self.log).read().splitlines()
+        self.assertIn("boundary_rc=70", lines)
+        self.assertIn("pid1_rc=78", lines)   # this fixture shell is not PID 1: must refuse, never assume the precondition
 
     def test_blocked_earlier_operators_do_not_starve_a_healthy_later_one(self):
         names = ["a1", "a2", "a3", "h"]
@@ -508,48 +556,15 @@ class SyncPath(unittest.TestCase):
         for n in names:   # credentials and keys are published for everyone regardless of the kubeconfig budget
             self.assertTrue(os.path.exists(os.path.join(self.run_dir, "keys", n)), n)
 
-    # --- identity lifecycle: fixtures override uid_alive() to model survivors; no real processes, no fork loops ---
-    def _survivor_drive(self, body, alive_until, **env):
-        # uid_alive reports the old uid alive until the file `alive_until` is removed (bounded: KILLWAIT is 1 s)
-        pre = f'uid_alive() {{ [ "$1" = 20001 ] && [ -e "{alive_until}" ]; }}\n'
-        return self.drive(pre + body, timeout=30, HOSS_KILL_WAIT="1", **env)
-
-    def test_survivors_quarantine_name_then_publish_after_verified_gone(self):
-        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE"),
-                                  self.secret("bob", 20002, "gen-one-bbbb", "ssh-ed25519 AAAAkeyb", "TB")])
-        j2 = self.snapshot("j2", [self.secret("alice", 20003, "gen-two-cccc", "ssh-ed25519 AAAAkeytwo", "TOKEN-TWO"),
-                                  self.secret("bob", 20002, "gen-one-bbbb", "ssh-ed25519 AAAAkeyb", "TB")])
-        alive = os.path.join(self.t, "alive"); open(alive, "w").close()
-        keys = os.path.join(self.run_dir, "keys", "alice"); tok = os.path.join(self.run_dir, "creds", "alice", "token")
-        body = (f'FAKE_JSON="{j1}" sync_once\n'
-                f'FAKE_JSON="{j2}" sync_once\n'                       # old uid still "alive": nothing may be published for alice
-                f'[ ! -e "{keys}" ] && [ ! -e "{tok}" ] && echo WITHHELD >> "{self.log}"\n'
-                f'[ -e "{self.run_dir}/keys/bob" ] && echo BOB_OK >> "{self.log}"\n'   # other operator unaffected
-                f'rm -f "{alive}"\n'                                    # survivors gone: verified on the next pass
-                f'FAKE_JSON="{j2}" sync_once\n')
-        dt = self._survivor_drive(body, alive)
-        lines = open(self.log).read().splitlines()
-        self.assertIn("WITHHELD", lines); self.assertIn("BOB_OK", lines)
-        self.assertLess(dt, 15)                                         # bounded: one KILLWAIT per pass, no unbounded wait
-        self.assertIn("keytwo", open(keys).read())
-        self.assertEqual(open(tok).read(), "TOKEN-TWO\n")
-        self.assertTrue(os.path.isdir(os.path.join(self.data, "home", "alice.20003")))   # fresh per-uid home
-        self.assertIn("alice:x:20003:20003:operator alice:" + self.data + "/home/alice.20003:", open(os.path.join(self.run_dir, "etc", "passwd")).read())
-
-    def test_recreated_identity_with_reused_uid_is_refused(self):
-        j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeyone", "TOKEN-ONE")])
-        j2 = self.snapshot("j2", [self.secret("alice", 20001, "gen-two-bbbb", "ssh-ed25519 AAAAkeytwo", "TOKEN-TWO")])
-        self.drive(f'FAKE_JSON="{j1}" sync_once\nFAKE_JSON="{j2}" sync_once\n', HOSS_KILL_WAIT="1")
-        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "keys", "alice")))
-        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "creds", "alice", "token")))
-
-    def test_lifecycle_source_posture(self):
+    def test_lifecycle_boundary_posture(self):
         s = open(self.SRC).read()
-        self.assertIn("reap_uid", s); self.assertIn("uid_alive", s); self.assertIn("/proc/[0-9]*/status", s)
-        self.assertIn("QUAR", s)
-        self.assertNotIn("pkill -KILL -u \"$uid\" 2>/dev/null || true\n  log", s)   # no bare one-shot signal in revoke
-        host = open(os.path.join(JB, "host", "hoss-jumpbox")).read()
-        self.assertNotIn('cp "$STATE/retired/$n.uid"', host)               # host never reuses a retired uid
+        for gone in ("reap_uid", "uid_alive", "pkill", "QUAR", "revoke_all"):
+            self.assertNotIn(gone, s, gone)   # no uid scans / signals: PID 1 exit is the only teardown
+        self.assertLess(s.index("require_private_pid_ns\nsetup"), s.index("sshd -D"))
+        self.assertIn("exit 70", s)
+        pod = ManifestPosture.pod(ManifestPosture())
+        self.assertIs(pod["shareProcessNamespace"], False); self.assertIs(pod["hostPID"], False)
+        self.assertEqual(pod["restartPolicy"], "Always")
 
 
 if __name__ == "__main__":

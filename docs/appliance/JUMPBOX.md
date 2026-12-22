@@ -85,13 +85,20 @@ sudo /opt/bin/hoss-jumpbox list
 **Identity lifecycle.** Each onboarding (including re-adding a removed name) is a new identity with a new, never-reused unix uid
 and an empty home `/data/home/<name>.<uid>`. The previous generation's home stays on the PVC, owned by its retired uid; it is never
 read, migrated or trusted by the new identity (copy files out manually as admin if wanted, and delete `/data/home/<name>.<olduid>`
-to purge). The jumpbox changes identity in one ordered transition: remove key, credentials and account, then kill the old uid's
-processes and re-scan `/proc` until none remain (bounded by `HOSS_KILL_WAIT`, 5 s), and only then publish anything for the name.
-If processes cannot be reaped, that name is quarantined (nothing published, re-checked every poll) while other operators carry
-on; no jumpbox restart is needed in the normal case. Limits: this is a uid/`/proc` boundary inside one pod, not a cgroup; a
-per-identity pod or whole-jumpbox restart is the fallback if quarantine persists (restart drops all live sessions). Revocation: the SA, binding and Secret are deleted at once (token -> `Forbidden`, then `Unauthorized`); the jumpbox sync
-loop removes the key and kills that operator's live sessions within ~5 s (poll interval); other operators are unaffected. If the
-jumpbox cannot reach the API for 120 s it removes all operator keys (fail closed). Tokens expire after 1 h even if the host agent stops.
+to purge). The retired uid is recorded in a ledger on the data volume and is never published again.
+
+**Lifecycle boundary (restart impact).** The jumpbox entrypoint is PID 1 of the container's private PID namespace (the pod sets
+`hostPID: false`, `shareProcessNamespace: false`; the entrypoint refuses to start, exit 78, if it is not PID 1). On a removal, an
+identity-generation replacement (different Secret uid or unix uid, e.g. remove + re-add between polls) or an API outage of
+`HOSS_FAILCLOSED_AFTER` (120 s), the jumpbox first withdraws keys, credentials and the account entry, then exits PID 1 (exit 70)
+**without publishing anything for the new snapshot**. The kernel destroys the whole PID namespace atomically, so no old process or
+session survives; the kubelet restarts the container, which wipes any stale keys/credentials left in the `/run` emptyDir and only then
+publishes the current Secret snapshot (sshd stays closed until the API answered once). **Impact (deliberate): every active SSH session,
+of every operator, is dropped on such an event; operators reconnect once the container is back (seconds) and only if still authorized.**
+Removal still blocks new sessions; uninterrupted sessions for other operators are not promised. Ordinary token/CA refreshes of an
+unchanged identity never restart the container. No cgroup access or extra capability is used. Revocation: the SA, binding and Secret
+are deleted at once (token -> `Forbidden`, then `Unauthorized`); the jumpbox notices within ~5 s (poll interval). Tokens expire after
+1 h even if the host agent stops.
 
 ## Security posture and honest deviations from installer-contract §8a
 

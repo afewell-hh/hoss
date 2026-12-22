@@ -163,6 +163,8 @@ class K3s(unittest.TestCase):
         self.assertTrue("Forbidden" in old.stderr or "Unauthorized" in old.stderr, old.stderr)
         self.assertTrue(self.wait(lambda: (lambda e: "Unauthorized" in e or "must be logged in" in e)(sh("docker", "exec", self.id, "kubectl", "--kubeconfig", "/dev/null", "--server", "https://127.0.0.1:6443",
                                                               "--insecure-skip-tls-verify", "--token", tok_alice, "get", "nodes").stderr), 60, 2), "revoked token must become Unauthorized")
+        # contract: the removal restarts the jumpbox container (all sessions drop); bob reconnects once it is back and still authorized
+        self.assertTrue(self.wait(lambda: self.ssh(ip, "bob", "true").returncode == 0, 90, 2), "authorized operator must reconnect after the restart")
         r = self.ssh(ip, "bob", "kubectl --context hoss get nodes --no-headers")
         self.assertIn("Ready", r.stdout)
         # onboarding without rebuild

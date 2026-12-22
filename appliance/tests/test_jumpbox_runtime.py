@@ -71,7 +71,7 @@ class Runtime(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def write_secrets(self, ops):
-        items = [{"metadata": {"labels": {"hoss.dev/operator": "true", "hoss.dev/operator-name": n}},
+        items = [{"metadata": {"uid": f"gen-{n}-{uid}-0001", "labels": {"hoss.dev/operator": "true", "hoss.dev/operator-name": n}},
                   "data": {"uid": b64(str(uid) + "\n"), "token": b64(f"tok-{n}"), "ca.crt": b64("CA"), "authorized_keys": b64(self.keys[n][1] + "\n")}}
                  for n, uid in ops.items()]
         tmp = os.path.join(self.fx, ".s"); open(tmp, "w").write(json.dumps({"items": items})); os.replace(tmp, os.path.join(self.fx, "secrets.json"))
@@ -81,7 +81,7 @@ class Runtime(unittest.TestCase):
         sh("docker", "volume", "create", vol)
         args = ["docker", "run", "-d", "--name", name, "--read-only", "--tmpfs", "/run:size=16m", "--tmpfs", "/tmp:size=64m",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-v", f"{vol}:/data", "-v", f"{self.fx}:/fixture:ro",
-                "-v", f"{self.apivol}:/var/run/jumpbox-api:ro", "-e", "HOSS_POLL=1", "-p", "127.0.0.1::2200"]
+                "-v", f"{self.apivol}:/var/run/jumpbox-api:ro", "-e", "HOSS_POLL=1", "--restart", "on-failure", "-p", "127.0.0.1::2200"]
         for c in CAPS:
             args += ["--cap-add", c]
         for e in extra_env:
@@ -160,11 +160,29 @@ class Runtime(unittest.TestCase):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(2)
         self.assertIsNone(live.poll(), "live session should be open")
+        c1 = self.id + "-c1"
+        restarts = lambda: int(sh("docker", "inspect", "-f", "{{.RestartCount}}", c1).stdout.strip())
+        # a benign leftover process of alice (a plain sleep) must not survive the lifecycle boundary
+        self.ssh(p1, "alice", "alice", "nohup sleep 301 >/dev/null 2>&1 &")
+        self.assertEqual(sh("docker", "exec", c1, "pgrep", "-f", "sleep 301").returncode, 0)
+        # same generation / unchanged snapshot never restarts the container
+        n0 = restarts(); self.write_secrets({"alice": 20001, "bob": 20002}); time.sleep(4)
+        self.assertEqual(restarts(), n0, "an unchanged snapshot must not restart the container")
+        self.assertIsNone(live.poll(), "live session must survive a same-generation resync")
         self.write_secrets({"bob": 20002}); t0 = time.time()
-        self.assertTrue(self.wait_until(lambda: live.poll() is not None, 20), "live session of revoked operator not terminated")
-        self.assertLess(time.time() - t0, 20)
+        # declared contract: a removal terminates PID 1, which drops EVERY session (bob's too); the kubelet restarts the container
+        self.assertTrue(self.wait_until(lambda: live.poll() is not None, 30), "live session of revoked operator not terminated")
+        self.assertLess(time.time() - t0, 30)
+        self.assertTrue(self.wait_until(lambda: restarts() > n0, 30), "container must be restarted by the lifecycle boundary")
+        p1 = int(sh("docker", "port", c1, "2200/tcp").stdout.split(":")[-1])
+        self.assertTrue(self.wait_port(p1, 60), "authorized operators must be able to reconnect after the restart")
+        self.assertNotEqual(sh("docker", "exec", c1, "pgrep", "-f", "sleep 301").returncode, 0, "old PID namespace process survived")
         self.assertNotEqual(self.ssh(p1, "alice", "alice", "id").returncode, 0)
         self.assertEqual(self.ssh(p1, "bob", "bob", "id -u").stdout.strip(), "20002")
+        # re-onboarding the same name with a new generation and a NEW uid: allowed, with an empty per-uid home and no old state
+        self.write_secrets({"alice": 20003, "bob": 20002})
+        self.assertTrue(self.wait_until(lambda: self.ssh(p1, "alice", "alice", "id -u").stdout.strip() == "20003", 60), "re-onboarded alice")
+        self.assertEqual(self.ssh(p1, "alice", "alice", "ls -A ~ | grep -c marker; true").stdout.strip(), "0", "old home must not be reused")
         # fail closed when the API stays unreachable
         os.unlink(os.path.join(self.fx, "secrets.json"))
         sh("docker", "rm", "-f", self.id + "-c1"); self.containers.remove(self.id + "-c1")

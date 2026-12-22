@@ -25,6 +25,9 @@ setup() {
   chmod 0755 "$RUN" "$RUN/etc" "$RUN/keys" "$DATA/home"; chmod 0711 "$RUN/creds"; chmod 0700 "$DATA/hostkeys"
   for f in passwd group shadow; do cp "$BASE/$f" "$RUN/etc/$f"; done   # base accounts (ssh-keygen needs uid 0 to resolve)
   chmod 0644 "$RUN/etc/passwd" "$RUN/etc/group"; chmod 0600 "$RUN/etc/shadow"
+  # emptyDir contents survive a container restart: drop every key/credential a previous container published, so only this
+  # container's first successful sync can publish anything (fail closed if that is not possible).
+  rm -rf -- "$RUN/keys/"* "$RUN/keys/".[!.]* "$RUN/creds/"* || { log "cannot clear stale keys/credentials; refusing to start"; exit 1; }
 
   # Per-instance SSH host key, generated on first start and persisted on the data volume. Never in the image.
   if [ ! -s "$DATA/hostkeys/ssh_host_ed25519_key" ]; then
@@ -48,9 +51,7 @@ KC
 declare -A UIDS=()   # active operator -> uid
 declare -A GEN=()    # active operator -> identity generation (the Secret's metadata.uid) it was provisioned from
 declare -A WANTGEN=() # per sync pass: operator -> generation currently in the cluster
-declare -A QUAR=()   # operator name -> retired uid whose processes could not be verified gone (nothing published for the name)
-declare -A REFUSE=() # operator name -> generation that reuses a retired uid (never published)
-KILLWAIT=${HOSS_KILL_WAIT:-5}
+RETIRED=$DATA/retired-uids   # ledger of unix uids of withdrawn identities: a uid is never published again (never trust an old home)
 declare -A KCFAIL=() # operator -> $SECONDS of the last failed/timed-out kubeconfig attempt
 LAST_OK=$SECONDS     # $SECONDS at the last successful API read (stamped inside sync_once, before any provisioning)
 PASS_END=0
@@ -85,18 +86,18 @@ sync_once() {
   done < <(jq -r '.items[] | [(.metadata.labels["hoss.dev/operator-name"]), (.data.uid // "" | @base64d | rtrimstr("\n")), (.metadata.uid // "")] | @tsv' <<<"$json")
   # Remove operators that are gone OR whose identity was recreated (different Secret uid / unix uid, e.g. remove+re-add between
   # two polls): delete keys first (blocks new sessions), then kill live ones, then the account. Done before anything is published.
-  local n
+  # Lifecycle boundary: ANY removal or identity replacement withdraws the affected identities' keys/credentials and then
+  # terminates PID 1. Nothing for the new snapshot is published by this process (sync_once returns 70 immediately); the container's
+  # PID namespace dies with PID 1, taking every old session/process with it, and only the restarted container publishes.
+  local -a stale=()
   for n in "${!UIDS[@]}"; do
-    if [ -z "${want[$n]:-}" ] || [ "${GEN[$n]:-}" != "${WANTGEN[$n]:-}" ] || [ "${UIDS[$n]}" != "${want[$n]}" ]; then
-      # a new generation that keeps the old unix uid would inherit the old home/credential ownership: never publish it
-      [ -z "${want[$n]:-}" ] || [ "${UIDS[$n]}" != "${want[$n]}" ] || REFUSE[$n]=${WANTGEN[$n]}
-      revoke "$n" "${UIDS[$n]}"
-    fi
+    if [ -z "${want[$n]:-}" ] || [ "${GEN[$n]:-}" != "${WANTGEN[$n]:-}" ] || [ "${UIDS[$n]}" != "${want[$n]}" ]; then stale+=("$n"); fi
   done
-  # retry verification for names whose old processes survived earlier; they stay withheld until a scan finds none
-  for n in "${!QUAR[@]}"; do
-    if reap_uid "${QUAR[$n]}"; then unset "QUAR[$n]"; log "operator $n: old identity verified gone"; fi
-  done
+  if [ "${#stale[@]}" -gt 0 ]; then
+    for n in "${stale[@]}"; do withdraw "$n" "${UIDS[$n]}"; done
+    restart_boundary "identity removed or replaced (${stale[*]})"
+    return 70
+  fi
   # Fair kubeconfig scheduling under the pass budget: never-attempted operators first, then the least recently failed one.
   # Operators still in backoff are skipped without consuming budget, so blocked earlier operators cannot starve later ones.
   local order; order=$(for n in "${!want[@]}"; do printf '%s %s\n' "${KCFAIL[$n]:--1}" "$n"; done | sort -n -k1,1 -k2,2 | cut -d' ' -f2)
@@ -122,42 +123,38 @@ rebuild_accounts() {
     echo "hoss-operators:x:$GID:$m"; } > "$RUN/etc/.group" && mv "$RUN/etc/.group" "$RUN/etc/group"
   chmod 0644 "$RUN/etc/passwd" "$RUN/etc/group"; chmod 0600 "$RUN/etc/shadow"
 }
-# True if any process still has $1 as real/effective/saved/fs uid (reads /proc; no privilege needed).
-uid_alive() {
-  local f
-  for f in /proc/[0-9]*/status; do
-    awk -v u="$1" '/^Uid:/ { for (i = 2; i <= 5; i++) if ($i == u) found = 1 } END { exit !found }' "$f" 2>/dev/null && return 0
-  done
-  return 1
-}
-# Kill every process of a retired uid and VERIFY none is left. Not a single signal: kill, rescan, repeat until a scan finds nothing
-# (bounded by KILLWAIT seconds). Returns 1 if survivors remain; the caller then withholds all replacement credentials.
-reap_uid() {
-  local i
-  for ((i = 0; i < KILLWAIT * 10; i++)); do
-    pkill -KILL -u "$1" 2>/dev/null || true
-    uid_alive "$1" || return 0
-    sleep 0.1
-  done
-  return 1
-}
-# Identity lifecycle (one transition, owned here): remove keys+creds+account -> kill+verify the old uid is gone -> only then can a
-# replacement identity be published. A recreated operator always has a NEW unix uid (the host agent never reuses one), so even a
-# survivor could neither read the new root:<newgid> credentials nor enter the new per-uid home. If survivors cannot be reaped within
-# KILLWAIT the operator name is quarantined (QUAR): nothing is published for that name until a later pass verifies the uid is gone.
-# Other operators are unaffected and the pass stays bounded.
-revoke() {
-  local n=$1 uid=$2
+# Identity lifecycle. This script is the container's PID 1 (enforced at startup by require_private_pid_ns), so its exit destroys the
+# container's PID namespace and the kernel SIGKILLs every process in it atomically: that is the only teardown relied on (no uid scans,
+# no cgroup, no extra privilege). Order on removal / identity-generation replacement / API outage:
+#   1. withdraw: remove keys + credentials + account entry, record the retired uid in the ledger (nothing new published)
+#   2. restart_boundary: exit PID 1 non-zero; the pod restarts the container (new PID namespace)
+#   3. the restarted container wipes stale keys/creds (emptyDir survives restarts), then publishes the current snapshot only
+# Cost (accepted): all live SSH sessions drop on such an event; they reconnect only if still authorized after the restart.
+# Same-generation credential refreshes never reach this path.
+withdraw() {
+  local n=$1 uid=$2 retire=${3:-retire}   # retire=keep (API outage): the identity itself is unchanged, only its publication stops
   rm -f "$RUN/keys/$n"; rm -rf "$RUN/creds/$n"
+  [ "$retire" != retire ] || printf '%s\n' "$uid" >> "$RETIRED" 2>/dev/null || true
   unset "UIDS[$n]" "GEN[$n]" "KCDONE[$n]" "KCFAIL[$n]"
   rebuild_accounts
-  if reap_uid "$uid"; then unset "QUAR[$n]"; log "operator $n revoked: keys removed, sessions killed and verified gone"
-  else QUAR[$n]=$uid; log "operator $n revoked but old processes survive; replacement credentials withheld until they are gone"; fi
+  log "operator $n withdrawn: keys and credentials removed"
 }
+# Tests override this; the default never returns. Callers must still stop (sync_once returns 70, the main loop exits) if it does.
+restart_boundary() {
+  log "$1: terminating PID 1 so the PID namespace and all sessions in it are torn down before anything is republished"
+  trap - TERM INT
+  exit 70
+}
+# Fail closed (and keep failing closed) unless PID 1 of a private PID namespace: with hostPID or shareProcessNamespace this process
+# is not PID 1, exiting would not tear anything down, so the jumpbox must not serve at all.
+require_private_pid_ns() {
+  [ "$$" = 1 ] || { log "refusing to start: not PID 1 of a private PID namespace (hostPID/shareProcessNamespace?)"; exit 78; }
+}
+# Published uids are never reused: a retired uid would inherit the old identity's home and credential ownership.
+retired_uid() { [ -s "$RETIRED" ] && grep -qx "$1" "$RETIRED"; }
 provision() {
   local n=$1 uid=$2 item=$3 tmp k
-  [ -z "${QUAR[$n]:-}" ] || { log "operator $n quarantined: old identity still running, not publishing"; return 0; }
-  [ "${REFUSE[$n]:-}" != "${WANTGEN[$n]:-}" ] || { log "operator $n refused: recreated identity reuses a retired uid"; return 0; }
+  ! retired_uid "$uid" || { log "operator $n refused: uid is retired (identity reuse)"; return 0; }
   if [ -z "${UIDS[$n]:-}" ]; then UIDS[$n]=$uid; GEN[$n]=${WANTGEN[$n]:-}; rebuild_accounts; fi
   # credentials: root-owned dir/files, group = the operator's own gid, so only that operator (and root) can read them
   mkdir -p "$RUN/creds/$n"; chown "0:$uid" "$RUN/creds/$n"; chmod 0750 "$RUN/creds/$n"
@@ -192,15 +189,16 @@ provision() {
       chmod 0600 "$kc"'; then KCDONE[$n]=1; unset "KCFAIL[$n]"; else KCFAIL[$n]=$SECONDS; log "could not update kubeconfig for $n (bounded ${lim}s; retry after ${KCBACKOFF}s)"; fi
   fi
 }
-revoke_all() { local n; for n in "${!UIDS[@]}"; do revoke "$n" "${UIDS[$n]}"; done; }
+fail_closed_restart() { local n; for n in "${!UIDS[@]}"; do withdraw "$n" "${UIDS[$n]}" keep; done; restart_boundary "$1"; }
 
-# Test hook: sourcing with HOSS_SOURCE_ONLY=1 defines the functions (sync_once, provision, revoke, ...) without starting anything.
+# Test hook: sourcing with HOSS_SOURCE_ONLY=1 defines the functions (sync_once, provision, withdraw, ...) without starting anything.
 if [ -n "${HOSS_SOURCE_ONLY:-}" ]; then return 0 2>/dev/null || exit 0; fi
 
+require_private_pid_ns
 setup
 rebuild_accounts   # base accounts only (no operators yet) so sshd always has valid account files
 # First sync before sshd starts: the endpoint stays closed until at least the API answered once.
-until sync_once; do log "waiting for the Kubernetes API"; sleep 3; done
+until sync_once; do rc=$?; [ "$rc" -ne 70 ] || exit 70; log "waiting for the Kubernetes API"; sleep 3; done
 log "initial sync done: ${#UIDS[@]} operator(s)"
 /usr/sbin/sshd -D -e -f /etc/hoss/sshd_config &
 SSHD=$!
@@ -208,8 +206,11 @@ trap 'kill "$SSHD" 2>/dev/null; exit 0' TERM INT
 while kill -0 "$SSHD" 2>/dev/null; do
   sleep "$POLL"
   # fail-closed deadline is wall-clock since the last successful API read (LAST_OK is stamped inside sync_once)
-  sync_once || true
+  sync_once; rc=$?
+  [ "$rc" -ne 70 ] || exit 70    # teardown was requested: never continue to provision after it
   fails=$((SECONDS - LAST_OK))
-  if [ "$fails" -ge "$FAILCLOSED" ] && [ "${#UIDS[@]}" -gt 0 ]; then log "API unreachable for ${fails}s: failing closed"; revoke_all; fi
+  if [ "$fails" -ge "$FAILCLOSED" ] && [ "${#UIDS[@]}" -gt 0 ]; then
+    log "API unreachable for ${fails}s: failing closed"; fail_closed_restart "API outage"; exit 70
+  fi
 done
 exit 1
