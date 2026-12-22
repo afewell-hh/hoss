@@ -599,11 +599,11 @@ class FrontPackagingTests(unittest.TestCase):
         self.assertFalse(spec["automountServiceAccountToken"])
         self.assertTrue(c["securityContext"]["readOnlyRootFilesystem"])
         self.assertEqual(c["securityContext"]["capabilities"]["drop"], ["ALL"])
-        # Runtime compatibility: the official caddy binary has file cap cap_net_bind_service=+ep, so exec fails under
-        # drop-ALL + no-new-privileges. The ONLY accepted exception is that one capability; nothing broader.
+        # Observed in CI with the pinned image: drop-ALL alone cannot exec; drop-ALL + only NET_BIND_SERVICE with
+        # no-new-privileges retained works. Manifest-text check only; it cannot prove the image starts.
         sc = c["securityContext"]
         self.assertEqual(sc["capabilities"]["add"], ["NET_BIND_SERVICE"])
-        self.assertTrue(sc["allowPrivilegeEscalation"])
+        self.assertIs(sc["allowPrivilegeEscalation"], False)
         self.assertFalse(sc["privileged"])
         self.assertTrue(sc["runAsNonRoot"])
         self.assertTrue(spec["securityContext"]["runAsNonRoot"])
