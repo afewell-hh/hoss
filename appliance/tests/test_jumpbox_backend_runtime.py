@@ -171,7 +171,17 @@ class BackendRuntime(unittest.TestCase):
                "--opt", "o=size=16m,nr_inodes=2048,mode=0755", slot)
         assert r.returncode == 0
         cls._track("volume", slot)
-        sh("docker", "run", "--rm", "--label", cls.lbl, "--network", "none", "--entrypoint", "mkdir", "-v", f"{slot}:/s", cls.image, "-p", "/s/.tmp", check=True)
+        # A local-driver tmpfs volume is unmounted (contents destroyed) when its LAST consumer exits. A tracked, bounded holder container
+        # keeps it mounted across initialisation AND backend startup (the backend mounts the `.tmp` subpath, which must still exist).
+        # It is recorded for cleanup before it is started, and is removed (by the reversed cleanup) before the volume itself.
+        hold = nm + "-hold"
+        cls._track("container", hold)
+        r = sh("docker", "run", "-d", "--name", hold, "--label", cls.lbl, "--network", "none", "--read-only", "--cap-drop", "ALL",
+               "--security-opt", "no-new-privileges", "--pids-limit", "16", "--memory", "32m", "-v", f"{slot}:/s",
+               "--entrypoint", "sleep", cls.image, "600")
+        assert r.returncode == 0, "slot holder start failed"
+        r = sh("docker", "exec", hold, "mkdir", "-p", "/s/.tmp")
+        assert r.returncode == 0, "creating the slot .tmp failed"
         e = {"HOSS_UID": str(UID), "HOSS_GEN": "gen0123456789"}
         e.update(env or {})
         args = ["docker", "run", "-d", "--name", nm, "--label", cls.lbl, "--network", cls.net, "--read-only", "--cap-drop", "ALL",
@@ -253,6 +263,15 @@ class BackendRuntime(unittest.TestCase):
     def test_cleanup_helpers_are_label_scoped(self):
         s = open(os.path.abspath(__file__)).read()
         self.assertIn("label={cls.lbl}", s)
+
+    def test_slot_holder_tracked_before_start_and_outlives_backend_startup(self):
+        s = open(os.path.abspath(__file__)).read()
+        i = s.index("def start(self")
+        body = s[i:s.index("def ssh(self")]
+        self.assertLess(body.index('cls._track("container", hold)'), body.index('"-v", f"{slot}:/s"'))     # recorded before it can exist
+        self.assertLess(body.index('"docker", "exec", hold, "mkdir"'), body.index('"--mount", f"type=volume,src={slot},dst=/home/op"'))
+        self.assertNotIn('"--rm", "--label", cls.lbl, "--network", "none", "--entrypoint", "mkdir"', body)  # no short-lived sole consumer
+        self.assertLess(s.index('"container": ("rm", "-f", "-v")'), s.index("remaining_labelled_objects"))   # absence is verified after removal
 
     # ---- cleanup -----------------------------------------------------------------------------------------------------------------------
     @classmethod

@@ -75,7 +75,7 @@ topo_finish_pending() {
   [ "${#pend[@]}" -gt 0 ] || return 0
   topo_teardown_all || { tlog "pending removal teardown incomplete: nothing published"; return 1; }
   for d in "${pend[@]}"; do
-    b=$(basename "$d"); b=${b#.removed-}; n=${b%.*}
+    b=$(basename "$d"); b=${b#.removed-}; n=${b%%.*}
     uid=$(cat "$d/uid") && valid_ident "$n" "$uid" || { tlog "pending removal state unreadable"; left=1; continue; }
     ok=0
     kc delete secret "hjb-cred-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
@@ -189,8 +189,11 @@ topo_remove() {   # name
   ident_field "$n" uid >/dev/null || return 1
   # 1. withdraw from desired state (rename, no new space). The un-cleaned .removed dir IS the durable recovery intent: it keeps the
   #    uid reserved (never reused) and is finished by every add/reconcile before anything can be published.
-  gone="$TOPO_STATE/ident/.removed-$n.$$"
-  { mv "$TOPO_STATE/ident/$n" "$gone" && sync; } || { tlog "cannot withdraw $n"; return 1; }
+  # Unique tombstone (pid + time + random) and no-clobber rename: a retained cleaned tombstone from a reused PID can never swallow the
+  # live identity (mv would otherwise nest it inside the existing directory, hiding it from teardown).
+  gone="$TOPO_STATE/ident/.removed-$n.$$.$(date +%s%N).$RANDOM"
+  { [ ! -e "$gone" ] && [ ! -L "$gone" ]; } || { tlog "tombstone name collision; refusing"; return 1; }
+  { mv -T -n "$TOPO_STATE/ident/$n" "$gone" && [ ! -e "$TOPO_STATE/ident/$n" ] && [ -f "$gone/uid" ] && sync; } || { tlog "cannot withdraw $n"; return 1; }
   # 2-4. topo_apply_all first finishes ALL pending removals (recycle front + ALL backends, verify gone, drop identity objects,
   #      write `cleaned`), then re-applies the rest; any failure leaves the intent pending and nothing published.
   topo_apply_all || { tlog "removal of $n pending: nothing published; rerun reconcile after fixing"; return 1; }

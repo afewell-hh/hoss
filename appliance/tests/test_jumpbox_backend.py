@@ -111,7 +111,8 @@ class BackendEntry(unittest.TestCase):
         log = os.path.join(self.t, "chown.log")
         open(os.path.join(b, "chown"), "w").write(f'#!/bin/bash\necho "mode=$(stat -c %a "$2")" >> "{log}"\n')
         os.chmod(os.path.join(b, "chown"), 0o755)
-        r = self.fn('UID_=20001; fix_mode "$HOMED" && hand_over "$HOMED"', PATH=b + os.pathsep + os.environ["PATH"])
+        # the entry resets PATH when sourced (production behaviour, unchanged): put the shim dir first AFTER sourcing, before the functions run
+        r = self.fn(f'PATH="{b}:$PATH"; UID_=20001; fix_mode "$HOMED" && hand_over "$HOMED"')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(open(log).read().strip(), "mode=700")
 
@@ -144,15 +145,16 @@ class BackendEntry(unittest.TestCase):
         b = os.path.join(self.t, "bin"); os.makedirs(b)
         open(os.path.join(b, "chown"), "w").write(f'#!/bin/bash\necho "$1 $2" >> "{log}"\n')
         os.chmod(os.path.join(b, "chown"), 0o755)
-        r = self.fn("validate_env; publish_creds", PATH=b + os.pathsep + os.environ["PATH"])
+        shim = f'PATH="{b}:$PATH"; '    # after sourcing: the entry resets PATH at source time (production behaviour)
+        r = self.fn(shim + "validate_env; publish_creds")
         self.assertEqual(r.returncode, 0, r.stderr)
-        d = os.path.join(self.t, "run/hoss/etc/cred")
+        d =os.path.join(self.t, "run/hoss/etc/cred")
         self.assertEqual(open(os.path.join(d, "token")).read().strip(), TOKEN)
         self.assertEqual(oct(os.stat(os.path.join(d, "token")).st_mode & 0o777), "0o440")
         self.assertEqual(oct(os.stat(d).st_mode & 0o777), "0o750")
         self.assertIn("0:20001", open(log).read())
         os.unlink(os.path.join(self.t, "run/hoss/cred/token"))   # a vanished/invalid refresh fails and keeps the previous copy
-        self.assertNotEqual(self.fn("validate_env; publish_creds", PATH=b + os.pathsep + os.environ["PATH"]).returncode, 0)
+        self.assertNotEqual(self.fn(shim + "validate_env; publish_creds").returncode, 0)
         self.assertEqual(open(os.path.join(d, "token")).read().strip(), TOKEN)
 
     def test_real_entry_requires_pid1(self):
@@ -172,8 +174,17 @@ class BackendEntry(unittest.TestCase):
     def test_no_secret_logging_no_kill_cap_no_operator_key_use(self):
         s = open(ENTRY).read()
         self.assertNotRegex(s, r'log .*\$tok|log .*token\)')
-        self.assertNotIn("CAP_KILL", s)
-        self.assertNotIn('"$CRED/authorized_keys"', s)           # the Secret's operator keys are never read
+        # actual capability configuration (not comments): the pod template adds exactly these, never KILL
+        import yaml
+        tmpl = open(os.path.join(ROOT, "jumpbox", "host", "backend.yaml.tmpl")).read()
+        tmpl = tmpl.replace("@NAME@", "alice").replace("@UID@", "20001").replace("@GEN@", "gen0123456789")
+        pod = [d for d in yaml.safe_load_all(tmpl) if d and d.get("kind") == "Pod"][0]
+        caps = pod["spec"]["containers"][0]["securityContext"]["capabilities"]
+        self.assertEqual(sorted(caps["add"]), ["CHOWN", "SETGID", "SETUID", "SYS_CHROOT"])
+        self.assertEqual(caps["drop"], ["ALL"])
+        code = [l for l in s.splitlines() if not l.lstrip().startswith("#")]
+        self.assertFalse([l for l in code if "CAP_KILL" in l or "capsh" in l or "setcap" in l])
+        self.assertNotIn('"$CRED/authorized_keys"', s)          # the Secret's operator keys are never read
 
     def test_sshd_config_backend(self):
         t = open(os.path.join(IMG, "sshd_config.backend")).read()
@@ -193,7 +204,8 @@ class BackendEntry(unittest.TestCase):
         b = open(os.path.join(IMG, "build-image.sh")).read()
         self.assertIn("hoss-backend-entry", b); self.assertIn("sshd_config.backend", b)
         for f in ("hoss-backend-entry", "sshd_config.backend"):
-            self.assertNotIn("PRIVATE KEY", open(os.path.join(IMG, f)).read())
+            # no embedded key BLOCK (the entry legitimately mentions the words "PRIVATE KEY" when rejecting a malformed CA)
+            self.assertNotRegex(open(os.path.join(IMG, f)).read(), r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
     def test_template_command_exists_in_the_image(self):
         t = open(os.path.join(ROOT, "jumpbox", "host", "backend.yaml.tmpl")).read()

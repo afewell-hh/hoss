@@ -275,6 +275,29 @@ class Lifecycle(unittest.TestCase):
         # a fresh uid is still accepted
         self.assertEqual(self.run_topo(self.add("alice", 20003)).returncode, 0)
 
+    def test_removal_with_preexisting_cleaned_tombstone_is_not_nested(self):
+        ident = os.path.join(self.state, "ident")
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        # a retained cleaned tombstone of an earlier alice whose name a reused pid would collide with (old naming: .removed-alice.<pid>)
+        for suffix in ("1", "12345"):
+            d = os.path.join(ident, ".removed-alice." + suffix)
+            os.makedirs(d)
+            open(os.path.join(d, "uid"), "w").write("20009\n")
+            open(os.path.join(d, "cleaned"), "w").close()
+        r = self.run_topo("topo_remove alice\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.pods(), ["hjb-bob-20002"])
+        self.assertEqual(self.routes(), ["front-20002"])
+        self.assertIn("hjb-alice-20001", open(os.path.join(self.fake, "deleted_other")).read())   # intended cleanup actually ran
+        for suffix in ("1", "12345"):                                   # pre-existing tombstones untouched, nothing nested in them
+            self.assertEqual(sorted(os.listdir(os.path.join(ident, ".removed-alice." + suffix))), ["cleaned", "uid"])
+        new = [d for d in os.listdir(ident) if d.startswith(".removed-alice.") and d not in (".removed-alice.1", ".removed-alice.12345")]
+        self.assertEqual(len(new), 1)
+        self.assertTrue(os.path.exists(os.path.join(ident, new[0], "cleaned")))
+        self.assertEqual(open(os.path.join(ident, new[0], "uid")).read().strip(), "20001")
+        self.assertFalse(os.path.exists(os.path.join(ident, "alice")))
+        self.assertNotEqual(self.run_topo(self.add("carol", 20001)).returncode, 0)   # retired uid stays reserved
+
     def test_active_uid_collision_with_pod_absent(self):
         self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
         shutil.rmtree(os.path.join(self.fake, "pods"))                 # no pod exists for 20001 any more
