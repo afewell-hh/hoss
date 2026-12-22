@@ -201,11 +201,15 @@ if __name__ == "__main__":
 class HomeFixtureWiring(unittest.TestCase):
     """Always runs (no docker): the home-filesystem fixture must outlive a k3s restart and be fully cleaned up."""
 
-    def src(self):
-        return open(os.path.abspath(__file__)).read()
+    @staticmethod
+    def fixture_src(*fns):
+        # Only the fixture code itself: the whole module also contains these assertions' own string literals,
+        # which would make assertNotIn match itself (and assertIn pass vacuously).
+        import inspect
+        return "\n".join(inspect.getsource(f) for f in fns)
 
     def test_home_is_bounded_volume_held_by_keeper_not_container_tmpfs(self):
-        s = self.src()
+        s = self.fixture_src(K3s.test_k3s)
         self.assertNotIn('"--tmpfs", "/var/lib/hoss/jumpbox-home', s)
         for frag in ("type=tmpfs", "size=64m,nr_inodes=4096", "self.keeper", "K3S_IMAGE, \"3600\"",
                      "{self.home_vol}:/var/lib/hoss/jumpbox-home/mnt"):
@@ -214,7 +218,7 @@ class HomeFixtureWiring(unittest.TestCase):
         self.assertLess(s.index('"--name", self.keeper'), s.index('"--name", self.id'))
 
     def test_cleanup_removes_keeper_and_volume_with_hossjb_names(self):
-        s = self.src()
+        s = self.fixture_src(K3s.setUpClass, K3s.tearDownClass)
         self.assertIn('cls.id + "-keeper"', s)
         self.assertIn('cls.id + "-home"', s)
         self.assertIn('"rm", "-f", "-v", cls.keeper', s)
