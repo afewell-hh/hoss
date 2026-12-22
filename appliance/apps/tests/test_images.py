@@ -43,6 +43,33 @@ def write_archive(path, plat, blobs, index_digest=None):
             add("blobs/sha256/" + d.split(":")[1], data)
 
 
+def write_dir(path, plat, blobs, skip=(), manifest=None):
+    """A skopeo `dir:` copy: manifest.json (exact served bytes) plus one file per blob named by its hex digest."""
+    os.makedirs(path)
+    with open(os.path.join(path, "manifest.json"), "wb") as f:
+        f.write(manifest if manifest is not None else blobs[plat])
+    with open(os.path.join(path, "version"), "w") as f:
+        f.write("Directory Transport Version: 1.1\n")
+    for d, data in blobs.items():
+        if d != plat and d not in skip:
+            with open(os.path.join(path, d.split(":")[1]), "wb") as f:
+                f.write(data)
+
+
+def fake_skopeo(tools, index, srcdir, pre=""):
+    """Stand-in skopeo: `inspect --raw` -> index; `copy ... dir:<dst>` -> copy of srcdir. Records destinations in dests.log."""
+    idxf = os.path.join(tools, "index.json")
+    with open(idxf, "wb") as f:
+        f.write(index)
+    log = os.path.join(tools, "dests.log")
+    with open(os.path.join(tools, "skopeo"), "w") as f:
+        f.write('#!/bin/bash\nif [ "$1" = inspect ]; then cat "%s"; exit 0; fi\n%s'
+                'for a in "$@"; do case "$a" in dir:*) d=${a#dir:}; echo "$d" >> "%s"; cp -r "%s" "$d";; esac; done\n'
+                % (idxf, pre, log, srcdir))
+    os.chmod(os.path.join(tools, "skopeo"), 0o755)
+    return log
+
+
 class ImageCacheTests(unittest.TestCase):
     def setUp(self):
         self.cache = tempfile.mkdtemp()
@@ -165,15 +192,9 @@ class OnlineStagingTests(unittest.TestCase):
             f.write("PRECIOUS")
         for name in (hexd + ".index.json.part", hexd + ".tar.part"):   # the old predictable staging names
             os.symlink(victim, os.path.join(cache, "images", name))
-        src = os.path.join(tools, "image.tar")
-        write_archive(src, plat, blobs)
-        idxf = os.path.join(tools, "index.json")
-        with open(idxf, "wb") as f:
-            f.write(index)
-        with open(os.path.join(tools, "skopeo"), "w") as f:   # offline stand-in: `inspect --raw` -> index, `copy ... oci-archive:<dst>:<ref>` -> archive
-            f.write('#!/bin/bash\nif [ "$1" = inspect ]; then cat "%s"; exit 0; fi\n'
-                    'for a in "$@"; do case "$a" in oci-archive:*) d=${a#oci-archive:}; d=${d%%%%:*}; cp "%s" "$d";; esac; done\n' % (idxf, src))
-        os.chmod(os.path.join(tools, "skopeo"), 0o755)
+        src = os.path.join(tools, "image-dir")
+        write_dir(src, plat, blobs)
+        fake_skopeo(tools, index, src)
         old = os.environ["PATH"]
         os.environ["PATH"] = tools + os.pathsep + old
         self.addCleanup(os.environ.__setitem__, "PATH", old)
@@ -195,11 +216,8 @@ class PrivateStagingOutsideCacheTests(unittest.TestCase):
         index, plat, blobs = make_image(b"net2")
         pin = sha(index)
         hexd = pin.split(":")[1]
-        src, idxf = os.path.join(tools, "image.tar"), os.path.join(tools, "index.json")
-        write_archive(src, plat, blobs)
-        with open(idxf, "wb") as f:
-            f.write(index)
-        log = os.path.join(tools, "dests.log")
+        src = os.path.join(tools, "image-dir")
+        write_dir(src, plat, blobs)
         victim = os.path.join(outside, "victim")
         with open(victim, "w") as f:
             f.write("PRECIOUS")
@@ -208,11 +226,7 @@ class PrivateStagingOutsideCacheTests(unittest.TestCase):
         swap_cmd = ""
         if swap:   # the attacker replaces the cache's images/ directory with a symlink while skopeo runs
             swap_cmd = 'mv "%s/images" "%s/images.old"; ln -s "%s" "%s/images"\n' % (cache, cache, outside, cache)
-        with open(os.path.join(tools, "skopeo"), "w") as f:
-            f.write('#!/bin/bash\nif [ "$1" = inspect ]; then cat "%s"; exit 0; fi\n%s'
-                    'for a in "$@"; do case "$a" in oci-archive:*) d=${a#oci-archive:}; d=${d%%%%:*}; echo "$d" >> "%s"; cp "%s" "$d";; esac; done\n'
-                    % (idxf, swap_cmd, log, src))
-        os.chmod(os.path.join(tools, "skopeo"), 0o755)
+        log = fake_skopeo(tools, index, src, pre=swap_cmd)
         old = os.environ["PATH"]
         os.environ["PATH"] = tools + os.pathsep + old
         self.addCleanup(os.environ.__setitem__, "PATH", old)
@@ -339,3 +353,91 @@ class CacheBoundaryTests(unittest.TestCase):
         os.unlink(self.tar)                               # the cache path changes after verification...
         os.symlink(os.path.join(self.base, "nowhere"), self.tar)
         self.assertEqual(bundle.verify_archive(path, raw, self.pin), self.plat)   # ...the snapshot is still the verified bytes
+
+
+DOCKER_V2 = "application/vnd.docker.distribution.manifest.v2+json"
+
+
+def make_docker_v2_image():
+    """Like make_image, but the platform manifest is Docker-v2 (as served by many registries); the index entry says so."""
+    layer, config = b"layer-d2", json.dumps({"os": "linux", "architecture": "amd64", "t": "d2"}).encode()
+    manifest = json.dumps({"schemaVersion": 2, "mediaType": DOCKER_V2,
+                           "config": {"mediaType": "application/vnd.docker.container.image.v1+json", "digest": sha(config), "size": len(config)},
+                           "layers": [{"mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip", "digest": sha(layer), "size": len(layer)}]}).encode()
+    index = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.list.v2+json",
+                        "manifests": [{"mediaType": DOCKER_V2, "digest": sha(manifest), "size": len(manifest),
+                                       "platform": {"os": "linux", "architecture": "amd64"}}]}).encode()
+    return index, sha(manifest), {sha(manifest): manifest, sha(config): config, sha(layer): layer}
+
+
+class DirTransportCopyTests(unittest.TestCase):
+    """The download uses skopeo's byte-preserving `dir:` transport and assembles the archive itself (no manifest conversion)."""
+
+    def _env(self, srcmaker):
+        cache, tools = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for d in (cache, tools):
+            self.addCleanup(shutil.rmtree, d, True)
+        index, plat, blobs = make_docker_v2_image()
+        pin = sha(index)
+        srcmaker(os.path.join(tools, "image-dir"), plat, blobs)
+        fake_skopeo(tools, index, os.path.join(tools, "image-dir"))
+        old = os.environ["PATH"]
+        os.environ["PATH"] = tools + os.pathsep + old
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+        return cache, {"name": "x", "ref": "example.invalid/x:1.0", "digest": pin}, plat, blobs, index
+
+    def test_docker_v2_manifest_bytes_and_media_type_are_preserved(self):
+        cache, im, plat, blobs, index = self._env(lambda p, pl, b: write_dir(p, pl, b))
+        path, got, _ = bundle.fetch_image(im, ["argocd"], cache, offline=False)
+        self.assertEqual(got, plat)
+        with tarfile.open(path) as t:
+            self.assertEqual(t.extractfile("blobs/sha256/" + plat.split(":")[1]).read(), blobs[plat])
+            desc = json.load(t.extractfile("index.json"))["manifests"][0]
+            self.assertTrue(t.extractfile("oci-layout"))
+        self.assertEqual((desc["digest"], desc["mediaType"]), (plat, DOCKER_V2))
+        self.assertEqual(desc["annotations"]["org.opencontainers.image.ref.name"], im["ref"])
+        bundle.verify_archive(path, index, im["digest"])   # full blob verification against the pin still passes
+
+    def test_converted_manifest_is_refused(self):
+        """If the copy changed the manifest (e.g. Docker-v2 -> OCI), its digest differs from the pinned platform digest."""
+        def conv(p, pl, b):
+            m = json.loads(b[pl])
+            m["mediaType"] = "application/vnd.oci.image.manifest.v1+json"
+            write_dir(p, pl, b, manifest=json.dumps(m).encode())
+        cache, im, *_ = self._env(conv)
+        with self.assertRaises(AppsError) as c:
+            bundle.fetch_image(im, ["argocd"], cache, offline=False)
+        self.assertIn("digest changed during copy", str(c.exception))
+        self.assertEqual([n for n in os.listdir(os.path.join(cache, "images"))], [], "nothing is published to the cache")
+
+    def test_missing_blob_is_refused(self):
+        cache, im, plat, blobs, _ = self._env(lambda p, pl, b: write_dir(p, pl, b, skip=[d for d in b if d != pl][:1]))
+        with self.assertRaises(AppsError) as c:
+            bundle.fetch_image(im, ["argocd"], cache, offline=False)
+        self.assertIn("missing from the download", str(c.exception))
+
+    def test_tampered_blob_is_refused_by_full_verification(self):
+        def tamper(p, pl, b):
+            b = dict(b)
+            lay = [d for d in b if d != pl and b[d].startswith(b"layer")][0]
+            b[lay] = b"evil"
+            write_dir(p, pl, b)
+        cache, im, *_ = self._env(tamper)
+        with self.assertRaises(AppsError) as c:
+            bundle.fetch_image(im, ["argocd"], cache, offline=False)
+        self.assertIn("content hash mismatch", str(c.exception))
+        self.assertEqual(os.listdir(os.path.join(cache, "images")), [])
+
+    def test_copy_uses_dir_transport_and_preserve_digests(self):
+        cache, im, *_ = self._env(lambda p, pl, b: write_dir(p, pl, b))
+        argv = os.path.join(os.environ["PATH"].split(os.pathsep)[0], "argv.log")
+        with open(os.path.join(os.path.dirname(argv), "skopeo")) as f:
+            body = f.read()
+        with open(os.path.join(os.path.dirname(argv), "skopeo"), "w") as f:
+            f.write(body.replace("#!/bin/bash\n", '#!/bin/bash\necho "$@" >> "%s"\n' % argv, 1))
+        bundle.fetch_image(im, ["argocd"], cache, offline=False)
+        copies = [l for l in open(argv).read().splitlines() if l.startswith("copy")]
+        self.assertEqual(len(copies), 1)
+        self.assertIn("--preserve-digests", copies[0])
+        self.assertIn(" dir:", copies[0])
+        self.assertNotIn("oci-archive:", copies[0])

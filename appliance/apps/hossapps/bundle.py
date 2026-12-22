@@ -4,6 +4,7 @@ Layout (relative to the bundle root, shipped to /var/lib/hoss/apps on the node b
   BUNDLE.json  SHA256SUMS  inventory.json  charts/*.tgz  manifests/*.yaml  images/<name>.tar  bin/*  systemd/hoss-apps.service
 """
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -89,6 +90,69 @@ def verify_archive(archive, index_raw, pin, svc="bundle"):
     return plat
 
 
+def assemble_oci_archive(src_dir, dest, index_raw, pin, ref, svc="bundle"):
+    """Build an oci-archive from a skopeo `dir:` copy WITHOUT altering any manifest/config/layer bytes.
+
+    The platform manifest bytes must hash to the platform digest taken from the pinned index; each blob is copied byte-for-byte
+    under its own digest name (verify_archive re-hashes everything afterwards). The manifest descriptor keeps the media type
+    the registry served (from the pinned index entry, else the manifest's own mediaType), so Docker-v2 manifests stay Docker-v2."""
+    plat = trusted_platform_digest(index_raw, pin, svc)
+    doc = json.loads(index_raw)
+    mtype = None
+    if "manifests" in doc:
+        for m in doc["manifests"]:
+            if m.get("digest") == plat:
+                mtype = m.get("mediaType")
+
+    def bad(why):
+        return AppsError(svc, f"downloaded image for pin {pin[:19]}... is unusable: {why}")
+
+    def read(name):
+        p = os.path.join(src_dir, name)
+        if os.path.islink(p) or not os.path.isfile(p):
+            return None
+        with open(p, "rb") as f:
+            return f.read()
+    mraw = read("manifest.json")
+    if mraw is None:
+        raise bad("skopeo produced no manifest.json")
+    if _sha(mraw) != plat:
+        raise bad("copied platform manifest is not the pinned linux/amd64 manifest (digest changed during copy)")
+    try:
+        m = json.loads(mraw)
+        descs = [m["config"]] + list(m["layers"])
+        digests = [d["digest"] for d in descs]
+    except (ValueError, KeyError, TypeError):
+        raise bad("platform manifest has no usable config/layers")
+    if not all(DIGEST_RE.match(d) for d in digests):
+        raise bad("malformed blob digest")
+    mtype = mtype or m.get("mediaType") or "application/vnd.oci.image.manifest.v1+json"
+    index = json.dumps({"schemaVersion": 2, "manifests": [{
+        "mediaType": mtype, "digest": plat, "size": len(mraw),
+        "annotations": {"org.opencontainers.image.ref.name": ref, "io.containerd.image.name": ref}}]}).encode()
+    layout = b'{"imageLayoutVersion":"1.0.0"}'
+
+    def add_bytes(t, name, data):
+        ti = tarfile.TarInfo(name)
+        ti.size, ti.mode, ti.mtime = len(data), 0o644, 0
+        t.addfile(ti, io.BytesIO(data))
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as out, tarfile.open(fileobj=out, mode="w") as t:
+        add_bytes(t, "oci-layout", layout)
+        add_bytes(t, "index.json", index)
+        add_bytes(t, "blobs/sha256/" + plat.split(":", 1)[1], mraw)
+        for d in dict.fromkeys(digests):
+            hx = d.split(":", 1)[1]
+            p = next((os.path.join(src_dir, n) for n in (hx, "sha256:" + hx) if os.path.isfile(os.path.join(src_dir, n))
+                      and not os.path.islink(os.path.join(src_dir, n))), None)
+            if p is None:
+                raise bad(f"blob {d[:19]}... missing from the download")
+            ti = tarfile.TarInfo("blobs/sha256/" + hx)
+            ti.size, ti.mode, ti.mtime = os.path.getsize(p), 0o644, 0
+            with open(p, "rb") as f:
+                t.addfile(ti, f)
+
+
 def make_stage(cache_dir, svc="bundle"):
     """Builder-private staging directory (fresh 0700 mkdtemp) that is NOT inside the selected cache tree. The cache parent may be
     writable/replaceable by others, so nothing downloaded is ever written below it until it has been verified."""
@@ -172,10 +236,15 @@ def fetch_image(im, svc_names, cache_dir, offline, snap_dir=None):
             raw = _fetch_index(im, svc, stage)
             tmp = os.path.join(stage, "image.tar")
             repo = im["ref"].rsplit(":", 1)[0]
-            r = subprocess.run(["skopeo", "copy", "--quiet", "--override-os", "linux", "--override-arch", "amd64",
-                                f"docker://{repo}@{im['digest']}", f"oci-archive:{tmp}:{im['ref']}"], capture_output=True, text=True)
+            # `dir:` stores the platform manifest and blobs byte-for-byte. The `oci-archive:` destination only accepts OCI
+            # manifests, so skopeo would convert a Docker-v2 platform manifest and change its digest (the pinned digest could
+            # then never match). --preserve-digests makes any attempted conversion a hard error instead of a silent change.
+            dirdst = os.path.join(stage, "image-dir")
+            r = subprocess.run(["skopeo", "copy", "--quiet", "--preserve-digests", "--override-os", "linux", "--override-arch", "amd64",
+                                f"docker://{repo}@{im['digest']}", f"dir:{dirdst}"], capture_output=True, text=True)
             if r.returncode != 0:
                 raise AppsError(svc, f"cannot fetch image {im['ref']}@{im['digest'][:19]}...")
+            assemble_oci_archive(dirdst, tmp, raw, im["digest"], im["ref"], svc)
             plat = verify_archive(tmp, raw, im["digest"], svc)
             _publish(os.path.join(stage, "index.json"), images_dir, idx_name, svc)
             _publish(tmp, images_dir, name, svc)

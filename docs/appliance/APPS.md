@@ -349,3 +349,18 @@ Trigger: real-proxy CI failed with `CA cert does not include key usage extension
 prototype (no CA extensions) fails closed with `REFUSED: front: ... old prototype CA`. Explicit test-appliance replacement:
 `kubectl -n monitoring delete secret hoss-front-ca hoss-front-tls`, rerun the installer, redistribute the new
 `/var/lib/hoss/apps-front/ca.crt`. Unexecuted here; the CI real-proxy smoke is authoritative.
+
+### 12.3 Image download transport (real-image bundle failure)
+
+CI run 50962233874 (real skopeo 1.21.0-dev) failed `[argocd] image archive image.tar does not match pin ...: archive manifest
+is not the pinned linux/amd64 manifest`. Likely cause (inferred from skopeo/containers-image behaviour, NOT confirmed from the
+archive bytes, which were not available): `skopeo copy ... oci-archive:` only accepts OCI manifests, so a Docker-v2 platform
+manifest is converted and its digest changes, which can never equal the pinned platform digest.
+
+Fix: `fetch_image` now copies with the byte-preserving `dir:` transport plus `--preserve-digests` (conversion becomes an error),
+then `bundle.assemble_oci_archive` builds the oci-archive itself: the manifest bytes must hash to the platform digest from the
+pinned index (else `digest changed during copy`), blobs are copied unmodified, and the index descriptor keeps the registry's
+media type. `verify_archive` is unchanged and still re-hashes the manifest, config and every layer against the pin. No pin was
+changed and nothing is trusted from the download. Unproven: that `ctr images import` accepts a Docker-v2 descriptor inside an
+OCI layout and reports the platform manifest digest (the installer's post-import check will fail closed if not), and the exact
+`dir:` file naming of skopeo 1.21 (both `<hex>` and `sha256:<hex>` names are accepted). The lead's real-bundle run is authoritative.
