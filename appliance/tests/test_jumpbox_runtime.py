@@ -8,6 +8,7 @@ Everything it creates is named hossjb-test-<pid>-* and removed on exit. Base ima
 import base64
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -105,8 +106,35 @@ class Runtime(unittest.TestCase):
                   "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=8",
                   f"{user}@127.0.0.1", *cmd, timeout=timeout)
 
-    def hostkey(self, port):
-        return sh("ssh-keyscan", "-p", str(port), "-t", "ed25519", "127.0.0.1").stdout.split()[-1]
+    @staticmethod
+    def parse_hostkey(out):
+        """Last field of the first `host ssh-ed25519 KEY` line, or None (ssh-keyscan prints nothing when sshd drops/refuses)."""
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) >= 3 and f[1] == "ssh-ed25519" and not line.startswith("#"):
+                return f[2]
+        return None
+
+    def diag(self, name):
+        """Bounded, non-secret server diagnostics: only sshd's own log lines (no tokens/keys are ever logged by the entrypoint)."""
+        r = sh("docker", "logs", "--tail", "200", name, timeout=20)
+        lines = [l for l in (r.stdout + r.stderr).splitlines() if re.search(r"sshd|penalt|drop|refus|MaxStartups|hoss-jumpbox:", l)]
+        return "\n".join(lines[-15:])[-1500:]
+
+    def hostkey(self, port, name=None, timeout=90):
+        """Wait boundedly for an actual SSH host key. Several intended negative logins from one source may trip OpenSSH's
+        per-source penalties (hypothesis, not proven here), after which connections are briefly dropped; production
+        authentication settings are NOT changed, the helper just retries until the penalty expires or the deadline passes."""
+        end = time.time() + timeout
+        last = ""
+        while time.time() < end:
+            r = sh("ssh-keyscan", "-T", "3", "-p", str(port), "-t", "ed25519", "127.0.0.1", timeout=15)
+            k = self.parse_hostkey(r.stdout)
+            if k:
+                return k
+            last = f"rc={r.returncode} stdout_len={len(r.stdout)} stderr={r.stderr.strip()[-200:]!r}"
+            time.sleep(1)
+        self.fail(f"no SSH host key from port {port} within {timeout}s ({last})\nsshd/entrypoint log lines:\n{self.diag(name) if name else '(no container name)'}")
 
     def wait_until(self, fn, timeout=20):
         end = time.time() + timeout
@@ -142,17 +170,17 @@ class Runtime(unittest.TestCase):
         self.assertNotEqual(pw.returncode, 0)
         # persistence of home + host key across a container restart on the same volume
         self.ssh(p1, "alice", "alice", "echo kept > ~/marker; kubectl config set-context fabric-x --cluster=hoss --user=hoss >/dev/null")
-        hk1 = self.hostkey(p1)
+        hk1 = self.hostkey(p1, self.id + "-c1")
         sh("docker", "restart", "-t", "2", self.id + "-c1")
         p1 = int(sh("docker", "port", self.id + "-c1", "2200/tcp").stdout.split(":")[-1])
         self.assertTrue(self.wait_port(p1))
-        self.assertEqual(self.hostkey(p1), hk1, "host key must persist on the volume")
+        self.assertEqual(self.hostkey(p1, self.id + "-c1"), hk1, "host key must persist on the volume")
         r = self.ssh(p1, "alice", "alice", "cat ~/marker; kubectl config get-contexts -o name | sort | tr '\\n' ' '")
         self.assertEqual(r.stdout.split("\n")[0], "kept"); self.assertEqual(r.stdout.split("\n")[1].strip(), "fabric-x hoss", "other contexts must survive")
         # a second instance (fresh volume) has a different host key
         p2 = self.start(self.id + "-v2", self.id + "-c2")
         self.assertTrue(self.wait_port(p2))
-        self.assertNotEqual(self.hostkey(p2), hk1)
+        self.assertNotEqual(self.hostkey(p2, self.id + "-c2"), hk1)
         sh("docker", "rm", "-f", self.id + "-c2")
         # revocation: live alice session is killed, new alice login refused, bob unaffected
         live = subprocess.Popen(["ssh", "-p", str(p1), "-i", self.keys["alice"][0], "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=no",
@@ -200,6 +228,27 @@ class Runtime(unittest.TestCase):
         self.assertNotIn("ssh_host", r.stdout); self.assertNotIn("k3s.yaml", r.stdout); self.assertNotIn("id_", r.stdout)
         for t in ("kubectl", "hhfctl"):
             self.assertIn(t, r.stdout)
+
+
+class HostKeyHelper(unittest.TestCase):
+    """Docker-free coverage of the host-key parsing/wait helper (runs in the default suite)."""
+
+    def test_parse_hostkey(self):
+        p = Runtime.parse_hostkey
+        self.assertEqual(p("# 127.0.0.1:22 SSH-2.0-OpenSSH\n[127.0.0.1]:2200 ssh-ed25519 AAAAKEY\n"), "AAAAKEY")
+        for empty in ("", "\n", "# only a comment\n", "host ssh-rsa AAAA\n", "short line\n"):
+            self.assertIsNone(p(empty), empty)
+
+    def test_hostkey_times_out_with_sanitized_error_instead_of_indexing(self):
+        from unittest import mock
+        t = Runtime("test_runtime")
+        empty = subprocess.CompletedProcess([], 1, stdout="", stderr="")
+        with mock.patch(__name__ + ".sh", return_value=empty), mock.patch(__name__ + ".time.sleep"):
+            with mock.patch.object(Runtime, "diag", return_value="sshd: drop"):
+                with self.assertRaises(AssertionError) as cm:
+                    t.hostkey(2200, "c", timeout=0.05)
+        self.assertIn("no SSH host key", str(cm.exception))
+        self.assertIn("sshd: drop", str(cm.exception))
 
 
 if __name__ == "__main__":
