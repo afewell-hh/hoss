@@ -100,3 +100,17 @@ Inspect configured values (`podPidsLimit`, pod `resources`, cgroup `pids.max`, `
 ## 10. Rollback
 
 Revert this document's commit; no runtime behavior changes.
+
+## 11. Relay admission ownership (proposal; relay stays UNINSTALLED)
+
+**Open defect (CODE 5014839414):** `hoss-relay` holds the admission `flock` in a same-UID bash supervisor. SIGKILL of that supervisor (the operator can kill any process of its own uid) releases the lock while the ssh child may survive, so a fifth relay can be admitted. Catchable-signal traps cannot fix this; **no strict four-live-relay guarantee is claimed** and the helper must not be installed until one of the options below is built and tested.
+
+**Option A (preferred, small): trusted front broker owns admission.** A root-owned (or dedicated front-uid) process, not killable by operator uids, runs `ForceCommand` as a tiny client that connects to a UNIX socket `/run/hoss/front/broker.sock` (mode 0666 dir-traversable, peer identity taken from `SO_PEERCRED`, never from the request). The broker counts live sessions per peer uid, and itself forks/execs the ssh client under a fixed uid *different from every operator uid* (e.g. `hoss-relay` uid 19000) with `PR_SET_PDEATHSIG=SIGKILL` set before exec and `setsid`. Lifetime: the slot is released only on `waitpid` of that ssh child, which the operator cannot signal (different uid, no CAP_KILL). The client relays stdio/tty fds via SCM_RIGHTS, so the ssh process is a broker child, not an operator child. Races: (1) parent-death: if the broker dies, PDEATHSIG kills all ssh children and the kernel drops the sockets; the broker restarts with count 0 and no survivors, so counts cannot under-report. (2) PDEATHSIG fork/exec race: the child checks `getppid()` after `prctl` and exits if reparented before exec. (3) client death mid-admission: broker sees EOF on the socket and kills the child's process group before releasing the slot.
+
+**Option B: kernel accounting.** Run ssh with the same process through `exec` (no supervisor) under per-uid `RLIMIT_NPROC`, with relay-ssh processes owned by a uid disjoint from the backend/operator shells so the counts do not mix. Weaker (limits processes, not admitted sessions) and needs distinct frontend/backend uid accounting; use only if A is rejected.
+
+**What real pinned-SSH tests must prove:** with the pinned OpenSSH client and sshd on a private socket: (a) five concurrent sessions for one uid: fifth refused promptly; (b) `kill -9` of the client-side `hoss-relay` process and of every operator-uid process does not free a slot while the ssh child lives; (c) slot is freed within a bounded time after the ssh child exits; (d) broker SIGKILL leaves no surviving ssh child; (e) tty and command pass-through unchanged. Benign sleeps only, no exhaustion.
+
+## 12. Relay path trust (done in this step)
+
+`relay_run` now takes the fixed control root (`/run/hoss` in production) and refuses any route/lock directory whose canonical path differs from the given path (symlink anywhere), lies outside the root, or whose directory or any ancestor up to the root is not owned by the control owner or is group/other-writable. Fixtures cover symlinked and writable ancestors and outside-root paths. Rollback: revert the commit.

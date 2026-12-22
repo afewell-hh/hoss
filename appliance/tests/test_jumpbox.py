@@ -943,7 +943,7 @@ class RelayHelper(unittest.TestCase):
 
     SRC = os.path.join(JB, "image", "hoss-relay")
     UID = 20001
-    SCRIPT = 'source "$1"; relay_run "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"; exit $?'
+    SCRIPT = 'source "$1"; relay_run "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}"; exit $?'
 
     def setUp(self):
         self.t = tempfile.mkdtemp(prefix="hossjb-relay-")
@@ -979,7 +979,7 @@ class RelayHelper(unittest.TestCase):
 
     def argv(self, ssh, uid=None, cmd=None, owner=None, max_=4):
         return ["bash", "-c", self.SCRIPT, "x", self.SRC, self.rd, self.ld, ssh, str(self.owner if owner is None else owner), str(max_),
-                str(self.UID if uid is None else uid), "0" if cmd is None else "1", cmd or ""]
+                str(self.UID if uid is None else uid), "0" if cmd is None else "1", cmd or "", self.t]
 
     def run_relay(self, ssh=None, timeout=30, stdin=subprocess.DEVNULL, env=None, **kw):
         return subprocess.run(self.argv(ssh or self.quick, **kw), capture_output=True, text=True, timeout=timeout, stdin=stdin, env=env)
@@ -1016,7 +1016,9 @@ class RelayHelper(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         a = self.args()
         self.assertEqual(a[-3:], ["--", "backend", cmd])
-        self.assertEqual(a[1:3], ["-F", os.path.join(self.rd, f"{self.UID}.conf")])
+        # the stub records "$@" only (no executable name), so the fixed config option is the very first argument pair
+        self.assertEqual(a[0:2], ["-F", os.path.join(self.rd, f"{self.UID}.conf")])
+        self.assertEqual(a[2:4], ["-e", "none"])
         self.assertEqual(sum(1 for x in a if "evil-host" in x), 1)       # only inside the single command argument
         self.assertIn("-T", a)                                            # stdin is not a tty
         self.assertFalse(os.path.exists("/tmp/hoss-relay-pwn"))
@@ -1105,6 +1107,25 @@ class RelayHelper(unittest.TestCase):
         r = self.run_relay()                                           # all restored: the same fixture is accepted
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_symlinked_or_writable_ancestors_refused_up_to_the_control_root(self):
+        os.chmod(self.t, 0o775); self.refused("group-writable boundary"); os.chmod(self.t, 0o700)
+        sub = os.path.join(self.t, "sub"); os.makedirs(sub); os.chmod(sub, 0o755)
+        real_rd, real_ld = self.rd, self.ld
+        os.rename(real_rd, os.path.join(sub, "relay"))
+        os.symlink(sub, os.path.join(self.t, "lnk"))
+        self.rd = os.path.join(self.t, "lnk", "relay"); self.refused("symlinked route ancestor")
+        os.chmod(sub, 0o775); self.rd = os.path.join(sub, "relay"); self.refused("group-writable route ancestor"); os.chmod(sub, 0o755)
+        self.assertEqual(self.run_relay().returncode, 0)                 # same tree, safe ancestors: accepted
+        os.rename(real_ld, os.path.join(sub, "lock")); os.symlink(os.path.join(sub, "lock"), os.path.join(self.t, "ll"))
+        self.ld = os.path.join(self.t, "ll"); self.refused("symlinked lock dir")
+        self.ld = os.path.join(sub, "lock"); os.chmod(self.ld, 0o777); self.refused("world-writable lock dir")
+
+    def test_paths_outside_the_control_root_refused(self):
+        other = tempfile.mkdtemp(prefix="hossjb-relay-out-"); self.addCleanup(shutil.rmtree, other, True)
+        os.chmod(other, 0o755)
+        os.rename(self.rd, os.path.join(other, "relay")); self.rd = os.path.join(other, "relay")
+        self.refused("route outside boundary")
+
     def test_unsafe_or_missing_admission_state_refused(self):
         slot = os.path.join(self.ld, str(self.UID), "slot3")
         os.unlink(slot); self.refused("missing slot"); open(slot, "w").close(); os.chmod(slot, 0o640)
@@ -1146,7 +1167,11 @@ class RelayHelper(unittest.TestCase):
             return False
 
     def test_slot_is_held_until_a_term_ignoring_child_actually_exits(self):
-        stub = self.stub("stubborn", f'echo $$ > "{self.out}/hold.$$"\ntrap "" TERM\nwhile :; do sleep 0.2; done')
+        # close inherited descriptors (incl. the admission lock) before any child is forked, as hold_stub does, so a surviving
+        # `sleep` cannot keep the flock: only the supervisor's own descriptor is under test
+        stub = self.stub("stubborn", f'echo $$ > "{self.out}/hold.$$"\ntrap "" TERM\n'
+                                     'for i in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do eval "exec $i>&-"; done\n'
+                                     'while :; do sleep 0.2; done')
         p = self.start(stub, max_=1)
         self.assertTrue(self.wait_for(lambda: len(self.holders()) == 1))
         pid = self.holders()[0]
