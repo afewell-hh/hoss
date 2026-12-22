@@ -116,6 +116,21 @@ class HostAgent(unittest.TestCase):
         r = self.run_agent("reconcile", HOSS_LOCK_WAIT="10")
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_deadline_message_and_prompt_termination(self):
+        t0 = time.time()
+        r = self.run_agent("reconcile", HANG="1", HOSS_KC_TIMEOUT="200", HOSS_OP_TIMEOUT="2")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("operation deadline exceeded", r.stderr)   # watchdog survived long enough to report and to TERM the command
+        self.assertLess(time.time() - t0, 30)
+
+    def test_normal_exit_returns_promptly_with_captured_output(self):
+        # default (1200 s) deadline: if the watchdog's sleep inherited the capture pipes, communicate() would block ~20 min
+        t0 = time.time()
+        r = self.run_agent("add", "alice", self.keyf)   # run_agent captures stdout/stderr through pipes
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("reconciled", r.stdout)
+        self.assertLess(time.time() - t0, 60)
+
     def test_one_refresh_failure_does_not_stop_other_operators(self):
         for n in ("alice", "bob"):
             self.assertEqual(self.run_agent("add", n, self.keyf).returncode, 0)

@@ -29,10 +29,22 @@ WATCHDOG=""
 # Whole-operation deadline for lock-holding commands: the watchdog closes the lock fd first (so it never keeps the lock alive),
 # then terminates this process (EXIT trap cleans scratch; the flock is released when the fd closes with the process).
 start_watchdog() {
-  ( exec 9>&-; sleep "${HOSS_OP_TIMEOUT:-1200}"; echo "hoss-jumpbox: operation deadline exceeded; aborting" >&2; pkill -KILL -P "$1" 2>/dev/null; kill -TERM "$1" ) &
+  (
+    exec 9>&-
+    # The sleep gets no inherited stdout/stderr (it must never hold a caller's capture pipe open) and is killed with the watchdog.
+    sleep "${HOSS_OP_TIMEOUT:-1200}" >/dev/null 2>&1 & local sp=$! me=$BASHPID
+    trap 'kill "$sp" 2>/dev/null; exit 0' TERM INT
+    wait "$sp" || exit 0
+    echo "hoss-jumpbox: operation deadline exceeded; aborting" >&2
+    # Kill the command's children EXCEPT this watchdog (a plain `pkill -P` would hit the watchdog itself before the TERM below).
+    local c; for c in $(pgrep -P "$1" 2>/dev/null); do [ "$c" = "$me" ] || kill -KILL "$c" 2>/dev/null; done
+    kill -TERM "$1" 2>/dev/null; sleep 2; kill -KILL "$1" 2>/dev/null
+    exit 0
+  ) &
   WATCHDOG=$!
 }
-trap 'rm -rf "${TMPD:-}"; [ -z "${WATCHDOG:-}" ] || kill "$WATCHDOG" 2>/dev/null || true' EXIT
+stop_watchdog() { [ -z "${WATCHDOG:-}" ] || { kill -TERM "$WATCHDOG" 2>/dev/null; wait "$WATCHDOG" 2>/dev/null; }; WATCHDOG=""; }
+trap 'rm -rf "${TMPD:-}"; stop_watchdog' EXIT
 
 wait_api() {
   local _; for _ in $(seq 1 "${HOSS_API_WAIT:-300}"); do kc get --raw /readyz >/dev/null 2>&1 && return 0; sleep 1; done
