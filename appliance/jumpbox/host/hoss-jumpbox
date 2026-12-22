@@ -137,21 +137,35 @@ reconcile() {
     have[$n]=1
   done
   # 1. REVOKE FIRST: pending revocations never wait on (or get skipped by) a fallible refresh of the remaining operators.
-  local existing; existing=$(kc get secrets -n "$NS" -l hoss.dev/operator=true -o jsonpath='{range .items[*]}{.metadata.labels.hoss\.dev/operator-name}{"\n"}{end}')
+  # Called inside `( reconcile ) || ...` by remove, where errexit is IGNORED: every enumeration and deletion is checked explicitly,
+  # a failure never stops the remaining revocations, and any failure makes the whole command fail (never a false "revoked").
+  local revfail=0 okn existing sas
+  if ! existing=$(kc get secrets -n "$NS" -l hoss.dev/operator=true -o jsonpath='{range .items[*]}{.metadata.labels.hoss\.dev/operator-name}{"\n"}{end}'); then
+    echo "hoss-jumpbox: cannot enumerate operator Secrets; revocation incomplete" >&2; revfail=$((revfail+1)); existing=""
+  fi
   for n in $existing; do
     [ -n "${have[$n]:-}" ] && continue
     [[ $n =~ $NAME_RE ]] || continue
-    kc delete clusterrolebinding "hoss-op-$n" --ignore-not-found >/dev/null
-    kc delete serviceaccount "op-$n" -n "$NS" --ignore-not-found >/dev/null
-    kc delete secret "op-$n" -n "$NS" --ignore-not-found >/dev/null
-    echo "hoss-jumpbox: revoked $n"
+    okn=1
+    kc delete clusterrolebinding "hoss-op-$n" --ignore-not-found >/dev/null || okn=0
+    kc delete serviceaccount "op-$n" -n "$NS" --ignore-not-found >/dev/null || okn=0
+    kc delete secret "op-$n" -n "$NS" --ignore-not-found >/dev/null || okn=0
+    if [ "$okn" -eq 1 ]; then echo "hoss-jumpbox: revoked $n"; else
+      echo "hoss-jumpbox: FAILED to revoke $n completely" >&2; revfail=$((revfail+1))
+    fi
   done
   # SAs/bindings orphaned without a Secret (e.g. interrupted add)
-  for n in $(kc get serviceaccount -n "$NS" -o name | sed -n 's#^serviceaccount/op-##p'); do
+  if ! sas=$(kc get serviceaccount -n "$NS" -o name); then
+    echo "hoss-jumpbox: cannot enumerate operator ServiceAccounts; revocation incomplete" >&2; revfail=$((revfail+1)); sas=""
+  fi
+  for n in $(printf '%s\n' "$sas" | sed -n 's#^serviceaccount/op-##p'); do
     [ -n "${have[$n]:-}" ] && continue
-    kc delete clusterrolebinding "hoss-op-$n" --ignore-not-found >/dev/null
-    kc delete serviceaccount "op-$n" -n "$NS" --ignore-not-found >/dev/null
+    okn=1
+    kc delete clusterrolebinding "hoss-op-$n" --ignore-not-found >/dev/null || okn=0
+    kc delete serviceaccount "op-$n" -n "$NS" --ignore-not-found >/dev/null || okn=0
+    [ "$okn" -eq 1 ] || { echo "hoss-jumpbox: FAILED to revoke orphaned identity $n" >&2; revfail=$((revfail+1)); }
   done
+  [ "$revfail" -eq 0 ] || die "$revfail revocation step(s) failed; removal is NOT complete (rerun reconcile; the operator stays withdrawn from desired state)"
   # 2. refresh setup (API endpoint IP, manifests, CA). Fallible, but only AFTER revocation has been applied.
   local ip; ip=$(kc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].endpoints[0].addresses[0]}') \
     || die "cannot query API endpoint (revocations were already applied)"

@@ -20,15 +20,16 @@ case "$1 $2" in
   "get --raw") exit 0;;
   "get endpointslices") [ -n "${NO_IP:-}" ] && exit 0; echo 10.0.0.5; exit 0;;
   "get configmap") [ -n "${NO_CA:-}" ] && exit 0; echo CAPEM; exit 0;;
-  "get secrets") [ -n "${HANG:-}" ] && exec sleep 300; ls "$S"; exit 0;;
-  "get serviceaccount") exit 0;;
+  "get secrets") [ -n "${HANG:-}" ] && exec sleep 300; [ -n "${FAIL_LIST_SECRETS:-}" ] && exit 1; ls "$S"; exit 0;;
+  "get serviceaccount") [ -n "${FAIL_LIST_SA:-}" ] && exit 1; [ -f "$FAKE/sas" ] && cat "$FAKE/sas"; exit 0;;
   "create token") [ "op-${FAIL_TOKEN:-}" = "$3" ] && exit 1; echo TOK; exit 0;;
   "create secret") echo "SECRET ${4#op-}"; [ "op-${FAIL_SECRET:-}" = "$4" ] && exit 1; exit 0;;
   "create serviceaccount"|"create clusterrolebinding") echo NOOP; exit 0;;
   "label --local") cat "$4"; exit 0;;
   "apply -f") l=$(cat "$3"); case "$l" in "SECRET "*) echo x > "$S/${l#SECRET }";; esac; exit 0;;
-  "delete secret") rm -f "$S/${3#op-}"; echo "$3" >> "$FAKE/deleted"; exit 0;;
-  "delete serviceaccount"|"delete clusterrolebinding") exit 0;;
+  "delete secret") echo "$3" >> "$FAKE/attempted"; [ "op-${FAIL_DELETE_SECRET:-}" = "$3" ] && exit 1; rm -f "$S/${3#op-}"; echo "$3" >> "$FAKE/deleted"; exit 0;;
+  "delete serviceaccount") echo "$3" >> "$FAKE/attempted_sa"; [ "op-${FAIL_DELETE_SA:-}" = "$3" ] && exit 1; exit 0;;
+  "delete clusterrolebinding") exit 0;;
 esac
 exit 0
 '''
@@ -80,6 +81,50 @@ class HostAgent(unittest.TestCase):
         self.assertIn("refresh failed for bob", r.stderr)
         self.assertEqual(self.secrets(), ["bob"])
         self.assertIn("op-alice", open(os.path.join(self.fake, "deleted")).read())
+
+    def _three(self):
+        for n in ("alice", "bob", "carol"):
+            self.assertEqual(self.run_agent("add", n, self.keyf).returncode, 0)
+        shutil.rmtree(os.path.join(self.state, "operators", "bob"))   # bob is also pending revocation
+
+    def test_secret_delete_failure_is_not_reported_revoked_and_others_proceed(self):
+        self._three()
+        r = self.run_agent("remove", "alice", FAIL_DELETE_SECRET="alice")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("revoked alice", r.stdout)
+        self.assertIn("FAILED to revoke alice", r.stderr)
+        self.assertIn("revoked bob", r.stdout)                       # the other pending revocation was still attempted
+        self.assertEqual(self.secrets(), ["alice", "carol"])
+        # alice stays withdrawn from desired state, so a later reconcile completes the revocation
+        r = self.run_agent("reconcile")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.secrets(), ["carol"])
+
+    def test_secret_listing_failure_fails_removal(self):
+        for n in ("alice", "bob"):
+            self.assertEqual(self.run_agent("add", n, self.keyf).returncode, 0)
+        r = self.run_agent("remove", "alice", FAIL_LIST_SECRETS="1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot enumerate operator Secrets", r.stderr)
+        self.assertNotIn("revoked alice", r.stdout)
+        self.assertEqual(self.secrets(), ["alice", "bob"])           # still published: removal was not complete
+        self.assertEqual(self.run_agent("reconcile").returncode, 0)
+        self.assertEqual(self.secrets(), ["bob"])
+
+    def test_serviceaccount_sweep_failures_fail_removal_and_continue(self):
+        for n in ("alice", "bob"):
+            self.assertEqual(self.run_agent("add", n, self.keyf).returncode, 0)
+        r = self.run_agent("remove", "alice", FAIL_LIST_SA="1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot enumerate operator ServiceAccounts", r.stderr)
+        self.assertEqual(self.secrets(), ["bob"])                    # Secret revocation was still attempted and applied
+        # orphaned SAs: one deletion fails, the other orphan is still attempted
+        open(os.path.join(self.fake, "sas"), "w").write("serviceaccount/op-ghost1\nserviceaccount/op-ghost2\n")
+        r = self.run_agent("reconcile", FAIL_DELETE_SA="ghost1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("FAILED to revoke orphaned identity ghost1", r.stderr)
+        attempted = open(os.path.join(self.fake, "attempted_sa")).read()
+        self.assertIn("op-ghost2", attempted)
 
     def _revoke_with_setup_failure(self, **fault):
         for n in ("alice", "bob"):
