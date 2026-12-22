@@ -8,6 +8,7 @@ umask 077
 RUN=/run/hoss; DATA=/data; NS=hoss-jumpbox; GID=20000
 API=/var/run/jumpbox-api
 POLL=${HOSS_POLL:-5}; FAILCLOSED=${HOSS_FAILCLOSED_AFTER:-120}
+KCTIMEOUT=${HOSS_KUBECONFIG_TIMEOUT:-10}; REQTIMEOUT=${HOSS_REQUEST_TIMEOUT:-10}
 KEYRE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
 log() { printf 'hoss-jumpbox: %s\n' "$*"; }
 
@@ -38,8 +39,23 @@ KC
 export KUBECONFIG=$SYNCKC
 
 declare -A UIDS=()   # active operator -> uid
+declare -A KCDONE=() # operator -> 1 once the hoss kubeconfig entries were written in this process lifetime
+# Run a command in its own session/process group with a hard deadline; on timeout the whole group is SIGKILLed and reaped.
+# Anything touching operator-controlled files (their home, ~/.kube/config) MUST go through this: an operator can point it at a
+# blocking object (FIFO, /dev/zero symlink) and must never be able to stall revocation or the fail-closed deadline.
+run_bounded() {
+  local secs=$1 pid i; shift
+  setsid "$@" & pid=$!
+  for ((i = 0; i < secs * 10; i++)); do
+    kill -0 "$pid" 2>/dev/null || { wait "$pid"; return $?; }
+    sleep 0.1
+  done
+  kill -KILL -- "-$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  return 124
+}
 sync_once() {
-  local json; json=$(kubectl get secrets -n "$NS" -l hoss.dev/operator=true -o json 2>/dev/null) || return 1
+  local json; json=$(kubectl get secrets --request-timeout="${REQTIMEOUT}s" -n "$NS" -l hoss.dev/operator=true -o json 2>/dev/null) || return 1
   local -A want=()
   local name uid
   while IFS=$'\t' read -r name uid; do
@@ -76,7 +92,7 @@ rebuild_accounts() {
 revoke() {
   local n=$1 uid=$2
   rm -f "$RUN/keys/$n"; rm -rf "$RUN/creds/$n"
-  unset "UIDS[$n]"
+  unset "UIDS[$n]" "KCDONE[$n]"
   rebuild_accounts
   pkill -KILL -u "$uid" 2>/dev/null || true
   log "operator $n revoked: keys removed, sessions killed"
@@ -101,13 +117,17 @@ provision() {
   # The `hoss` kubeconfig entries are (re)written AS the operator (su: needs SETUID/SETGID only); other contexts
   # (e.g. fabric-<name> added by the registration story) are preserved.
   if [ ! -d "$DATA/home/$n" ]; then mkdir -p "$DATA/home/$n"; chown "$uid:$uid" "$DATA/home/$n"; chmod 0700 "$DATA/home/$n"; fi
-  su -s /bin/bash "$n" -c '
-    set -e; umask 077; mkdir -p "$HOME/.kube"; kc="$HOME/.kube/config"; d=/run/hoss/creds/'"$n"'
-    kubectl config --kubeconfig "$kc" set-cluster hoss --server=https://kubernetes.default.svc:443 --certificate-authority="$d/ca.crt" >/dev/null
-    kubectl config --kubeconfig "$kc" set users.hoss.tokenFile "$d/token" >/dev/null
-    kubectl config --kubeconfig "$kc" set-context hoss --cluster=hoss --user=hoss >/dev/null
-    [ -n "$(kubectl config --kubeconfig "$kc" current-context 2>/dev/null)" ] || kubectl config --kubeconfig "$kc" use-context hoss >/dev/null
-    chmod 0600 "$kc"' || log "could not update kubeconfig for $n"
+  # Done once per process lifetime (entries are static: they point at root-managed token/ca files refreshed in place),
+  # with a hard deadline and process-group kill, after revocation was already applied in this sync pass.
+  if [ -z "${KCDONE[$n]:-}" ]; then
+    if run_bounded "$KCTIMEOUT" su -s /bin/bash "$n" -c '
+      set -e; umask 077; mkdir -p "$HOME/.kube"; kc="$HOME/.kube/config"; d=/run/hoss/creds/'"$n"'
+      kubectl config --kubeconfig "$kc" set-cluster hoss --server=https://kubernetes.default.svc:443 --certificate-authority="$d/ca.crt" >/dev/null
+      kubectl config --kubeconfig "$kc" set users.hoss.tokenFile "$d/token" >/dev/null
+      kubectl config --kubeconfig "$kc" set-context hoss --cluster=hoss --user=hoss >/dev/null
+      [ -n "$(kubectl config --kubeconfig "$kc" current-context 2>/dev/null)" ] || kubectl config --kubeconfig "$kc" use-context hoss >/dev/null
+      chmod 0600 "$kc"'; then KCDONE[$n]=1; else log "could not update kubeconfig for $n (bounded ${KCTIMEOUT}s; will retry)"; fi
+  fi
 }
 revoke_all() { local n; for n in "${!UIDS[@]}"; do revoke "$n" "${UIDS[$n]}"; done; }
 
@@ -118,11 +138,12 @@ log "initial sync done: ${#UIDS[@]} operator(s)"
 /usr/sbin/sshd -D -e -f /etc/hoss/sshd_config &
 SSHD=$!
 trap 'kill "$SSHD" 2>/dev/null; exit 0' TERM INT
-fails=0
+last_ok=$SECONDS
 while kill -0 "$SSHD" 2>/dev/null; do
   sleep "$POLL"
-  if sync_once; then fails=0; else
-    fails=$((fails + POLL))
+  # fail-closed deadline is wall-clock since the last successful sync (not a count of polls)
+  if sync_once; then last_ok=$SECONDS; else
+    fails=$((SECONDS - last_ok))
     if [ "$fails" -ge "$FAILCLOSED" ] && [ "${#UIDS[@]}" -gt 0 ]; then log "API unreachable for ${fails}s: failing closed"; revoke_all; fi
   fi
 done

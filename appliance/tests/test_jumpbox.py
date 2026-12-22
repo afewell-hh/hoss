@@ -327,5 +327,44 @@ class ManifestPosture(unittest.TestCase):
         self.assertNotIn("RequestResponse", json.dumps(p))
 
 
+class BoundedReconcile(unittest.TestCase):
+    """Deterministic, fixture-level (not Flatcar) checks of the entrypoint's bounded per-operator subprocess."""
+
+    SRC = os.path.join(ROOT, "appliance", "jumpbox", "image", "entrypoint.sh")
+
+    def _run_bounded(self, secs, body):
+        text = open(self.SRC).read()
+        start = text.index("run_bounded() {")
+        end = text.index("\n}\n", start) + 3
+        script = text[start:end] + f'\nrun_bounded {secs} {body}\necho "rc=$?"\n'
+        t0 = __import__("time").monotonic()
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+        return r, __import__("time").monotonic() - t0
+
+    def test_blocked_child_is_killed_with_its_group(self):
+        with tempfile.TemporaryDirectory() as d:
+            fifo = os.path.join(d, "kubeconfig")
+            os.mkfifo(fifo)
+            # a reader on an operator-controlled FIFO blocks forever; the grandchild must also die
+            r, dt = self._run_bounded(1, f"bash -c 'sleep 300 & cat {fifo}; wait'")
+            self.assertIn("rc=124", r.stdout)
+            self.assertLess(dt, 5)
+            ps = subprocess.run(["pgrep", "-f", "sleep 300"], capture_output=True, text=True)
+            self.assertEqual(ps.stdout.strip(), "", "grandchild process leaked after timeout")
+
+    def test_fast_child_returns_its_status(self):
+        r, dt = self._run_bounded(5, "bash -c 'exit 3'")
+        self.assertIn("rc=3", r.stdout)
+        self.assertLess(dt, 2)
+
+    def test_source_posture(self):
+        s = open(self.SRC).read()
+        self.assertIn('run_bounded "$KCTIMEOUT" su', s)
+        self.assertIn("--request-timeout", s)
+        self.assertIn("SECONDS - last_ok", s)
+        # revocation is applied before any provisioning in the sync pass
+        self.assertLess(s.index('revoke "$n" "${UIDS[$n]}"'), s.index('provision "$n" "$uid" "$item"'))
+
+
 if __name__ == "__main__":
     unittest.main()
