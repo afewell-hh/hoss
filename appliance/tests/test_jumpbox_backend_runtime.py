@@ -1,20 +1,30 @@
-"""#83 backend component: opt-in REAL-container proof of image/hoss-backend-entry + sshd_config.backend. UNRUN by the implementer (the agent job
-has no docker/python); the lead runs it as a disposable diagnostic.
+"""#83 backend component: opt-in REAL-module diagnostic of image/hoss-backend-entry + sshd_config.backend against a REAL local k3s.
+NOT RUN by the implementer (the agent job has no docker/python); the lead runs it as a disposable diagnostic. Not acceptance.
 
-    cd appliance/tests && HOSS_BACKEND_RUNTIME=1 [HOSS_BACKEND_EVIDENCE=/path/ev.json] [GITHUB_SHA=<sha>] python3 -m unittest -v test_jumpbox_backend_runtime
-    deps: docker (>=26 for volume-subpath), ssh-keygen. When opted in a missing tool FAILS (never skips). Ordinary `make test` never imports a daemon.
+    cd appliance/tests && HOSS_BACKEND_RUNTIME=1 [HOSS_BACKEND_EVIDENCE=/path/ev.json] [GITHUB_SHA=<sha>] \
+        [HOSS_BACKEND_HHFCTL=/path/hhfctl] timeout --kill-after=15s 900s python3 -m unittest -f -v test_jumpbox_backend_runtime
+    deps: docker (>=26 for volume-subpath), ssh-keygen, and the digest-verified static kubectl v1.37.3 on PATH (same download/sha256 as the
+    jumpbox-runtime workflow job: https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl, sha256 KUBECTL_SHA256 below). Registry access for
+    the pinned alpine 3.25.1 and rancher/k3s v1.37.3 digests (a registry 403/pull failure is a BLOCKER: the run fails, no fallback).
+    `-f` (failfast) makes the always-on BackendFixtureWiring regressions (sorted first) stop the run before any container is created.
+    When opted in a missing tool FAILS (never skips). Ordinary `make test` never imports a daemon.
 
-Real: the production Containerfile pieces (hoss-backend-entry, sshd_config.backend, hoss-session) layered on the pinned alpine 3.25.1 digest
-(local image, never pushed); the entry as PID 1 of a private PID namespace under the template's securityContext (read-only rootfs, caps
-exactly CHOWN SETUID SETGID SYS_CHROOT, pids-limit); real OpenSSH sshd; a SEPARATE client container with its own relay key on an --internal
-network using strict host-key pinning; real tmpfs-volume slot with /tmp as its `.tmp` subpath (same device). Fixture limits (NOT proven here):
-kubectl is a tiny recording stub (the real hoss context is covered by test_jumpbox_k3s); no k3s/Flatcar; no kubelet Secret/PV semantics;
-no cgroup-level resource limits (pids-limit only); the front is not involved. Fixture objects are named/labelled hossjb-backend-*.
+What is real: the PRODUCTION Containerfile (+ sshd_config.backend, hoss-backend-entry, hoss-session) built from the pinned alpine digest with
+the digest-verified real kubectl (local image, never pushed); the entry as PID 1 of a private PID namespace under the pod template's
+securityContext (read-only rootfs, caps exactly CHOWN SETUID SETGID SYS_CHROOT, pids/memory limits); real OpenSSH sshd; a REAL pinned
+rancher/k3s server with a per-identity ServiceAccount, a least-privilege ClusterRole (nodes get/list/watch) + binding, a real TokenRequest
+token and the real server CA; the backend reaches the API as https://kubernetes.default.svc:443 through a plain TCP forwarder (socat, TLS is
+end-to-end so the real certificate SAN is verified). A SEPARATE client container with its own relay key uses strict host-key pinning; the
+slot is a real size/inode-limited tmpfs volume with /tmp as its `.tmp` subpath (same device).
+Fixture limits (NOT proven here): hhfctl is not exercised (HOSS_BACKEND_HHFCTL if supplied, otherwise a labelled placeholder that is recorded in
+the evidence); no Flatcar/kubelet Secret or PV semantics; no cgroup-level CPU/memory isolation beyond Docker limits; no NetworkPolicy; the
+front is not involved; apk packages are not individually pinned. Evidence never contains keys or tokens. Fixture objects are labelled hossjb-backend-*.
 """
 import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -28,48 +38,91 @@ IMG = os.path.join(ROOT, "jumpbox", "image")
 ON = os.environ.get("HOSS_BACKEND_RUNTIME") == "1"
 CAPS = ("CHOWN", "SETUID", "SETGID", "SYS_CHROOT")
 UID = 20001
-SRC = ("hoss-backend-entry", "sshd_config.backend", "hoss-session")
-DOCKERFILE = """FROM %(base)s
+DEADLINE = 840
+KUBECTL_SHA256 = "9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c"
+K3S_IMAGE = os.environ.get("HOSS_K3S_IMAGE", "docker.io/rancher/k3s:v1.37.3-k3s1@sha256:80bfd663457d6bab8f12c97a6023bd681ceca2a3e9de8279e995665a33a2b956")
+SRC = ("Containerfile", "sshd_config", "entrypoint.sh", "hoss-session", "sshd_config.backend", "hoss-backend-entry")
+SIDE_DOCKERFILE = """ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
 LABEL hossjb-backend=%(run)s
-RUN apk add --no-cache openssh-server openssh-client bash jq ca-certificates \\
- && rm -f /etc/ssh/ssh_host_* /etc/motd && mkdir -p /usr/share/hoss /var/empty /etc/hoss \\
- && cp /etc/passwd /etc/group /etc/shadow /usr/share/hoss/ && echo "hoss-operators:x:20000:" >> /usr/share/hoss/group \\
- && rm /etc/passwd /etc/group /etc/shadow \\
- && ln -s /run/hoss/etc/passwd /etc/passwd && ln -s /run/hoss/etc/group /etc/group && ln -s /run/hoss/etc/shadow /etc/shadow
-COPY kubectl /usr/local/bin/kubectl
-COPY sshd_config.backend /etc/hoss/sshd_config.backend
-COPY hoss-backend-entry /usr/local/bin/hoss-backend-entry
-COPY hoss-session /usr/local/bin/hoss-session
-RUN chmod 0755 /usr/local/bin/kubectl /usr/local/bin/hoss-backend-entry /usr/local/bin/hoss-session && chmod 0644 /etc/hoss/sshd_config.backend
-"""
-# recording stand-in for kubectl: appends "<args>" lines to the --kubeconfig file; current-context prints the recorded context
-KUBECTL = """#!/bin/sh
-[ "$1" = config ] || exit 0
-shift; kc=""; [ "$1" = --kubeconfig ] && { kc=$2; shift 2; }
-case "$1" in
-  current-context) grep -s '^use-context ' "$kc" | tail -n 1 | cut -d' ' -f2 ;;
-  *) echo "$*" >> "$kc" ;;
-esac
+RUN apk add --no-cache openssh-client socat
 """
 
 
-@unittest.skipUnless(ON, "set HOSS_BACKEND_RUNTIME=1 (needs docker, ssh-keygen)")
+class _Deadline(Exception):
+    pass
+
+
+class BackendFixtureWiring(unittest.TestCase):
+    """Always runs (no docker); sorted before BackendRuntime. Guards that the diagnostic really uses the real module and real tools."""
+
+    def src(self):
+        return open(os.path.abspath(__file__)).read()
+
+    def test_no_kubectl_stub_and_pins_match_the_workflow(self):
+        import sys
+        self.assertFalse(hasattr(sys.modules[__name__], "KUBECTL"), "a recording kubectl stand-in must not exist in this fixture")
+        wf = open(os.path.join(ROOT, "..", ".github", "workflows", "appliance-ci.yml")).read()
+        self.assertIn(KUBECTL_SHA256, wf)
+        self.assertIn("v1.37.3/bin/linux/amd64/kubectl", wf)
+        self.assertIn("sha256:80bfd663457d6bab8f12c97a6023bd681ceca2a3e9de8279e995665a33a2b956", K3S_IMAGE)
+        self.assertRegex(BASE, r"@sha256:[0-9a-f]{64}$")
+
+    def test_production_containerfile_and_entry_are_what_is_built(self):
+        self.assertEqual(SRC[0], "Containerfile")
+        for f in SRC:
+            self.assertTrue(os.path.isfile(os.path.join(IMG, f)), f)
+        s = self.src()
+        self.assertIn('"-f", os.path.join(ctx, "Containerfile")', s)
+        self.assertIn("/usr/local/bin/hoss-backend-entry", s)
+
+    def test_cleanup_is_label_scoped_and_verifies_absence(self):
+        s = self.src()
+        self.assertIn("label={cls.lbl}", s)
+        self.assertLess(s.index('"container": ("rm", "-f", "-v")'), s.index("remaining_labelled_objects"))
+
+    def test_slot_holder_tracked_before_start_and_outlives_backend_startup(self):
+        s = self.src()
+        body = s[s.index("def start(self"):s.index("def ssh(self")]
+        self.assertLess(body.index('cls._track("container", hold)'), body.index('"-v", f"{slot}:/s"'))
+        self.assertLess(body.index('"docker", "exec", hold, "mkdir"'), body.index('"--mount", f"type=volume,src={slot},dst=/home/op"'))
+
+    def test_real_api_wiring_present(self):
+        s = self.src()
+        for needle in ("\"create\", \"token\"", "kubernetes.default.svc", "server-ca.crt", "ClusterRoleBinding", "\"docker\", \"pull\""):
+            self.assertIn(needle, s, needle)
+
+    def test_evidence_has_no_secret_material_fields(self):
+        s = self.src()
+        for k in ("token", "ca", "key"):
+            self.assertNotIn("ev[" + chr(34) + k + chr(34) + "]", s)
+
+
+@unittest.skipUnless(ON, "set HOSS_BACKEND_RUNTIME=1 (needs docker, ssh-keygen, verified kubectl)")
 class BackendRuntime(unittest.TestCase):
     ev = {}
 
     @classmethod
     def setUpClass(cls):
-        for tool in ("docker", "ssh-keygen"):
+        for tool in ("docker", "ssh-keygen", "kubectl"):
             if not shutil.which(tool):
                 raise AssertionError(f"HOSS_BACKEND_RUNTIME=1 requires {tool} (no skip when opted in)")
+        cls.kubectl_src = shutil.which("kubectl")
+        if sha(cls.kubectl_src) != KUBECTL_SHA256:
+            raise AssertionError("kubectl on PATH does not match the pinned sha256; refusing to run with an unverified tool")
         cls.pid = os.getpid()
         cls.run_id = f"{cls.pid}-{int(time.time())}"
         cls.lbl = f"hossjb-backend={cls.run_id}"
-        cls.image, cls.net = f"localhost/hossjb-backend-img:{cls.pid}", f"hossjb-backend-net-{cls.pid}"
+        cls.image, cls.side = f"localhost/hossjb-backend-img:{cls.pid}", f"localhost/hossjb-backend-side:{cls.pid}"
+        cls.net = f"hossjb-backend-net-{cls.pid}"
+        cls.k3s, cls.fwd, cls.client = (f"hossjb-backend-k3s-{cls.pid}", f"hossjb-backend-fwd-{cls.pid}", f"hossjb-backend-cl-{cls.pid}")
+        cls.sa = f"hossjb-op-{cls.pid}"
         cls.tmp = tempfile.mkdtemp(prefix="hossjb-backend-")
         cls.created, cls.n = [], 0
-        cls.ev = {"schema": "hoss.backend-runtime-evidence/v1", "installed": False, "base": BASE, "hashes": {}, "checks": {}, "cleanup": {},
-                  "source": {"sha": os.environ.get("GITHUB_SHA", "unknown")}}
+        cls.ev = {"schema": "hoss.backend-runtime-evidence/v2", "installed": False, "base": BASE, "k3s_image": K3S_IMAGE, "hashes": {},
+                  "checks": {}, "cleanup": {}, "kubectl_sha256": KUBECTL_SHA256, "source": {"sha": os.environ.get("GITHUB_SHA", "unknown")}}
+        cls._old = signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(_Deadline("outer deadline")))
+        signal.alarm(DEADLINE)
         try:
             cls._build()
         except BaseException:
@@ -78,7 +131,9 @@ class BackendRuntime(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        signal.alarm(0)
         cls._cleanup()
+        signal.signal(signal.SIGALRM, cls._old)
         p = os.environ.get("HOSS_BACKEND_EVIDENCE")
         if p:
             json.dump(cls.ev, open(p, "w"), indent=1, sort_keys=True)
@@ -95,12 +150,8 @@ class BackendRuntime(unittest.TestCase):
             for name, data, mode in items:
                 ti = tarfile.TarInfo(name)
                 ti.mode, ti.uid, ti.gid = mode, 0, 0
-                if data is None:
-                    ti.type = tarfile.DIRTYPE
-                    tf.addfile(ti)
-                else:
-                    ti.size = len(data)
-                    tf.addfile(ti, io.BytesIO(data))
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
         return buf.getvalue()
 
     @classmethod
@@ -121,37 +172,106 @@ class BackendRuntime(unittest.TestCase):
         return d
 
     @classmethod
+    def kc(cls, *a, stdin=None, timeout=60):
+        """Admin kubectl INSIDE the real k3s container (cluster-admin never leaves it)."""
+        return sh("docker", "exec", "-i", cls.k3s, "kubectl", *a, input=stdin, timeout=timeout)
+
+    @classmethod
     def _build(cls):
         ctx = os.path.join(cls.tmp, "ctx")
-        os.makedirs(ctx)
+        os.makedirs(os.path.join(ctx, "tools"))
         for f in SRC:
             shutil.copy(os.path.join(IMG, f), ctx)
-        open(os.path.join(ctx, "kubectl"), "w").write(KUBECTL)
-        open(os.path.join(ctx, "Dockerfile"), "w").write(DOCKERFILE % {"base": BASE, "run": cls.run_id})
+        shutil.copy(cls.kubectl_src, os.path.join(ctx, "tools", "kubectl"))
+        hh = os.environ.get("HOSS_BACKEND_HHFCTL")
+        if hh:
+            shutil.copy(hh, os.path.join(ctx, "tools", "hhfctl"))
+            cls.ev["hhfctl"] = {"sha256": sha(hh), "placeholder": False}
+        else:
+            open(os.path.join(ctx, "tools", "hhfctl"), "w").write("#!/bin/sh\necho hhfctl-placeholder-not-under-test\n")
+            cls.ev["hhfctl"] = {"placeholder": True}
+        sctx = os.path.join(cls.tmp, "sctx")
+        os.makedirs(sctx)
+        open(os.path.join(sctx, "Dockerfile"), "w").write(SIDE_DOCKERFILE % {"run": cls.run_id})
         cls.ev["hashes"] = {f: sha(os.path.join(IMG, f)) for f in SRC}
         cls.ev["hashes"]["test_sha256"] = sha(os.path.abspath(__file__))
+        # registry access first: a pull failure (e.g. 403) is a blocker, not something to paper over
+        for ref in (BASE, K3S_IMAGE):
+            r = sh("docker", "pull", "-q", ref, timeout=300)
+            assert r.returncode == 0, f"BLOCKER: cannot pull pinned image {ref.split('@')[0]} (registry unavailable/denied)"
+        cls.ev["k3s_image_id"] = sh("docker", "image", "inspect", "--format", "{{.Id}}", K3S_IMAGE, check=True).stdout.decode().strip()
         r = sh("docker", "network", "create", "--internal", "--label", cls.lbl, cls.net)
         assert r.returncode == 0, "network create failed"
         cls._track("network", cls.net)
-        r = sh("docker", "build", "-q", "--label", cls.lbl, "-t", cls.image, ctx, timeout=300)
-        assert r.returncode == 0, "image build failed"
+        r = sh("docker", "build", "-q", "--label", cls.lbl, "--build-arg", f"BASE_IMAGE={BASE}", "-f", os.path.join(ctx, "Containerfile"),
+               "-t", cls.image, ctx, timeout=400)
+        assert r.returncode == 0, "production image build failed"
         cls._track("image", cls.image)
+        r = sh("docker", "build", "-q", "--label", cls.lbl, "--build-arg", f"BASE_IMAGE={BASE}", "-t", cls.side, sctx, timeout=300)
+        assert r.returncode == 0, "side image build failed"
+        cls._track("image", cls.side)
         cls.ev["image_id"] = sh("docker", "image", "inspect", "--format", "{{.Id}}", cls.image, check=True).stdout.decode().strip()
-        k = cls._keys("relay", "wrong", "hostkey", "client_unused")
+        cls.ev["side_image_id"] = sh("docker", "image", "inspect", "--format", "{{.Id}}", cls.side, check=True).stdout.decode().strip()
+        # real k3s: default bridge (needs a default route) + attached to the internal network under an alias
+        cls._track("container", cls.k3s)
+        r = sh("docker", "run", "-d", "--name", cls.k3s, "--label", cls.lbl, "--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run",
+               "--pids-limit", "4096", "--memory", "2g", K3S_IMAGE, "server", "--disable=servicelb", "--disable=traefik",
+               "--disable=metrics-server", "--disable=coredns", "--disable=local-storage", timeout=120)
+        assert r.returncode == 0, "k3s start failed"
+        r = sh("docker", "network", "connect", "--alias", "k3s", cls.net, cls.k3s)
+        assert r.returncode == 0, "connecting k3s to the internal network failed"
+        end = time.time() + 300
+        while time.time() < end:
+            try:
+                if b" Ready" in cls.kc("get", "nodes", "--no-headers").stdout:
+                    break
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(3)
+        else:
+            raise AssertionError("k3s node did not become Ready within 300s")
+        # per-identity ServiceAccount + least-privilege role (nodes get/list/watch only) + binding
+        cr, crb = f"hossjb-operator-{cls.pid}", f"hossjb-op-bind-{cls.pid}"
+        manifest = f"""apiVersion: v1
+kind: ServiceAccount
+metadata: {{name: {cls.sa}, namespace: default, labels: {{hossjb-backend: "{cls.run_id}"}}}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {{name: {cr}}}
+rules:
+  - {{apiGroups: [""], resources: [nodes], verbs: [get, list, watch]}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {{name: {crb}}}
+roleRef: {{apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {cr}}}
+subjects: [{{kind: ServiceAccount, name: {cls.sa}, namespace: default}}]
+"""
+        assert cls.kc("apply", "-f", "-", stdin=manifest.encode()).returncode == 0, "applying the per-identity RBAC failed"
+        t = cls.kc("create", "token", cls.sa, "-n", "default", "--duration=1h")
+        assert t.returncode == 0 and t.stdout.strip(), "TokenRequest failed"
+        cls.token = t.stdout.strip() + b"\n"
+        ca = sh("docker", "exec", cls.k3s, "cat", "/var/lib/rancher/k3s/server/tls/server-ca.crt")
+        assert ca.returncode == 0 and b"BEGIN CERTIFICATE" in ca.stdout, "reading the real server CA failed"
+        cls.ca = ca.stdout
+        # plain TCP forwarder so the backend reaches the API at kubernetes.default.svc:443 (TLS stays end-to-end)
+        cls._track("container", cls.fwd)
+        r = sh("docker", "run", "-d", "--name", cls.fwd, "--label", cls.lbl, "--network", cls.net, "--network-alias", "kubernetes.default.svc",
+               "--read-only", "--cap-drop", "ALL", "--cap-add", "NET_BIND_SERVICE", "--security-opt", "no-new-privileges", "--pids-limit", "64",
+               "--memory", "64m", "--entrypoint", "socat", cls.side, "TCP-LISTEN:443,fork,reuseaddr", "TCP:k3s:6443")
+        assert r.returncode == 0, "forwarder start failed"
+        k = cls._keys("relay", "wrong", "hostkey")
         cls.keydir = k
         cls.relay_pub = open(os.path.join(k, "relay.pub")).read().strip()
         cls.host_pub = " ".join(open(os.path.join(k, "hostkey.pub")).read().split()[:2])
-        cls.ca = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
-        cls.token = b"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlc2lnbmF0dXJl\n"
-        # client container: holds the relay key (right) and a wrong key; strict pin of the backend host key is written per test
-        cls.client = f"hossjb-backend-cl-{cls.pid}"
         cls._volume(f"{cls.client}-keys", [("relay", open(os.path.join(k, "relay"), "rb").read(), 0o600),
                                            ("wrong", open(os.path.join(k, "wrong"), "rb").read(), 0o600)])
+        cls._track("container", cls.client)
         r = sh("docker", "run", "-d", "--name", cls.client, "--label", cls.lbl, "--network", cls.net, "--read-only", "--tmpfs", "/tmp:size=4m",
                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "64", "-v", f"{cls.client}-keys:/keys:ro",
-               "--entrypoint", "sleep", cls.image, "3600")
+               "--entrypoint", "sleep", cls.side, "3600")
         assert r.returncode == 0, "client start failed"
-        cls._track("container", cls.client)
 
     def _secret_items(self, **over):
         files = {"token": self.token, "ca.crt": self.ca, "relay.pub": (self.relay_pub + "\n").encode(),
@@ -161,7 +281,7 @@ class BackendRuntime(unittest.TestCase):
         return [(k, v, 0o400) for k, v in files.items() if v is not None]
 
     def start(self, tag, env=None, secret=None, wait=False):
-        """Start one backend container shaped like the pod template. wait=True: it is expected to exit (bounded) and returns (rc, logs)."""
+        """Start one backend container shaped like the pod template. wait=True: it is expected to exit (bounded) and returns (name, rc, logs)."""
         cls = type(self)
         cls.n += 1
         nm = f"hossjb-backend-{cls.pid}-{tag}{cls.n}"
@@ -173,7 +293,6 @@ class BackendRuntime(unittest.TestCase):
         cls._track("volume", slot)
         # A local-driver tmpfs volume is unmounted (contents destroyed) when its LAST consumer exits. A tracked, bounded holder container
         # keeps it mounted across initialisation AND backend startup (the backend mounts the `.tmp` subpath, which must still exist).
-        # It is recorded for cleanup before it is started, and is removed (by the reversed cleanup) before the volume itself.
         hold = nm + "-hold"
         cls._track("container", hold)
         r = sh("docker", "run", "-d", "--name", hold, "--label", cls.lbl, "--network", "none", "--read-only", "--cap-drop", "ALL",
@@ -184,6 +303,7 @@ class BackendRuntime(unittest.TestCase):
         assert r.returncode == 0, "creating the slot .tmp failed"
         e = {"HOSS_UID": str(UID), "HOSS_GEN": "gen0123456789"}
         e.update(env or {})
+        cls._track("container", nm)
         args = ["docker", "run", "-d", "--name", nm, "--label", cls.lbl, "--network", cls.net, "--read-only", "--cap-drop", "ALL",
                 *[x for c in CAPS for x in ("--cap-add", c)], "--security-opt", "no-new-privileges", "--pids-limit", "128", "--memory", "256m",
                 "--mount", f"type=volume,src={slot},dst=/home/op", "--mount", f"type=volume,src={slot},dst=/tmp,volume-subpath=.tmp",
@@ -191,11 +311,11 @@ class BackendRuntime(unittest.TestCase):
                 *[x for k, v in e.items() for x in ("-e", f"{k}={v}")], "--entrypoint", "/usr/local/bin/hoss-backend-entry", cls.image]
         r = sh(*args, timeout=60)
         assert r.returncode == 0, "backend start failed"
-        cls._track("container", nm)
         if wait:
             w = sh("timeout", "60", "docker", "wait", nm, timeout=90)
             rc = int(w.stdout.decode().strip() or -1) if w.returncode == 0 else -1
-            return nm, rc, sh("docker", "logs", nm).stdout.decode() + sh("docker", "logs", nm).stderr.decode()
+            lg = sh("docker", "logs", nm)
+            return nm, rc, lg.stdout.decode() + lg.stderr.decode()
         return nm
 
     def ssh(self, nm, key, cmd, pin=None, timeout=40):
@@ -221,6 +341,8 @@ class BackendRuntime(unittest.TestCase):
             "badenv": (dict(env={"HOSS_UID": "19999"}), 64),
             "nogen": (dict(env={"HOSS_GEN": "x"}), 64),
             "notoken": (dict(secret=self._secret_items(token=None)), 65),
+            "badtoken": (dict(secret=self._secret_items(token=b"not a token\n")), 65),
+            "badca": (dict(secret=self._secret_items(**{"ca.crt": b"garbage\n"})), 65),
             "badrelay": (dict(secret=self._secret_items(**{"relay.pub": b"ssh-rsa AAAA x\n"})), 65),
             "badhost": (dict(secret=self._secret_items(hostkey=b"garbage\n")), 65),
         }
@@ -232,46 +354,51 @@ class BackendRuntime(unittest.TestCase):
                 self.assertNotIn("eyJ", logs)
                 self.ev["checks"][f"fail_closed_{tag}"] = rc
 
-    # ---- a valid identity ------------------------------------------------------------------------------------------------------------
-    def test_valid_identity_ssh_isolation_and_limits(self):
+    # ---- a valid identity against the real API ---------------------------------------------------------------------------------------
+    def test_valid_identity_real_api_ssh_isolation_and_limits(self):
         nm = self.start("ok")
         self.assertTrue(self.ready(nm), sh("docker", "logs", nm).stdout.decode()[-400:])
-        r = self.ssh(nm, "relay", "id -u; echo $HOME; echo $TMPDIR; test -d /tmp && stat -c %a /home/op /tmp; ulimit -u")
+        r = self.ssh(nm, "relay", "id -u; echo $HOME; echo $TMPDIR; stat -c %a /home/op /tmp; ulimit -u; "
+                                  "[ \"$(stat -c %d /home/op)\" = \"$(stat -c %d /tmp)\" ] && echo samedev; "
+                                  "[ \"$(stat -c %d /home/op)\" != \"$(stat -c %d /)\" ] && echo ownfs; df -k /home/op | tail -n 1")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout.decode().split()
         self.assertEqual(out[:3], [str(UID), "/home/op", "/home/op/.tmp"])
         self.assertEqual(out[3:5], ["700", "700"])
-        self.assertEqual(out[5], "64")                         # per-identity hard process limit applied before sshd
-        # hoss context was written as the operator and points at the operator-only token copy
-        kc = self.ssh(nm, "relay", "cat ~/.kube/config").stdout.decode()
-        self.assertIn("set-context hoss", kc); self.assertIn("use-context hoss", kc)
-        # isolation: no root/control/key material reachable
+        self.assertEqual(out[5], "64")
+        self.assertIn("samedev", out); self.assertIn("ownfs", out)
+        self.assertIn("16384", out)                                     # the bounded 16 MiB slot, not a shared filesystem
+        # REAL hoss context + real API: Ready node, correct identity
+        r = self.ssh(nm, "relay", "kubectl config current-context; kubectl --context hoss get nodes --no-headers 2>&1")
+        self.assertEqual(r.returncode, 0, r.stdout[-300:])
+        self.assertTrue(r.stdout.decode().startswith("hoss\n"), r.stdout[:100])
+        self.assertIn(" Ready", r.stdout.decode())
+        r = self.ssh(nm, "relay", "kubectl --context hoss auth whoami -o jsonpath='{.status.userInfo.username}' 2>&1")
+        self.assertEqual(r.stdout.decode().strip(), f"system:serviceaccount:default:{self.sa}")
+        # least privilege: reads of secrets/pods and mutations are Forbidden (mutations are server-side dry runs)
+        for cmd in ("get secrets -A", "get pods -A", "create namespace hossjb-forbidden --dry-run=server",
+                    "delete node hossjb-nonexistent --dry-run=server", "create clusterrolebinding hossjb-x --clusterrole=cluster-admin --user=x --dry-run=server"):
+            r = self.ssh(nm, "relay", f"kubectl --context hoss {cmd} 2>&1")
+            self.assertNotEqual(r.returncode, 0, cmd)
+            self.assertIn("orbidden", r.stdout.decode(), cmd)
+        # isolation: no root/control/key material reachable; the operator's own credential copy is readable
         for cmd in ("cat /run/hoss/cred/token", "cat /run/hoss/cred/hostkey", "cat /run/hoss/etc/shadow", "touch /run/hoss/etc/x",
                     "touch /usr/local/bin/x", "cat /run/hoss/cred/authorized_keys"):
             r = self.ssh(nm, "relay", cmd + " >/dev/null 2>&1")
             self.assertNotEqual(r.returncode, 0, cmd)
-        self.assertEqual(self.ssh(nm, "relay", "cat /run/hoss/etc/cred/token | wc -c").returncode, 0)   # the operator's own copy is readable
-        # the backend accepts only the relay key; operator keys / wrong keys / a wrong host pin are refused
+        self.assertEqual(self.ssh(nm, "relay", "test -r /run/hoss/etc/cred/token").returncode, 0)
+        # the bounded slot: filling it fails at its bound, the identity stays usable
+        r = self.ssh(nm, "relay", "dd if=/dev/zero of=/tmp/fill bs=1M count=64 2>/dev/null; echo rc=$?; rm -f /tmp/fill")
+        self.assertNotIn("rc=0", r.stdout.decode())
+        self.assertEqual(self.ssh(nm, "relay", "true").returncode, 0)
+        # the backend accepts only the relay key; wrong keys and a wrong host pin are refused
         self.assertNotEqual(self.ssh(nm, "wrong", "true").returncode, 0)
         wrongpin = "ssh-ed25519 " + open(os.path.join(self.keydir, "wrong.pub")).read().split()[1]
         self.assertNotEqual(self.ssh(nm, "relay", "true", pin=wrongpin).returncode, 0)
-        # capability set: exactly the template's four, no CAP_KILL (CapEff of PID 1 = bits 0,6,7,18 = 0x4000c1 -> 0x400c1)
-        st = sh("docker", "exec", nm, "sh", "-c", "grep -E '^CapEff' /proc/1/status").stdout.decode()
-        self.assertIn("00000000000400c1", st)
-        self.ev["checks"]["valid_identity"] = "pass"
-
-    def test_cleanup_helpers_are_label_scoped(self):
-        s = open(os.path.abspath(__file__)).read()
-        self.assertIn("label={cls.lbl}", s)
-
-    def test_slot_holder_tracked_before_start_and_outlives_backend_startup(self):
-        s = open(os.path.abspath(__file__)).read()
-        i = s.index("def start(self")
-        body = s[i:s.index("def ssh(self")]
-        self.assertLess(body.index('cls._track("container", hold)'), body.index('"-v", f"{slot}:/s"'))     # recorded before it can exist
-        self.assertLess(body.index('"docker", "exec", hold, "mkdir"'), body.index('"--mount", f"type=volume,src={slot},dst=/home/op"'))
-        self.assertNotIn('"--rm", "--label", cls.lbl, "--network", "none", "--entrypoint", "mkdir"', body)  # no short-lived sole consumer
-        self.assertLess(s.index('"container": ("rm", "-f", "-v")'), s.index("remaining_labelled_objects"))   # absence is verified after removal
+        # capability set: exactly the template's four, no CAP_KILL (bits 0,6,7,18 -> 0x4000c1)
+        st = sh("docker", "exec", nm, "sh", "-c", "grep -E '^Cap(Eff|Bnd)' /proc/1/status").stdout.decode()
+        self.assertEqual(st.count("00000000000400c1"), 2, st)
+        self.ev["checks"]["valid_identity_real_api"] = "pass"
 
     # ---- cleanup -----------------------------------------------------------------------------------------------------------------------
     @classmethod
