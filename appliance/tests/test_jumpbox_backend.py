@@ -162,15 +162,32 @@ class BackendEntry(unittest.TestCase):
         # The deadline must come from `timeout` inside the script, not from the (capability-less) supervisor.
         b = os.path.join(self.t, "bin2"); os.makedirs(b)
         open(os.path.join(b, "su"), "w").write('#!/bin/bash\nexec bash -c "$4"\n')
-        open(os.path.join(b, "kubectl"), "w").write('#!/bin/bash\nexec sleep 300\n')
+        entered = os.path.join(self.t, "kubectl.entered")
+        open(os.path.join(b, "kubectl"), "w").write(f'#!/bin/bash\necho $$ >> "{entered}"\nexec sleep 300\n')
         for n in ("su", "kubectl"):
             os.chmod(os.path.join(b, n), 0o755)
         os.makedirs(os.path.join(self.t, "h"))
         t0 = __import__("time").monotonic()
-        r = self.fn("write_kubeconfig; echo rc=$?", PATH=b + os.pathsep + os.environ["PATH"], HOME=os.path.join(self.t, "h"),
-                    HOSS_KUBECONFIG_TIMEOUT="5")
+        # the entry resets PATH when sourced: restore the shim dir AFTER sourcing, before the function runs
+        r = self.fn(f'PATH="{b}:$PATH"; write_kubeconfig; echo rc=$?', HOME=os.path.join(self.t, "h"), HOSS_KUBECONFIG_TIMEOUT="5")
+        dt = __import__("time").monotonic() - t0
+        self.assertTrue(os.path.exists(entered), "blocking kubectl was never entered: not timeout coverage\n" + r.stderr)
         self.assertNotIn("rc=0", r.stdout, r.stderr)
-        self.assertLess(__import__("time").monotonic() - t0, 20)
+        self.assertRegex(r.stdout, r"rc=(?!0)\d+")
+        self.assertGreaterEqual(dt, 0.9)       # the deadline (per-call 1s) actually elapsed
+        self.assertLess(dt, 20)
+        pid = open(entered).read().split()[0]
+        self.assertFalse(os.path.exists(f"/proc/{pid}") and "sleep" in open(f"/proc/{pid}/cmdline").read(), "blocked kubectl survived the deadline")
+
+    def test_real_length_token_passes_validation(self):
+        # musl regcomp rejects {20,8192} (RE_DUP_MAX=255): a real >255-char TokenRequest JWT must validate regardless of the regex engine
+        big = "eyJhbGciOiJSUzI1NiJ9." + "A" * 900 + "." + "B" * 340
+        self.w("run/hoss/cred/token", big + "\n")
+        self.assertEqual(self.fn("validate_cred").returncode, 0)
+        self.w("run/hoss/cred/token", "a" * 8193 + "\n")
+        self.assertEqual(self.fn("validate_cred").returncode, 65)
+        self.w("run/hoss/cred/token", "short.tok\n")
+        self.assertEqual(self.fn("validate_cred").returncode, 65)
         self.assertNotIn("run_bounded", open(ENTRY).read())
 
     def test_real_entry_requires_pid1(self):

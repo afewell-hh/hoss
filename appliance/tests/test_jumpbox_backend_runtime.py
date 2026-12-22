@@ -53,6 +53,17 @@ class _Deadline(Exception):
     pass
 
 
+_LABEL_FMT = {"container": "{{index .Config.Labels \"hossjb-backend\"}}", "image": "{{index .Config.Labels \"hossjb-backend\"}}",
+              "volume": "{{index .Labels \"hossjb-backend\"}}", "network": "{{index .Labels \"hossjb-backend\"}}"}
+_INSPECT = {"container": ("container", "inspect"), "image": ("image", "inspect"), "volume": ("volume", "inspect"), "network": ("network", "inspect")}
+
+
+def owned(kind, name, run_id, runner=sh):
+    """True only if the named object exists AND carries this run's ownership label. Missing/foreign/unqueryable => False (never delete)."""
+    r = runner("docker", *_INSPECT[kind], "--format", _LABEL_FMT[kind], name, timeout=60)
+    return r.returncode == 0 and r.stdout.decode().strip() == run_id
+
+
 class BackendFixtureWiring(unittest.TestCase):
     """Always runs (no docker); sorted before BackendRuntime. Guards that the diagnostic really uses the real module and real tools."""
 
@@ -75,6 +86,46 @@ class BackendFixtureWiring(unittest.TestCase):
         s = self.src()
         self.assertIn('"-f", os.path.join(ctx, "Containerfile")', s)
         self.assertIn("/usr/local/bin/hoss-backend-entry", s)
+
+    def test_owned_deletes_only_labelled_objects(self):
+        class R:
+            def __init__(self, rc, out): self.returncode, self.stdout = rc, out
+        calls = []
+        def mk(rc, out):
+            def run(*a, **kw): calls.append(a); return R(rc, out)
+            return run
+        for kind in ("container", "volume", "network", "image"):
+            self.assertTrue(owned(kind, "x", "run1", runner=mk(0, b"run1\n")), kind)
+            self.assertFalse(owned(kind, "x", "run1", runner=mk(0, b"other\n")), kind)     # foreign object with the same name
+            self.assertFalse(owned(kind, "x", "run1", runner=mk(0, b"\n")), kind)          # unlabelled foreign object
+            self.assertFalse(owned(kind, "x", "run1", runner=mk(1, b"")), kind)            # absent / query failed
+        self.assertTrue(all(c[0] == "docker" and "inspect" in c for c in calls))
+
+    def test_cleanup_skips_foreign_same_name_objects(self):
+        import inspect
+        deleted = []
+        class R:
+            def __init__(self, rc, out): self.returncode, self.stdout = rc, out
+        def fake(*a, **kw):
+            if "inspect" in a:
+                return R(0, b"someone-else\n" if a[-1].endswith("foreign") else b"mine\n")
+            if a[1:3] in (("rm", "-f"), ("volume", "rm"), ("network", "rm"), ("rmi", "-f")) or a[1] in ("rm", "rmi"):
+                deleted.append(a[-1])
+            return R(0, b"")
+        cls = type("C", (), {"created": [("container", "c-foreign"), ("container", "c-mine"), ("volume", "v-foreign")], "run_id": "mine", "ev": {}})
+        src = "\n".join(l for l in inspect.getsource(BackendRuntime._cleanup).splitlines() if l.strip() != "@classmethod")
+        ns = {"owned": lambda k, n, r: owned(k, n, r, runner=fake), "sh": fake, "shutil": shutil}
+        exec(compile(__import__("textwrap").dedent(src), "cleanup", "exec"), ns)
+        ns["_cleanup"](cls)
+        self.assertEqual(deleted, ["c-mine"])
+        self.assertEqual(cls.ev["cleanup"]["skipped_not_owned"], ["container", "volume"])
+
+    def test_token_validation_accepts_real_length_jwt_without_regex_bounds(self):
+        # musl regcomp caps {n,m} at 255: the production token check must not depend on a bounded repetition (real TokenRequest JWT >255 chars)
+        s = open(os.path.join(IMG, "hoss-backend-entry")).read()
+        line = [l for l in s.splitlines() if l.lstrip().startswith("[[ $tok =~")][0]
+        self.assertNotRegex(line, r"\{\d+,\d*\}")
+        self.assertIn('"${#tok}" -ge 20', line); self.assertIn('"${#tok}" -le 8192', line)
 
     def test_cleanup_is_label_scoped_and_verifies_absence(self):
         s = self.src()
@@ -404,9 +455,14 @@ subjects: [{{kind: ServiceAccount, name: {cls.sa}, namespace: default}}]
     @classmethod
     def _cleanup(cls):
         c = cls.ev.setdefault("cleanup", {})
-        for kind, name in reversed(getattr(cls, "created", [])):       # only objects this run recorded; never name-guessing
+        skipped = []
+        for kind, name in reversed(getattr(cls, "created", [])):       # recorded names, deleted ONLY if the object carries THIS run's label
             args = {"container": ("rm", "-f", "-v"), "volume": ("volume", "rm", "-f"), "network": ("network", "rm"), "image": ("rmi", "-f")}[kind]
-            sh("docker", *args, name, timeout=60)
+            if owned(kind, name, cls.run_id):
+                sh("docker", *args, name, timeout=60)
+            else:
+                skipped.append(kind)        # absent (never created) or foreign (name collision): never deleted
+        c["skipped_not_owned"] = sorted(skipped)
         if hasattr(cls, "lbl"):
             left = []
             for what, cmd in (("containers", ("docker", "ps", "-aq")), ("volumes", ("docker", "volume", "ls", "-q")),

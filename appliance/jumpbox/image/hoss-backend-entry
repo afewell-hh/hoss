@@ -42,7 +42,9 @@ validate_cred() {
   local f
   for f in token ca.crt relay.pub hostkey; do cred_file "$f" 16384 || die 65 "credential input '$f' missing, empty, unreadable or too large"; done
   local tok; tok=$(tr -d '\n' < "$CRED/token")
-  [[ $tok =~ ^[A-Za-z0-9._~+/=-]{20,8192}$ ]] || die 65 "token malformed"
+  # NOTE: no {n,m} bounds in the regex: musl's regcomp caps repetition counts at RE_DUP_MAX=255, so {20,8192} fails to compile on Alpine
+  # and every real (>255 char) TokenRequest JWT was rejected. Charset via regex, length checked separately (same limits as before).
+  [[ $tok =~ ^[A-Za-z0-9._~+/=-]+$ ]] && [ "${#tok}" -ge 20 ] && [ "${#tok}" -le 8192 ] || die 65 "token malformed"
   grep -q -- '-----BEGIN CERTIFICATE-----' "$CRED/ca.crt" && ! grep -q 'PRIVATE KEY' "$CRED/ca.crt" || die 65 "ca.crt malformed"
   [ "$(grep -c . "$CRED/relay.pub")" = 1 ] && [[ $(grep . "$CRED/relay.pub") =~ $KEYRE ]] || die 65 "relay.pub must be exactly one ssh-ed25519 public key"
   local pub
