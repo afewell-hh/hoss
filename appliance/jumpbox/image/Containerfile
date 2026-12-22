@@ -3,7 +3,7 @@
 # their digests against the pins file; nothing is downloaded by this file except distro packages (see JUMPBOX.md).
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
-RUN apk add --no-cache openssh-server openssh-sftp-server bash git jq ca-certificates \
+RUN apk add --no-cache openssh-server openssh-keygen openssh-sftp-server bash git jq ca-certificates \
  && rm -f /etc/ssh/ssh_host_* /etc/motd \
  && mkdir -p /usr/share/hoss /var/empty \
  && cp /etc/passwd /etc/group /etc/shadow /usr/share/hoss/ \

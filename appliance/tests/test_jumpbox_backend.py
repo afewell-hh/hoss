@@ -58,6 +58,28 @@ class BackendEntry(unittest.TestCase):
                 self.assertEqual(self.fn("validate_env", **{k: v}).returncode, 64)
 
     # --- credentials fail closed ---------------------------------------------------------------------------------------------------
+    def test_hostkey_check_needs_base_accounts_seeded_first(self):
+        # Production: /etc/passwd -> /run/hoss/etc/passwd, EMPTY at start; real ssh-keygen then fails "No user exists for uid 0" for
+        # every key. Shim reproduces that prerequisite (fails unless the etc volume already holds passwd with root) then delegates.
+        b = os.path.join(self.t, "kgbin"); os.makedirs(b)
+        real = shutil.which("ssh-keygen")
+        etc = os.path.join(self.t, "run/hoss/etc")
+        open(os.path.join(b, "ssh-keygen"), "w").write(
+            f'#!/bin/bash\ngrep -q "^root:" "{etc}/passwd" 2>/dev/null || {{ echo "No user exists for uid 0" >&2; exit 255; }}\nexec "{real}" "$@"\n')
+        os.chmod(os.path.join(b, "ssh-keygen"), 0o755)
+        self.assertFalse(os.path.exists(os.path.join(etc, "passwd")))
+        r = self.fn(f'PATH="{b}:$PATH"; validate_cred')
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("root:", open(os.path.join(etc, "passwd")).read())
+        self.assertEqual(oct(os.stat(os.path.join(etc, "shadow")).st_mode & 0o777), "0o600")
+        self.assertNotIn("operator", open(os.path.join(etc, "passwd")).read())   # no operator account before validation completes
+        # fail closed is retained: a garbage key is still refused with the same shim
+        self.w("run/hoss/cred/hostkey", "not a key\n")
+        self.assertEqual(self.fn(f'PATH="{b}:$PATH"; validate_cred').returncode, 65)
+
+    def test_containerfile_installs_keygen_explicitly(self):
+        self.assertIn("openssh-keygen", open(os.path.join(IMG, "Containerfile")).read())
+
     def test_good_credentials_accepted(self):
         r = self.fn("validate_cred")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)

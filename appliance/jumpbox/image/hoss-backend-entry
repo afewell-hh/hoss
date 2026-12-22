@@ -47,8 +47,22 @@ validate_cred() {
   [[ $tok =~ ^[A-Za-z0-9._~+/=-]+$ ]] && [ "${#tok}" -ge 20 ] && [ "${#tok}" -le 8192 ] || die 65 "token malformed"
   grep -q -- '-----BEGIN CERTIFICATE-----' "$CRED/ca.crt" && ! grep -q 'PRIVATE KEY' "$CRED/ca.crt" || die 65 "ca.crt malformed"
   [ "$(grep -c . "$CRED/relay.pub")" = 1 ] && [[ $(grep . "$CRED/relay.pub") =~ $KEYRE ]] || die 65 "relay.pub must be exactly one ssh-ed25519 public key"
+  # ssh-keygen resolves the CURRENT uid (0) through getpwuid(); /etc/passwd is a symlink into the initially EMPTY private etc volume,
+  # so without base accounts it fails with "No user exists for uid 0" for every key, valid or not. Seed the base image accounts first
+  # (no operator account yet; setup_accounts later publishes the final files atomically).
+  seed_base_accounts
   local pub
   pub=$(ssh-keygen -y -P '' -f "$CRED/hostkey" 2>/dev/null) && [[ $pub == ssh-ed25519\ * ]] || die 65 "hostkey is not a usable unencrypted ed25519 private key"
+}
+
+seed_base_accounts() {
+  [ -d "$ETC" ] && [ ! -L "$ETC" ] && [ -w "$ETC" ] || die 74 "private etc volume missing or not writable"
+  local f
+  for f in passwd group shadow; do
+    [ -s "$BASE/$f" ] && cp "$BASE/$f" "$ETC/$f.seed" || die 74 "cannot seed base account file $f"
+  done
+  chmod 0644 "$ETC/passwd.seed" "$ETC/group.seed"; chmod 0600 "$ETC/shadow.seed"
+  for f in passwd group shadow; do mv -f "$ETC/$f.seed" "$ETC/$f" || die 74 "cannot seed base account file $f"; done
 }
 
 # the identity's slot must be its OWN filesystem (not the container root, not the private etc volume) and /tmp must live inside it
