@@ -476,7 +476,11 @@ class SyncPath(unittest.TestCase):
         self.assertIn("keys_alice=absent", kills[0])   # old key already gone when sessions were killed
         keys = open(os.path.join(self.run_dir, "keys", "alice")).read()
         self.assertIn("keytwo", keys); self.assertNotIn("keyone", keys)
-        self.assertEqual(open(os.path.join(self.run_dir, "creds", "alice", "token")).read(), "TOKEN-TWO")
+        # `jq -r` emits the decoded token plus exactly one terminal LF. client-go's tokenFile loader trims surrounding
+        # whitespace, so one terminal LF is valid; assert exactly that (no other bytes, no old token).
+        tok = open(os.path.join(self.run_dir, "creds", "alice", "token")).read()
+        self.assertEqual(tok, "TOKEN-TWO\n")
+        self.assertNotIn("TOKEN-ONE", tok)
 
     def test_removed_operator_is_revoked_and_others_untouched(self):
         j1 = self.snapshot("j1", [self.secret("alice", 20001, "gen-one-aaaa", "ssh-ed25519 AAAAkeya", "TA"),
