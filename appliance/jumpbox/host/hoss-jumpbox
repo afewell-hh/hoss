@@ -20,8 +20,19 @@ NAME_RE='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$'
 RESERVED_RE='^(root|bin|daemon|adm|lp|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|ftp|sshd|games|ntp|guest|nobody|smmsp|xfs|at|core|hoss-operators)$'
 KEY_RE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
 TMPD=""; trap 'rm -rf "${TMPD:-}"' EXIT   # token/CA scratch dir (mode 0700) never outlives the process
-kc() { "$K3S" kubectl "$@"; }
+# Every kubectl call has a hard deadline (TERM, then KILL), so a wedged API/command cannot hold the host-wide state lock.
+KCTO=${HOSS_KC_TIMEOUT:-60}
+# fd 9 (the state lock) is closed for children, so an orphaned/wedged child can never keep the lock alive after this process dies.
+kc() { timeout -k 5 "$KCTO" "$K3S" kubectl "$@" 9>&-; }
 die() { echo "hoss-jumpbox: $*" >&2; exit 1; }
+WATCHDOG=""
+# Whole-operation deadline for lock-holding commands: the watchdog closes the lock fd first (so it never keeps the lock alive),
+# then terminates this process (EXIT trap cleans scratch; the flock is released when the fd closes with the process).
+start_watchdog() {
+  ( exec 9>&-; sleep "${HOSS_OP_TIMEOUT:-1200}"; echo "hoss-jumpbox: operation deadline exceeded; aborting" >&2; pkill -KILL -P "$1" 2>/dev/null; kill -TERM "$1" ) &
+  WATCHDOG=$!
+}
+trap 'rm -rf "${TMPD:-}"; [ -z "${WATCHDOG:-}" ] || kill "$WATCHDOG" 2>/dev/null || true' EXIT
 
 wait_api() {
   local _; for _ in $(seq 1 "${HOSS_API_WAIT:-300}"); do kc get --raw /readyz >/dev/null 2>&1 && return 0; sleep 1; done
@@ -85,17 +96,7 @@ reconcile() {
   [ "$(id -u)" -eq 0 ] || [ "${HOSS_JUMPBOX_TEST_NONROOT:-}" = 1 ] || die "must run as root"
   mkdir -p "$OPS"; chmod 0700 "$STATE" "$OPS"
   wait_api
-  local ip; ip=$(kc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
-  [[ $ip =~ ^[0-9.]+$ ]] || die "cannot determine API endpoint IP"
-  sed "s#__API_IP__#$ip#g" "$ASSETS/manifests.yaml" | kc apply -f - >/dev/null
-  # kube-root-ca.crt is published per namespace by a controller shortly after the namespace exists
-  local ca _
-  for _ in $(seq 1 60); do
-    ca=$(kc get configmap kube-root-ca.crt -n "$NS" -o jsonpath='{.data.ca\.crt}' 2>/dev/null || true)
-    [ -n "$ca" ] && break; sleep 1
-  done
-  [ -n "$ca" ] || die "cluster CA not available"
-  local tmp; tmp=$(mktemp -d); TMPD=$tmp
+  TMPD=$(mktemp -d)
   local d n
   local -A have=()
   for d in "$OPS"/*/; do
@@ -120,7 +121,21 @@ reconcile() {
     kc delete clusterrolebinding "hoss-op-$n" --ignore-not-found >/dev/null
     kc delete serviceaccount "op-$n" -n "$NS" --ignore-not-found >/dev/null
   done
-  # 2. refresh the remaining operators; one operator's failure must not stop the others, and is reported by exit status.
+  # 2. refresh setup (API endpoint IP, manifests, CA). Fallible, but only AFTER revocation has been applied.
+  local ip; ip=$(kc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].endpoints[0].addresses[0]}') \
+    || die "cannot query API endpoint (revocations were already applied)"
+  [[ $ip =~ ^[0-9.]+$ ]] || die "cannot determine API endpoint IP (revocations were already applied)"
+  sed "s#__API_IP__#$ip#g" "$ASSETS/manifests.yaml" > "$TMPD/manifests.yaml" || die "cannot render manifests"
+  kc apply -f "$TMPD/manifests.yaml" >/dev/null || die "manifest apply failed (revocations were already applied)"
+  # kube-root-ca.crt is published per namespace by a controller shortly after the namespace exists
+  local ca _
+  for _ in $(seq 1 "${HOSS_CA_WAIT:-60}"); do
+    ca=$(kc get configmap kube-root-ca.crt -n "$NS" -o jsonpath='{.data.ca\.crt}' 2>/dev/null || true)
+    [ -n "$ca" ] && break; sleep 1
+  done
+  [ -n "$ca" ] || die "cluster CA not available (revocations were already applied)"
+  local tmp=$TMPD
+  # 3. refresh the remaining operators; one operator's failure must not stop the others, and is reported by exit status.
   local failed=0
   for n in "${!have[@]}"; do
     refresh_operator "$n" "$OPS/$n" "$ca" "$tmp" || { echo "hoss-jumpbox: refresh failed for $n" >&2; failed=$((failed+1)); }
@@ -173,6 +188,7 @@ case "$cmd" in
     mkdir -p "$STATE"; chmod 0700 "$STATE"
     exec 9>"$STATE/.lock"
     flock -w "${HOSS_LOCK_WAIT:-600}" 9 || die "could not acquire the state lock"
+    start_watchdog "$$"
     "$cmd" "$@";;
   list) list;;
   *) die "usage: hoss-jumpbox reconcile|add NAME KEYFILE|remove NAME|list";;

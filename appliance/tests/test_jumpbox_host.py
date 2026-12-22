@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 from helpers import ROOT
@@ -17,9 +18,9 @@ FAKE = r'''#!/bin/bash
 S=$FAKE/secrets; mkdir -p "$S"
 case "$1 $2" in
   "get --raw") exit 0;;
-  "get endpointslices") echo 10.0.0.5; exit 0;;
-  "get configmap") echo CAPEM; exit 0;;
-  "get secrets") ls "$S"; exit 0;;
+  "get endpointslices") [ -n "${NO_IP:-}" ] && exit 0; echo 10.0.0.5; exit 0;;
+  "get configmap") [ -n "${NO_CA:-}" ] && exit 0; echo CAPEM; exit 0;;
+  "get secrets") [ -n "${HANG:-}" ] && exec sleep 300; ls "$S"; exit 0;;
   "get serviceaccount") exit 0;;
   "create token") [ "op-${FAIL_TOKEN:-}" = "$3" ] && exit 1; echo TOK; exit 0;;
   "create secret") echo "SECRET ${4#op-}"; [ "op-${FAIL_SECRET:-}" = "$4" ] && exit 1; exit 0;;
@@ -79,6 +80,41 @@ class HostAgent(unittest.TestCase):
         self.assertIn("refresh failed for bob", r.stderr)
         self.assertEqual(self.secrets(), ["bob"])
         self.assertIn("op-alice", open(os.path.join(self.fake, "deleted")).read())
+
+    def _revoke_with_setup_failure(self, **fault):
+        for n in ("alice", "bob"):
+            self.assertEqual(self.run_agent("add", n, self.keyf).returncode, 0)
+        shutil.rmtree(os.path.join(self.state, "operators", "alice"))   # pending revocation
+        r = self.run_agent("reconcile", HOSS_CA_WAIT="2", **fault)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("revocations were already applied", r.stderr)
+        self.assertEqual(self.secrets(), ["bob"])
+        self.assertIn("op-alice", open(os.path.join(self.fake, "deleted")).read())
+
+    def test_missing_ca_cannot_skip_revocation(self):
+        self._revoke_with_setup_failure(NO_CA="1")
+
+    def test_unresolvable_api_ip_cannot_skip_revocation(self):
+        self._revoke_with_setup_failure(NO_IP="1")
+
+    def test_wedged_kubectl_is_bounded_and_releases_the_lock(self):
+        self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)
+        t0 = time.time()
+        r = self.run_agent("reconcile", HANG="1", HOSS_KC_TIMEOUT="2")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertLess(time.time() - t0, 60)
+        # lock must be free again: a normal command completes promptly
+        r = self.run_agent("reconcile", HOSS_LOCK_WAIT="10")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_whole_operation_deadline_aborts_and_frees_lock(self):
+        # per-call timeout large, whole-operation deadline small: the watchdog must end the command
+        t0 = time.time()
+        r = self.run_agent("reconcile", HANG="1", HOSS_KC_TIMEOUT="200", HOSS_OP_TIMEOUT="3")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertLess(time.time() - t0, 60)
+        r = self.run_agent("reconcile", HOSS_LOCK_WAIT="10")
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_one_refresh_failure_does_not_stop_other_operators(self):
         for n in ("alice", "bob"):
@@ -159,7 +195,7 @@ class HostAgent(unittest.TestCase):
         return open(f).read().splitlines() if os.path.exists(f) else []
 
     def test_reservation_flushed_before_operator_published(self):
-        r = self.run_agent("add", "alice", **self.fake_sync())
+        r = self.run_agent("add", "alice", self.keyf, **self.fake_sync())
         self.assertEqual(r.returncode, 0, r.stderr)
         tr = self.trace()
         # barrier 1: data flushed, rename not yet done; barrier 2: counter renamed; operator still unpublished at both
@@ -169,8 +205,9 @@ class HostAgent(unittest.TestCase):
 
     def test_persistent_barrier_failure_onboards_nothing(self):
         open(os.path.join(self.fake, "syncfail"), "w").close()
-        r = self.run_agent("add", "alice", **self.fake_sync())
+        r = self.run_agent("add", "alice", self.keyf, **self.fake_sync())
         self.assertNotEqual(r.returncode, 0)
+        self.assertIn("uid reservation failed", r.stderr)   # failed at the barrier, not for a usage/fixture reason
         self.assertFalse(os.path.exists(os.path.join(self.state, "operators", "alice")))
         self.assertEqual(self.secrets(), [])
         self.assertFalse(os.path.exists(os.path.join(self.state, "next-uid.new")))

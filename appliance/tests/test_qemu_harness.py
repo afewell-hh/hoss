@@ -1251,6 +1251,14 @@ class HistoryAndDeadlineTests(Base):
 class JumpboxModeWiringTests(Base):
     """#83 opt-in jumpbox mode: wiring, evidence and cleanup boundaries. Fixture-level only; NOT QEMU/Flatcar evidence."""
 
+    def test_jumpbox_mode_runs_node_egress_and_inventory_probes(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "qemu_offline_boot_test.py")).read()
+        body = src[src.index("def jumpbox_acceptance("):]
+        self.assertIn('verify_node(lab, vm, f"J {name}")', body)
+        vn = src[src.index("def verify_node("):src.index("PERSIST_CMD")]
+        self.assertIn("guest egress blocked", vn)
+        self.assertIn("images imported from airgap tarball", vn)
+
     def test_default_netdev_has_no_forward_and_stays_restricted(self):
         vm = self.lab.vm("d", "d.qcow2", "v.fd")
         nd = _pairs(vm.args, "-netdev")
