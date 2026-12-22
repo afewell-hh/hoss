@@ -1,9 +1,11 @@
 """#83 topology slice 1 (UNINSTALLED): posture of host/topology.yaml + host/backend.yaml.tmpl and ordering/failure behaviour of
 host/hoss-topology against a fake kubectl (state in files). Fixture-level only: NOT k3s, NOT Flatcar, NOT installed (written unrun by the agent)."""
+import json
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -12,8 +14,12 @@ import yaml
 
 from helpers import ROOT
 
+sys.path.insert(0, os.path.join(ROOT, "jumpbox", "image"))
+import hoss_front_stage as S  # noqa: E402  (the REAL consumer of the bundle this producer writes)
+
 HOST = os.path.join(ROOT, "jumpbox", "host")
 TOPO = os.path.join(HOST, "hoss-topology")
+AK = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleexampleexample alice@x\n"
 
 
 def load(path, **sub):
@@ -89,6 +95,16 @@ class Posture(unittest.TestCase):
         self.assertEqual(np["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"], "hoss-front")
         self.assertEqual(np["ingress"][0]["ports"], [{"protocol": "TCP", "port": 2200}])
 
+    def test_front_mounts_the_one_bundle_secret_read_only_at_the_consumer_path(self):
+        d = self.kind(self.base, "Deployment")[0]
+        self.assertEqual(d["spec"]["replicas"], 0)                                      # still uninstalled/disabled
+        p = d["spec"]["template"]["spec"]
+        vol = [v for v in p["volumes"] if v["name"] == "bundle"][0]["secret"]
+        self.assertEqual((vol["secretName"], vol["defaultMode"], vol["items"]), ("front-bundle", 0o400, [{"key": "bundle.json", "path": "bundle.json"}]))
+        m = [x for x in p["containers"][0]["volumeMounts"] if x["name"] == "bundle"][0]
+        self.assertEqual((m["mountPath"], m["readOnly"]), (S.BUNDLE_DIR, True))
+        self.assertEqual(S.BUNDLE_FILE, S.BUNDLE_DIR + "/bundle.json")
+
     def test_old_single_pod_manifests_untouched(self):
         self.assertTrue(os.path.exists(os.path.join(HOST, "manifests.yaml")))
         # topology stays UNINSTALLED: no installer/payload/host-agent integration of its assets or command
@@ -106,11 +122,12 @@ sel_ns() { :; }
 verb=$1; shift
 case "$verb" in
   create) echo "SECRET $5 $3"; exit 0;;   # create secret generic NAME -n NS ...
-  label) cat "$3"; exit 0;;
+  label) cat "$3"; echo "LABELS ${*:4}"; exit 0;;
   apply)
     f=$2; [ -e "$S/fail_apply" ] && exit 1
     if [ -e "$S/fail_apply_pod" ] && ! head -n1 "$f" | grep -q '^SECRET' && grep -q "$(cat "$S/fail_apply_pod")" "$f"; then exit 1; fi
-    case "$(head -n1 "$f")" in SECRET*) read -r _ ns nm < <(head -n1 "$f"); mkdir -p "$S/secrets/$ns"; echo x > "$S/secrets/$ns/$nm"; exit 0;; esac
+    if [ -e "$S/fail_apply_front" ] && head -n1 "$f" | grep -q "^SECRET hoss-front "; then exit 1; fi
+    case "$(head -n1 "$f")" in SECRET*) read -r _ ns nm < <(head -n1 "$f"); mkdir -p "$S/secrets/$ns"; grep -o "hoss.dev/bundle=[0-9a-f]*" "$f" | cut -d= -f2 > "$S/secrets/$ns/$nm"; exit 0;; esac
     awk '/^kind:/{k=$2} /^metadata:/{m=1} m&&/^  name:/{n=$2} m&&/^  namespace:/{ns=$2} /^spec:/{m=0} /^---/{if(k=="Pod")print ns, n; k="";m=0;n="";ns=""} END{if(k=="Pod")print ns, n}' "$f" \
       | while read -r ns nm; do
           mkdir -p "$S/pods/$ns"; touch "$S/pods/$ns/$nm"
@@ -135,7 +152,7 @@ case "$verb" in
             for p in "$S/pods/$ns"/*; do [ -e "$p" ] || continue; case "$p" in *.meta) continue;; esac
               case "$sel" in hoss.dev/uid=*) [ -e "$p.meta" ] && [ "$(cut -d' ' -f1 "$p.meta")" = "${sel#*=}" ] || continue;; esac
               case "$jp" in name) echo "pod/$(basename "$p")";; *) [ -e "$p.meta" ] && cut -d' ' -f2 "$p.meta";; esac; done; exit 0;;
-      secrets) for p in "$S/secrets/$ns"/*; do [ -e "$p" ] && echo "secret/$(basename "$p")"; done; exit 0;;
+      secrets) case "$jp" in *range*) for p in "$S/secrets/$ns"/*; do [ -e "$p" ] && echo "$(basename "$p")=$(cat "$p")"; done; exit 0;; esac; for p in "$S/secrets/$ns"/*; do [ -e "$p" ] && echo "secret/$(basename "$p")"; done; exit 0;;
       pod) [ -e "$S/pods/$ns/$name" ] && [ ! -e "$S/notready" ] && echo true; exit 0;;
     esac;;
 esac
@@ -153,7 +170,7 @@ class Lifecycle(unittest.TestCase):
         self.k = os.path.join(self.t, "kubectl")
         open(self.k, "w").write(FAKE); os.chmod(self.k, 0o755)
         for n in ("token", "ca", "ak"):
-            open(os.path.join(self.t, n), "w").write(n + "\n")
+            open(os.path.join(self.t, n), "w").write(AK if n == "ak" else n + "\n")
 
     def run_topo(self, body, **env):
         e = dict(os.environ, FAKE=self.fake, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_TOPO_SOURCE_ONLY="1",
@@ -178,7 +195,7 @@ class Lifecycle(unittest.TestCase):
         r = self.run_topo(self.add("alice", 20001))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.pods(), ["hjb-alice-20001"])
-        self.assertEqual(self.routes(), ["front-20001"])
+        self.assertEqual(self.routes(), ["front-bundle"])
         for f in ("relay", "hostkey"):
             self.assertEqual(oct(os.stat(os.path.join(self.state, "ident", "alice", f)).st_mode & 0o777), "0o600")
 
@@ -188,7 +205,7 @@ class Lifecycle(unittest.TestCase):
         r = self.run_topo("topo_remove alice\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.pods(), ["hjb-bob-20002"])
-        self.assertEqual(self.routes(), ["front-20002"])
+        self.assertEqual(self.routes(), ["front-bundle"])
         calls = open(os.path.join(self.fake, "calls")).read()
         self.assertIn("delete pod -n hoss-backend -l app=hoss-backend", calls)
         self.assertIn("delete pod -n hoss-front -l app=hoss-front", calls)
@@ -232,7 +249,7 @@ class Lifecycle(unittest.TestCase):
         os.unlink(stuck)
         r = self.run_topo("topo_apply_all\n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.routes(), ["front-20002"])
+        self.assertEqual(self.routes(), ["front-bundle"])
         self.assertEqual(self.pods(), ["hjb-bob-20002"])
         self.assertIn("hjb-alice-20001", open(os.path.join(self.fake, "deleted_other")).read())
         rem = [d for d in os.listdir(os.path.join(self.state, "ident")) if d.startswith(".removed-alice")]
@@ -270,7 +287,7 @@ class Lifecycle(unittest.TestCase):
             self.assertIn("reserved", r.stderr)
         self.assertEqual(self.ident_dirs(), before)                    # no staging dir, no new identity
         self.assertEqual(self.pods(), ["hjb-bob-20002"])
-        self.assertEqual(self.routes(), ["front-20002"])               # surviving identity untouched
+        self.assertEqual(self.routes(), ["front-bundle"])               # surviving identity untouched
         self.assertEqual(open(os.path.join(self.state, "ident", "bob", "relay")).read(), bob_relay)
         # a fresh uid is still accepted
         self.assertEqual(self.run_topo(self.add("alice", 20003)).returncode, 0)
@@ -287,7 +304,7 @@ class Lifecycle(unittest.TestCase):
         r = self.run_topo("topo_remove alice\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.pods(), ["hjb-bob-20002"])
-        self.assertEqual(self.routes(), ["front-20002"])
+        self.assertEqual(self.routes(), ["front-bundle"])
         self.assertIn("hjb-alice-20001", open(os.path.join(self.fake, "deleted_other")).read())   # intended cleanup actually ran
         for suffix in ("1", "12345"):                                   # pre-existing tombstones untouched, nothing nested in them
             self.assertEqual(sorted(os.listdir(os.path.join(ident, ".removed-alice." + suffix))), ["cleaned", "uid"])
@@ -334,6 +351,185 @@ class Lifecycle(unittest.TestCase):
             self.assertNotEqual(self.run_topo(self.add(n, u)).returncode, 0, (n, u))
         self.assertEqual(self.pods(), [])
 
+    # --- front bundle producer (hoss.front-bundle/v1) ---------------------------------------------------------------------------------
+    def build(self, name="out.json"):
+        out = os.path.join(self.t, name)
+        r = self.run_topo(f'topo_build_bundle "{out}"\n')
+        return r, out
+
+    def mkbase(self):
+        base = os.path.join(self.t, "base")
+        os.makedirs(base, exist_ok=True)
+        for n, c in (("passwd", "root:x:0:0:r:/root:/bin/sh\nhbtrans:x:19001:19001:t:/var/empty:/sbin/nologin\n"),
+                     ("group", "root:x:0:\nhoss-operators:x:20000:\nhbtrans:x:19001:\n"), ("shadow", "root:*:19000:0:99999:7:::\n")):
+            open(os.path.join(base, n), "w").write(c)
+        return base
+
+    def stage_ok(self, path):
+        """Feed producer output to the REAL consumer: parse() then stage() into a tmpdir (unprivileged fixture ownership)."""
+        base = self.mkbase()
+        spec = S.parse(open(path, "rb").read(), base_dir=base)
+        run = os.path.join(self.t, "run")
+        os.makedirs(run, exist_ok=True)
+        S.stage(spec, root=os.path.join(run, "hoss", "front"), base_dir=base, boundary=os.path.join(run, "hoss"),
+                owner_uid=os.getuid(), transport_gid=os.getgid(), ops_gid=20000)
+        return spec
+
+    def test_bundle_is_consumed_by_the_real_stage_validator(self):
+        self.assertEqual(self.run_topo(self.add("bob", 20002) + self.add("alice", 20001)).returncode, 0)
+        r, out = self.build()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        raw = open(out, "rb").read()
+        self.assertLessEqual(len(raw), S.MAX_BUNDLE)
+        b = json.loads(raw)
+        self.assertEqual(b["schema"], "hoss.front-bundle/v1")
+        self.assertEqual([i["uid"] for i in b["identities"]], [20001, 20002])           # deterministic: ordered by uid
+        for i in b["identities"]:
+            idir = os.path.join(self.state, "ident", i["name"])
+            self.assertEqual(i["backend_host"], f"hjb-{i['name']}-{i['uid']}.hoss-backend.svc")
+            self.assertEqual(i["backend_pin"], " ".join(open(os.path.join(idir, "hostkey.pub")).read().split()[:2]))
+            self.assertEqual(i["gen"], open(os.path.join(idir, "gen")).read().strip())
+            self.assertEqual(i["relay_key"], open(os.path.join(idir, "relay")).read())
+        txt = raw.decode()
+        for banned in ("BEGIN CERTIFICATE", "token", "ca.crt", "kubeconfig"):            # no backend credential or cluster material
+            self.assertNotIn(banned, txt)
+        self.assertNotIn(open(os.path.join(self.state, "ident", "alice", "hostkey")).read().split("\n")[1], txt)   # backend host PRIVATE key
+        spec = self.stage_ok(out)
+        self.assertEqual([i["uid"] for i in spec["identities"]], [20001, 20002])
+        self.assertTrue(os.path.exists(os.path.join(self.t, "run", "hoss", "front", "relay", "20001.conf")))
+
+    def test_front_host_key_is_stable_and_private(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        hk = os.path.join(self.state, "front", "hostkey")
+        self.assertEqual(oct(os.stat(hk).st_mode & 0o777), "0o600")
+        self.assertEqual(oct(os.stat(os.path.join(self.state, "front")).st_mode & 0o777), "0o700")
+        first = open(hk).read()
+        r, out = self.build("a.json")
+        self.assertEqual(json.load(open(out))["host_key"], first)
+        self.assertEqual(self.run_topo(self.add("bob", 20002) + "topo_apply_all\n").returncode, 0)
+        r, out = self.build("b.json")
+        self.assertEqual(json.load(open(out))["host_key"], first)                      # reused across changes/reconcile
+        self.assertEqual(open(hk).read(), first)
+        open(hk, "w").write("garbage\n")                                               # corrupt: fail closed, never regenerate
+        os.chmod(hk, 0o600)
+        r, _ = self.build("c.json")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(open(hk).read(), "garbage\n")
+
+    def calls(self):
+        return open(os.path.join(self.fake, "calls")).read().splitlines()
+
+    def test_unchanged_reconcile_is_idempotent_no_teardown_no_republish(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        n = len(self.calls())
+        r = self.run_topo("topo_apply_all\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        new = self.calls()[n:]
+        self.assertFalse([c for c in new if c.startswith("delete")], new)
+        self.assertFalse([c for c in new if c.startswith("label")], new)
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "front", "dirty")))
+
+    def test_change_withdraws_and_recycles_everything_before_publishing(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        n = len(self.calls())
+        self.assertEqual(self.run_topo(self.add("bob", 20002)).returncode, 0)
+        new = self.calls()[n:]
+        idx = lambda pre: max(i for i, c in enumerate(new) if c.startswith(pre))
+        first = lambda pre: min(i for i, c in enumerate(new) if c.startswith(pre))
+        self.assertLess(first("delete secret -n hoss-front"), first("delete pod -n hoss-front"))
+        self.assertLess(first("delete pod -n hoss-front"), first("delete pod -n hoss-backend"))
+        self.assertLess(idx("delete pod -n hoss-backend"), idx("label --local -f") )
+        self.assertTrue([c for c in new if c.startswith("label --local") and "hoss.dev/bundle=" in c])
+        self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_last_removal_publishes_no_bundle_and_later_onboarding_works(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        self.assertEqual(self.run_topo("topo_remove alice\n").returncode, 0)
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.pods(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "front", "dirty")))
+        self.assertEqual(self.run_topo("topo_apply_all\n").returncode, 0)               # zero identities: idempotent, still nothing
+        self.assertEqual(self.routes(), [])
+        self.assertNotEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)      # retired uid is never reused
+        self.assertEqual(self.run_topo(self.add("alice", 20002)).returncode, 0)         # re-add gets a fresh uid
+        self.assertEqual(self.routes(), ["front-bundle"])
+        r, out = self.build()
+        self.assertEqual([i["uid"] for i in json.load(open(out))["identities"]], [20002])
+        self.stage_ok(out)
+
+    def test_publication_failure_keeps_retry_intent_and_reconcile_completes(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        flag = os.path.join(self.fake, "fail_apply_front")
+        open(flag, "w").close()
+        r = self.run_topo(self.add("bob", 20002))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "front", "dirty")))
+        self.assertEqual(self.routes(), [])                                              # old snapshot withdrawn, new one never published
+        self.assertTrue(os.path.isdir(os.path.join(self.state, "ident", "bob")))        # identity state is durable
+        self.assertNotEqual(self.run_topo("topo_apply_all\n").returncode, 0)             # still failing: still unpublished
+        self.assertEqual(self.routes(), [])
+        os.unlink(flag)
+        r = self.run_topo("topo_apply_all\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "front", "dirty")))
+
+    def test_incomplete_withdrawal_for_a_change_publishes_nothing_and_retries(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        stuck = os.path.join(self.fake, "stuck_pods")
+        open(stuck, "w").close()
+        self.assertNotEqual(self.run_topo(self.add("bob", 20002)).returncode, 0)         # old backends never verified gone
+        self.assertEqual(self.routes(), [])
+        self.assertTrue(os.path.exists(os.path.join(self.state, "front", "dirty")))
+        os.unlink(stuck)
+        self.assertEqual(self.run_topo("topo_apply_all\n").returncode, 0)
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_bad_authorized_keys_refused_before_any_state(self):
+        t = self.t
+        for label, content in (("options", 'command="x" ' + AK), ("garbage", "not a key\n"), ("empty", "# only a comment\n"),
+                               ("dup", AK + AK), ("17", "".join(f"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{i:02d}exampleexampleexample\n" for i in range(17)))):
+            open(os.path.join(t, "ak"), "w").write(content)
+            r = self.run_topo(self.add("alice", 20001))
+            self.assertNotEqual(r.returncode, 0, label)
+            self.assertFalse(os.path.exists(os.path.join(self.state, "ident", "alice")), label)
+        self.assertEqual(self.routes(), [])
+
+    def test_producer_validator_agrees_with_the_real_consumer_on_refusals(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        r, out = self.build()
+        good = json.load(open(out))
+        base = self.mkbase()
+        S.parse(json.dumps(good).encode(), base_dir=base)    # the unmutated producer output IS accepted (refusals below are not base-file errors)
+        mut = {}
+        d = json.loads(json.dumps(good)); d["extra"] = 1; mut["unknown top key"] = d
+        d = json.loads(json.dumps(good)); d["schema"] = "hoss.front-bundle/v2"; mut["schema"] = d
+        d = json.loads(json.dumps(good)); d["identities"][0]["uid"] = d["identities"][1]["uid"]; mut["dup uid"] = d
+        d = json.loads(json.dumps(good)); d["identities"][1]["name"] = d["identities"][0]["name"]; mut["dup name"] = d
+        d = json.loads(json.dumps(good)); d["identities"][0]["backend_pin"] = "ssh-rsa AAAA"; mut["pin"] = d
+        d = json.loads(json.dumps(good)); d["identities"][0]["authorized_keys"] = ['command="x" ' + AK.strip()]; mut["key options"] = d
+        d = json.loads(json.dumps(good)); d["identities"][0]["authorized_keys"] = []; mut["no keys"] = d
+        d = json.loads(json.dumps(good)); d["identities"][0]["relay_key"] = "nope"; mut["relay"] = d
+        d = json.loads(json.dumps(good)); d["host_key"] = "nope"; mut["host key"] = d
+        d = json.loads(json.dumps(good)); d["identities"][0]["uid"] = 19001; mut["low uid"] = d
+        d = json.loads(json.dumps(good)); d["identities"][0]["backend_host"] = "a..b"; mut["host"] = d
+        d = json.loads(json.dumps(good)); d["identities"] = []; mut["empty"] = d
+        d = json.loads(json.dumps(good)); d["identities"] = [dict(good["identities"][0], name=f"u{i}", uid=20100 + i) for i in range(9)]; mut["nine"] = d
+        d = json.loads(json.dumps(good)); d["identities"][0]["authorized_keys"] = [AK.strip().replace("alice@x", "c") + "A" * 700]; mut["long key"] = d
+        for label, doc in mut.items():
+            p = os.path.join(self.t, "m.json")
+            open(p, "w").write(json.dumps(doc))
+            pr = self.run_topo(f'topo_validate_bundle "{p}"\n')
+            self.assertNotEqual(pr.returncode, 0, label)
+            with self.assertRaises(S.StageError, msg=label):
+                S.parse(json.dumps(doc).encode(), base_dir=base)
+        big = os.path.join(self.t, "big.json")                                          # oversize
+        open(big, "w").write(" " * (S.MAX_BUNDLE + 1))
+        self.assertNotEqual(self.run_topo(f'topo_validate_bundle "{big}"\n').returncode, 0)
+        self.assertEqual(self.run_topo(f'topo_validate_bundle "{out}"\n').returncode, 0)
+
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("ssh-keygen") and shutil.which("flock"), "bash, ssh-keygen and flock required")
 class StateLock(unittest.TestCase):
@@ -349,7 +545,7 @@ class StateLock(unittest.TestCase):
         self.k3s = os.path.join(self.t, "k3s")        # stands in for `k3s kubectl ...`: drops the leading "kubectl"
         open(self.k3s, "w").write(f'#!/bin/bash\nshift\nexec "{k}" "$@"\n'); os.chmod(self.k3s, 0o755)
         for n in ("token", "ca", "ak"):
-            open(os.path.join(self.t, n), "w").write(n + "\n")
+            open(os.path.join(self.t, n), "w").write(AK if n == "ak" else n + "\n")
         self.procs = []
         self.addCleanup(self.reap)
 
@@ -401,7 +597,7 @@ class StateLock(unittest.TestCase):
         for p in ps:
             _, err = p.communicate(timeout=120)
             self.assertEqual(p.returncode, 0, err)
-        self.assertEqual(len(os.listdir(os.path.join(self.fake, "secrets", "hoss-front"))), 4)
+        self.assertEqual(len(os.listdir(os.path.join(self.fake, "secrets", "hoss-front"))), 1)
         self.assertEqual([d for d in self.ident() if d.startswith(".new-")], [])
 
     def test_concurrent_add_and_remove_and_reconcile_complete(self):
@@ -411,7 +607,7 @@ class StateLock(unittest.TestCase):
         for p in ps:
             p.communicate(timeout=120)
             self.assertEqual(p.returncode, 0)
-        self.assertEqual(sorted(os.listdir(os.path.join(self.fake, "secrets", "hoss-front"))), ["front-20001", "front-20003"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.fake, "secrets", "hoss-front"))), ["front-bundle"])
         self.assertTrue(os.path.exists(os.path.join(self.state, "ident", "keep", "uid")))
 
     def hold_lock(self):

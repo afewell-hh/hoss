@@ -215,7 +215,22 @@ Bundle schema `hoss.front-bundle/v1` (JSON; duplicate/unknown keys, NaN and wron
 "gen" [A-Za-z0-9-]{8,64}, "authorized_keys": [1..16 unique plain ssh-ed25519/ssh-rsa keys, no options], "relay_key": <PEM>,
 "backend_host": DNS name, "backend_pin": "ssh-ed25519 AAAA...", "backend_user": optional, default "op"}]}`. Names/uids unique; names colliding with
 base-image accounts/groups and uids of base accounts, 19001 (transport) or 20000 are rejected. Backend port is fixed 2200.
-Producer (next slice, host orchestration): persist the front host key, publish the whole bundle atomically, and replace front + all
-backends together on any change (no live reload; routes are immutable per container lifetime). Not done here: host publication, change
-detection, manifests/replicas, installer wiring. Tests: `test_jumpbox_front_stage.py` (unit, unprivileged tmpdir, needs ssh-keygen),
-`test_jumpbox_front_runtime.py` (opt-in; the fixture now supplies only the bundle). Rollback: revert this commit.
+
+**Producer (implemented, UNINSTALLED; `host/hoss-topology`).** The per-UID `front-<uid>` route Secrets described in the earlier design
+notes above are SUPERSEDED: the host publishes ONE whole-snapshot Secret `front-bundle` (key `bundle.json`, labels `hoss.dev/front=true`
+and `hoss.dev/bundle=<first 48 hex of sha256>`) in ns `hoss-front`, mounted read-only at `/run/hoss/bundle` (static mount in
+`host/topology.yaml`; replicas stay 0). It is built with `jq` from durable root-only state only: per active identity (ordered by uid)
+name/uid/gen, the normalised authorized keys, the relay PRIVATE key, `backend_host = hjb-<name>-<uid>.hoss-backend.svc` and the strict
+`backend_pin` (backend host public key); plus the stable per-install front host key `$TOPO_STATE/front/hostkey` (generated once with
+`ssh-keygen`, root 0600 in a 0700 dir, reused across reconcile/restart, never regenerated if unusable, never in image/ISO/logs). No
+backend operator token/CA and no cluster credential is ever in the bundle. The producer validates the whole bundle (schema, 1..8
+identities, bounds, regexes mirroring `hoss_front_stage.parse`) before publication; the consumer stays the authority.
+Coordinated change: the front loads the bundle once (no live reload), so if the desired snapshot differs from the published sum (or
+`front/dirty` retry intent exists, or removals are pending) the host first writes `front/dirty`, withdraws the Secret, recycles the front
+and ALL backends and verifies them gone, re-creates backends, waits ready and only then publishes and verifies the new Secret and clears
+`dirty`. Any failed step returns non-zero with the intent durable; every add/remove/reconcile finishes pending removals before any
+republish. Unchanged reconcile: no teardown, no republish. Zero identities: the Secret is withdrawn and nothing is published (no empty
+bundle); later onboarding works. State lock, never-reused uids and unique removal tombstones are unchanged. Tests: `test_jumpbox_topology.py`
+(real producer output fed to the real `hoss_front_stage`, fake kubectl; unit-level, NOT runtime acceptance). Still not done: installer/host
+agent wiring, enabling replicas/hostPort, real-cluster/Flatcar acceptance. Rollback: revert the commit.
+Consumer tests: `test_jumpbox_front_stage.py` (unit, needs ssh-keygen); `test_jumpbox_front_runtime.py` (opt-in; fixture supplies only the bundle).

@@ -87,7 +87,15 @@ spec:
           volumeMounts:
             - {name: run, mountPath: /run}
             - {name: tmp, mountPath: /tmp}
+            # ONE whole-snapshot bundle (hoss.front-bundle/v1) published by hoss-topology; read once by hoss_front_stage at start.
+            # Static mount, no live reload: every change recycles the front. Secret absent => the pod cannot start (fail closed).
+            - {name: bundle, mountPath: /run/hoss/bundle, readOnly: true}
       volumes:
+        - name: bundle
+          secret:
+            secretName: front-bundle
+            defaultMode: 0400
+            items: [{key: bundle.json, path: bundle.json}]
         - name: run
           emptyDir: {medium: Memory, sizeLimit: 16Mi}
         - name: tmp

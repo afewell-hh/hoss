@@ -3,8 +3,13 @@
 # Not called by hoss-jumpbox, the installer or any unit. Sourceable for tests with HOSS_TOPO_SOURCE_ONLY=1 (kc may be predefined).
 #   hoss-topology add NAME UID TOKEN_FILE CA_FILE AUTHORIZED_KEYS_FILE   generate per-generation keys, stage, start backend, publish route LAST
 #   hoss-topology remove NAME                                             withdraw, recycle front + ALL backends, verify gone, re-apply the rest
-#   hoss-topology reconcile                                               idempotent re-apply of desired state (no teardown)
+#   hoss-topology reconcile                                               idempotent re-apply of desired state (no teardown when unchanged)
 # State (root-only, outside every operator-writable path): $TOPO_STATE/ident/<name>/{uid,gen,authorized_keys,relay,relay.pub,hostkey,hostkey.pub}
+#   and $TOPO_STATE/front/{hostkey (stable per-install front SSH host key, generated once, never regenerated), dirty (retry intent)}
+# Front publication: ONE whole-snapshot Secret `front-bundle` (key bundle.json, schema hoss.front-bundle/v1 = the contract consumed by
+# image/hoss_front_stage.py; documented in docs/appliance/JUMPBOX-ARCHITECTURE-CHECKPOINT.md). The front loads it once per container
+# lifetime (no live reload), so ANY change to the snapshot first withdraws it and recycles the front + ALL backends (verified gone),
+# and only then publishes the new snapshot. The bundle never contains backend operator tokens, CA or any admin credential.
 # Contract: ordering is checked step by step; ANY failure returns non-zero and nothing is published after a failed teardown.
 set -uo pipefail
 umask 077
@@ -17,11 +22,31 @@ WAIT=${HOSS_TOPO_WAIT:-90}; READY_WAIT=${HOSS_TOPO_READY_WAIT:-120}
 NAME_RE='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$'
 export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
 LOCK_WAIT=${HOSS_TOPO_LOCK_WAIT:-600}
+FRONT_DIR=$TOPO_STATE/front
+BUNDLE_SECRET=front-bundle; BUNDLE_SCHEMA=hoss.front-bundle/v1; MAX_BUNDLE=262144
+RESERVED_RE='^(root|bin|daemon|adm|lp|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|ftp|sshd|games|ntp|guest|nobody|smmsp|xfs|at|core|hoss-operators)$'
+KEY_RE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?$'
+TORN=0
 # fd 9 (the state lock) is closed for kubectl children so an orphaned child can never keep the lock alive.
 declare -F kc >/dev/null || kc() { timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl "$@" 9>&-; }
 tlog() { echo "hoss-topology: $*" >&2; }
 
-valid_ident() { [[ $1 =~ $NAME_RE ]] && [[ $2 =~ ^[1-9][0-9]{4,9}$ ]] && [ "$2" -ge 20001 ]; }
+valid_ident() { [[ $1 =~ $NAME_RE ]] && ! [[ $1 =~ $RESERVED_RE ]] && [[ $2 =~ ^[1-9][0-9]{4,9}$ ]] && [ "$2" -ge 20001 ] && [ "$2" -le 3999999999 ]; }
+
+# Validate + normalise an operator authorized_keys file to stdout: plain ssh-ed25519/ssh-rsa keys only (no options), 1..16 unique,
+# comments/blank lines dropped. Mirrors the consumer (hoss_front_stage.py) so a bad key is refused BEFORE any state is written.
+topo_norm_keys() {   # file
+  local l k
+  local -a keys=()
+  while IFS= read -r l || [ -n "$l" ]; do
+    case "$l" in ''|'#'*) continue;; esac
+    { [ "${#l}" -le 600 ] && [[ $l =~ $KEY_RE ]]; } || return 1
+    for k in "${keys[@]}"; do [ "$k" != "$l" ] || return 1; done   # duplicates refused
+    keys+=("$l")
+  done < "$1" || return 1
+  [ "${#keys[@]}" -ge 1 ] && [ "${#keys[@]}" -le 16 ] || return 1
+  printf '%s\n' "${keys[@]}"
+}
 
 # wait (bounded) until `get pods` of the selector is empty; any API error counts as NOT verified
 wait_gone() {   # ns selector
@@ -51,11 +76,12 @@ render() {   # name uid gen > file
   sed -e "s#@NAME@#$1#g" -e "s#@UID@#$2#g" -e "s#@GEN@#$3#g" "$ASSETS/backend.yaml.tmpl"
 }
 
-secret_apply() {   # ns name label=value file... (name=path pairs follow)
+secret_apply() {   # ns name "label=value [label=value]" --from-file=... (rendered manifests hold secrets: scratch lives in root-only state)
   local ns=$1 nm=$2 lab=$3; shift 3
-  local t; t=$(mktemp -d) || return 1
+  local t; t=$(mktemp -d "$TOPO_STATE/.tmp-XXXXXX") || return 1
+  # shellcheck disable=SC2086  # $lab is a space-separated list of safe label=value words
   kc create secret generic "$nm" -n "$ns" "$@" --dry-run=client -o yaml > "$t/a.yaml" && [ -s "$t/a.yaml" ] \
-    && kc label --local -f "$t/a.yaml" "$lab" -o yaml > "$t/b.yaml" && [ -s "$t/b.yaml" ] \
+    && kc label --local -f "$t/a.yaml" $lab -o yaml > "$t/b.yaml" && [ -s "$t/b.yaml" ] \
     && kc apply -f "$t/b.yaml" >/dev/null
   local rc=$?; rm -rf "$t"; return $rc
 }
@@ -74,6 +100,7 @@ topo_finish_pending() {
   done
   [ "${#pend[@]}" -gt 0 ] || return 0
   topo_teardown_all || { tlog "pending removal teardown incomplete: nothing published"; return 1; }
+  TORN=1   # front bundle withdrawn, front + all backends verified gone: the caller must not repeat the teardown
   for d in "${pend[@]}"; do
     b=$(basename "$d"); b=${b#.removed-}; n=${b%%.*}
     uid=$(cat "$d/uid") && valid_ident "$n" "$uid" || { tlog "pending removal state unreadable"; left=1; continue; }
@@ -112,34 +139,137 @@ backend_ready() {   # name
   return 1
 }
 
-# Route Secret is published LAST: relay key + strict pin of THIS generation's backend host key + front authorized key.
-topo_publish_route() {   # name
-  local n=$1 uid t pin
-  uid=$(ident_field "$n" uid) || return 1
-  t=$(mktemp -d) || return 1
-  pin=$(awk '{print $1, $2}' "$TOPO_STATE/ident/$n/hostkey.pub") || { rm -rf "$t"; return 1; }
-  [ -n "$pin" ] || { rm -rf "$t"; return 1; }
-  printf 'Host backend\n  HostName hjb-%s-%s.%s.svc\n  Port 2200\n  User op\n  IdentityFile /run/hoss/front/relay/%s.key\n  UserKnownHostsFile /run/hoss/front/relay/%s.kh\n  GlobalKnownHostsFile /dev/null\n  ConnectTimeout 8\n' \
-    "$n" "$uid" "$NSB" "$uid" "$uid" > "$t/conf" || { rm -rf "$t"; return 1; }
-  printf '[hjb-%s-%s.%s.svc]:2200 %s\n' "$n" "$uid" "$NSB" "$pin" > "$t/kh" || { rm -rf "$t"; return 1; }
-  secret_apply "$NSF" "front-$uid" hoss.dev/front=true --from-file=conf="$t/conf" --from-file=key="$TOPO_STATE/ident/$n/relay" \
-    --from-file=kh="$t/kh" --from-file=authorized_keys="$TOPO_STATE/ident/$n/authorized_keys"
-  local rc=$?; rm -rf "$t"; return $rc
+# Stable per-install front SSH host key: generated ONCE into root-only control state and reused for every reconcile/restart (operators
+# see the same front key across bundle changes). A present-but-unusable key fails closed; it is never silently regenerated.
+topo_front_hostkey() {
+  local k=$FRONT_DIR/hostkey t
+  mkdir -p "$FRONT_DIR" && chmod 0700 "$FRONT_DIR" || return 1
+  if [ -e "$k" ] || [ -L "$k" ]; then
+    { [ -f "$k" ] && [ ! -L "$k" ]; } || { tlog "front host key path is not a regular file; refusing"; return 1; }
+    ssh-keygen -y -P '' -f "$k" >/dev/null 2>&1 || { tlog "front host key unusable; refusing to regenerate"; return 1; }
+    return 0
+  fi
+  t=$(mktemp -d "$FRONT_DIR/.new-XXXXXX") || return 1
+  { ssh-keygen -q -t ed25519 -N '' -C hoss-front -f "$t/hostkey" && chmod 0600 "$t/hostkey" && sync \
+    && mv -T -n "$t/hostkey" "$k" && sync; } >/dev/null 2>&1 || { rm -rf "$t"; tlog "cannot create front host key"; return 1; }
+  rm -rf "$t"
+  ssh-keygen -y -P '' -f "$k" >/dev/null 2>&1 || { tlog "front host key unusable after creation"; return 1; }
 }
 
-# Re-create backends for all desired identities, wait ready, then publish their routes. Failure leaves routes unpublished.
+# "<uid> <name>" for every ACTIVE identity (tombstones/staging are dot-dirs and never listed), numerically sorted. Corrupt state fails closed.
+topo_ident_list() {
+  local d n u
+  for d in "$TOPO_STATE"/ident/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    { [ ! -L "${d%/}" ] && [ -f "$d/uid" ] && [ ! -L "$d/uid" ]; } && u=$(cat "$d/uid") && valid_ident "$n" "$u" || { tlog "identity state corrupt: $n"; return 1; }
+    printf '%s %s\n' "$u" "$n"
+  done | sort -n
+  [ "${PIPESTATUS[0]}" -eq 0 ]
+}
+
+# Structural validation of the whole bundle, mirroring hoss_front_stage.parse (the consumer stays the authority). \A..\z anchors:
+# jq/Oniguruma ^ and $ are not whole-string anchors.
+topo_validate_bundle() {   # file
+  local sz
+  sz=$(wc -c < "$1") && [ "$sz" -gt 0 ] && [ "$sz" -le "$MAX_BUNDLE" ] || { tlog "bundle empty or over $MAX_BUNDLE bytes"; return 1; }
+  jq -e --arg schema "$BUNDLE_SCHEMA" '
+    def re($r): type == "string" and test($r);
+    def pem: type == "string" and length <= 4096 and test("\\A-----BEGIN OPENSSH PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END OPENSSH PRIVATE KEY-----\n?\\z");
+    (keys == ["host_key", "identities", "schema"]) and .schema == $schema and (.host_key | pem)
+    and (.identities | type == "array" and length >= 1 and length <= 8)
+    and ((.identities | map(.name) | unique | length) == (.identities | length))
+    and ((.identities | map(.uid) | unique | length) == (.identities | length))
+    and all(.identities[];
+      (keys == ["authorized_keys", "backend_host", "backend_pin", "gen", "name", "relay_key", "uid"])
+      and (.name | re("\\A[a-z]([a-z0-9-]{0,29}[a-z0-9])?\\z"))
+      and (.uid | type == "number" and . == floor and . >= 20001 and . <= 3999999999)
+      and (.gen | re("\\A[A-Za-z0-9-]{8,64}\\z"))
+      and (.authorized_keys | type == "array" and length >= 1 and length <= 16 and ((unique | length) == length)
+           and all(.[]; length <= 600 and re("\\Assh-(ed25519|rsa) [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?\\z")))
+      and (.relay_key | pem)
+      and (.backend_host | re("\\A[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?\\z") and (contains("..") | not))
+      and (.backend_pin | re("\\Assh-ed25519 [A-Za-z0-9+/=]{20,200}\\z")))' "$1" >/dev/null \
+    || { tlog "bundle failed validation; nothing published"; return 1; }
+}
+
+# Build the WHOLE front snapshot (deterministic: sorted keys, identities by uid) from durable state only. Contains per-identity front
+# authorized keys, the relay PRIVATE key (front transport -> that backend only), the strict backend host pin and the front host key.
+# No backend operator token/CA, no cluster credential. Output is validated before it is returned.
+topo_build_bundle() {   # outfile
+  local out=$1 t uid n gen pin i=0
+  local -a parts=()
+  topo_front_hostkey || return 1
+  t=$(mktemp -d "$FRONT_DIR/.tmp-XXXXXX") || return 1
+  topo_ident_list > "$t/list" || { rm -rf "$t"; return 1; }
+  while read -r uid n; do
+    i=$((i+1))
+    gen=$(ident_field "$n" gen) && topo_norm_keys "$TOPO_STATE/ident/$n/authorized_keys" > "$t/ak.$i" \
+      && pin=$(awk 'NR == 1 && $1 == "ssh-ed25519" && NF >= 2 {print $1 " " $2}' "$TOPO_STATE/ident/$n/hostkey.pub") && [ -n "$pin" ] \
+      || { tlog "identity $n state incomplete or invalid; nothing published"; rm -rf "$t"; return 1; }
+    jq -n -S --arg name "$n" --argjson uid "$uid" --arg gen "$gen" --arg host "hjb-$n-$uid.$NSB.svc" --arg pin "$pin" \
+      --rawfile ak "$t/ak.$i" --rawfile relay "$TOPO_STATE/ident/$n/relay" \
+      '{name: $name, uid: $uid, gen: $gen, authorized_keys: ($ak | split("\n") | map(select(length > 0))), relay_key: $relay,
+        backend_host: $host, backend_pin: $pin}' > "$t/id.$i" || { rm -rf "$t"; return 1; }
+    parts+=("$t/id.$i")
+  done < "$t/list"
+  [ "$i" -ge 1 ] || { rm -rf "$t"; return 1; }
+  jq -s -S -c --arg schema "$BUNDLE_SCHEMA" --rawfile hk "$FRONT_DIR/hostkey" '{schema: $schema, host_key: $hk, identities: .}' "${parts[@]}" > "$t/bundle.json" \
+    && topo_validate_bundle "$t/bundle.json" && cp "$t/bundle.json" "$out" || { rm -rf "$t"; return 1; }
+  rm -rf "$t"
+}
+
+bundle_sum() { sha256sum "$1" | cut -c1-48; }   # 48 hex chars: fits a label value (<= 63)
+
+# Published state: prints "<secret>=<sum>" lines for every front-labelled Secret (empty = nothing published). API errors are failures.
+topo_published() {
+  kc get secrets -n "$NSF" -l hoss.dev/front=true -o 'jsonpath={range .items[*]}{.metadata.name}{"="}{.metadata.labels.hoss\.dev/bundle}{"\n"}{end}'
+}
+
+# The ONE front publication: whole snapshot, applied atomically as a single Secret object. Called only after the old snapshot was
+# withdrawn and the old front + all backends verified gone (or when nothing was published).
+topo_publish_bundle() {   # file sum
+  secret_apply "$NSF" "$BUNDLE_SECRET" "hoss.dev/front=true hoss.dev/bundle=$2" --from-file=bundle.json="$1" || return 1
+  [ "$(topo_published)" = "$BUNDLE_SECRET=$2" ] || { tlog "published bundle not verified"; return 1; }
+}
+
+# Reconcile desired state: finish pending removals, then (only if the snapshot changed or a retry is pending) withdraw + recycle front and
+# ALL backends, re-create backends, wait ready, and publish the new snapshot LAST. `front/dirty` is durable retry intent: written before the
+# first withdrawal of a change and cleared only after the new snapshot is published and verified. Unchanged => no teardown, no republish.
 topo_apply_all() {
-  local d n fail=0
+  local d n fail=0 t sum cur chg=0 df=$FRONT_DIR/dirty
   local -a names=()
+  TORN=0
   topo_finish_pending || return 1
+  mkdir -p "$FRONT_DIR" && chmod 0700 "$FRONT_DIR" || return 1
+  rm -rf "$TOPO_STATE"/.tmp-* "$FRONT_DIR"/.tmp-* "$FRONT_DIR"/.new-* 2>/dev/null  # stale scratch from an interrupted run (the lock is held)
   for d in "$TOPO_STATE"/ident/*/; do [ -d "$d" ] || continue; names+=("$(basename "$d")"); done
   [ "${#names[@]}" -le "$MAX_IDENTITIES" ] || { tlog "more than $MAX_IDENTITIES identities"; return 1; }
+  cur=$(topo_published) || { tlog "cannot read the published front bundle; nothing changed"; return 1; }
+  if [ "${#names[@]}" -eq 0 ]; then   # zero identities: no admission and no (invalid, empty) bundle
+    if [ -n "$cur" ] || [ -e "$df" ]; then
+      { : > "$df" && sync; } || return 1
+      [ "$TORN" = 1 ] || topo_teardown_all || return 1
+    fi
+    rm -f "$df"; return 0
+  fi
+  t=$(mktemp -d "$FRONT_DIR/.tmp-XXXXXX") || return 1
+  topo_build_bundle "$t/bundle.json" || { rm -rf "$t"; tlog "bundle build failed: nothing published"; return 1; }
+  sum=$(bundle_sum "$t/bundle.json") || { rm -rf "$t"; return 1; }
+  if [ "$cur" != "$BUNDLE_SECRET=$sum" ] || [ -e "$df" ]; then
+    chg=1
+    { : > "$df" && sync; } || { rm -rf "$t"; tlog "cannot persist retry intent"; return 1; }
+    if [ "$TORN" != 1 ]; then topo_teardown_all || { rm -rf "$t"; tlog "withdrawal incomplete: nothing published; retry pending"; return 1; }; fi
+  fi
   for n in "${names[@]}"; do topo_apply_backend "$n" || { tlog "backend apply failed for $n"; fail=$((fail+1)); }; done
-  [ "$fail" -eq 0 ] || { tlog "backend apply phase failed: nothing published"; return 1; }
-  for n in "${names[@]}"; do
-    backend_ready "$n" && topo_publish_route "$n" || { tlog "identity $n not published"; fail=$((fail+1)); }
-  done
-  [ "$fail" -eq 0 ]
+  [ "$fail" -eq 0 ] || { rm -rf "$t"; tlog "backend apply phase failed: nothing published"; return 1; }
+  for n in "${names[@]}"; do backend_ready "$n" || { tlog "backend $n not ready"; fail=$((fail+1)); }; done
+  [ "$fail" -eq 0 ] || { rm -rf "$t"; tlog "backends not ready: nothing published"; return 1; }
+  if [ "$chg" -eq 1 ]; then
+    topo_publish_bundle "$t/bundle.json" "$sum" || { rm -rf "$t"; tlog "bundle publication failed; retry pending"; return 1; }
+    { rm -f "$df" && sync; } || { rm -rf "$t"; return 1; }
+  fi
+  rm -rf "$t"
 }
 
 # A uid is reserved by ANY durable identity dir (active, or retained .removed-*), whether or not a pod exists. Unreadable/corrupt state
@@ -162,6 +292,7 @@ topo_add() {   # name uid token ca authorized_keys
   local n=$1 uid=$2 tok=$3 ca=$4 ak=$5 t gen cnt out
   valid_ident "$n" "$uid" || { tlog "invalid identity"; return 1; }
   [ -s "$tok" ] && [ -s "$ca" ] && [ -s "$ak" ] || { tlog "missing token/ca/authorized_keys input"; return 1; }
+  topo_norm_keys "$ak" >/dev/null || { tlog "authorized_keys must hold 1..16 unique plain ssh-ed25519/ssh-rsa keys (no options); refusing"; return 1; }
   mkdir -p "$TOPO_STATE/ident" && chmod 0700 "$TOPO_STATE" "$TOPO_STATE/ident" || return 1
   [ ! -e "$TOPO_STATE/ident/$n" ] || { tlog "identity $n exists"; return 1; }
   topo_finish_pending || return 1
@@ -175,12 +306,14 @@ topo_add() {   # name uid token ca authorized_keys
   [ -n "$gen" ] || return 1
   t=$(mktemp -d "$TOPO_STATE/ident/.new-XXXXXX") || return 1
   { ssh-keygen -q -t ed25519 -N '' -C "hoss-relay-$uid" -f "$t/relay" && ssh-keygen -q -t ed25519 -N '' -C "hoss-backend-$uid" -f "$t/hostkey" \
-    && cp "$ak" "$t/authorized_keys" && printf '%s\n' "$uid" > "$t/uid" && printf '%s\n' "$gen" > "$t/gen"; } >/dev/null \
+    && topo_norm_keys "$ak" > "$t/authorized_keys" && printf '%s\n' "$uid" > "$t/uid" && printf '%s\n' "$gen" > "$t/gen"; } >/dev/null \
     || { rm -rf "$t"; return 1; }
   secret_apply "$NSB" "hjb-cred-$uid" hoss.dev/uid="$uid" --from-file=token="$tok" --from-file=ca.crt="$ca" \
-    --from-file=relay.pub="$t/relay.pub" --from-file=hostkey="$t/hostkey" --from-file=authorized_keys="$ak" || { rm -rf "$t"; return 1; }
+    --from-file=relay.pub="$t/relay.pub" --from-file=hostkey="$t/hostkey" --from-file=authorized_keys="$t/authorized_keys" || { rm -rf "$t"; return 1; }
   sync && mv "$t" "$TOPO_STATE/ident/$n" && sync || { rm -rf "$t"; return 1; }
-  topo_apply_backend "$n" && backend_ready "$n" && topo_publish_route "$n"
+  # The new identity changes the front snapshot: apply_all withdraws the old one, recycles front + ALL backends, then publishes.
+  # State is already durable, so a failure here is simply retried by the next reconcile.
+  topo_apply_all
 }
 
 topo_remove() {   # name
