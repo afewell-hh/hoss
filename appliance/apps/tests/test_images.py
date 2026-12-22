@@ -446,7 +446,7 @@ class DirTransportCopyTests(unittest.TestCase):
         cache, im, *_ = self._env(conv)
         with self.assertRaises(AppsError) as c:
             bundle.fetch_image(im, ["argocd"], cache, offline=False)
-        self.assertIn("digest changed during copy", str(c.exception))
+        self.assertIn("copied platform manifest is not the pinned linux/amd64 manifest", str(c.exception))
         self.assertEqual([n for n in os.listdir(os.path.join(cache, "images"))], [], "nothing is published to the cache")
 
     def test_missing_blob_is_refused(self):
