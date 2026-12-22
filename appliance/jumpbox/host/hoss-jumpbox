@@ -28,19 +28,57 @@ wait_api() {
   die "Kubernetes API not ready"
 }
 
-refresh_operator() {   # subshell: a failing step fails this operator only
+refresh_operator() {   # subshell. Called in an `||` list, where errexit is IGNORED: every step is an explicit status check.
   (
-    set -euo pipefail
+    set -uo pipefail
     local n=$1 d=$2 ca=$3 tmp=$4
-    kc create serviceaccount "op-$n" -n "$NS" --dry-run=client -o yaml | kc apply -f - >/dev/null
-    kc create clusterrolebinding "hoss-op-$n" --clusterrole=hoss-operator --serviceaccount="$NS:op-$n" --dry-run=client -o yaml | kc apply -f - >/dev/null
-    kc create token "op-$n" -n "$NS" --duration="$TOKEN_TTL" > "$tmp/token"
-    printf '%s\n' "$ca" > "$tmp/ca.crt"
-    cp "$d/authorized_keys" "$tmp/authorized_keys"; cp "$d/uid" "$tmp/uid"
+    rm -f "$tmp/token" "$tmp/ca.crt" "$tmp/authorized_keys" "$tmp/uid" "$tmp/secret.yaml" "$tmp/secret.labeled.yaml"
+    kc create serviceaccount "op-$n" -n "$NS" --dry-run=client -o yaml > "$tmp/sa.yaml" || exit 1
+    kc apply -f "$tmp/sa.yaml" >/dev/null || exit 1
+    kc create clusterrolebinding "hoss-op-$n" --clusterrole=hoss-operator --serviceaccount="$NS:op-$n" --dry-run=client -o yaml > "$tmp/crb.yaml" || exit 1
+    kc apply -f "$tmp/crb.yaml" >/dev/null || exit 1
+    kc create token "op-$n" -n "$NS" --duration="$TOKEN_TTL" > "$tmp/token" || exit 1
+    [ -s "$tmp/token" ] || exit 1                      # never publish a Secret without a freshly minted token
+    printf '%s\n' "$ca" > "$tmp/ca.crt" || exit 1
+    [ -s "$tmp/ca.crt" ] || exit 1
+    cp "$d/authorized_keys" "$tmp/authorized_keys" || exit 1
+    cp "$d/uid" "$tmp/uid" || exit 1
+    # Each stage writes a file and is checked BEFORE the next runs, so a failed stage can never feed a partial Secret to apply.
     kc create secret generic "op-$n" -n "$NS" --from-file=token="$tmp/token" --from-file=ca.crt="$tmp/ca.crt" \
-      --from-file=authorized_keys="$tmp/authorized_keys" --from-file=uid="$tmp/uid" --dry-run=client -o yaml \
-      | kc label --local -f - hoss.dev/operator=true "hoss.dev/operator-name=$n" -o yaml | kc apply -f - >/dev/null
+      --from-file=authorized_keys="$tmp/authorized_keys" --from-file=uid="$tmp/uid" --dry-run=client -o yaml > "$tmp/secret.yaml" || exit 1
+    [ -s "$tmp/secret.yaml" ] || exit 1
+    kc label --local -f "$tmp/secret.yaml" hoss.dev/operator=true "hoss.dev/operator-name=$n" -o yaml > "$tmp/secret.labeled.yaml" || exit 1
+    [ -s "$tmp/secret.labeled.yaml" ] || exit 1
+    kc apply -f "$tmp/secret.labeled.yaml" >/dev/null || exit 1
   )
+}
+
+# Durable flush barrier around an atomic replace: data, rename, then the rename itself. Any failure is a failure of the caller.
+persist_replace() { sync && mv -f "$1" "$2" && sync; }
+
+# Reserve the next unix uid durably (counter flushed) BEFORE any operator state is published. Result in $RESERVED.
+# Fails closed on unreadable/corrupt/missing counters when existing or retired identities make initialization unsafe.
+reserve_uid() {
+  local f v max=20000 have=0 next
+  for f in "$OPS"/*/uid "$STATE"/retired/*.uid; do
+    [ -e "$f" ] || continue
+    have=1
+    v=$(cat "$f") || { echo "hoss-jumpbox: cannot read allocated uid state" >&2; return 1; }
+    [[ $v =~ ^[0-9]+$ ]] || { echo "hoss-jumpbox: corrupt allocated uid state" >&2; return 1; }
+    if [ "$v" -gt "$max" ]; then max=$v; fi
+  done
+  if [ -e "$STATE/next-uid" ] || [ -L "$STATE/next-uid" ]; then
+    { [ -f "$STATE/next-uid" ] && [ ! -L "$STATE/next-uid" ]; } || { echo "hoss-jumpbox: next-uid is not a regular file" >&2; return 1; }
+    next=$(cat "$STATE/next-uid") || { echo "hoss-jumpbox: cannot read next-uid" >&2; return 1; }
+    { [[ $next =~ ^[0-9]+$ ]] && [ "$next" -ge 20001 ]; } || { echo "hoss-jumpbox: corrupt next-uid state" >&2; return 1; }
+    [ "$next" -gt "$max" ] || { echo "hoss-jumpbox: next-uid is not above already allocated uids" >&2; return 1; }
+  else
+    [ "$have" -eq 0 ] || { echo "hoss-jumpbox: next-uid is missing but operators/retired identities exist; refusing to reset the allocator" >&2; return 1; }
+    next=20001
+  fi
+  printf '%s\n' $((next+1)) > "$STATE/next-uid.new" || { rm -f "$STATE/next-uid.new"; return 1; }
+  persist_replace "$STATE/next-uid.new" "$STATE/next-uid" || { rm -f "$STATE/next-uid.new"; echo "hoss-jumpbox: could not persist uid reservation" >&2; return 1; }
+  RESERVED=$next
 }
 
 reconcile() {
@@ -108,9 +146,9 @@ add() {
   [ "$cnt" -ge 1 ] || { rm -rf "$d"; die "no public key found"; }
   # Every onboarding gets a NEW unix uid, including a name that returns after `remove`: a recreated identity must never share
   # a uid (credential ownership, home, leftover processes) with a previous generation. Retired uids are never reallocated.
-  local next; next=$(cat "$STATE/next-uid" 2>/dev/null || echo 20001)
-  [[ $next =~ ^[0-9]+$ ]] && [ "$next" -ge 20001 ] || { rm -rf "$d"; die "corrupt next-uid state"; }
-  echo "$next" > "$d/uid"; echo $((next+1)) > "$STATE/next-uid.new" && mv -f "$STATE/next-uid.new" "$STATE/next-uid"
+  RESERVED=""
+  reserve_uid || { rm -rf "$d"; die "uid reservation failed (nothing was onboarded)"; }
+  printf '%s\n' "$RESERVED" > "$d/uid" || { rm -rf "$d"; die "cannot write uid"; }
   mv "$d" "$OPS/$n"
   reconcile
 }
@@ -120,6 +158,7 @@ remove() {
   [[ $1 =~ $NAME_RE ]] || die "invalid operator name"
   [ -d "$OPS/$1" ] || die "no such operator"
   mkdir -p "$STATE/retired"; cp "$OPS/$1/uid" "$STATE/retired/$1.uid"   # uids are never reused for a different name
+  sync || die "could not persist uid retirement; operator not removed"
   rm -rf "${OPS:?}/$1"
   reconcile
 }

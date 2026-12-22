@@ -22,10 +22,10 @@ case "$1 $2" in
   "get secrets") ls "$S"; exit 0;;
   "get serviceaccount") exit 0;;
   "create token") [ "op-${FAIL_TOKEN:-}" = "$3" ] && exit 1; echo TOK; exit 0;;
-  "create secret") echo "SECRET ${4#op-}"; exit 0;;
+  "create secret") echo "SECRET ${4#op-}"; [ "op-${FAIL_SECRET:-}" = "$4" ] && exit 1; exit 0;;
   "create serviceaccount"|"create clusterrolebinding") echo NOOP; exit 0;;
-  "label --local") cat; exit 0;;
-  "apply -f") l=$(cat); case "$l" in "SECRET "*) echo x > "$S/${l#SECRET }";; esac; exit 0;;
+  "label --local") cat "$4"; exit 0;;
+  "apply -f") l=$(cat "$3"); case "$l" in "SECRET "*) echo x > "$S/${l#SECRET }";; esac; exit 0;;
   "delete secret") rm -f "$S/${3#op-}"; echo "$3" >> "$FAKE/deleted"; exit 0;;
   "delete serviceaccount"|"delete clusterrolebinding") exit 0;;
 esac
@@ -128,6 +128,92 @@ class HostAgent(unittest.TestCase):
         r = self.run_agent("add", "alice", self.keyf)
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(self.state, "operators", "alice")))
+
+    def test_failed_secret_stage_publishes_nothing(self):
+        for n in ("alice", "bob"):
+            self.assertEqual(self.run_agent("add", n, self.keyf).returncode, 0)
+        os.unlink(os.path.join(self.fake, "secrets", "bob"))
+        # `create secret` emits partial output and then fails: it must never reach `apply`
+        r = self.run_agent("reconcile", FAIL_SECRET="bob")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refresh failed for bob", r.stderr)
+        self.assertEqual(self.secrets(), ["alice"])
+
+    # --- durable uid reservation -------------------------------------------------------------------------------------
+    def fake_sync(self):
+        """PATH shim for `sync`: records the state at each barrier; fails when $FAKE/syncfail exists."""
+        b = os.path.join(self.t, "bin")
+        os.makedirs(b, exist_ok=True)
+        p = os.path.join(b, "sync")
+        open(p, "w").write(
+            '#!/bin/bash\n'
+            'S=%s\n'
+            'echo "new=$([ -e $S/next-uid.new ] && echo 1 || echo 0) counter=$(cat $S/next-uid 2>/dev/null) '
+            'ops=$(ls $S/operators 2>/dev/null | grep -v "^\\." | tr "\\n" ,)" >> "$FAKE/synctrace"\n'
+            '[ -e "$FAKE/syncfail" ] && exit 1\nexit 0\n' % self.state)
+        os.chmod(p, 0o755)
+        return dict(PATH=b + os.pathsep + os.environ["PATH"])
+
+    def trace(self):
+        f = os.path.join(self.fake, "synctrace")
+        return open(f).read().splitlines() if os.path.exists(f) else []
+
+    def test_reservation_flushed_before_operator_published(self):
+        r = self.run_agent("add", "alice", **self.fake_sync())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tr = self.trace()
+        # barrier 1: data flushed, rename not yet done; barrier 2: counter renamed; operator still unpublished at both
+        self.assertEqual(tr[0], "new=1 counter= ops=")
+        self.assertEqual(tr[1], "new=0 counter=20002 ops=")
+        self.assertEqual(self.uid("alice"), "20001")
+
+    def test_persistent_barrier_failure_onboards_nothing(self):
+        open(os.path.join(self.fake, "syncfail"), "w").close()
+        r = self.run_agent("add", "alice", **self.fake_sync())
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "operators", "alice")))
+        self.assertEqual(self.secrets(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "next-uid.new")))
+        left = [e for e in os.listdir(os.path.join(self.state, "operators")) if e.startswith(".new-")]
+        self.assertEqual(left, [])
+
+    def test_missing_counter_with_existing_operators_fails_closed(self):
+        self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)
+        os.unlink(os.path.join(self.state, "next-uid"))
+        r = self.run_agent("add", "bob", self.keyf)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refusing to reset", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "operators", "bob")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "next-uid")))   # never silently re-initialised to 20001
+
+    def test_missing_counter_with_only_retired_identities_fails_closed(self):
+        self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)
+        self.assertEqual(self.run_agent("remove", "alice").returncode, 0)
+        os.unlink(os.path.join(self.state, "next-uid"))
+        r = self.run_agent("add", "bob", self.keyf)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "operators", "bob")))
+
+    def test_unreadable_counter_fails_closed(self):
+        self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)
+        c = os.path.join(self.state, "next-uid")
+        os.unlink(c)
+        os.mkdir(c)   # not a regular file: cannot be read as a counter
+        r = self.run_agent("add", "bob", self.keyf)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "operators", "bob")))
+
+    def test_counter_not_above_allocated_uids_refused(self):
+        self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)
+        open(os.path.join(self.state, "next-uid"), "w").write("20001\n")   # stale counter would reuse alice's uid
+        r = self.run_agent("add", "bob", self.keyf)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "operators", "bob")))
+
+    def test_fresh_state_initialises_counter_once(self):
+        self.assertEqual(self.run_agent("add", "alice", self.keyf).returncode, 0)
+        self.assertEqual(self.uid("alice"), "20001")
+        self.assertEqual(open(os.path.join(self.state, "next-uid")).read().strip(), "20002")
 
 
 if __name__ == "__main__":
