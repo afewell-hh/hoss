@@ -149,3 +149,15 @@ The last two are opt-in (Docker, ~20 s and ~60 s). They use an unpinned `alpine:
 See the PR description for the acceptance-to-evidence map. Not run: offline QEMU install, a real reboot, `hostPort: 22` on a
 real Flatcar VM (the Docker k3s test proves the hostPort DNAT on k3s's CNI only), two real instances (the container test proves
 distinct host keys for two volumes), and the egress policy on the real appliance kernel.
+
+## Offline QEMU/Flatcar acceptance mode (opt-in, lead-run)
+
+`appliance/scripts/qemu_offline_boot_test.py --tests jumpbox --iso <jumpbox-mode ISO> --out <dir> --jumpbox-image-tar <tar> --jumpbox-image-sha256 <sha>`
+runs two real guests (A, B) offline. It aborts (no skip, no fallback) unless the tar matches the given sha256 **and** the ISO carries a
+byte-identical `hoss/artifacts/hoss-jumpbox-image.tar`; the guest's installed copy is hashed again. Default modes are unchanged.
+
+* Network: user-mode `restrict=on` (guest egress stays blocked) plus `hostfwd` bound to `127.0.0.1` only: jumpbox port 22 and host admin port 2222.
+* SSH: real client, key-only, bounded, `StrictHostKeyChecking=yes` against host keys read independently over the serial console (pod key from the data volume, node key from `/etc/ssh`). A host-key failure is an instrumentation fault, never counted as a refusal.
+* Proves per instance: operator vs host-admin ports, shipped kubectl/hhfctl versions, `hoss` context + `get nodes` Ready, Forbidden unauthorized operations (server-side dry-run for mutations), per-operator identity/uid/credential/home separation, host-admin remove / re-add / back-to-back replacement (fresh uid, clean home, old session ended before the replacement key is accepted, old key refused), marker/context/host-key/identity persistence across `reboot` and hard power-off; across instances: distinct host keys and cluster identities.
+* Evidence (`evidence.json`): ISO/image/source-tree/harness hashes, step results, redacted identity digests. Private keys live only in the 0700 lab temp dir; keys, passwords, hashes and JWT-shaped tokens are redacted; all guests and ssh helper processes are killed and reaped on success, failure and signal; outer watchdog `--max-seconds`.
+* Not covered: T8 secret-leak scan (run the default positive mode for that), real hardware, more than two instances. Whether `hhfctl --version`/`version` prints `0.148.2` is assumed, not yet observed; a mismatch fails with that exact step.

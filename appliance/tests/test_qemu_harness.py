@@ -1248,5 +1248,143 @@ class HistoryAndDeadlineTests(Base):
             gate.wait_ready = orig
 
 
+class JumpboxModeWiringTests(Base):
+    """#83 opt-in jumpbox mode: wiring, evidence and cleanup boundaries. Fixture-level only; NOT QEMU/Flatcar evidence."""
+
+    def test_default_netdev_has_no_forward_and_stays_restricted(self):
+        vm = self.lab.vm("d", "d.qcow2", "v.fd")
+        nd = _pairs(vm.args, "-netdev")
+        self.assertEqual(nd, ["user,id=n0,restrict=on"])
+
+    def test_forwards_are_loopback_only_and_keep_egress_blocked(self):
+        vm = self.lab.vm("j", "d.qcow2", "v.fd", fwd=[(2201, 22), (2202, 2222)])
+        (nd,) = _pairs(vm.args, "-netdev")
+        self.assertIn("restrict=on", nd)
+        self.assertEqual(nd.count("hostfwd="), 2)
+        for part in nd.split(",")[3:]:
+            self.assertTrue(part.startswith("hostfwd=tcp:127.0.0.1:"), part)
+        self.assertNotIn("0.0.0.0", nd)
+
+    def test_argument_gate(self):
+        v = gate.validate_jumpbox_args
+        self.assertIsNone(v("full", None, None))
+        self.assertIn("only valid", v("full", "x.tar", None))
+        self.assertIn("requires", v("jumpbox", None, None))
+        self.assertIn("requires", v("jumpbox", "x.tar", None))
+        self.assertIn("64", v("jumpbox", "x.tar", "abc"))
+        self.assertIn("not a file", v("jumpbox", "/nonexistent.tar", "a" * 64))
+        with tempfile.NamedTemporaryFile() as t:
+            self.assertIsNone(v("jumpbox", t.name, "a" * 64))
+
+    def test_image_must_match_pin_and_iso_no_skip(self):
+        with tempfile.TemporaryDirectory() as d:
+            tar = os.path.join(d, "i.tar")
+            open(tar, "wb").write(b"image")
+            with self.assertRaises(gate.InstrumentationError):
+                gate.verify_iso_image(self.lab, "unused.iso", tar, "0" * 64)   # pin mismatch
+            with self.assertRaises(gate.InstrumentationError):                  # ISO unreadable / no jumpbox artifact
+                gate.verify_iso_image(self.lab, os.path.join(d, "missing.iso"), tar, gate.sha256(tar))
+
+    def test_ssh_argv_is_strict_key_only_and_bounded(self):
+        a = gate.ssh_argv("/k", "/kh", 2201, "alice", "true")
+        j = " ".join(a)
+        for need in ("StrictHostKeyChecking=yes", "UserKnownHostsFile=/kh", "GlobalKnownHostsFile=/dev/null", "BatchMode=yes",
+                     "PasswordAuthentication=no", "IdentitiesOnly=yes", "IdentityAgent=none", "ConnectTimeout=10"):
+            self.assertIn(need, j)
+        self.assertNotIn("StrictHostKeyChecking=no", j)
+        self.assertEqual(a[-2:], ["alice@127.0.0.1", "true"])
+
+    def test_known_hosts_and_hostkey_parsing_are_strict(self):
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc"
+        self.assertEqual(gate.parse_pubkey_line(key + " root@x\n"), key)
+        for bad in ("", "\n", key + "\n" + key, "ssh-rsa AAAA x", "garbage", "ssh-ed25519"):
+            with self.assertRaises(gate.InstrumentationError, msg=bad):
+                gate.parse_pubkey_line(bad)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "kh")
+            gate.write_known_hosts(p, 2201, key)
+            self.assertEqual(open(p).read(), f"[127.0.0.1]:2201 {key}\n")
+
+    def test_host_key_failure_is_instrumentation_fault_not_a_refusal(self):
+        fake = [sys.executable, "-c", "import sys; sys.stderr.write('Host key verification failed.\\n'); sys.exit(255)"]
+        with self.assertRaises(gate.InstrumentationError):
+            gate.ssh_run(self.lab, fake)
+        deny = [sys.executable, "-c", "import sys; sys.stderr.write('alice@127.0.0.1: Permission denied (publickey).\\n'); sys.exit(255)"]
+        rc, out, err = gate.ssh_run(self.lab, deny)
+        self.assertTrue(gate.auth_denied(rc, err))
+        self.assertFalse(gate.auth_denied(1, "Permission denied"))
+        self.assertFalse(gate.auth_denied(255, "Connection refused"))
+
+    def test_ssh_timeout_is_bounded(self):
+        t0 = time.time()
+        rc, _, err = gate.ssh_run(self.lab, [sys.executable, "-c", "import time; time.sleep(60)"], timeout=1)
+        self.assertEqual(rc, 124)
+        self.assertLess(time.time() - t0, 15)
+
+    def test_forbidden_verdict_requires_forbidden_text_and_failure(self):
+        self.assertTrue(gate.forbidden_ok(1, 'Error from server (Forbidden): secrets is forbidden'))
+        self.assertFalse(gate.forbidden_ok(0, "forbidden"))
+        self.assertFalse(gate.forbidden_ok(255, "ssh: connect to host: Connection refused"))
+        self.assertFalse(gate.forbidden_ok(1, "Error: not found"))
+
+    def test_tokens_and_private_keys_are_redacted(self):
+        jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4eHh4eHgifQ.c2lnbmF0dXJl"
+        self.assertNotIn("eyJ", self.lab.redact("tok " + jwt))
+        priv = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZWQyNTUxOQ\n-----END OPENSSH PRIVATE KEY-----\n"
+        self.lab.secrets_.append(priv)
+        self.lab.secrets_.append(priv.splitlines()[1])
+        out = self.lab.redact("x " + priv + " y")
+        self.assertNotIn("b3BlbnNzaC1r", out)
+
+    def test_helper_processes_are_killed_and_reaped_on_failure(self):
+        procs = []
+
+        def body():
+            p = self.lab.popen([sys.executable, "-c", "import time; time.sleep(600)"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            procs.append(p)
+            raise RuntimeError("boom")
+        rc = gate.guarded(self.lab, body)
+        self.assertEqual(rc, 1)
+        self.assertIsNotNone(procs[0].poll())
+        self.assertFalse(pid_alive(procs[0].pid))
+        self.assertNotIn("teardown_failed", self.evidence())
+
+    def test_helper_processes_killed_on_signal_interrupt(self):
+        procs = []
+
+        def body():
+            procs.append(self.lab.popen([sys.executable, "-c", "import time; time.sleep(600)"]))
+            raise gate.Interrupted("signal 15")
+        self.assertEqual(gate.guarded(self.lab, body), 130)
+        self.assertFalse(pid_alive(procs[0].pid))
+
+    def test_seed_carries_operator_public_keys_only(self):
+        if not shutil.which("ssh-keygen") or not shutil.which("mkfs.vfat") or not shutil.which("mcopy") or not shutil.which("openssl"):
+            self.skipTest("seed tools not installed")
+        seed = self.lab.make_seed("s", operators=("alice", "bob"))
+        self.assertEqual(sorted(seed["op_keys"]), ["alice", "bob"])
+        for p in seed["op_keys"].values():
+            self.assertTrue(os.path.dirname(p).startswith(self.lab.tmp))
+            self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o600")
+        plain = self.lab.make_seed("t")
+        self.assertEqual(plain["op_keys"], {})
+
+    def test_source_tree_hash_changes_with_content(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "a"), "w").write("1")
+            h1 = gate.tree_sha256(d, ["a"])
+            open(os.path.join(d, "a"), "w").write("2")
+            self.assertNotEqual(h1, gate.tree_sha256(d, ["a"]))
+            with self.assertRaises(OSError):
+                gate.tree_sha256(d, ["missing"])
+
+    def test_loopback_ports_are_distinct(self):
+        p = gate.free_loopback_port()
+        self.assertNotEqual(p, gate.free_loopback_port(avoid=(p,)))
+        j = gate.Jb(self.lab, "x", {"op_keys": {}, "admin_key": "k"})
+        self.assertNotEqual(j.jb_port, j.adm_port)
+        self.assertEqual(j.fwd, [(j.jb_port, 22), (j.adm_port, 2222)])
+
+
 if __name__ == "__main__":
     unittest.main()
