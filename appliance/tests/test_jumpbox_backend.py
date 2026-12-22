@@ -161,7 +161,11 @@ class BackendEntry(unittest.TestCase):
         # fake `su` runs the -c script as the current user (the unit tier cannot switch uid); the fake kubectl blocks forever.
         # The deadline must come from `timeout` inside the script, not from the (capability-less) supervisor.
         b = os.path.join(self.t, "bin2"); os.makedirs(b)
-        open(os.path.join(b, "su"), "w").write('#!/bin/bash\nexec bash -c "$4"\n')
+        # faithful to the production call `su -s /bin/bash "$ACCT" -c SCRIPT`: parse -s SHELL, USER, -c SCRIPT (SCRIPT is $5, not $4);
+        # any other shape fails loudly so a wrong shim can never masquerade as timeout coverage
+        open(os.path.join(b, "su"), "w").write(
+            '#!/bin/bash\n[ "$1" = -s ] && [ "$#" -eq 5 ] && [ "$4" = -c ] || { echo "su shim: unexpected argv: $*" >&2; exit 97; }\n'
+            'exec "$2" -c "$5"\n')
         entered = os.path.join(self.t, "kubectl.entered")
         open(os.path.join(b, "kubectl"), "w").write(f'#!/bin/bash\necho $$ >> "{entered}"\nexec sleep 300\n')
         for n in ("su", "kubectl"):
