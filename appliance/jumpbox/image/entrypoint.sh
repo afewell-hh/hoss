@@ -289,12 +289,16 @@ start_sshd_limited() {   # MUST be called in its own subshell: it execs sshd (so
 provision() {
   local n=$1 uid=$2 item=$3 tmp k
   home_slot_ok "$n" "$uid" || return 0   # nothing published for this operator until the host provides its bounded home
-  if [ ! -d "$DATA/home/$n.$uid" ]; then mkdir -p "$DATA/home/$n.$uid"; fi   # only reachable with HOSS_ALLOW_SHARED_HOME (fixtures)
-  home_mode_ok "$n" "$uid" || return 0   # before admission/publication
+  # Production: the host-provided slot always exists here (home_slot_ok refused otherwise). Fixture mode only (shared device) may
+  # lack it; it is then created AFTER admission, so a not-yet-admitted identity never leaves a home that ledger_init would read
+  # as pre-ledger legacy state.
+  local fixture_new=""
+  if [ ! -d "$DATA/home/$n.$uid" ]; then fixture_new=1; else home_mode_ok "$n" "$uid" || return 0; fi   # mode check before admission
   if [ -z "${UIDS[$n]:-}" ]; then
     identity_admit "$n" "$uid" "${WANTGEN[$n]:-}" || return 0   # nothing published for this operator
     UIDS[$n]=$uid; GEN[$n]=${WANTGEN[$n]:-}; rebuild_accounts
   fi
+  if [ -n "$fixture_new" ]; then mkdir -p "$DATA/home/$n.$uid" && home_mode_ok "$n" "$uid" || return 0; fi
   home_handover "$n" "$uid" || return 0   # still before any key/credential is published
   # credentials: root-owned dir/files, group = the operator's own gid, so only that operator (and root) can read them
   mkdir -p "$RUN/creds/$n"; chown "0:$uid" "$RUN/creds/$n"; chmod 0750 "$RUN/creds/$n"
@@ -336,6 +340,9 @@ fail_closed_restart() { local n; for n in "${!UIDS[@]}"; do withdraw "$n" "${UID
 if [ -n "${HOSS_SOURCE_ONLY:-}" ]; then return 0 2>/dev/null || exit 0; fi
 
 require_private_pid_ns
+# Shared /tmp is a quota bypass (outside every per-identity filesystem): operators get no write access to it. Their TMPDIR is
+# ~/.tmp on their own bounded home filesystem (set by the sshd ForceCommand wrapper hoss-session). Fail closed if not possible.
+chmod 0700 /tmp || { log "cannot restrict /tmp to root; refusing to start"; exit 1; }
 setup
 rebuild_accounts   # base accounts only (no operators yet) so sshd always has valid account files
 # First sync before sshd starts: the endpoint stays closed until at least the API answered once.

@@ -14,6 +14,7 @@ COPY tools/kubectl /usr/local/bin/kubectl
 COPY tools/hhfctl /usr/local/bin/hhfctl
 COPY sshd_config /etc/hoss/sshd_config
 COPY entrypoint.sh /usr/local/bin/hoss-entrypoint
-RUN chmod 0755 /usr/local/bin/kubectl /usr/local/bin/hhfctl /usr/local/bin/hoss-entrypoint
+COPY hoss-session /usr/local/bin/hoss-session
+RUN chmod 0755 /usr/local/bin/kubectl /usr/local/bin/hhfctl /usr/local/bin/hoss-entrypoint /usr/local/bin/hoss-session
 EXPOSE 2200
 ENTRYPOINT ["/usr/local/bin/hoss-entrypoint"]

@@ -12,6 +12,7 @@ PubkeyAuthentication yes
 PermitEmptyPasswords no
 PermitUserEnvironment no
 AllowGroups hoss-operators
+ForceCommand /usr/local/bin/hoss-session
 AllowTcpForwarding no
 AllowAgentForwarding no
 AllowStreamLocalForwarding no

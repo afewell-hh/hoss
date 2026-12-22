@@ -37,7 +37,7 @@ class K3s(unittest.TestCase):
         cls.home_vol = cls.id + "-home"
         cls.tmp = tempfile.mkdtemp(prefix="hossjb-k3s-")
         ctx = os.path.join(cls.tmp, "ctx"); os.makedirs(os.path.join(ctx, "tools"))
-        for f in ("Containerfile", "sshd_config", "entrypoint.sh"):
+        for f in ("Containerfile", "sshd_config", "entrypoint.sh", "hoss-session"):
             shutil.copy(os.path.join(JB, "image", f), ctx)
         shutil.copy(shutil.which("kubectl"), os.path.join(ctx, "tools", "kubectl"))   # glibc build: test layer adds gcompat
         open(os.path.join(ctx, "tools", "hhfctl"), "w").write("#!/bin/sh\necho hhfctl-stub\n")

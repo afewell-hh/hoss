@@ -641,6 +641,10 @@ class SyncPath(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "keys", "alice")))
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "creds", "alice", "token")))
 
+    def init_ledger(self):
+        """An already-initialised (empty) identity ledger, as on any installed appliance whose host created the slot first."""
+        open(os.path.join(self.data, "identities"), "w").write("# hoss-jumpbox identities v1\n")
+
     def published(self, name="alice"):
         return os.path.exists(os.path.join(self.run_dir, "keys", name)) or os.path.exists(os.path.join(self.run_dir, "creds", name, "token"))
 
@@ -753,6 +757,7 @@ class SyncPath(unittest.TestCase):
     def test_slot_mode_fixed_before_chown_and_before_publication(self):
         slot = os.path.join(self.data, "home", "alice.20001")
         os.makedirs(slot); os.chmod(slot, 0o755)          # freshly formatted ext4 root is 0755
+        self.init_ledger()                                 # the host-provided slot must not be mistaken for pre-ledger legacy state
         # chown shim records the mode AND whether the key was already published at the moment ownership transfers
         p = os.path.join(self.bin, "chown")
         open(p, "w").write(f'#!/bin/bash\ncase "$2" in *home/alice.20001) echo "chown mode=$(stat -c %a "$2") key=$([ -e "{self.run_dir}/keys/alice" ] && echo present || echo absent)" >> "{self.log}";; esac\nexit 0\n')
@@ -766,6 +771,7 @@ class SyncPath(unittest.TestCase):
     def test_unsafe_operator_owned_slot_is_refused(self):
         slot = os.path.join(self.data, "home", "alice.20001")
         os.makedirs(slot); os.chmod(slot, 0o755)
+        self.init_ledger()
         # stat shim: the slot already belongs to the operator (uid 20001) with mode 0755 -> cannot be repaired without FOWNER
         p = os.path.join(self.bin, "stat")
         real = shutil.which("stat")
@@ -818,7 +824,12 @@ class SyncPath(unittest.TestCase):
         s = open(self.SRC).read()
         for gone in ("reap_uid", "uid_alive", "pkill", "QUAR", "revoke_all"):
             self.assertNotIn(gone, s, gone)   # no uid scans / signals: PID 1 exit is the only teardown
-        self.assertLess(s.index("require_private_pid_ns\nsetup"), s.index("sshd -D"))
+        # invocation ordering (the helper DEFINITION that contains `sshd -D` precedes main, so compare the actual call sites)
+        main = s[s.index("\nrequire_private_pid_ns\n"):]
+        order = [main.index(x) for x in ("require_private_pid_ns\n", "chmod 0700 /tmp", "\nsetup\n", "until sync_once", "( start_sshd_limited ) &")]
+        self.assertEqual(order, sorted(order), "PID1 guard, /tmp restriction, setup and the first sync must all precede sshd")
+        self.assertEqual(main.count("( start_sshd_limited ) &"), 1)
+        self.assertEqual(s.count("exec /usr/sbin/sshd"), 1)
         self.assertIn("exit 70", s)
         pod = ManifestPosture.pod(ManifestPosture())
         self.assertIs(pod["shareProcessNamespace"], False); self.assertIs(pod["hostPID"], False)
@@ -864,3 +875,26 @@ class HostReadinessOrder(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TempStorageIsolation(unittest.TestCase):
+    """Shared /tmp must not be an operator-writable bypass of the per-identity filesystem limits (CODE 5014129377)."""
+
+    def test_session_wrapper_puts_tmpdir_on_the_operator_home(self):
+        with tempfile.TemporaryDirectory() as home:
+            w = os.path.join(JB, "image", "hoss-session")
+            env = dict(os.environ, HOME=home, SSH_ORIGINAL_COMMAND='echo "$TMPDIR"; test -d "$TMPDIR" && stat -c %a "$TMPDIR"')
+            r = subprocess.run(["bash", w], capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.split(), [os.path.join(home, ".tmp"), "700"])
+
+    def test_sshd_forces_the_wrapper_and_image_ships_it(self):
+        self.assertIn("ForceCommand /usr/local/bin/hoss-session", open(os.path.join(JB, "image", "sshd_config")).read())
+        cf = open(os.path.join(JB, "image", "Containerfile")).read()
+        self.assertIn("COPY hoss-session /usr/local/bin/hoss-session", cf)
+        self.assertIn("/usr/local/bin/hoss-session", cf.split("RUN chmod", 1)[1])
+        self.assertIn("hoss-session", open(os.path.join(JB, "image", "build-image.sh")).read())
+
+    def test_entrypoint_makes_tmp_root_only_and_fails_closed(self):
+        s = open(os.path.join(JB, "image", "entrypoint.sh")).read()
+        self.assertRegex(s, r"chmod 0700 /tmp \|\| \{[^}]*exit 1")

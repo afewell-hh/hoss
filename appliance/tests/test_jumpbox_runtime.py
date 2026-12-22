@@ -39,7 +39,7 @@ class Runtime(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix="hossjb-")
         ctx = os.path.join(cls.tmp, "ctx")
         os.makedirs(os.path.join(ctx, "tools"))
-        for f in ("Containerfile", "sshd_config", "entrypoint.sh"):
+        for f in ("Containerfile", "sshd_config", "entrypoint.sh", "hoss-session"):
             shutil.copy(os.path.join(IMGDIR, f), ctx)
         stub = "#!/bin/sh\ncase \"$1\" in get) cat /fixture/secrets.json || exit 1;; *) exec /usr/local/bin/kubectl-real \"$@\";; esac\n"
         open(os.path.join(ctx, "tools", "kubectl"), "w").write(stub)

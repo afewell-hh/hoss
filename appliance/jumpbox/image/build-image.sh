@@ -19,7 +19,7 @@ for t in KUBECTL HHFCTL; do
   [ "$got" = "${!s}" ] || { echo "$t digest mismatch: refusing to build" >&2; exit 3; }
 done
 ctx=$(mktemp -d); trap 'rm -rf "$ctx"' EXIT
-mkdir "$ctx/tools"; cp "$HERE/Containerfile" "$HERE/sshd_config" "$HERE/entrypoint.sh" "$ctx/"
+mkdir "$ctx/tools"; cp "$HERE/Containerfile" "$HERE/sshd_config" "$HERE/entrypoint.sh" "$HERE/hoss-session" "$ctx/"
 cp "$KUBECTL_FILE" "$ctx/tools/kubectl"; cp "$HHFCTL_FILE" "$ctx/tools/hhfctl"
 tag=localhost/hoss-jumpbox:appliance
 docker build --build-arg "BASE_IMAGE=$BASE_IMAGE" -f "$ctx/Containerfile" -t "$tag" "$ctx"
