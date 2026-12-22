@@ -1,0 +1,102 @@
+# HOSS jumpbox: per-identity backend pod architecture checkpoint (#83, option (a))
+
+Status: **DESIGN ONLY. Nothing in this document is implemented.** No source, manifest, installer or test is changed by this
+checkpoint. Current code (single pod, per-uid RLIMITs, per-slot loop homes) stays as is until a follow-up implementation push.
+Lead decision: option (a). Retained from the prior run: soft-before-hard `ulimit` ordering, fail-closed handling of an inaccessible
+surviving home slot before lost-ledger initialisation.
+
+## 1. Topology
+
+```
+operator --ssh:22--> [front pod: sshd "front"]  --ssh (relay key, pinned host key)--> [backend pod hjb-<name>-<uid>: sshd "back"] --> operator shell/workload
+                       hostPort 22, no shell                                           ClusterIP Service, one per identity
+host agent (root, Flatcar host) --kubectl--> creates/reconciles backend pods, Services, Secrets   (host admin sshd stays on 2222)
+```
+
+* Operator workloads run only in backend pods (never on the Flatcar host). Front pod runs no operator code.
+* Standard OpenSSH only (ssh client in `ProxyCommand`-free form: `ForceCommand` runs `ssh -W`-less plain `ssh` to the backend). No custom
+  protocol or crypto.
+
+## 2. Front pod
+
+| Item | Decision |
+|---|---|
+| Authentication | sshd publickey only. `AuthorizedKeysFile` = `/run/hoss/front/keys/%u` (root-owned, 0644, rebuilt by the front sync loop from the operator Secrets, as today). `AllowGroups hoss-operators`. |
+| Account model | One front uid per identity (same never-reused uid ledger). Shell `/usr/sbin/hoss-relay`, home `/nonexistent`, no writable home. |
+| What the front forbids | `ForceCommand /usr/sbin/hoss-relay`, `PermitTTY yes` (relayed), `AllowTcpForwarding no`, `X11Forwarding no`, `AllowAgentForwarding no`, `PermitTunnel no`, `PermitUserRC no`, `PermitUserEnvironment no`, `AcceptEnv` none, `restrict` on every key, `Subsystem` none (sftp/scp over the relay command only if the backend allows it). |
+| Relay | `hoss-relay` (fixed script, argv-free) does `exec ssh -F /run/hoss/front/relay/%u.conf -tt|-T backend -- "$SSH_ORIGINAL_COMMAND"`. Target host, user, port, key and known_hosts come ONLY from the control-owned per-uid file; nothing from env, argv or the command selects them. `SSH_ORIGINAL_COMMAND` is data passed to the backend sshd, executed only inside that user's backend. |
+| Relay config (per uid) | `HostName=<Service DNS/ClusterIP of that backend>`, `User=op`, `IdentityFile=/run/hoss/front/relay/<uid>.key`, `IdentitiesOnly yes`, `StrictHostKeyChecking yes`, `UserKnownHostsFile=/run/hoss/front/relay/<uid>.kh`, `GlobalKnownHostsFile=/dev/null`, `ForwardAgent no`, `ForwardX11 no`, `BatchMode yes`, `ConnectTimeout 10`, `ServerAliveInterval 5/Count 3`. |
+| TTY / commands | `ssh -tt` when the client requested a PTY, `-T` otherwise; interactive shell when no command; exit status propagated. |
+| Front sshd host key | Generated at first start on the front control PVC (`/data-front/hostkeys`), 0700 root, never in image/ISO; persisted across restarts (clients' known_hosts stay valid). |
+| File permissions | `/run/hoss/front/{keys,relay}` root:root 0755 / files 0640 root:`<uid>` group (per-uid gid) so only that identity's relay process reads its key/config/known_hosts; no operator-writable path; `/tmp` for the front is root-only 0700 emptyDir 8Mi (no shared operator temp). Rootfs read-only. |
+| Process/limit controls | Per-uid RLIMIT_NPROC hard = 8 and NOFILE hard = 64 for relay processes (set before `exec sshd`, soft-then-hard). Max active identities **N=8**, max sessions per identity **S=4** (sshd `MaxSessions 4`, `MaxStartups 16:30:32`). Worst case front processes: 8 ids x (4 sessions x ~2 procs(sshd child + relay ssh) ) = 64 plus ~10 control (PID 1, sync loop, sshd listener) -> **front pod PID limit 128** (74 expected max, 54 headroom reserved for control). |
+| Front pod resources | requests cpu 100m / mem 128Mi, limits cpu 500m / mem 256Mi. Separate from backends; control capacity reserved by pod-level cgroup, not by sharing. |
+| Capabilities | `CHOWN SETUID SETGID SYS_CHROOT` only (no KILL: teardown is the PID-1 restart as today). |
+| Reads | Front SA `hoss-front`: `get,list` on Secrets **named by label `hoss.dev/front=true` only in ns `hoss-jumpbox`** (routes+keys). No `pods/*`, no `create/delete/exec`, no cluster-wide verbs. |
+
+## 3. Backend pod (one per identity, Deployment replicas=1, Recreate, name `hjb-<name>-<uid>`)
+
+| Item | Decision |
+|---|---|
+| Created by | Host control agent (root, host) only. Front and backend SAs cannot create pods. |
+| Image | Same pinned jumpbox image, entrypoint mode `backend`: sshd on 2200 as non-login-privileged `op` uid, AllowUsers `op`, key-only, authorized key = the relay public key (only), no forwarding. Operator shell runs as the identity's own uid (setuid by sshd; caps SETUID/SETGID/SYS_CHROOT/CHOWN as today) — or fully unprivileged if feasible (open item B1). |
+| Backend host key | Generated at first backend start on its own slot volume control dir (not operator-writable, 0700 root); public key written to the control channel (pod annotation/`kubectl exec` is NOT used; see §5) so the host agent pins it into the front's `<uid>.kh`. |
+| Mounts | (1) own home slot only (`/data/home`, fixed-size, inode-limited ext4 slot of this uid), (2) own temp slot `emptyDir sizeLimit 64Mi` mounted `/tmp` (per-pod, so no shared operator temp), (3) projected credentials Secret `hjb-cred-<uid>` (this identity's token+CA+relay pubkey) read-only, root-owned. No `/data` control state, no other-user Secret, no `jumpbox-api` token (backend has no API credentials of its own; `automountServiceAccountToken false`, no RBAC). |
+| Resources | requests cpu 100m / mem 128Mi; limits cpu **500m**, memory **384Mi**, ephemeral-storage 128Mi. **PID limit 128 per pod** via kubelet `podPidsLimit` (installer-set, allowed) — separate cgroup per backend so one identity's fork/memory/CPU exhaustion cannot touch another backend or the front. In-pod RLIMIT_NPROC per op uid is retained as defense in depth. |
+| Admission numbers | Max identities **8** (matches front N). Aggregate backend limits 8 x 500m = 4 CPU, 8 x 384Mi = 3 GiB: node must offer these; the installer refuses jumpbox mode when allocatable cpu < 5 or mem < 5 GiB (reserve: front 0.5 CPU/256Mi, k3s/system rest). Ninth identity refused at `add` with a clear error. |
+| Network | NetworkPolicy: backend ingress TCP 2200 only from front pod label; egress only to API ClusterIP 443 + kube-dns (as today); front egress only to backends:2200 + API + DNS. Backends cannot reach each other or the front. |
+| API access of operator | Per-identity ServiceAccount token (`hoss-operator` ClusterRole, nodes read) delivered as the credential Secret, refreshed in place by the backend sync (§6). |
+
+## 4. RBAC and secrets (exact)
+
+* Host agent (host root, kubeconfig on host): creates `Deployment/Service/Secret/NetworkPolicy/PVC-or-PV` for backends, ServiceAccounts, bindings. Never exposed to pods.
+* `hoss-front` SA: Role in `hoss-jumpbox`: `secrets get,list` restricted by `resourceNames` is impractical for list; instead front Secrets live in a **separate namespace `hoss-front`** (routes: `front-<uid>` with relay key, known_hosts, authorized_keys, generation). RBAC: `secrets get,list` in `hoss-front` only. Operator-credential Secrets are in `hoss-jumpbox`, which `hoss-front` cannot read.
+* Backend pods: no SA permissions (`automountServiceAccountToken: false`); they read mounted Secret volumes (kubelet-projected, refreshed by kubelet, read-only).
+* Operator ClusterRole `hoss-operator`: unchanged (get/list/watch nodes).
+* Relay private key lives only in `hoss-front/front-<uid>` Secret and in front tmpfs; relay **public** key lives in the backend credential Secret. Keys are runtime generated per (identity, generation) by the host agent (`ssh-keygen -t ed25519` on host), never in the ISO or logs, never the caller's key.
+
+## 5. Control flow, readiness, persistence
+
+* **First boot:** host agent applies base manifests, then for each seeded operator: reserves uid (durable counter), generates relay key + generation id, creates credential Secret, front route Secret, backend Deployment+Service. Backend publishes its host public key through a one-shot **init container is not used**; instead the backend writes it to a ConfigMap-less channel: the host agent reads it with `kubectl exec` **from the host** (host admin credentials, allowed; the front never can) and writes `<uid>.kh` into the front route Secret. Front route is published (and sshd for that uid enabled) only after the pin exists. Front sshd starts listening only after the first successful sync (port 22 closed until then, as today).
+* **Readiness:** Front readiness = sync done + >=0 routes; per-identity availability = backend Deployment ready AND pin published; otherwise that identity's login gets an immediate `Permission denied` (route absent).
+* **Restart persistence:** Front control PVC (host key, identity/uid ledger, retired-uid ledger with durable-barrier semantics from today's entrypoint). Backend slot PVs persist homes. Retired homes preserved, never reused (uid never reused; slot dir `<name>.<uid>`). Host agent `next-uid`/retired logic unchanged.
+* **Credential refresh:** host agent timer (10 min) re-mints 1 h token and rewrites the credential Secret; kubelet projects it into the backend; same generation => **no restart**. Relay key rotates only on new generation.
+* **Outage/expiry:** Front keeps its existing wall-clock API-outage deadline (120 s since last successful list); on expiry front withdraws all keys/routes and exits PID 1 (all sessions drop), restart gated on first successful sync. Backend tokens expire at 1 h regardless. Backends with no credential Secret update keep working only for token lifetime; front refusing new logins is the access gate.
+
+## 6. Revocation / replacement ordering (all-sessions-drop contract preserved)
+
+On remove or generation replacement for identity X (host agent, in this order, each step checked, failure => abort without publishing replacement):
+1. Delete X's front route Secret and relay key (front sync sees it within <=5 s poll) -> front withdraws X's authorized key + route, then **exits PID 1** (existing coordinated all-sessions drop of the front). 
+2. Delete X's backend Deployment (and scale-0 wait) and **wait until its pods are gone** (`kubectl wait --for=delete`, bounded 60 s). Affected session pods = X's only; **other identities' backends are also recycled** to keep the contract of "all affected sessions drop": since all operator sessions traverse the front, the front restart drops every active session; other backends' shells survive only if their relay ssh dies — the front PID-namespace teardown kills every relay ssh, so their sessions end too. Backend pods of unaffected identities need not restart (their processes were reached only via killed relays; sshd on the backend terminates children when the relay connection drops). *Decision: do not additionally recycle unaffected backends; the observable contract (every session drops, reconnect only if still authorized) holds.* If review wants unaffected backend pods recycled for process-level cleanliness, that is a one-line option (rolling restart) listed under blockers.
+3. Only after steps 1-2 are verified: reserve new uid, generate new relay key/generation, create new backend and route.
+4. Retired uid recorded in the front ledger **before** step 3; failed API operations at any step leave X unpublished (fail closed); retry is idempotent by generation id.
+Old processes of the old generation are terminated (pod deleted and waited) before replacement admission, with uid never reused and old slot retained.
+
+## 7. Failure accounting
+
+| Failed op | Outcome |
+|---|---|
+| Secret delete fails | step 1 retried, removal returns non-zero, desired state already withdrawn locally (as today); nothing published |
+| Backend delete wait times out | replacement not created; operator stays absent; error reported |
+| Pin read fails | route not published; identity unreachable (fail closed) |
+| Ledger write fails | admission refused (as today) |
+| API outage | §5 front deadline |
+
+## 8. Test plan (no exhaustion repros)
+
+Inspect configured values (`podPidsLimit`, pod `resources`, cgroup `pids.max`, `memory.max`, `cpu.max` read from the node), bounded benign fixtures (login through the front, `id`, `echo`, TTY, command pass-through, forbidden forward/X11/rc attempts must fail, wrong host key must fail the relay, front has no pods/create RBAC via `kubectl auth can-i`), real SSH lifecycle (add/remove/replace ordering, all sessions drop, reconnect), reboot persistence, two VMs. Lead runs offline/Flatcar acceptance.
+
+## 9. Concrete remaining blockers / open items (not claimed solved)
+
+* **B1.** Whether the backend can run sshd + operator shells with no extra caps (fully unprivileged) is unproven; current plan keeps SETUID/SETGID/CHOWN/SYS_CHROOT like today.
+* **B2.** `kubelet podPidsLimit` must be set in the installer's k3s unit (`--kubelet-arg=pod-max-pids=128`); needs verification that the pinned k3s honors it and that cgroup v2 `pids.max` is exposed on the Flatcar guest.
+* **B3.** Host-agent `kubectl exec` host-key pin read requires the backend to be Running; ordering with pod start needs a bounded retry loop and fixture tests. An alternative (backend host key pre-generated by the host agent and delivered in the credential Secret) is simpler and avoids exec; I recommend it unless lead objects: then the Secret holds a private host key, readable only by that backend pod.
+* **B4.** Per-identity dynamic Deployments + Services increase host-agent complexity (reconcile diffing, orphan GC) and the single-pod `hostPort 22` front remains the only public port.
+* **B5.** CPU/memory aggregate numbers (8 x 500m/384Mi) need node-size admission in the installer (`allocatable` check), not yet designed in code.
+* **B6.** Interaction with existing per-slot loop-mounted home filesystems: each backend must mount exactly its slot; k3s `local` PVs per slot (or hostPath-free static PVs) needed — not yet written.
+* **B7.** Existing entrypoint, manifests, tests (`SyncPath`, runtime, k3s, QEMU harness) assume the single pod; all need rework. None of that is done here.
+* **B8.** No tests were run for this checkpoint (docs only).
+
+## 10. Rollback
+
+Revert this document's commit; no runtime behavior changes.
