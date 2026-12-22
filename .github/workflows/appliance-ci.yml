@@ -5,11 +5,13 @@ on:
     paths:
       - 'appliance/**'
       - '.github/workflows/appliance-ci.yml'
+      - '.github/scripts/front-smoke.py'
   push:
     branches: [main]
     paths:
       - 'appliance/**'
       - '.github/workflows/appliance-ci.yml'
+      - '.github/scripts/front-smoke.py'
   workflow_dispatch:
     inputs:
       real_flatcar_preflight:
@@ -116,6 +118,8 @@ jobs:
             --mount "type=bind,src=$HOSS_FRONT_PROOF/config,dst=/etc/hoss-front,readonly" \
             --mount "type=bind,src=$HOSS_FRONT_PROOF/tls,dst=/etc/hoss-front-tls,readonly" \
             "$front_image" caddy validate --config /etc/hoss-front/Caddyfile --adapter caddyfile
+      - name: Exercise real pinned front TLS, authentication and local backend routing
+        run: timeout --kill-after=10s 180s python3 .github/scripts/front-smoke.py
   appliance-tests:
     name: appliance tests
     # The repository's pinned actionlint predates the ubuntu-24.04 label.
