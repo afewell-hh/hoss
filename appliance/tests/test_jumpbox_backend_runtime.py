@@ -331,7 +331,7 @@ subjects: [{{kind: ServiceAccount, name: {cls.sa}, namespace: default}}]
         files.update(over)
         return [(k, v, 0o400) for k, v in files.items() if v is not None]
 
-    def start(self, tag, env=None, secret=None, wait=False):
+    def start(self, tag, env=None, secret=None, wait=False, prep=None):
         """Start one backend container shaped like the pod template. wait=True: it is expected to exit (bounded) and returns (name, rc, logs)."""
         cls = type(self)
         cls.n += 1
@@ -347,11 +347,15 @@ subjects: [{{kind: ServiceAccount, name: {cls.sa}, namespace: default}}]
         hold = nm + "-hold"
         cls._track("container", hold)
         r = sh("docker", "run", "-d", "--name", hold, "--label", cls.lbl, "--network", "none", "--read-only", "--cap-drop", "ALL",
+               *(["--cap-add", "CHOWN"] if prep else []),   # holder is fixture-only; the tested container's caps are unchanged
                "--security-opt", "no-new-privileges", "--pids-limit", "16", "--memory", "32m", "-v", f"{slot}:/s",
                "--entrypoint", "sleep", cls.image, "600")
         assert r.returncode == 0, "slot holder start failed"
         r = sh("docker", "exec", hold, "mkdir", "-p", "/s/.tmp")
         assert r.returncode == 0, "creating the slot .tmp failed"
+        if prep:   # retained operator-owned state placed in the slot BEFORE the backend starts (narrow, per-test)
+            r = sh("docker", "exec", hold, "sh", "-ec", prep)
+            assert r.returncode == 0, "preparing the retained slot state failed"
         e = {"HOSS_UID": str(UID), "HOSS_GEN": "gen0123456789"}
         e.update(env or {})
         cls._track("container", nm)
@@ -450,6 +454,47 @@ subjects: [{{kind: ServiceAccount, name: {cls.sa}, namespace: default}}]
         st = sh("docker", "exec", nm, "sh", "-c", "grep -E '^Cap(Eff|Bnd)' /proc/1/status").stdout.decode()
         self.assertEqual(st.count("00000000000400c1"), 2, st)
         self.ev["checks"]["valid_identity_real_api"] = "pass"
+
+    # ---- kubeconfig deadline across the REAL operator UID transition (production entry/image/caps; only the blocked object is injected) --
+    PROBE = ("for d in /proc/[0-9]*; do u=$(awk '/^Uid:/{print $2\":\"$3}' $d/status 2>/dev/null); "
+             "c=$(tr '\\0' ' ' < $d/cmdline 2>/dev/null); case \"$c\" in "
+             "*kubectl*config*) echo \"K $(basename $d) $u $(awk '/^CapEff/{print $2}' $d/status)\";; *sshd*) echo SSHD;; esac; done")
+
+    def test_blocked_kubeconfig_is_bounded_across_uid_transition(self):
+        # a retained operator-owned ~/.kube/config that is a FIFO with no writer: the real `kubectl config` open() blocks forever
+        prep = f"mkdir /s/.kube && mkfifo /s/.kube/config && chown -R {UID}:{UID} /s/.kube && chmod 0700 /s/.kube && chmod 0600 /s/.kube/config"
+        t0 = time.time()
+        nm = self.start("blk", env={"HOSS_KUBECONFIG_TIMEOUT": "50"}, prep=prep)     # per-call limit 10s
+        entered, op_caps, sshd_seen = None, None, False
+        while time.time() - t0 < 45:
+            out = sh("docker", "exec", nm, "sh", "-c", self.PROBE).stdout.decode()
+            sshd_seen = sshd_seen or "SSHD" in out
+            for ln in out.splitlines():
+                f = ln.split()
+                if len(f) == 4 and f[0] == "K" and f[2] == f"{UID}:{UID}":
+                    entered, op_caps = f[1], f[3]
+            if entered or sh("docker", "inspect", "--format", "{{.State.Running}}", nm).stdout.strip() != b"true":
+                break
+            time.sleep(0.3)
+        self.assertIsNotNone(entered, "the dropped-UID kubectl was never observed: not timeout coverage\n" + sh("docker", "logs", nm).stdout.decode()[-300:])
+        self.assertEqual(op_caps, "0000000000000000", "operator-UID command must hold no capabilities")
+        st = sh("docker", "exec", nm, "sh", "-c", "grep -E '^Cap(Eff|Bnd)' /proc/1/status").stdout.decode()
+        self.assertEqual(st.count("00000000000400c1"), 2, st)                         # exactly CHOWN SETUID SETGID SYS_CHROOT, no CAP_KILL
+        self.assertFalse(sshd_seen, "sshd must not exist while kubeconfig initialisation is blocked")
+        self.assertNotEqual(self.ssh(nm, "relay", "true", timeout=15).returncode, 0)    # nothing admitted while blocked
+        w = sh("timeout", "60", "docker", "wait", nm, timeout=90)
+        rc = int(w.stdout.decode().strip() or -1) if w.returncode == 0 else -1
+        dt = time.time() - t0
+        lg = sh("docker", "logs", nm)
+        logs = lg.stdout.decode() + lg.stderr.decode()
+        self.assertEqual(rc, 74, logs[-400:])                                          # bounded refusal: not a hang, not a pass
+        self.assertLess(dt, 50 + 15, "deadline not enforced within the configured bound")
+        self.assertNotIn("starting sshd", logs)
+        self.assertIn("cannot write the hoss kubeconfig", logs)
+        # su returned only after `timeout` killed the blocked kubectl in the operator context; PID 1 then exited, so the
+        # PID namespace (and any remaining subtree) is gone
+        self.assertEqual(sh("docker", "inspect", "--format", "{{.State.Running}}", nm).stdout.strip(), b"false")
+        self.ev["checks"]["blocked_kubeconfig_uid_transition"] = {"rc": rc, "seconds": round(dt, 1), "operator_capeff": op_caps}
 
     # ---- cleanup -----------------------------------------------------------------------------------------------------------------------
     @classmethod
