@@ -46,7 +46,9 @@ No NetBox, Tempo/Mimir, Fabric mutation or HA.
 ## 3. Endpoints and readiness (named checks, run on the node via `bin/hoss-apps-health.sh`)
 
 Ports follow the labapp observed contract C2/C3 as *mechanism defaults* (NodePorts bound on all node addresses; plaintext
-HTTP; put a firewall/TLS front in front if the node network is untrusted):
+HTTP, each with its own application login; put a firewall/TLS front in front if the node network is untrusted) for the four
+services that authenticate. **Loki is the exception: it has no authentication (`auth_enabled: false` is multi-tenancy
+off, not a login), so it is ClusterIP-only and has no port on the node network.**
 
 | Service | NodePort | Readiness check name | Probe |
 |---|---|---|---|
@@ -54,10 +56,29 @@ HTTP; put a firewall/TLS front in front if the node network is untrusted):
 | Argo CD | 30080 | `argocd-server-healthz` | `GET /healthz` = `ok` |
 | Grafana | 30300 | `grafana-api-health` | `GET /api/health` contains `"database":"ok"` |
 | Prometheus | 30090 | `prometheus-ready` | `GET /-/ready` |
-| Loki | 31000 (extra Service `loki-nodeport`) | `loki-ready` | `GET /ready` |
+| Loki | none (ClusterIP `loki.monitoring:3100`) | `loki-ready` | `GET /ready` through the kube-apiserver proxy |
 
 Output is `READY <service> <check> chart=<v> app=<v>`; any `NOT-READY` makes the exit code non-zero.
 Grafana datasource uids `prometheus` and `loki` (contract T2); Prometheus has the remote-write receiver on (T2/T3).
+#### Loki access and credential flow (actual, enforced)
+
+- In-cluster: Grafana reads `http://loki.monitoring.svc.cluster.local:3100` (datasource uid `loki`); pods in the cluster
+  can push/query (the cluster network is the trust boundary; no NetworkPolicy is added in #84).
+- From the node: only through the kube-apiserver service proxy, which requires the node's kubeconfig credential
+  (`/etc/rancher/k3s/k3s.yaml`, root-only). Read: `k3s kubectl get --raw "/api/v1/namespaces/monitoring/services/loki:3100/proxy/loki/api/v1/query_range?query=..."`.
+  Push: `k3s kubectl create --raw /api/v1/namespaces/monitoring/services/loki:3100/proxy/loki/api/v1/push -f body.json`.
+  `hoss-apps-health.sh` (inventory url `kube:/api/v1/...`) and `hoss-apps-proof.sh` use exactly this; there is no Loki credential
+  to store, rotate or print. An unauthenticated or untrusted network request has nothing to connect to.
+- Enforcement: the Loki inventory entry has `internal_only: true`; `render.check_internal_only` refuses, at build time, any
+  rendered Service of type NodePort/LoadBalancer, any `nodePort`/`externalIPs`, Ingress/HTTPRoute, `hostPort` or
+  `hostNetwork` for it, and the bundle ships no static NodePort manifest. Tests: `tests/test_render.py::InternalOnlyTests`,
+  `RealRenderTests.test_loki_is_cluster_internal`, `tests/test_node_scripts.py` (kube-proxy probe; apiserver refusal means NOT-READY;
+  no script/inventory mentions port 31000), `tests/test_inventory.py`.
+- **Contract impact (for the lead / #83):** the labapp contract C3 (Loki push/query on node port 31000 from outside the node)
+  is **not met** by this change. Remote log shippers need an authenticated front (a pinned proxy image with credentials, or
+  Promtail/Alloy inside the cluster pushing to the ClusterIP). That needs an additional pinned image and a design decision, so it is
+  not added here; until then there is no remote push path, by design rather than by omission.
+
 No course names, ports beyond the above, or credentials are baked in. The Grafana dashboard-loading sidecar (T1) is **not**
 enabled in #84 (no dashboards are in scope; enabling it adds an image and is a follow-up).
 
@@ -90,7 +111,12 @@ The builder (`hossapps bundle`) likewise refuses per service: chart hash mismatc
 (`[argocd] chart argo-cd-10.20.12 absent from cache and offline mode forbids fetching it`), an image not in the
 inventory, or an inventoried image the chart no longer renders. A failed build leaves no partial bundle.
 
-**Integrity boundaries (review threads 5009508667, 5009508676, 5009555139).**
+**Integrity boundaries (review threads 5009508667, 5009508676, 5009555139, 5009696769).**
+- *Chart cache is untrusted and not re-read.* `render.load_verified_chart` reads the cached chart once and hashes those
+  in-memory bytes against the inventory pin; `helm template` renders a private 0600 snapshot of exactly those bytes in a fresh
+  0700 temp dir (re-hashed, deleted afterwards), and `bundle` ships the same bytes, not a second read of the cache path. A cache
+  swap after verification cannot change what is rendered or shipped, and a swap between the hash check and the read is refused.
+  Tests: `tests/test_render.py::ChartSnapshotTests` (deterministic: swap during helm, swap before the read).
 - *Image cache is untrusted.* The only trust root is the inventory's index digest. Next to each cached archive the builder
   keeps the raw index (`<hex>.index.json`, from `skopeo inspect --raw`); on every use it re-hashes that index against the
   pin, derives the linux/amd64 platform digest from it, and requires the archive's single manifest to be exactly that

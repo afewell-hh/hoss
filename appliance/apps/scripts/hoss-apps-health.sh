@@ -2,6 +2,7 @@
 # Named readiness checks for the five appliance services. Exit 0 only when ALL are ready.
 # Usage: hoss-apps-health.sh [--wait SECONDS]   (reads $HOSS_APPS_DIR/inventory.json; HTTP on 127.0.0.1 only)
 set -uo pipefail
+export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
 APPS=${HOSS_APPS_DIR:-/var/lib/hoss/apps}
 INV="$APPS/inventory.json"
 wait=0
@@ -12,7 +13,11 @@ squash() { tr -d ' \t\r\n'; }
 while :; do
   bad=0; out=""
   while read -r svc check url expect chart app; do
-    body=$(curl -fsS --max-time 5 "$url" 2>/dev/null | squash) || body=""
+    if [[ $url == kube:/* ]]; then  # ClusterIP-only service: authenticated via the node's kubeconfig through the apiserver proxy
+      body=$("${HOSS_K3S:-/var/lib/hoss/bin/k3s}" kubectl get --raw "${url#kube:}" 2>/dev/null | squash) || body=""
+    else
+      body=$(curl -fsS --max-time 5 "$url" 2>/dev/null | squash) || body=""
+    fi
     if [[ $body == *"$(printf '%s' "$expect" | squash)"* ]]; then
       out+="READY $svc $check chart=$chart app=$app"$'\n'
     else

@@ -15,7 +15,7 @@ from . import render as rnd
 from .inventory import DIGEST_RE, image_by_name
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STATIC_MANIFESTS = ("00-namespaces.yaml", "10-loki-nodeport.yaml")
+STATIC_MANIFESTS = ("00-namespaces.yaml",)  # no Loki NodePort: Loki is ClusterIP-only (see docs/appliance/APPS.md section 3)
 NODE_FILES = {"scripts/hoss-apps-install.sh": "bin/hoss-apps-install.sh", "scripts/hoss-apps-health.sh": "bin/hoss-apps-health.sh", "scripts/hoss-apps-proof.sh": "bin/hoss-apps-proof.sh",
               "scripts/hoss-apps.service": "systemd/hoss-apps.service"}
 
@@ -174,11 +174,13 @@ def build(inv, out_dir, cache_dir, offline=False, with_images=True):
             shutil.copy(os.path.join(inv["_dir"], "manifests", m), os.path.join(out_dir, "manifests", m))
         manifests = {}
         for n, s in enumerate(inv["services"]):
-            text, chart = rendered[s["name"]]
+            text, chart_bytes = rendered[s["name"]]
             fn = f"{20 + n * 10}-{s['name']}.yaml"
             with open(os.path.join(out_dir, "manifests", fn), "w") as f:
                 f.write(text)
-            shutil.copy(chart, os.path.join(out_dir, "charts", os.path.basename(chart)))
+            # Ship the exact verified bytes that were rendered, not a second read of the shared cache.
+            with open(os.path.join(out_dir, "charts", f"{s['chart']['name']}-{s['chart']['version']}.tgz"), "wb") as f:
+                f.write(chart_bytes)
             manifests[s["name"]] = fn
         images = {}
         for name, (path, _, raw) in archives.items():

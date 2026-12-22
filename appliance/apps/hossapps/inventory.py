@@ -68,8 +68,10 @@ def validate(doc):
             if not s.get(k):
                 raise AppsError(n, f"missing {k}")
         rd = s["readiness"]
-        if not (rd.get("name") and str(rd.get("url", "")).startswith("http://127.0.0.1:") and rd.get("expect")):
-            raise AppsError(n, "readiness needs name, a 127.0.0.1 url and expect")
+        url = str(rd.get("url", ""))
+        # loopback HTTP, or "kube:/api/..." = an authenticated kube-apiserver request (used for ClusterIP-only services)
+        if not (rd.get("name") and (url.startswith("http://127.0.0.1:") or ".." not in url and re.match(r"^kube:/api/v1/namespaces/[a-z0-9-]+/services/[a-z0-9-]+:\d+/proxy/[A-Za-z0-9/_.-]*$", url)) and rd.get("expect")):
+            raise AppsError(n, "readiness needs name, a 127.0.0.1 or kube:/api/v1/... proxy url and expect")
         for i in s.get("images") or []:
             if i not in images:
                 raise AppsError(n, f"references image {i!r} that is not in the image inventory")

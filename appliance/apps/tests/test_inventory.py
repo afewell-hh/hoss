@@ -51,6 +51,15 @@ class InventoryTests(unittest.TestCase):
     def test_readiness_must_be_loopback(self):
         self.bad(lambda d: d["services"][0]["readiness"].update(url="http://example.com/healthz"), "[gitea]")
 
+    def test_loki_probe_is_authenticated_kube_proxy_not_a_port(self):
+        loki = inventory.load()["services"][4]
+        self.assertTrue(loki["readiness"]["url"].startswith("kube:/api/v1/namespaces/monitoring/services/loki:3100/proxy/"))
+        self.assertTrue(loki["internal_only"])
+
+    def test_kube_probe_must_be_a_service_proxy_path(self):
+        for url in ("kube:/api/v1/secrets", "kube:/api/v1/namespaces/a/services/b:1/proxy/../../x/y", "kube:/healthz", "kube:http://example.com"):
+            self.bad(lambda d, u=url: d["services"][4]["readiness"].update(url=u), "[loki]")
+
 
 if __name__ == "__main__":
     unittest.main()

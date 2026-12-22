@@ -7,8 +7,15 @@ set -euo pipefail
 K3S=${HOSS_K3S:-/var/lib/hoss/bin/k3s}
 export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
 STATE=${HOSS_PROOF_STATE:-/var/lib/hoss/apps-proof.json}
-GITEA=http://127.0.0.1:30001 PROM=http://127.0.0.1:30090 LOKI=http://127.0.0.1:31000
+GITEA=http://127.0.0.1:30001 PROM=http://127.0.0.1:30090
+# Loki has no authentication and is ClusterIP-only: every call goes through the kube-apiserver service proxy, so it needs
+# the node's kubeconfig credential (root on the appliance). There is no Loki port on the node network.
+LOKI_PROXY=/api/v1/namespaces/monitoring/services/loki:3100/proxy
 k() { "$K3S" kubectl "$@"; }
+loki_push() { k create --raw "$LOKI_PROXY/loki/api/v1/push" -f - >/dev/null; }   # JSON body on stdin
+loki_query() { # $1 = start ns, $2 = end ns
+  k get --raw "$LOKI_PROXY/loki/api/v1/query_range?query=%7Bjob%3D%22hoss-proof%22%7D&start=$1&end=$2"
+}
 sec() { k -n "$1" get secret "$2" -o "jsonpath={.data.$3}" | base64 -d; }
 gcurl() { # authenticated Gitea call; credential via stdin config, not argv
   local u p; u=$(sec gitea gitea-admin username); p=$(sec gitea gitea-admin password)
@@ -33,8 +40,7 @@ spec:
   syncPolicy: {automated: {prune: true, selfHeal: true}}
 APP
   marker=hoss-proof-$(date +%s)-$RANDOM; ts=$(date +%s)
-  curl -fsS --max-time 10 -H 'Content-Type: application/json' "$LOKI/loki/api/v1/push" \
-    -d "{\"streams\":[{\"stream\":{\"job\":\"hoss-proof\"},\"values\":[[\"$((ts*1000000000))\",\"$marker\"]]}]}" >/dev/null
+  printf '{"streams":[{"stream":{"job":"hoss-proof"},"values":[["%s","%s"]]}]}' "$((ts*1000000000))" "$marker" | loki_push
   sleep 20   # let Prometheus take at least one scrape after $ts
   jq -n --arg o "$o" --arg r "$repo" --arg c "$commit" --arg m "$marker" --argjson t "$ts" '{owner:$o,repo:$r,commit:$c,loki_marker:$m,ts:$t}' > "$STATE"
   chmod 600 "$STATE"; echo "seeded: repo=$o/$repo commit=${commit:0:12} loki_marker=$marker ts=$ts" ;;
@@ -45,7 +51,7 @@ verify)
   chk() { if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1"; rc=1; fi; }
   gitea_ok() { [ "$(gcurl "$GITEA/api/v1/repos/$o/$repo/commits?limit=50" | jq -r --arg c "$want" '[.[]|select(.sha==$c)]|length')" = 1 ]; }
   argo_ok()  { [ "$(k -n argocd get application hoss-proof -o jsonpath='{.status.sync.status}')" = Synced ] && [ "$(k -n default get cm hoss-proof -o jsonpath='{.data.marker}')" = persisted ]; }
-  loki_ok()  { [ "$(curl -fsS --max-time 20 -G "$LOKI/loki/api/v1/query_range" --data-urlencode 'query={job="hoss-proof"}' --data-urlencode "start=$(((ts-60)*1000000000))" --data-urlencode "end=$(((ts+3600)*1000000000))" | jq -r --arg m "$m" '[.data.result[].values[]|select(.[1]==$m)]|length')" -ge 1 ]; }
+  loki_ok()  { [ "$(loki_query "$(((ts-60)*1000000000))" "$(((ts+3600)*1000000000))" | jq -r --arg m "$m" '[.data.result[].values[]|select(.[1]==$m)]|length')" -ge 1 ]; }
   prom_ok()  { [ "$(curl -fsS --max-time 20 -G "$PROM/api/v1/query_range" --data-urlencode 'query=up{job="prometheus"}' --data-urlencode "start=$((ts-30))" --data-urlencode "end=$((ts+30))" --data-urlencode step=5 | jq -r '[.data.result[].values[]]|length')" -ge 1 ]; }
   chk "gitea repo $o/$repo has commit ${want:0:12}" gitea_ok
   chk "argo Application hoss-proof Synced, its ConfigMap present" argo_ok

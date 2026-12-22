@@ -263,6 +263,39 @@ class HealthScriptTests(unittest.TestCase):
         self.assertEqual(r.stdout.count("READY "), 5)
         self.assertIn("READY grafana grafana-ready chart=1.0.0 app=2.0", r.stdout)
 
+    def run_kube_health(self, k3s_body):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        k3s = os.path.join(tmp, "k3s")
+        with open(k3s, "w") as f:  # stand-in for the authenticated apiserver proxy: records the call, answers or fails
+            f.write('#!/bin/bash\necho "$*" >> "%s/calls"\n%s\n' % (tmp, k3s_body))
+        os.chmod(k3s, 0o755)
+        url = "kube:/api/v1/namespaces/monitoring/services/loki:3100/proxy/ready"
+        with open(os.path.join(tmp, "inventory.json"), "w") as f:
+            json.dump({"services": [{"name": "loki", "chart_version": "7.7.0", "app_version": "3.6.11",
+                                     "readiness": {"name": "loki-ready", "url": url, "expect": "ready"}}]}, f)
+        r = subprocess.run(["bash", os.path.join(SCRIPTS, "hoss-apps-health.sh")],
+                           env={**os.environ, "HOSS_APPS_DIR": tmp, "HOSS_K3S": k3s}, capture_output=True, text=True, timeout=30)
+        calls = open(os.path.join(tmp, "calls")).read() if os.path.exists(os.path.join(tmp, "calls")) else ""
+        return r, calls
+
+    def test_loki_ready_via_authenticated_kube_proxy_only(self):
+        r, calls = self.run_kube_health("echo ready")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("READY loki loki-ready chart=7.7.0 app=3.6.11", r.stdout)
+        self.assertEqual(calls.strip(), "kubectl get --raw /api/v1/namespaces/monitoring/services/loki:3100/proxy/ready")
+
+    def test_loki_unready_when_apiserver_refuses_the_request(self):
+        r, _ = self.run_kube_health("echo Unauthorized >&2; exit 1")  # no/invalid kube credential: no answer, so not ready
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NOT-READY loki loki-ready", r.stdout)
+
+    def test_no_script_or_manifest_opens_a_loki_port_on_the_node(self):
+        for rel in ("scripts/hoss-apps-health.sh", "scripts/hoss-apps-proof.sh", "scripts/hoss-apps-install.sh", "inventory.yaml"):
+            text = open(os.path.join(h.APPS, rel)).read()
+            self.assertNotIn("31000", text, rel)
+            self.assertNotIn("loki-nodeport", text, rel)
+
     def test_one_unready_service_fails_overall(self):
         r = self.run_health([("gitea", b'{"database":"ok"}'), ("loki", b"starting")])
         self.assertEqual(r.returncode, 1)

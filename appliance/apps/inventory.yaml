@@ -54,8 +54,9 @@ services:
     app_version: "3.6.11"          # image tag the chart actually deploys (chart appVersion label is 3.6.20)
     values: values/loki.yaml
     release: loki
+    internal_only: true            # no auth in Loki: ClusterIP only, reached through the authenticated kube-apiserver proxy
     images: [loki]
-    readiness: {name: loki-ready, url: "http://127.0.0.1:31000/ready", expect: "ready"}
+    readiness: {name: loki-ready, url: "kube:/api/v1/namespaces/monitoring/services/loki:3100/proxy/ready", expect: "ready"}
     required_secrets: []
     persistence: {pvc: storage-loki-0, size: 10Gi}
 images:

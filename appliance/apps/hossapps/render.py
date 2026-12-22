@@ -75,6 +75,29 @@ def find_images(node, out):
             find_images(v, out)
 
 
+def check_internal_only(name, docs):
+    """Services with no application-level authentication (Loki) must not be reachable from outside the cluster."""
+    def walk(n):
+        if isinstance(n, dict):
+            yield n
+            for v in n.values():
+                yield from walk(v)
+        elif isinstance(n, list):
+            for v in n:
+                yield from walk(v)
+    for d in docs:
+        kind = d.get("kind")
+        if kind == "Ingress" or kind == "HTTPRoute":
+            raise AppsError(name, f"chart renders {kind}; this service has no authentication and must stay cluster-internal")
+        if kind == "Service":
+            sp = d.get("spec") or {}
+            if sp.get("type", "ClusterIP") not in ("ClusterIP",) or sp.get("externalIPs") or any("nodePort" in p for p in sp.get("ports") or []):
+                raise AppsError(name, f"chart renders externally reachable Service {(d.get('metadata') or {}).get('name')!r}; this service has no authentication and must stay cluster-internal")
+        for n in walk(d):
+            if n.get("hostNetwork") or n.get("hostPort"):
+                raise AppsError(name, "chart exposes the service on the host network/port; this service has no authentication and must stay cluster-internal")
+
+
 def check_rendered(svc, docs, inv):
     """Raise AppsError unless the rendered objects use exactly the inventoried images and carry no credential material."""
     name = svc["name"]
@@ -94,6 +117,8 @@ def check_rendered(svc, docs, inv):
             for k, v in (d.get("stringData") or {}).items():
                 if LITERAL_CRED_RE.search(str(v)):
                     raise AppsError(name, f"rendered Secret {sn!r} key {k!r} contains a literal credential-like value")
+    if svc.get("internal_only"):
+        check_internal_only(name, docs)
     extra, missing = got - want, want - got
     if extra:
         raise AppsError(name, f"chart renders image(s) not in the pinned inventory: {sorted(extra)}")
@@ -101,16 +126,39 @@ def check_rendered(svc, docs, inv):
         raise AppsError(name, f"inventory lists image(s) the chart no longer renders: {sorted(missing)}")
 
 
+def load_verified_chart(svc, cache_dir, offline):
+    """Return the chart BYTES, read once and hashed in memory against the inventory pin.
+
+    The cache is shared/untrusted: a path that was hashed can be swapped before it is opened again. Everything after this
+    call (rendering, shipping) uses these bytes, never the cache path.
+    """
+    ch, name = svc["chart"], svc["name"]
+    path = fetch_chart(svc, cache_dir, offline)  # fetches when allowed; early hash check gives the cache-removal behaviour
+    with open(path, "rb") as f:
+        data = f.read()
+    got = hashlib.sha256(data).hexdigest()
+    if got != ch["sha256"]:
+        raise AppsError(name, f"chart {ch['name']}-{ch['version']} changed in the cache after verification (sha256 {got[:12]}..., pinned {ch['sha256'][:12]}...); refused")
+    return data
+
+
 def render(svc, inv, cache_dir, offline=False):
-    """Return (rendered_yaml_text, chart_path)."""
+    """Return (rendered_yaml_text, verified_chart_bytes). Helm renders a private 0600 snapshot of the verified bytes."""
     name = svc["name"]
     require_tool("helm", name)
-    chart = fetch_chart(svc, cache_dir, offline)
+    data = load_verified_chart(svc, cache_dir, offline)
     values = os.path.join(inv["_dir"], svc["values"])
     if not os.path.exists(values):
         raise AppsError(name, f"values file {svc['values']} is missing")
-    r = subprocess.run(["helm", "template", svc["release"], chart, "-n", svc["namespace"], "-f", values, "--include-crds"],
-                       capture_output=True, text=True)
+    with tempfile.TemporaryDirectory(prefix="hossapps-chart-") as td:  # mkdtemp: private 0700, not shared with the cache
+        snap = os.path.join(td, f"{svc['chart']['name']}-{svc['chart']['version']}.tgz")
+        fd = os.open(snap, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if sha256_file(snap) != svc["chart"]["sha256"]:  # the bytes helm will open are the pinned bytes
+            raise AppsError(name, "chart snapshot does not match the pin; refused")
+        r = subprocess.run(["helm", "template", svc["release"], snap, "-n", svc["namespace"], "-f", values, "--include-crds"],
+                           capture_output=True, text=True)
     if r.returncode != 0:
         raise AppsError(name, "helm template failed: " + r.stderr.strip().splitlines()[-1][:200] if r.stderr.strip() else "helm template failed")
     try:
@@ -118,4 +166,4 @@ def render(svc, inv, cache_dir, offline=False):
     except yaml.YAMLError:
         raise AppsError(name, "helm produced invalid YAML")
     check_rendered(svc, docs, inv)
-    return r.stdout, chart
+    return r.stdout, data
