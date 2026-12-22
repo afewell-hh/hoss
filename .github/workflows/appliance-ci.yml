@@ -6,12 +6,14 @@ on:
       - 'appliance/**'
       - '.github/workflows/appliance-ci.yml'
       - '.github/scripts/front-smoke.py'
+      - '.github/scripts/import-app-images.py'
   push:
     branches: [main]
     paths:
       - 'appliance/**'
       - '.github/workflows/appliance-ci.yml'
       - '.github/scripts/front-smoke.py'
+      - '.github/scripts/import-app-images.py'
   workflow_dispatch:
     inputs:
       real_apps_bundle:
@@ -165,6 +167,20 @@ jobs:
           PY
           tar -C "$bundle_out" -cf "$RUNNER_TEMP/hoss-apps-bundle.tar" .
           sha256sum "$RUNNER_TEMP/hoss-apps-bundle.tar" | tee "$RUNNER_TEMP/hoss-apps-bundle.sha256"
+      - name: Import all real archives into pinned k3s containerd
+        if: github.event_name == 'workflow_dispatch' && inputs.real_apps_bundle
+        run: |
+          set -Eeuo pipefail
+          timeout -k 15 600 python3 .github/scripts/import-app-images.py "$RUNNER_TEMP/hoss-apps-real" | tee "$RUNNER_TEMP/hoss-apps-import-report.jsonl"
+      - name: Clean up application import test containers
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.real_apps_bundle
+        run: |
+          set -Eeuo pipefail
+          for container in $(docker ps -a --format '{{.Names}}'); do
+            case "$container" in hossapps-import-*) docker rm -f -v "$container";; esac
+          done
+          remaining=$(docker ps -a --format '{{.Names}}' | awk '/^hossapps-import-/ {print}')
+          test -z "$remaining"
       - name: Retain unpublished application test input and provenance
         if: github.event_name == 'workflow_dispatch' && inputs.real_apps_bundle
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
@@ -174,6 +190,7 @@ jobs:
             ${{ runner.temp }}/hoss-apps-bundle.tar
             ${{ runner.temp }}/hoss-apps-bundle.sha256
             ${{ runner.temp }}/hoss-apps-build-manifest.json
+            ${{ runner.temp }}/hoss-apps-import-report.jsonl
           if-no-files-found: error
           retention-days: 3
   appliance-tests:
