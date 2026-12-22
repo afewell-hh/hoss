@@ -81,12 +81,50 @@ class EncodingTests(unittest.TestCase):
 
     def test_remote_write_body_carries_sorted_labels_and_sample(self):
         raw = rt.remote_write_body("hoss_rt_marker", {"marker": "abc123", "job": "hoss-rt"}, 1, 1700000000123)
-        for s in (b"__name__", b"hoss_rt_marker", b"job", b"hoss-rt", b"marker", b"abc123"):
-            self.assertIn(s, raw)
-        self.assertLess(raw.index(b"__name__"), raw.index(b"job"))
-        self.assertLess(raw.index(b"job"), raw.index(b"marker"))
-        self.assertIn(b"\x09" + struct.pack("<d", 1.0), raw)
-        self.assertEqual(raw[0], 0x0A)  # WriteRequest.timeseries, length-delimited
+
+        def varint(b, i):
+            n = shift = 0
+            while True:
+                c = b[i]
+                i += 1
+                n |= (c & 0x7F) << shift
+                shift += 7
+                if not c & 0x80:
+                    return n, i
+
+        def fields(b):  # -> [(field_number, wire_type, value)]; value is bytes for LEN, int for varint, bytes for 64-bit
+            out, i = [], 0
+            while i < len(b):
+                tag, i = varint(b, i)
+                f, wt = tag >> 3, tag & 7
+                if wt == 2:
+                    n, i = varint(b, i)
+                    out.append((f, wt, b[i:i + n]))
+                    i += n
+                elif wt == 0:
+                    v, i = varint(b, i)
+                    out.append((f, wt, v))
+                elif wt == 1:
+                    out.append((f, wt, b[i:i + 8]))
+                    i += 8
+                else:
+                    self.fail(f"unexpected wire type {wt}")
+            return out
+
+        top = fields(raw)
+        self.assertEqual([(f, wt) for f, wt, _ in top], [(1, 2)])  # WriteRequest.timeseries, length-delimited
+        series = fields(top[0][2])
+        labels = []
+        for f, wt, v in series:
+            if f == 1:  # TimeSeries.labels
+                kv = {ff: vv for ff, _, vv in fields(v)}
+                labels.append((kv[1].decode(), kv[2].decode()))
+        self.assertEqual(labels, [("__name__", "hoss_rt_marker"), ("job", "hoss-rt"), ("marker", "abc123")])
+        samples = [v for f, _, v in series if f == 2]
+        self.assertEqual(len(samples), 1)
+        sample = fields(samples[0])
+        self.assertEqual(sample[0], (1, 1, struct.pack("<d", 1.0)))  # Sample.value
+        self.assertEqual(sample[1], (2, 0, 1700000000123))           # Sample.timestamp (ms)
 
 
 class WrapperTests(StubTools):
