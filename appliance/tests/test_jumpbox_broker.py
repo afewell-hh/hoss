@@ -631,6 +631,79 @@ class AuxSupervision(Live):
         self.assertFalse(alive(pid))
 
 
+class FrontHarnessBookkeeping(unittest.TestCase):
+    """Docker-free checks of the frontend runtime harness' cleanup ownership rules (CODE 5016783185) and ssh argv."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("front_rt", os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_jumpbox_front_runtime.py"))
+        self.F = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.F)
+
+    def test_failed_enumeration_removes_nothing(self):
+        removed = []
+        n = self.F.remove_owned_containers(lambda: None, removed.append)     # enumeration failure (reported by the caller)
+        self.assertEqual((n, removed), (0, []))
+
+    def test_only_listed_owned_ids_are_removed_foreign_name_untouched(self):
+        removed = []
+        # the label-filtered listing contains only this run's container; a foreign container with a generated name is absent from it
+        n = self.F.remove_owned_containers(lambda: ["own1", "own2"], removed.append)
+        self.assertEqual((n, removed), (2, ["own1", "own2"]))
+        self.assertNotIn("hossjb-front-foreign", removed)
+        self.assertEqual(self.F.remove_owned_containers(lambda: [], removed.append), 0)
+
+    def test_cleanup_has_no_generated_name_fallback_and_front_removal_requires_ownership(self):
+        s = open(self.F.__file__).read()
+        c = s[s.index("def _cleanup("):s.index("# ----", s.index("def _cleanup("))]
+        self.assertNotIn("[cls.front, cls.be, cls.cl]", c)
+        self.assertIn('if ("container", cls.front) in cls.created', s)
+
+    def test_ssh_argv_terminates_options_before_destination(self):
+        F = self.F
+        fake_cls = type("FR", (), {"cl": "cl", "front": "fr"})
+        inst = fake_cls()
+        argv = F.FrontRuntime.sshargv(inst, 1, "-oProxyCommand=x; id")
+        i = argv.index("--")
+        self.assertEqual(argv[i + 1:], ["p1@fr", "-oProxyCommand=x; id"])
+
+
+class PtyResize(Live):
+    """Real PTY: a terminal size change must reach the broker-owned transport (which runs in its OWN session, so the tty's SIGWINCH
+    goes only to the front client). Benign shell/sleep only. Behavioural proof of the client->broker->transport resize path."""
+
+    def test_window_size_change_reaches_the_owned_transport(self):
+        import fcntl
+        import pty
+        import struct
+        import termios
+        out, ready = os.path.join(self.t, "size"), os.path.join(self.t, "ready")
+        self.script = ["/bin/sh", "-c", f'trap \'stty size > "{out}.tmp" && mv "{out}.tmp" "{out}"\' WINCH; echo up > "{ready}"; while :; do sleep 0.1; done']
+        self.start()
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+
+        def ctty():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)       # the pty is the client's controlling tty: its SIGWINCH goes to the client only
+        code = ("import importlib.util,sys\n"
+                f"s=importlib.util.spec_from_file_location('c',{os.path.join(JB, 'image', 'hoss_front_client.py')!r})\n"
+                "m=importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                f"sys.exit(m.run(sock_path={self.sock!r}, cmd=None))\n")
+        p = subprocess.Popen([sys.executable, "-c", code], stdin=slave, stdout=slave, stderr=slave, preexec_fn=ctty, close_fds=True)
+        os.close(slave)
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait()))
+        self.assertTrue(self.wait_for(lambda: os.path.exists(ready), 20), "transport did not start")
+        time.sleep(0.5)                                  # client installs its SIGWINCH handler right after the admission reply
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 132, 0, 0))
+        got = self.wait_for(lambda: os.path.exists(out) and open(out).read().split() == ["40", "132"], 15)
+        self.assertTrue(got, open(out).read() if os.path.exists(out) else "transport never observed a resize")
+        # and the signal went to THIS connection's transport group only: a second resize is observed again
+        os.unlink(out)
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 100, 0, 0))
+        self.assertTrue(self.wait_for(lambda: os.path.exists(out) and open(out).read().split() == ["50", "100"], 15))
+
+
 class FrontImagePlumbing(unittest.TestCase):
     """#83 step 4 source plumbing for the frontend image (ordinary collection; no docker). The real-image proof is opt-in
     (test_jumpbox_front_runtime.py)."""

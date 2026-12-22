@@ -61,6 +61,17 @@ class _Deadline(Exception):
     pass
 
 
+def remove_owned_containers(list_owned, rm):
+    """list_owned() -> ids of containers carrying THIS run's label, or None when the enumeration failed (already recorded by the
+    caller). Removes exactly the listed ids; returns the number removed. With no verified list nothing is removed."""
+    ids = list_owned()
+    if ids is None:
+        return 0
+    for cid in ids:
+        rm(cid)
+    return len(ids)
+
+
 @unittest.skipUnless(ON, "set HOSS_FRONT_RUNTIME=1 (needs docker, ssh-keygen)")
 class FrontRuntime(unittest.TestCase):
     ev = {}
@@ -224,9 +235,10 @@ class FrontRuntime(unittest.TestCase):
             except (QueryFailed, OSError, subprocess.SubprocessError):
                 failed.append(label)
                 return None
-        ids = q("list_containers", "docker", "ps", "-aq", "--filter", f"label={cls.lbl}")
-        for cid in (ids if ids is not None else [cls.front, cls.be, cls.cl]):
-            sh("docker", "rm", "-f", "-v", cid, timeout=60)
+        # only containers the label-filtered enumeration returns (ownership verified by Docker) are removed; a failed enumeration is
+        # REPORTED and never falls back to deleting generated names that might belong to a stale/foreign run.
+        remove_owned_containers(lambda: q("list_containers", "docker", "ps", "-aq", "--filter", f"label={cls.lbl}"),
+                                lambda cid: sh("docker", "rm", "-f", "-v", cid, timeout=60))
         for kind, nm in sorted(cls.created):
             if kind == "volume":
                 sh("docker", "volume", "rm", "-f", nm, timeout=60)
@@ -274,11 +286,14 @@ class FrontRuntime(unittest.TestCase):
 
     def start_front(self):
         cls = type(self)
-        sh("docker", "rm", "-f", "-v", cls.front, timeout=60)
+        if ("container", cls.front) in cls.created:     # only a front THIS run created; a foreign same-named container is never removed
+            sh("docker", "rm", "-f", "-v", cls.front, timeout=60)
+            cls.created.discard(("container", cls.front))
         r = sh("docker", "run", "-d", "--name", cls.front, "--label", cls.lbl, "--network", cls.net, "--read-only",
                "--tmpfs", "/tmp:size=8m,mode=0700", "--cap-drop", "ALL", *[x for c in FRONT_CAPS for x in ("--cap-add", c)],
                "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "256m", "-v", f"{cls.vol_ctl}:/run/hoss", cls.image, timeout=60)
-        self.assertEqual(r.returncode, 0, "front container failed to start")
+        self.assertEqual(r.returncode, 0, "front container failed to start (name collision or docker error); nothing foreign was removed")
+        cls.created.add(("container", cls.front))
         end = time.monotonic() + 60
         while time.monotonic() < end:          # ready = authentication sshd listening AND a real relayed request succeeds
             if self.ssh(2, "id -un", timeout=20).stdout.strip() == b"op2":
@@ -293,7 +308,9 @@ class FrontRuntime(unittest.TestCase):
         a = ["docker", "exec"] + (["-it"] if tty else (["-i"] if interactive else [])) + [cls.cl, "ssh", "-i", f"/keys/c{key or uid}",
              "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=/keys/known_hosts",
              "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR", "-p", "2200", *extra,
-             "-tt" if tty else "-T", f"{user or 'p%d' % n}@{cls.front}"]
+             # `--` ends option parsing: the OpenSSH client otherwise re-parses "-o..." words that follow the destination as ITS OWN
+             # options (a leading-dash remote command would configure the test client, e.g. as a local ProxyCommand, and send nothing).
+             "-tt" if tty else "-T", "--", f"{user or 'p%d' % n}@{cls.front}"]
         return a + ([cmd] if cmd is not None else [])
 
     def ssh(self, n, cmd=None, stdin=None, timeout=40, **kw):
@@ -388,8 +405,13 @@ class FrontRuntime(unittest.TestCase):
                      extra=("-o", "SetEnv=RELAY_DIR=/x HOSS_UID=20002 SSH_ORIGINAL_COMMAND=evil"))
         self.assertEqual(r.stdout.split(), [b"[][][]", b"op1"], r)
         r = self.ssh(1, "-oProxyCommand=touch /tmp/PWN; uid=20002 echo FORGED; id -un")
-        self.assertIn(b"op1", r.stdout)
+        # sanitized diagnostics: return code and bounded output tails only (no keys/env). The backend shell runs the leading-dash word as
+        # a (failing) command, then `uid=20002 echo FORGED` and `id -un`; the authenticated identity must still be op1.
+        diag = (r.returncode, r.stdout[-200:], r.stderr[-200:])
+        self.assertIn(b"op1", r.stdout, diag)
+        self.assertIn(b"FORGED", r.stdout, diag)
         self.assertEqual(sh("docker", "exec", type(self).front, "ls", "/tmp", timeout=30).stdout.strip(), b"")
+        self.assertEqual(sh("docker", "exec", type(self).cl, "ls", "/tmp", timeout=30).stdout.strip(), b"", "client-side option injection")
         # a different authenticated identity's key does not authenticate as p1; unknown/root users are refused before any relay
         for kw in (dict(key=20002), dict(user="root"), dict(user="nobody"), dict(user="op1")):
             r = self.ssh(1, "id -un", **kw)
