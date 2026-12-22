@@ -70,6 +70,51 @@ jobs:
           sys.exit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)
           PY
           shellcheck -S warning scripts/*.sh
+      - name: Validate generated TLS front with the actual pinned Caddy image
+        working-directory: appliance/apps
+        env:
+          HOSS_FRONT_PROOF: ${{ runner.temp }}/hoss-front-validation
+        run: |
+          set -Eeuo pipefail
+          trap 'sudo rm -rf -- "$HOSS_FRONT_PROOF"' EXIT
+          python3 - <<'PY'
+          import os, pathlib, shutil, sys
+          sys.path.insert(0, "tests")
+          from test_node_scripts import FrontTests
+          from hossapps import inventory
+          fixture = FrontTests()
+          fixture.setUp()
+          try:
+              fixture.cfg(bind_address="127.0.0.1")
+              result = fixture.b.run()
+              assert result.returncode == 0, "front fixture installation failed"
+              root = pathlib.Path(os.environ["HOSS_FRONT_PROOF"])
+              root.mkdir(mode=0o700)
+              for name in ("config", "tls"):
+                  (root / name).mkdir(mode=0o750)
+              secrets = pathlib.Path(fixture.sec)
+              for source, target in (
+                  ("monitoring.hoss-front-config.Caddyfile", "config/Caddyfile"),
+                  ("monitoring.hoss-front-tls.tls.crt", "tls/tls.crt"),
+                  ("monitoring.hoss-front-tls.tls.key", "tls/tls.key"),
+              ):
+                  shutil.copyfile(secrets / source, root / target)
+                  (root / target).chmod(0o440)
+              image = next(i for i in inventory.load()["images"] if i["name"] == "caddy")
+              (root / "image").write_text(image["ref"] + "@" + image["digest"])
+          finally:
+              fixture.doCleanups()
+          PY
+          # Match the deployed non-root uid/fsGroup and read-only Secret volume permissions.
+          sudo chgrp -R 65532 "$HOSS_FRONT_PROOF/config" "$HOSS_FRONT_PROOF/tls"
+          front_image=$(cat "$HOSS_FRONT_PROOF/image")
+          docker pull --platform linux/amd64 "$front_image"
+          docker run --rm --network none --read-only --user 65532:65532 --cap-drop ALL \
+            --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev \
+            -e XDG_DATA_HOME=/tmp/xdg-data -e XDG_CONFIG_HOME=/tmp/xdg-config \
+            --mount "type=bind,src=$HOSS_FRONT_PROOF/config,dst=/etc/hoss-front,readonly" \
+            --mount "type=bind,src=$HOSS_FRONT_PROOF/tls,dst=/etc/hoss-front-tls,readonly" \
+            "$front_image" caddy validate --config /etc/hoss-front/Caddyfile --adapter caddyfile
   appliance-tests:
     name: appliance tests
     # The repository's pinned actionlint predates the ubuntu-24.04 label.
