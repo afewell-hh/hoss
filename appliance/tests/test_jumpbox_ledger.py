@@ -634,7 +634,9 @@ case "$1 $2" in
     esac; exit 0;;
   "get secrets")
     parse "${@:3}"
-    case "$out" in *range*)
+    # only the owned-Secret "<name> <metadata.uid>" listing is intercepted; every other query (e.g. the frontend
+    # "<name>=<bundle label>" listing) is delegated faithfully to the base fake
+    case "$out" in *range*metadata.name*metadata.uid*)
       names=$("$BASE_K" get secrets -n "$ns" -l "$sel" -o name) || exit 1
       for l in $names; do b=${l#secret/}; [ -e "$S/secuid.$b" ] || cat /proc/sys/kernel/random/uuid > "$S/secuid.$b"; echo "$b $(cat "$S/secuid.$b")"; done
       exit 0;; esac;;
