@@ -657,7 +657,141 @@ def judge_never_ready(pod):
             "category": "entry_credential_validation_rejected"}
 
 
+def rotation_sample(state, name, to_epoch):
+    """One NON-SECRET observation of the production rotation's durable state. Existence checks only for the private proof (its content is
+    never opened); the nonsecret checkpoint and cred.state are key=value files. Read order matters for the judge: epoch, proof, checkpoint,
+    and the record last-but-checkpoint so that 'proof absent' always implies the checkpoint already existed at the checkpoint read."""
+    ident = os.path.join(state, "ident", name)
+    try:
+        epoch_ok = kv(open(os.path.join(ident, "cred.state")).read()).get("epoch") == str(to_epoch)
+    except OSError:
+        epoch_ok = False
+    rot = os.path.exists(os.path.join(state, "pending", f"{name}.rot"))
+    pdirs = [os.path.join(state, "pending-private", d) for d in sorted(os.listdir(os.path.join(state, "pending-private")))] \
+        if os.path.isdir(os.path.join(state, "pending-private")) else []
+    proof = any(os.path.exists(os.path.join(d, "old-epoch.token")) for d in pdirs)
+    ck = None
+    for d in pdirs:
+        p = os.path.join(d, "revoked.ckpt")
+        try:
+            ck = kv(open(p).read())
+            break
+        except OSError:
+            continue
+    return {"epoch_new": epoch_ok, "rot": rot, "proof": proof, "ckpt": ck is not None,
+            "ckpt_fields": ({k: ck.get(k) for k in ("name", "uid", "from_epoch")} if ck is not None else None), "private_dir": bool(pdirs)}
+
+
+def judge_rotation_observations(samples, name, uid, from_epoch):
+    """Verdict on time-ordered rotation_sample() dicts. Returns allowlisted booleans only; raises AssertionError on any ordering violation:
+    the old-credential proof may only disappear once the matching rejection checkpoint exists; the new epoch may only be committed after the
+    checkpoint with the proof gone; the rotation record/private directory may only disappear after the checkpoint was observed. A run in
+    which the checkpoint was never observed is INCONCLUSIVE and fails (never passes silently)."""
+    if not samples:
+        raise AssertionError("no rotation observations recorded")
+    seen_proof = seen_ckpt = seen_rot = False
+    committed_ok = None
+    for s in samples:
+        if seen_proof and not s["proof"] and not (s["ckpt"] or seen_ckpt):
+            raise AssertionError("old-credential proof disappeared before a revocation checkpoint existed")
+        if s["epoch_new"] and not (seen_ckpt or s["ckpt"]) :
+            raise AssertionError("new credential epoch committed before the revocation checkpoint")
+        if s["epoch_new"] and s["proof"]:
+            raise AssertionError("new credential epoch committed while the old-credential proof still existed")
+        if s["epoch_new"] and committed_ok is None:
+            committed_ok = True
+        if seen_rot and not s["rot"] and not seen_ckpt:
+            raise AssertionError("rotation record retired before a revocation checkpoint was observed")
+        if seen_rot and not s["private_dir"] and not seen_ckpt:
+            raise AssertionError("private rotation directory retired before a revocation checkpoint was observed")
+        if s["ckpt"]:
+            f = s["ckpt_fields"] or {}
+            if f.get("name") != name or f.get("uid") != str(uid) or f.get("from_epoch") != str(from_epoch):
+                raise AssertionError("revocation checkpoint does not describe this identity/epoch")
+        seen_proof |= s["proof"]; seen_ckpt |= s["ckpt"]; seen_rot |= s["rot"]
+    if not seen_ckpt:
+        raise AssertionError("revocation checkpoint never observed (inconclusive)")
+    if not seen_rot:
+        raise AssertionError("rotation record never observed (inconclusive)")
+    last = samples[-1]
+    if last["rot"] or last["private_dir"] or last["proof"]:
+        raise AssertionError("rotation intent/private evidence not retired after rotate returned")
+    return {"proof_observed_before_checkpoint": seen_proof, "checkpoint_observed": True, "proof_gone_only_after_checkpoint": True,
+            "new_epoch_committed_after_checkpoint": bool(committed_ok), "intent_retired_after_checkpoint": True, "samples": len(samples)}
+
+
+class RotationWatcher:
+    """Background poller (0.1 s) of rotation_sample() while the production `rotate` runs. Reads no credential."""
+
+    def __init__(self, state, name, to_epoch):
+        import threading
+        self.state, self.name, self.to = state, name, to_epoch
+        self.samples, self._stop = [], threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                self.samples.append(rotation_sample(self.state, self.name, self.to))
+            except OSError:
+                pass
+            self._stop.wait(0.1)
+
+    def __enter__(self):
+        self._t.start()
+        return self
+
+    def __exit__(self, *a):
+        self._stop.set()
+        self._t.join(10)
+        try:
+            self.samples.append(rotation_sample(self.state, self.name, self.to))
+        except OSError:
+            pass
+        return False
+
+
 class TopologyFixtureWiring(unittest.TestCase):
+    def test_rotation_judge_accepts_correct_order_and_rejects_violations(self):
+        def s(**k):
+            d = {"epoch_new": False, "rot": True, "proof": False, "ckpt": False, "ckpt_fields": None, "private_dir": True}
+            d.update(k)
+            if d["ckpt"] and d["ckpt_fields"] is None:
+                d["ckpt_fields"] = {"name": "dave", "uid": "20003", "from_epoch": "1"}
+            return d
+        good = [s(rot=False, private_dir=False), s(proof=True), s(proof=True, ckpt=True), s(ckpt=True), s(ckpt=True, epoch_new=True),
+                s(rot=False, private_dir=False)]
+        v = judge_rotation_observations(good, "dave", 20003, 1)
+        self.assertEqual(v["checkpoint_observed"], True)
+        self.assertTrue(v["new_epoch_committed_after_checkpoint"] and v["intent_retired_after_checkpoint"])
+        self.assertTrue(set(v) <= {"proof_observed_before_checkpoint", "checkpoint_observed", "proof_gone_only_after_checkpoint",
+                                   "new_epoch_committed_after_checkpoint", "intent_retired_after_checkpoint", "samples"})
+        bad = {
+            "proof gone early": [s(proof=True), s(), s(ckpt=True), s(rot=False, private_dir=False)],
+            "epoch before ckpt": [s(proof=True), s(epoch_new=True), s(ckpt=True), s(rot=False, private_dir=False)],
+            "epoch with proof": [s(proof=True, ckpt=True, epoch_new=True), s(rot=False, private_dir=False)],
+            "retired before ckpt": [s(proof=True), s(rot=False, private_dir=False)],
+            "never ckpt": [s(proof=True), s(proof=True)],
+            "wrong ckpt": [s(proof=True), s(ckpt=True, ckpt_fields={"name": "dave", "uid": "1", "from_epoch": "1"}), s(rot=False, private_dir=False)],
+            "not retired": [s(proof=True), s(ckpt=True), s(ckpt=True, epoch_new=True)],
+            "never rot": [s(rot=False, private_dir=False, ckpt=True), s(rot=False, private_dir=False)],
+            "empty": [],
+        }
+        for label, samples in bad.items():
+            with self.subTest(label):
+                with self.assertRaises(AssertionError):
+                    judge_rotation_observations(samples, "dave", 20003, 1)
+
+    def test_rotation_sample_reads_only_nonsecret_state(self):
+        import inspect
+        src = inspect.getsource(rotation_sample)
+        for_proof = src.split("proof = ")[1].split("ck = None")[0]
+        self.assertIn("os.path.exists", for_proof)
+        self.assertNotIn("open(", for_proof)
+        self.assertNotIn("read()", for_proof)
+        for banned in ('"relay"', '"hostkey"', '"token"'):
+            self.assertNotIn(banned, src)
+
     def test_query_failure_is_never_empty_or_absent(self):
         self.assertEqual(query_names(0, b""), [])
         self.assertEqual(query_names(0, b"secret/a\nsecret/b\n"), ["secret/a", "secret/b"])
@@ -1216,6 +1350,12 @@ class TopologyFixtureWiring(unittest.TestCase):
                         RUNTIME_TESTS.index("test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete"))
         self.assertLess(RUNTIME_TESTS.index("test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete"),
                         RUNTIME_TESTS.index("test_07_invalid_credential_never_ready_nothing_published"))
+        self.assertIn('self.topo("rotate", n, timeout=900)', body)          # production explicit rotation of the fixture identity only
+        self.assertIn("judge_rotation_observations(", body)
+        self.assertLess(body.index('self.topo("rotate"'), body.index('"delete", "--raw"'))
+        self.assertLess(body.index('self.topo("rotate"'), body.index('self.topo("remove", n)'))
+        self.assertEqual(body.count('self.topo("rotate"'), 1)
+        self.assertNotIn("PRODUCER_NAME_OTHER", body)
         self.assertEqual(sorted(RUNTIME_TESTS), sorted(set(RUNTIME_TESTS)))
         self.assertIn("producer", EVIDENCE_KEYS)
         self.assertNotIn(INVALID_IDENTITY[1], (20003,))                    # the allocator's next uid on a fresh run belongs to the producer case
@@ -1819,7 +1959,10 @@ class TopologyRuntime(unittest.TestCase):
         self.ev["lifecycle"] = lc
 
     def test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete(self):
-        """PRODUCER evidence (component level, NOT installed/offline/rotation/revocation acceptance). Prerequisites: tests 01-06.
+        """PRODUCER evidence (component level, NOT installed/offline acceptance). Prerequisites: tests 01-06. After the delivered-credential
+        check, production `rotate NAME` runs for ONLY this fixture identity: logical uid/gen/op/relay stay stable, epoch 1->2 with new
+        server UID receipts, old-epoch objects absent, the private proof/checkpoint order is observed (sanitized booleans, credentials never
+        read), the intent is retired only after verified publication, the new credential works over the real front, alice is preserved.
         Uses ONLY the production interface `add NAME AUTHORIZED_KEYS`: the helper allocates the uid, creates the owned ServiceAccount +
         ClusterRoleBinding, performs the real TokenRequest, enforces the server-granted expiry bounds, runs its own-SA/node-read gate and
         writes the Secret. No caller token/CA/uid is supplied. Checked: recorded UID receipts equal the live server UIDs and the exact
@@ -1883,6 +2026,70 @@ class TopologyRuntime(unittest.TestCase):
         self.assertEqual(a.get("who"), sa_user)
         self.assertTrue(a.get("nodes", "").startswith("Ready"))
         pr["delivered_credential_end_to_end"] = True
+        # 4b. PRODUCTION explicit rotation `rotate NAME` of ONLY this disposable fixture identity (never another target)
+        rc, _o, _e = self.ssh(n, "echo rotation-marker > /home/op/rot.marker")
+        self.assertEqual(rc, 0)
+        idf = lambda who, f: open(os.path.join(state, "ident", who, f)).read().strip()
+        before = {f: rd(f) for f in ("uid", "gen", "op", "ledger", "relay.pub", "sa.uid", "crb.uid")}
+        alice_before = {f: idf("alice", f) for f in ("uid", "gen")}
+        with RotationWatcher(state, n, 2) as watcher:
+            rr = self.topo("rotate", n, timeout=900)
+        self.assertEqual(rr.returncode, 0, "production rotate failed:\n" + rr.stderr[-800:])
+        pr["rotation_observations"] = judge_rotation_observations(watcher.samples, n, uid, 1)
+        # stable logical identity; epoch incremented; new server UID receipts
+        for f in ("uid", "gen", "op", "ledger", "relay.pub"):
+            self.assertEqual(rd(f), before[f], f)
+        self.assertNotEqual(rd("sa.uid"), before["sa.uid"])
+        self.assertNotEqual(rd("crb.uid"), before["crb.uid"])
+        old_sa, old_crb, old_user = sa_name, crb_name, sa_user
+        sa_name, crb_name, sa_user = f"op-{uid}-e2", f"hoss-op-{uid}-e2", f"system:serviceaccount:hoss-backend:op-{uid}-e2"
+        self.assertEqual(kv(open(os.path.join(ident, "cred.state")).read())["epoch"], "2")
+        self.assertEqual(rd("cred.epoch"), "2")
+        sa = self.kcj("get", "serviceaccount", sa_name, "-n", "hoss-backend")
+        crb = self.kcj("get", "clusterrolebinding", crb_name)
+        self.assertEqual(sa["metadata"]["uid"], rd("sa.uid"))
+        self.assertEqual(crb["metadata"]["uid"], rd("crb.uid"))
+        want["hoss.dev/epoch"] = "2"
+        for o in (sa, crb):
+            for k, v in want.items():
+                self.assertEqual(o["metadata"]["labels"].get(k), v, k)
+        self.assertEqual([(s["kind"], s["name"], s["namespace"]) for s in crb["subjects"]], [("ServiceAccount", sa_name, "hoss-backend")])
+        # old epoch's owned objects are absent (and were the recorded server objects, not merely same-named)
+        gone = lambda *a: (lambda x: x.returncode == 0 and not x.stdout.strip())(self.kc("get", *a, "--ignore-not-found", "-o", "name"))
+        self.assertTrue(gone("serviceaccount", old_sa, "-n", "hoss-backend"))
+        self.assertTrue(gone("clusterrolebinding", old_crb))
+        self.assertTrue(gone("serviceaccount", "-n", "hoss-backend", "-l", f"hoss.dev/uid={uid},hoss.dev/epoch=1"))
+        self.assertTrue(gone("clusterrolebinding", "-l", f"hoss.dev/uid={uid},hoss.dev/epoch=1"))
+        pr["rotation_old_epoch_objects_absent"] = True
+        cs = kv(open(os.path.join(ident, "cred.state")).read())
+        self.assertTrue(PRODUCER_TTL_MIN <= int(cs["granted_seconds"]) <= PRODUCER_TTL_MAX)
+        self.assertGreater(int(cs["server_expiry_wall"]), time.time())
+        # the pending intent and private evidence are gone after the verified publication
+        self.assertFalse(os.path.exists(os.path.join(state, "pending", f"{n}.rot")))
+        pp = os.path.join(state, "pending-private")
+        self.assertEqual(os.listdir(pp) if os.path.isdir(pp) else [], [])
+        pr["rotation_intent_retired"] = True
+        # new credential delivered through the real front: new own SA, node metadata read, stable host key (strict pin), home and relay
+        ok, attempts, _rc, cat = poll_ssh(lambda: self.ssh(n, "true"), 240, 5)
+        self.assertTrue(ok, f"rotated identity could not log in (attempts={attempts}, last_category={cat})")
+        rc, out, err = self.ssh(n, "echo who=$(kubectl --context hoss auth whoami -o jsonpath='{.status.userInfo.username}' 2>&1); "
+                                   "echo nodes=$(kubectl --context hoss get nodes --no-headers 2>&1 | awk '{print $2}' | tr '\\n' ,); "
+                                   "echo marker=$(cat /home/op/rot.marker); echo uid=$(id -u)")
+        self.assertEqual(rc, 0, err[-300:])
+        a = kv(out)
+        self.assertEqual(a.get("who"), sa_user)
+        self.assertNotEqual(a.get("who"), old_user)
+        self.assertTrue(a.get("nodes", "").startswith("Ready"))
+        self.assertEqual((a.get("marker"), a.get("uid")), ("rotation-marker", str(uid)))
+        self.assertTrue(can("list", "nodes") == "yes" and can("get", "secrets", "-A") == "no")
+        pr["rotated_credential_end_to_end"] = True
+        # the unrelated fixture identity is preserved and still served
+        self.assertEqual({f: idf("alice", f) for f in ("uid", "gen")}, alice_before)
+        rc, out, err = self.ssh("alice", "echo uid=$(id -u)")
+        self.assertEqual(rc, 0, err[-300:])
+        self.assertEqual(kv(out).get("uid"), str(alice_before["uid"]))
+        pr["rotation_unrelated_identity_preserved"] = True
+        pr["rotation_scope"] = "explicit single-identity rotate of the disposable fixture identity only; not plain-removal revocation, scheduled/batch rotation or all-identity validation"
         # 5. API DeleteOptions interoperability: a precondition with a WRONG uid is refused by the real server and mutates nothing
         bp = os.path.join(cls.fx, "tmp", f"deleteopts-{cls.run_id}.json")
         with open(bp, "w") as f:
@@ -1909,7 +2116,9 @@ class TopologyRuntime(unittest.TestCase):
         self.assertEqual(len(tomb), 1)
         self.assertTrue(os.path.exists(os.path.join(state, "ident", tomb[0], "cleaned")))
         pr["removed_objects_verified_absent"] = True
-        pr["limits"] = "component only: no rotation, token revocation proof, seed, systemd/installer, watchdog or audit; credential expiry is not refreshed"
+        pr["limits"] = ("component only: one explicit rotate of the disposable fixture identity (old-token rejection shown only through the production "
+                        "checkpoint, observed as sanitized booleans); no plain-removal revocation proof, scheduled/batch rotation, all-identity validation, "
+                        "seed, systemd/installer, watchdog or audit; credential expiry is not refreshed outside rotate")
         self.ev["producer"] = pr
 
     def test_07_invalid_credential_never_ready_nothing_published(self):

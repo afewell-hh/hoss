@@ -44,6 +44,20 @@ credential revocation/refresh/audit, installer/offline/reboot, eight-user capaci
 
 The runtime fixture reads each context's OWN `/proc/self/ns/pid` (frontend pod, both backend pods, the owned k3s container; plus a benign SSH `readlink` per operator) and requires all namespaces pairwise distinct and each operator to see its assigned backend's namespace. Evidence key `pid_namespaces` holds only inode ids. No cross-process /proc scanning. Unrun until the lead executes the topology runtime job; not installed isolation.
 
+## Producer add + explicit rotation (test_06b)
+
+`test_06b` runs the production `add NAME KEYS` (real TokenRequest, server UID receipts) and then, before its precondition-delete and removal
+steps, the production `rotate NAME` for ONLY that disposable fixture identity (`dave`). Required: uid/gen/op/ledger/relay.pub unchanged;
+epoch 1->2 with new SA/binding server UIDs matching the live objects and exact ownership labels; epoch-1 objects absent; granted lifetime within
+the helper's bounds; rotation record and `pending-private` empty after rotate returns; the new credential identifies `op-<uid>-e2`, reads node
+metadata through the real front, preserves the marker/home and the strictly pinned host key; alice's uid/gen are unchanged and she still logs in.
+Old-token rejection is shown ONLY through the production controller: a 0.1 s poller records non-secret booleans (existence of the private proof
+file — never opened — the nonsecret `revoked.ckpt` fields, `cred.state` epoch, record/private-dir presence) and `judge_rotation_observations`
+requires: proof disappears only once the matching checkpoint exists, the new epoch commits only after the checkpoint with the proof gone, and
+the intent is retired only after the checkpoint was observed. A run that never observes the checkpoint is inconclusive and fails. Evidence
+key `producer` holds booleans only. Not claimed: plain-removal revocation, scheduled/batch rotation, all-identity validation, installed/offline
+operation. Unrun by the implementer (no interpreter in the agent job); lead runs the diagnostic.
+
 ## Invalid-credential rejection (test_07)
 
 After tests 01-06 the fixture adds ONE fresh identity (`carol`, UID 20003, never the retired 20002) through the public `hoss-topology add`
