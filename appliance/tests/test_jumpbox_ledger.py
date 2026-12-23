@@ -1940,6 +1940,98 @@ class Rotation(unittest.TestCase):
         self.assertNotEqual(self.reconcile().returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(t, "cleaned")))
 
+    # -- CODE 5037965047 / 5037965055: removal proves the CURRENT committed credential; disposal persists dir removal before the record
+    #    (written unrun by the agent; synthetic own-identity fixtures, not a real API server) -----------------------------------------------
+    PUBLISH_KILL = 'eval "orig_$(declare -f topo_publish_bundle)"\ntopo_publish_bundle() { kill -KILL $$; }\n'
+    LOST_ACK = ('eval "orig_$(declare -f rot_put)"\n'
+                'rot_put() { if [ "$R_phase" = R6 ]; then kill -KILL $$; fi; orig_rot_put "$@"; }\n')   # killed after the commit, before the R6 ack
+
+    def receipt(self, t):
+        return dict(l.split("=", 1) for l in open(os.path.join(t, "rm.receipt")).read().split())
+
+    def committed_epoch2(self, lost_ack=False):
+        self.start("alice", "bob")
+        r = self.run_topo("topo_rotate alice\n", pre=self.LOST_ACK if lost_ack else self.PUBLISH_KILL)
+        self.assertEqual(r.returncode, -9, r.stderr)
+        self.assertEqual(self.phase(), "R4" if lost_ack else "R6")
+        self.assertEqual(self.rd("ident", "alice", "cred.epoch"), "2")
+
+    def test_removal_proves_the_committed_epoch2_credential_not_the_epoch1_checkpoint(self):
+        for lost_ack in (False, True):
+            with self.subTest(lost_ack=lost_ack):
+                self.setUp()
+                self.committed_epoch2(lost_ack)
+                self.flag("old_mode", "forbidden")                                                      # epoch-2 rejection NOT proven
+                mints = self.mints()
+                r = self.run_topo("topo_remove alice\n")
+                self.assertNotEqual(r.returncode, 0)
+                t = self.tomb()
+                for f in ("cleaned", "revoked", "rm.receipt"):
+                    self.assertFalse(os.path.exists(os.path.join(t, f)), f)                              # epoch-1 ckpt is no proof for epoch 2
+                self.assertTrue(os.path.exists(self.rot()))
+                self.assertEqual(self.routes(), [])                                                      # SSH withdrawal still done first
+                self.unflag("old_mode")                                                                  # recovered: explicit 401 for the epoch-2 token
+                r = self.reconcile()
+                self.assertEqual(r.returncode, 0, r.stderr)
+                t = self.tomb()
+                self.assertEqual(self.receipt(t)["verified_epoch"], "2")
+                self.assertEqual(self.receipt(t)["from_epoch"], "1")
+                self.assertTrue(os.path.exists(os.path.join(t, "cleaned")))
+                self.assertEqual(self.privdirs(), [])
+                self.assertEqual(self.objs(), (["op-20002-e1"], ["hoss-op-20002-e1"]))
+                self.assertEqual(self.mints(), mints)
+
+    def test_current_credential_unavailable_keeps_removal_pending_with_all_objects(self):
+        self.committed_epoch2()
+        self.flag("fail_get_credtoken")
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        t = self.tomb()
+        for f in ("cleaned", "revoked", "rm.receipt"):
+            self.assertFalse(os.path.exists(os.path.join(t, f)), f)
+        self.assertEqual(self.cred(), ["hjb-cred-20001", "hjb-cred-20002"])                             # Secret retained: nothing deleted
+        self.assertEqual(self.routes(), [])
+        self.unflag("fail_get_credtoken")
+        self.assertEqual(self.reconcile().returncode, 0)
+        self.assertEqual(self.receipt(self.tomb())["verified_epoch"], "2")
+
+    def test_receipt_for_a_stale_epoch_is_not_honored(self):
+        self.committed_epoch2()
+        self.flag("old_mode", "forbidden")
+        self.assertNotEqual(self.run_topo("topo_remove alice\n").returncode, 0)
+        t = self.tomb()
+        rop = os.path.basename(self.privdirs()[0])
+        for ve in ("1", "9", ""):
+            with self.subTest(verified_epoch=ve):
+                lines = (f"ledger={self.rd('ledger.id')}\nop={open(os.path.join(t, 'op')).read().strip()}\nname=alice\nuid=20001\nrop={rop}\n"
+                         f"from_epoch=1\n" + (f"verified_epoch={ve}\n" if ve else ""))
+                open(os.path.join(t, "rm.receipt"), "w").write(lines)
+                self.assertNotEqual(self.reconcile().returncode, 0)
+                self.assertFalse(os.path.exists(os.path.join(t, "cleaned")))
+                self.assertFalse(os.path.exists(os.path.join(t, "revoked")))
+
+    def test_private_dir_removal_is_persisted_before_the_record_is_unlinked(self):
+        self.start("alice", "bob")
+        open(os.path.join(self.fake, "syncfail_dir"), "w").close()
+        pre = ('sync() { if [ -e "$FAKE/syncfail_dir" ] && [ -e "$TOPO_STATE/pending/alice.rot" ] && [ -z "$(ls -A "$TOPO_STATE/pending-private" 2>/dev/null)" ]; '
+               'then return 1; fi; command sync; }\n')
+        r = self.run_topo("topo_remove alice\n", pre=pre)
+        self.assertNotEqual(r.returncode, 0)
+        t = self.tomb()
+        self.assertTrue(os.path.exists(self.rot()))                                                      # last resumable record retained
+        self.assertTrue(os.path.exists(os.path.join(t, "rm.receipt")))                                   # receipt durable before the record is lost
+        self.assertEqual(self.privdirs(), [])
+        for f in ("revoked", "cleaned"):
+            self.assertFalse(os.path.exists(os.path.join(t, f)), f)
+        mints = self.mints()
+        self.flag("fail_get_credtoken")                                                                  # recovery needs no fresh capture
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.rot()))
+        for f in ("rm.receipt", "revoked", "cleaned"):
+            self.assertTrue(os.path.exists(os.path.join(self.tomb(), f)), f)
+        self.assertEqual(self.mints(), mints)
+
 
 if __name__ == "__main__":
     unittest.main()

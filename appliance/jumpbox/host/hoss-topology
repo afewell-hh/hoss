@@ -1267,9 +1267,67 @@ topo_rm_prove() {   # name tombstone
       && rot_put && topo_rot_load "$n" && [ "$R_dir" = "$d" ] || rc=1
   fi
   if [ "$rc" -eq 0 ] && [ "$R_phase" = R0 ]; then topo_rot_capture && R_phase=R1 && rot_put || rc=1; fi
-  rm -f "$SCR/old.kubeconfig" "$SCR/ca.crt"
+  # The record's proof covers only the epoch it was made for (R_from). The credential actually DELIVERED now may be a later committed
+  # epoch (R6, or R4 with a lost acknowledgement), so it is captured separately, durably, BEFORE any Secret/object is deleted.
+  if [ "$rc" -eq 0 ]; then topo_rm_cur_capture || rc=1; fi
+  rm -f "$SCR/old.kubeconfig" "$SCR/ca.crt" "$SCR/cur.token"
   rot_scratch_end
   return $rc
+}
+
+# --- removal proof of the credential actually delivered (committed epoch), independent of the rotation record's phase/from-epoch ---------
+rm_cur_tok() { printf '%s/rm-cur.token' "$(rot_pdir "$R_rop")"; }
+rm_cur_same() { printf '%s/rm-cur.same' "$(rot_pdir "$R_rop")"; }   # delivered token == the rotation proof (verified by that proof's own confirmation)
+rm_cur_ckpt() { printf '%s/rm-cur.ckpt' "$(rot_pdir "$R_rop")"; }
+# nonsecret checkpoint bound to ledger, THIS record's operation, name, uid and the committed epoch of the tombstone's cred.state
+topo_rm_cur_ckpt_ok() {
+  local c cur; c=$(rm_cur_ckpt)
+  { [ -f "$c" ] && [ ! -L "$c" ]; } || return 1
+  cur=$(topo_rot_cur_epoch "$R_dir") || return 1
+  [ "$(pend_get "$c" ledger 2>/dev/null)" = "$R_led" ] && [ "$(pend_get "$c" operation 2>/dev/null)" = "$R_rop" ] \
+    && [ "$(pend_get "$c" name 2>/dev/null)" = "$R_nm" ] && [ "$(pend_get "$c" uid 2>/dev/null)" = "$R_uid" ] \
+    && [ "$(pend_get "$c" verified_epoch 2>/dev/null)" = "$cur" ] && [[ $(pend_get "$c" verified_at 2>/dev/null) =~ ^[0-9]+$ ]]
+}
+topo_rm_cur_covered() {
+  local t s; t=$(rm_cur_tok); s=$(rm_cur_same)
+  topo_rm_cur_ckpt_ok && return 0
+  { [ -f "$t" ] && [ ! -L "$t" ] && [ -s "$t" ]; } && return 0
+  { [ -f "$s" ] && [ ! -L "$s" ]; }
+}
+topo_rm_cur_capture() {   # R_* loaded, SCR set; read-only on the cluster
+  local pd p t b64
+  [ "$R_phase" != R7 ] || return 0   # terminal state already durable: evidence is only being disposed
+  topo_rm_cur_covered && return 0
+  pd=$(rot_pdir "$R_rop"); p=$(rot_proof); t=$SCR/cur.token
+  mkdir -p "$TOPO_STATE/pending-private" && chmod 0700 "$TOPO_STATE/pending-private" && mkdir -p "$pd" && chmod 0700 "$pd" || return 1
+  topo_secret_provenance "$R_uid" "$R_led" "$R_op" || return 1
+  b64=$(kc get secret "hjb-cred-$R_uid" -n "$NSB" -o 'jsonpath={.data.token}') && [ -n "$b64" ] \
+    || { tlog "cannot read the delivered credential for removal; objects kept, removal pending (revocation not claimed)"; return 1; }
+  printf '%s' "$b64" | base64 -d > "$t" 2>/dev/null && chmod 0600 "$t" \
+    && [ -s "$t" ] && [ "$(wc -c < "$t")" -le 8192 ] && grep -Eq '^[A-Za-z0-9._~+/=-]{20,8192}$' "$t" \
+    || { rm -f "$t"; tlog "delivered credential is not a usable token; removal pending"; return 1; }
+  if [ -f "$p" ] && [ ! -L "$p" ] && cmp -s "$t" "$p"; then
+    printf 'same\n' | durable_write "$(rm_cur_same)" || { rm -f "$t"; return 1; }
+  else
+    durable_write "$(rm_cur_tok)" < "$t" || { rm -f "$t" "$(rm_cur_tok)"; return 1; }
+  fi
+  rm -f "$t"
+}
+# After every epoch's objects are deleted: the delivered credential must be explicitly rejected (own checkpoint), never inferred.
+topo_rm_cur_confirm() {   # R_* loaded, SCR set
+  local t c; t=$(rm_cur_tok); c=$(rm_cur_ckpt)
+  if topo_rm_cur_ckpt_ok; then { rm -f "$t" && sync; } || return 1; return 0; fi
+  if [ -e "$c" ] || [ -L "$c" ]; then tlog "current-credential checkpoint does not match this committed epoch: BLOCKED"; return 1; fi
+  if [ -f "$(rm_cur_same)" ] && [ ! -L "$(rm_cur_same)" ]; then
+    topo_rot_ckpt_ok || { tlog "delivered credential equals the rotation proof but its rejection checkpoint is missing: BLOCKED"; return 1; }
+    return 0
+  fi
+  { [ -f "$t" ] && [ ! -L "$t" ] && [ -s "$t" ]; } || { tlog "delivered-credential proof missing and no matching checkpoint: BLOCKED (removal pending)"; return 1; }
+  topo_fetch_ca || return 1
+  topo_old_rejected "$t" || return 1
+  printf 'ledger=%s\noperation=%s\nname=%s\nuid=%s\nverified_epoch=%s\nverified_at=%s\n' "$R_led" "$R_rop" "$R_nm" "$R_uid" "$(topo_rot_cur_epoch "$R_dir")" "$(topo_now)" \
+    | durable_write "$c" && topo_rm_cur_ckpt_ok || { tlog "cannot persist the current-credential checkpoint; proof kept"; return 1; }
+  { rm -f "$t" && sync; } || return 1
 }
 
 # Removal supersedes rotation: all epochs' objects are already deleted by the caller; the old-token rejection must still be proven
@@ -1283,6 +1341,8 @@ topo_rot_finish_removed() {   # name tombstone
   if [ "$R_phase" = R6 ] || [ "$R_phase" = R7 ]; then :   # R7 = terminal removal state already durable: evidence disposal may be redone
   elif [ "$R_phase" = R0 ] && [ ! -e "$p" ] && ! topo_rot_ckpt_ok; then :   # nothing was captured or mutated yet
   else topo_rot_confirm || rc=1; fi
+  # The credential actually delivered (committed epoch) needs its OWN verified rejection; an older epoch's checkpoint is never proof for it.
+  if [ "$rc" -eq 0 ] && [ "$R_phase" != R7 ]; then topo_rm_cur_confirm || rc=1; fi
   rot_scratch_end
   [ "$rc" -eq 0 ] || return 1
   # Persist the terminal state in the record BEFORE any evidence (proof/checkpoint directory) is deleted: an interruption between the
@@ -1292,12 +1352,15 @@ topo_rot_finish_removed() {   # name tombstone
   # lost: an interruption after the record/proof disposal but before `revoked` then recovers from the receipt instead of trying a fresh
   # capture (which can never succeed once the objects are gone).
   topo_rm_receipt_put "$n" "$d" || { tlog "cannot persist the removal receipt; evidence kept"; return 1; }
-  { rm -rf "$(rot_pdir "$R_rop")" && rm -f "$(rot_file "$n")" && sync; } || { tlog "cannot dispose the rotation record of removed identity $n"; return 1; }
+  # Persist the private-directory removal BEFORE unlinking the record: a power loss can then never leave an orphan proof directory with
+  # no record (which would block validation). On any failure the record and receipt stay, and recovery repeats the disposal.
+  { rm -rf "$(rot_pdir "$R_rop")" && sync && rm -f "$(rot_file "$n")" && sync; } || { tlog "cannot dispose the rotation record of removed identity $n; record and receipt kept"; return 1; }
 }
 
 # Terminal removal receipt (`rm.receipt` inside the tombstone). Written only after rejection was verified (or provably nothing was captured).
 topo_rm_receipt_put() {   # name tombstone  (uses R_* of the loaded record)
-  printf 'ledger=%s\nop=%s\nname=%s\nuid=%s\nrop=%s\nfrom_epoch=%s\n' "$R_led" "$R_op" "$R_nm" "$R_uid" "$R_rop" "$R_from" | durable_write "$2/rm.receipt" \
+  local ve; ve=$(topo_rot_cur_epoch "$2") || return 1
+  printf 'ledger=%s\nop=%s\nname=%s\nuid=%s\nrop=%s\nfrom_epoch=%s\nverified_epoch=%s\n' "$R_led" "$R_op" "$R_nm" "$R_uid" "$R_rop" "$R_from" "$ve" | durable_write "$2/rm.receipt" \
     && topo_rm_receipt_ok "$1" "$2"
 }
 topo_rm_receipt_ok() {   # name tombstone : receipt exists and is bound to THIS tombstone's ledger/op/name/uid
@@ -1305,7 +1368,9 @@ topo_rm_receipt_ok() {   # name tombstone : receipt exists and is bound to THIS 
   { [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$2/ledger" ] && [ -f "$2/op" ] && [ -f "$2/uid" ]; } || return 1
   [ "$(pend_get "$f" ledger 2>/dev/null)" = "$(cat "$2/ledger")" ] && [ "$(pend_get "$f" op 2>/dev/null)" = "$(cat "$2/op")" ] \
     && [ "$(pend_get "$f" name 2>/dev/null)" = "$1" ] && [ "$(pend_get "$f" uid 2>/dev/null)" = "$(cat "$2/uid")" ] \
-    && [[ $(pend_get "$f" rop 2>/dev/null) =~ ^[0-9a-f]{24}$ ]]
+    && [[ $(pend_get "$f" rop 2>/dev/null) =~ ^[0-9a-f]{24}$ ]] \
+    && [[ $(pend_get "$f" verified_epoch 2>/dev/null) =~ ^[1-9][0-9]{0,5}$ ]] \
+    && [ "$(pend_get "$f" verified_epoch 2>/dev/null)" = "$(topo_rot_cur_epoch "$2" 2>/dev/null)" ]   # the committed epoch actually verified
 }
 
 # 0 = nothing blocks a new explicit rotation of $1. Another identity's rotation that is COMMITTED (R6, current epoch == target) is complete as
@@ -1339,7 +1404,7 @@ topo_rotate() {   # name
   f=$(rot_file "$n")
   if [ -e "$f" ]; then   # the guard already drove it as far as possible; a committed (R6) one is complete as far as revocation goes
     topo_rot_load "$n" && [ "$R_phase" = R6 ] || { tlog "a rotation of $n is already pending: run reconcile"; return 1; }
-    { rm -rf "$(rot_pdir "$R_rop")" && rm -f "$f" && sync; } || return 1
+    { rm -rf "$(rot_pdir "$R_rop")" && sync && rm -f "$f" && sync; } || return 1
   fi
   topo_rot_other_blocking "$n" || { tlog "another rotation/revocation intent is pending: one rotation at a time; run reconcile"; return 1; }
   [ ! -e "$TOPO_STATE/pending/$n.add" ] || { tlog "a pending add exists for $n"; return 1; }
