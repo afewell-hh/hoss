@@ -554,11 +554,14 @@ jobs:
                   assert config.isfile() and config.size <= 4194304, 'invalid image config'
                   with archive.extractfile(config) as stream:
                       archived[tag] = 'sha256:' + hashlib.file_digest(stream, 'sha256').hexdigest()
-          assert archived == built, 'archive image identities differ from built images'
+          assert set(archived) == set(built), 'archive tags differ from built images'
+          # Config digests and engine image IDs have different scopes: containerd-backed Docker may identify an OCI index.
+          # Preserve both, and compare engine IDs only across the actual archive reload below.
           # Remove only tags proven absent before this build, then prove the actual archive reloads both images without a pull.
           call('docker', 'image', 'rm', *tags)
           call('docker', 'load', '--input', str(root / 'hoss-jumpbox-image.tar'))
-          assert identities() == built, 'reloaded image identities differ'
+          reloaded = identities()
+          assert reloaded == built, 'reloaded image identities differ'
           label = 'hoss-jb-build=' + owned['run']
           print(call('docker', 'run', '--rm', '--label', label, '--network', 'none', '--entrypoint', '/bin/sh', tags[0],
                      '-ec', 'kubectl version --client; hhfctl --version'))
@@ -585,7 +588,8 @@ jobs:
               "base_image": sys.argv[2], "kubectl_version": "v1.37.3", "hhfctl_version": "v0.148.2",
               "tool_hashes": {name: hashlib.sha256((pathlib.Path(sys.argv[3]) / name).read_bytes()).hexdigest()
                               for name in ('kubectl', 'hhfctl')},
-              "images": built, "archive_images": archived, "archive_reload_verified": True,
+              "images": built, "archive_images": reloaded, "archive_config_ids": archived,
+              "archive_reload_verified": True, "docker_version": call('docker', 'version', '--format', '{{.Server.Version}}').strip(),
               "source_hashes": source_hashes, "frontend_source_verified": True,
               "artifact_sha256": digest, "artifact_bytes": (root / "hoss-jumpbox-image.tar").stat().st_size,
               "published": False, "runtime_acceptance": "pending",
