@@ -62,8 +62,13 @@ BACKEND_CAPEFF = "00000000000400c1"   # CHOWN SETUID SETGID SYS_CHROOT
 RUNTIME_TESTS = ("test_01_add_two_identities_publish_whole_bundle", "test_02_reconcile_is_idempotent",
                  "test_03_enable_front_and_route_ssh_to_distinct_backends", "test_04_isolation_configured_and_actual",
                  "test_05_pid_namespaces_per_identity", "test_06_remove_replaces_all_pods_and_retires_uid",
+                 "test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete",
                  "test_07_invalid_credential_never_ready_nothing_published", "test_99_all_runtime_checks_ran")
-INVALID_IDENTITY = ("carol", 20003)    # fresh name+uid (never the retired bob/20002); fixture-only, never a real credential
+# Fixture-seam negative case. Its uid is deliberately NOT the next allocator value: test_06b's production `add` takes the next uid
+# (20003 on a fresh run) from the helper's own allocator and must never collide with this fixture identity.
+INVALID_IDENTITY = ("carol", 20010)    # fresh name+uid (never the retired bob/20002); fixture-only, never a real credential
+PRODUCER_NAME = "dave"
+PRODUCER_TTL_MIN, PRODUCER_TTL_MAX = 1860, 3720   # helper's own bounds: cadence 600 + work 1020 + 2*skew 120 .. 3600 + skew 120
 # Passes the producer's non-empty check but NOT the backend entry's token charset rule (spaces): the entry exits 65 before sshd starts.
 INVALID_TOKEN = b"hossjb invalid fixture credential (not a token)\n"
 ENTRY_VALIDATION_EXIT = 65
@@ -78,7 +83,7 @@ RUN_ID_RE = re.compile(r"[0-9a-f]{10}")
 EVIDENCE_KEYS = frozenset({"schema", "installed", "run", "base", "k3s_image", "k3s_image_id", "kubectl_sha256", "hhfctl_sha256", "hashes",
                            "tests", "created_container_ids", "limits", "source", "setup", "setup_complete", "outcome", "cleanup",
                            "bundle_sha256", "backend_pods_ready", "ssh_identities", "isolation", "pid_namespaces", "front_ssh_wait", "lifecycle",
-                           "invalid_credential"})
+                           "invalid_credential", "producer"})
 
 
 def resolve_run_id(env=None):
@@ -1201,6 +1206,21 @@ class TopologyFixtureWiring(unittest.TestCase):
         for n, u in IDENTITIES:
             self.assertIn("@NAME@.@UID@", be)
 
+    def test_producer_case_uses_production_add_only_and_never_reads_credentials(self):
+        import inspect
+        body = inspect.getsource(TopologyRuntime.test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete)
+        self.assertIn('self.topo("add", n, ak)', body)                      # 2-argument production interface
+        for banned in ('"create", "token"', ".token", "FIXTURE_SEAM", "b64decode(sec", 'sec["data"]["token"]', "docker logs"):
+            self.assertNotIn(banned, body, banned)
+        self.assertLess(RUNTIME_TESTS.index("test_06_remove_replaces_all_pods_and_retires_uid"),
+                        RUNTIME_TESTS.index("test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete"))
+        self.assertLess(RUNTIME_TESTS.index("test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete"),
+                        RUNTIME_TESTS.index("test_07_invalid_credential_never_ready_nothing_published"))
+        self.assertEqual(sorted(RUNTIME_TESTS), sorted(set(RUNTIME_TESTS)))
+        self.assertIn("producer", EVIDENCE_KEYS)
+        self.assertNotIn(INVALID_IDENTITY[1], (20003,))                    # the allocator's next uid on a fresh run belongs to the producer case
+        self.assertNotIn(PRODUCER_NAME, [n for n, _ in IDENTITIES] + [INVALID_IDENTITY[0]])
+
     def test_runtime_test_list_matches_methods(self):
         names = sorted(n for n in dir(TopologyRuntime) if n.startswith("test_"))
         self.assertEqual(names, sorted(RUNTIME_TESTS))
@@ -1798,8 +1818,102 @@ class TopologyRuntime(unittest.TestCase):
         lc["retired_uid_refused"] = True
         self.ev["lifecycle"] = lc
 
+    def test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete(self):
+        """PRODUCER evidence (component level, NOT installed/offline/rotation/revocation acceptance). Prerequisites: tests 01-06.
+        Uses ONLY the production interface `add NAME AUTHORIZED_KEYS`: the helper allocates the uid, creates the owned ServiceAccount +
+        ClusterRoleBinding, performs the real TokenRequest, enforces the server-granted expiry bounds, runs its own-SA/node-read gate and
+        writes the Secret. No caller token/CA/uid is supplied. Checked: recorded UID receipts equal the live server UIDs and the exact
+        ownership labels; granted lifetime inside the helper's bounds; own-SA and least privilege (impersonation, no token read); the
+        delivered credential works end to end over the real front; a DeleteOptions precondition with a WRONG uid is refused by the real API
+        and mutates nothing; `remove` deletes every owned object by UID precondition and absence is verified. Only own-namespace metadata
+        and booleans are recorded; no credential value is read, logged or recorded."""
+        cls = type(self)
+        n = PRODUCER_NAME
+        state = os.path.join(cls.fx, "state")
+        uid = int(open(os.path.join(state, "next-uid")).read().strip())
+        self.assertGreaterEqual(uid, 20003)
+        cls._mount_slot(n, uid)
+        kp = os.path.join(cls.fx, "keys", n)
+        sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hossjb-topo", "-f", kp, check=True)
+        ak = os.path.join(cls.fx, "creds", f"{n}.ak")
+        shutil.copy(kp + ".pub", ak)
+        pr = {}
+        r = self.topo("add", n, ak)
+        self.assertEqual(r.returncode, 0, "production add failed:\n" + r.stderr[-800:])
+        ident = os.path.join(state, "ident", n)
+        rd = lambda f: open(os.path.join(ident, f)).read().strip()
+        self.assertEqual(rd("uid"), str(uid))
+        sa_name, crb_name, sa_user = f"op-{uid}-e1", f"hoss-op-{uid}-e1", f"system:serviceaccount:hoss-backend:op-{uid}-e1"
+        # 1. owned object UID receipts == live server UIDs, exact ownership labels
+        sa = self.kcj("get", "serviceaccount", sa_name, "-n", "hoss-backend")
+        crb = self.kcj("get", "clusterrolebinding", crb_name)
+        self.assertEqual(sa["metadata"]["uid"], rd("sa.uid"))
+        self.assertEqual(crb["metadata"]["uid"], rd("crb.uid"))
+        want = {"hoss.dev/ledger": rd("ledger"), "hoss.dev/op": rd("op"), "hoss.dev/uid": str(uid), "hoss.dev/epoch": "1"}
+        for o in (sa, crb):
+            for k, v in want.items():
+                self.assertEqual(o["metadata"]["labels"].get(k), v, k)
+        self.assertEqual(crb["roleRef"]["name"], "hoss-operator")
+        self.assertEqual([(s["kind"], s["name"], s["namespace"]) for s in crb["subjects"]], [("ServiceAccount", sa_name, "hoss-backend")])
+        sec = self.kcj("get", "secret", f"hjb-cred-{uid}", "-n", "hoss-backend")
+        self.assertEqual(sorted(sec["data"]), ["authorized_keys", "ca.crt", "hostkey", "relay.pub", "token"])   # key names only; values never read
+        for k in ("hoss.dev/ledger", "hoss.dev/op"):
+            self.assertEqual(sec["metadata"]["labels"].get(k), want[k], k)
+        pr["owned_uid_receipts_match_live"] = True
+        # 2. real TokenRequest: the helper's recorded server-granted lifetime is inside its own bounds and still in the future
+        cs = kv(open(os.path.join(ident, "cred.state")).read())
+        granted = int(cs["granted_seconds"])
+        self.assertTrue(PRODUCER_TTL_MIN <= granted <= PRODUCER_TTL_MAX, granted)
+        self.assertGreater(int(cs["server_expiry_wall"]), time.time())
+        pr["granted_seconds"] = granted
+        # 3. own-SA / least privilege, from the real RBAC (impersonation by the control side; no token involved)
+        can = lambda *a: self.kc("auth", "can-i", *a, "--as", sa_user).stdout.decode().strip().split("\n")[0]
+        self.assertEqual(can("list", "nodes"), "yes")
+        self.assertEqual((can("get", "secrets", "-A"), can("create", "pods", "-n", "default")), ("no", "no"))
+        pr["rbac_nodes_read_only"] = True
+        # 4. the delivered credential works end to end over the real front (own identity + node read)
+        self.until("front Deployment ready", lambda: self.kc("get", "deployment", "hoss-front", "-n", "hoss-front", "-o",
+                                                              "jsonpath={.status.readyReplicas}").stdout.strip() == b"1", 240)
+        ok, attempts, _rc, cat = poll_ssh(lambda: self.ssh(n, "true"), 180, 5)
+        self.assertTrue(ok, f"producer identity could not log in (attempts={attempts}, last_category={cat})")
+        rc, out, err = self.ssh(n, "echo who=$(kubectl --context hoss auth whoami -o jsonpath='{.status.userInfo.username}' 2>&1); "
+                                   "echo nodes=$(kubectl --context hoss get nodes --no-headers 2>&1 | awk '{print $2}' | tr '\\n' ,)")
+        self.assertEqual(rc, 0, err[-300:])
+        a = kv(out)
+        self.assertEqual(a.get("who"), sa_user)
+        self.assertTrue(a.get("nodes", "").startswith("Ready"))
+        pr["delivered_credential_end_to_end"] = True
+        # 5. API DeleteOptions interoperability: a precondition with a WRONG uid is refused by the real server and mutates nothing
+        bp = os.path.join(cls.fx, "tmp", f"deleteopts-{cls.run_id}.json")
+        with open(bp, "w") as f:
+            f.write('{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"00000000-0000-0000-0000-000000000000"}}\n')
+        try:
+            r2 = self.kc("delete", "--raw", f"/api/v1/namespaces/hoss-backend/serviceaccounts/{sa_name}", "-f", bp)
+        finally:
+            os.unlink(bp)
+        self.assertNotEqual(r2.returncode, 0, "a wrong-uid precondition delete was accepted")
+        self.assertEqual(self.kcj("get", "serviceaccount", sa_name, "-n", "hoss-backend")["metadata"]["uid"], rd("sa.uid"))
+        pr["wrong_uid_precondition_refused_object_intact"] = True
+        # 6. removal through the helper (uses the matching-uid precondition delete) and verified absence
+        r3 = self.topo("remove", n)
+        self.assertEqual(r3.returncode, 0, "remove failed:\n" + r3.stderr[-800:])
+        absent = lambda *a: (lambda x: x.returncode == 0 and not x.stdout.strip())(self.kc("get", *a, "--ignore-not-found", "-o", "name"))
+        self.assertTrue(absent("serviceaccount", sa_name, "-n", "hoss-backend"))
+        self.assertTrue(absent("clusterrolebinding", crb_name))
+        self.assertTrue(absent("secret", f"hjb-cred-{uid}", "-n", "hoss-backend"))
+        self.assertTrue(absent("pods", "-n", "hoss-backend", "-l", f"hoss.dev/uid={uid}"))
+        import base64
+        raw = base64.b64decode(self.kcj("get", "secret", "front-bundle", "-n", "hoss-front")["data"]["bundle.json"])
+        self.assertEqual([i["name"] for i in json.loads(raw)["identities"]], ["alice"])
+        tomb = [d for d in os.listdir(os.path.join(state, "ident")) if d.startswith(f".removed-{n}.")]
+        self.assertEqual(len(tomb), 1)
+        self.assertTrue(os.path.exists(os.path.join(state, "ident", tomb[0], "cleaned")))
+        pr["removed_objects_verified_absent"] = True
+        pr["limits"] = "component only: no rotation, token revocation proof, seed, systemd/installer, watchdog or audit; credential expiry is not refreshed"
+        self.ev["producer"] = pr
+
     def test_07_invalid_credential_never_ready_nothing_published(self):
-        """ONE controlled negative case through the public CLI. Prerequisites: tests 01-06. Fresh identity carol/20003 with its own bounded
+        """ONE controlled negative case through the public CLI. Prerequisites: tests 01-06. Fresh identity carol/20010 with its own bounded
         slot and a fixture-only credential file that passes the producer's checks (non-empty) but is rejected by the real backend entry
         (token charset), so the real Pod is created and never becomes Ready. Expected: `add` fails (non-zero, bounded), nothing is published
         (no bundle, front at replicas 0, no front pod) and the identity cannot log in. Honest limit: a syntactically valid but unauthorised
