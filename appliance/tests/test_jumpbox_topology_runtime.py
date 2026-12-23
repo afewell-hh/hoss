@@ -72,7 +72,7 @@ RUN_ID_RE = re.compile(r"[0-9a-f]{10}")
 # Only these top-level keys can ever reach the evidence files (hashes/IDs/outcomes; never keys, tokens, kubeconfigs or bundle bytes).
 EVIDENCE_KEYS = frozenset({"schema", "installed", "run", "base", "k3s_image", "k3s_image_id", "kubectl_sha256", "hhfctl_sha256", "hashes",
                            "tests", "created_container_ids", "limits", "source", "setup", "setup_complete", "outcome", "cleanup",
-                           "bundle_sha256", "backend_pods_ready", "ssh_identities", "isolation", "pid_namespaces"})
+                           "bundle_sha256", "backend_pods_ready", "ssh_identities", "isolation", "pid_namespaces", "front_ssh_wait"})
 
 
 def resolve_run_id(env=None):
@@ -241,6 +241,45 @@ def ssh_argv(key, kh, ip, user, cmd):
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentityAgent=none", "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR", f"{user}@{ip}", cmd]
 
 
+SSH_FAIL_CATEGORIES = ("ok", "client_timeout", "host_key_mismatch", "auth_denied", "connection_refused", "no_route", "connect_timeout",
+                       "closed_or_reset", "other")
+
+
+def classify_ssh_failure(rc, err):
+    """Allowlisted, fixed category for one failed ssh attempt. Never returns or embeds the raw stderr."""
+    if rc == 0:
+        return "ok"
+    if rc == 124:
+        return "client_timeout"
+    e = (err or "").lower()
+    for cat, needles in (("host_key_mismatch", ("host key verification failed", "remote host identification has changed", "no ed25519 host key is known")),
+                         ("auth_denied", ("permission denied",)),
+                         ("connection_refused", ("connection refused",)),
+                         ("no_route", ("no route to host", "network is unreachable")),
+                         ("connect_timeout", ("timed out",)),
+                         ("closed_or_reset", ("connection closed", "connection reset", "kex_exchange_identification", "broken pipe"))):
+        if any(n in e for n in needles):
+            return cat
+    return "other"
+
+
+def poll_ssh(attempt, secs, step, sleep=time.sleep, clock=time.time):
+    """attempt() -> (rc, stdout, stderr). Polls until rc==0 or the deadline. Returns (ok, attempts, last_rc, last_category)."""
+    end = clock() + secs
+    n, rc, cat = 0, None, None
+    while clock() < end:
+        n += 1
+        try:
+            rc, _out, err = attempt()
+        except subprocess.TimeoutExpired:
+            rc, err = 124, ""
+        cat = classify_ssh_failure(rc, err)
+        if rc == 0:
+            return True, n, rc, cat
+        sleep(step)
+    return False, n, rc, cat
+
+
 PIDNS_RE = re.compile(r"pid:\[(\d{1,20})\]")
 
 
@@ -278,6 +317,47 @@ def kv(text):
 
 
 class TopologyFixtureWiring(unittest.TestCase):
+    def test_ssh_failure_classifier_is_allowlisted_and_never_echoes_stderr(self):
+        secret = "SECRET-TOKEN-ABC"
+        cases = ((0, "", "ok"), (124, "", "client_timeout"),
+                 (255, "ssh: connect to host 1.2.3.4 port 22: Connection refused " + secret, "connection_refused"),
+                 (255, "Permission denied (publickey)." + secret, "auth_denied"),
+                 (255, "Host key verification failed.", "host_key_mismatch"),
+                 (255, "ssh: connect to host x port 22: No route to host", "no_route"),
+                 (255, "Connection timed out during banner exchange", "connect_timeout"),
+                 (255, "kex_exchange_identification: read: Connection reset by peer", "closed_or_reset"),
+                 (1, "something " + secret, "other"), (255, None, "other"))
+        for rc, err, want in cases:
+            got = classify_ssh_failure(rc, err)
+            self.assertEqual(got, want, (rc, err))
+            self.assertIn(got, SSH_FAIL_CATEGORIES)
+            self.assertNotIn("SECRET", got)
+
+    def test_poll_ssh_reports_attempts_rc_category_and_survives_timeouts(self):
+        t = [0.0]
+        seq = iter([(255, "", "Connection refused"), subprocess.TimeoutExpired("ssh", 1), (255, "", "Permission denied (publickey)")] * 50)
+        def attempt():
+            v = next(seq)
+            if isinstance(v, Exception):
+                raise v
+            return v
+        def sleep(s): t[0] += s
+        ok, n, rc, cat = poll_ssh(attempt, 30, 5, sleep=sleep, clock=lambda: t[0])
+        self.assertEqual((ok, n), (False, 6))
+        self.assertEqual((rc, cat), (255, "auth_denied"))
+        t[0] = 0.0
+        seq2 = iter([(255, "", "Connection refused"), (0, "", "")])
+        ok, n, rc, cat = poll_ssh(lambda: next(seq2), 30, 5, sleep=sleep, clock=lambda: t[0])
+        self.assertEqual((ok, n, rc, cat), (True, 2, 0, "ok"))
+
+    def test_front_ssh_wait_wiring_keeps_timeout_failure_and_evidence_key(self):
+        import inspect
+        body = inspect.getsource(TopologyRuntime.test_03_enable_front_and_route_ssh_to_distinct_backends)
+        self.assertIn("poll_ssh(", body)
+        self.assertIn("raise AssertionError(f\"timeout 180s: operator SSH through the front", body)
+        self.assertIn("front_ssh_wait", EVIDENCE_KEYS)
+        self.assertNotIn("stderr", body.split("poll_ssh(")[1].split("ident =")[0])
+
     def test_pod_flag_normalizes_omitted_false_and_rejects_true(self):
         for k in HOST_NS_FLAGS:
             self.assertIs(pod_flag({}, k), False)
@@ -811,7 +891,10 @@ class TopologyRuntime(unittest.TestCase):
                                                               "jsonpath={.status.readyReplicas}").stdout.strip() == b"1", 240)
         hk = sh("ssh-keygen", "-y", "-f", os.path.join(cls.fx, "state", "front", "hostkey"), check=True).stdout.decode().split()[:2]
         open(os.path.join(cls.fx, "known_hosts"), "w").write(f"{cls.ip} {hk[0]} {hk[1]}\n")
-        self.until("operator SSH through the front", lambda: self.ssh("alice", "true")[0] == 0, 180, 5)
+        ok, attempts, last_rc, last_cat = poll_ssh(lambda: self.ssh("alice", "true"), 180, 5)
+        self.ev.setdefault("front_ssh_wait", {}).update(attempts=attempts, last_rc=last_rc, last_category=last_cat)   # fixed fields only
+        if not ok:
+            raise AssertionError(f"timeout 180s: operator SSH through the front (attempts={attempts}, last_rc={last_rc}, last_category={last_cat})")
         ident = ("echo uid=$(id -u); echo home=$HOME; echo tmpdir=$TMPDIR; echo mode=$(stat -c %a /home/op); echo nproc=$(ulimit -u); "
                  "echo tmpdev=$([ \"$(stat -c %d /home/op)\" = \"$(stat -c %d /tmp)\" ] && echo same || echo diff); "
                  "echo rootdev=$([ \"$(stat -c %d /home/op)\" != \"$(stat -c %d /)\" ] && echo own || echo shared); "
