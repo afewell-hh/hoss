@@ -2061,16 +2061,19 @@ class SeedOnboarding(unittest.TestCase):
         os.makedirs(self.fake)
         self.base = os.path.join(self.t, "kubectl.base")
         open(self.base, "w").write(FAKE)
+        # chain: ROTWRAP (returns the delivered credential for the removal proof) -> PWRAP (tagged log "calls.pw") -> BASE_K
+        self.pw = os.path.join(self.t, "kubectl.pw")
+        open(self.pw, "w").write(PWRAP.replace('echo "$*" >> "$S/calls";', 'echo "$*" >> "$S/calls.pw";', 1))
         self.k = os.path.join(self.t, "kubectl")
-        open(self.k, "w").write(PWRAP)
-        for p in (self.base, self.k):
+        open(self.k, "w").write(ROTWRAP)
+        for p in (self.base, self.pw, self.k):
             os.chmod(p, 0o755)
 
     def run_topo(self, body, pre="", **env):
-        e = dict(os.environ, FAKE=self.fake, BASE_K=self.base, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_TOPO_SOURCE_ONLY="1",
+        e = dict(os.environ, FAKE=self.fake, BASE_K=self.base, PW_K=self.pw, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_TOPO_SOURCE_ONLY="1",
                  HOSS_TOPO_WAIT="2", HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_VALIDATE_WAIT="2", HOSS_TOPO_API_SERVER="https://example.invalid:6443")
         e.update(env)
-        script = f'kc() {{ "{self.k}" "$@"; }}\nsource "{TOPO}"\n{PRE}{pre}{body}'
+        script = f'kc() {{ "{self.k}" "$@"; }}\nsource "{TOPO}"\n{ROT_PRE}{pre}{body}'
         return subprocess.run(["bash", "-c", script], env=e, capture_output=True, text=True, timeout=240)
 
     def sp(self, *p):
@@ -2088,6 +2091,10 @@ class SeedOnboarding(unittest.TestCase):
 
     def unflag(self, name):
         os.unlink(os.path.join(self.fake, name))
+
+    def pw_calls(self):   # ONE layer (the PWRAP log): one line per real kubectl operation
+        p = os.path.join(self.fake, "calls.pw")
+        return open(p).read() if os.path.exists(p) else ""
 
     def seed(self, n, keys=TT.AK):
         os.makedirs(self.sp("seed", n), exist_ok=True)
@@ -2110,12 +2117,11 @@ class SeedOnboarding(unittest.TestCase):
     def idents(self):
         return [d for d in self.ls(self.state, "ident") if not d.startswith(".")]
 
-    def calls(self):
-        p = os.path.join(self.fake, "calls")
-        return open(p).read() if os.path.exists(p) else ""
+    def calls(self):   # the PWRAP layer sees every command once (delegated ones are also logged by BASE_K, which is NOT read here)
+        return self.pw_calls()
 
-    def recycles(self):
-        return self.calls().count("delete pod -n hoss-front -l app=hoss-front")
+    def recycles(self):   # single layer: PWRAP delegates delete to BASE_K, which logs too; count only the PWRAP line per real operation
+        return self.pw_calls().count("delete pod -n hoss-front -l app=hoss-front")
 
     def pend_files(self):
         return self.ls(self.state, "pending")
@@ -2475,12 +2481,13 @@ class SeedOnboarding(unittest.TestCase):
 
     def test_concurrent_reconciles_are_serialized_and_idempotent(self):
         self.seed("alice"); self.seed("bob", AK2)
-        k3s = os.path.join(self.t, "k3s")
-        open(k3s, "w").write(f'#!/bin/bash\nshift\nexec "{self.k}" "$@"\n'); os.chmod(k3s, 0o755)
-        env = dict(os.environ, FAKE=self.fake, BASE_K=self.base, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_K3S=k3s,
-                   HOSS_TOPO_WAIT="2", HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_VALIDATE_WAIT="2", HOSS_TOPO_LOCK_WAIT="120",
-                   HOSS_TOPO_API_SERVER="https://example.invalid:6443")
-        ps = [subprocess.Popen(["bash", TOPO, "reconcile"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(3)]
+        # separate processes under the REAL lock (topo_locked, the exact public reconcile entry); the sourced fixture supplies the fake kubectl
+        # and the own-identity/node-read behaviour (ROT_PRE) that the production gate calls, so the gate itself is unchanged
+        env = dict(os.environ, FAKE=self.fake, BASE_K=self.base, PW_K=self.pw, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST,
+                   HOSS_TOPO_SOURCE_ONLY="1", HOSS_TOPO_WAIT="2", HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_VALIDATE_WAIT="2",
+                   HOSS_TOPO_LOCK_WAIT="120", HOSS_TOPO_API_SERVER="https://example.invalid:6443")
+        script = f'kc() {{ "{self.k}" "$@"; }}\nsource "{TOPO}"\n{ROT_PRE}topo_locked topo_reconcile\n'
+        ps = [subprocess.Popen(["bash", "-c", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(3)]
         outs = [p.communicate(timeout=240) for p in ps]
         for p, (o, e) in zip(ps, outs):
             self.assertEqual(p.returncode, 0, e)
@@ -2488,6 +2495,42 @@ class SeedOnboarding(unittest.TestCase):
         self.assertEqual(sorted(self.rd("ident", n, "uid") for n in ("alice", "bob")), ["20001", "20002"])
         self.assertEqual((self.seeds(), self.pend_files()), ([], []))
         self.assertEqual(self.ls(self.state, "seed.consumed"), ["alice", "bob"])
+        self.assertEqual(self.recycles(), 1)             # single commit/publication across all three callers (one layer observed)
+
+    def test_marker_digest_comes_from_committed_keys_not_restaged_keys(self):
+        import hashlib
+        self.seed("alice")
+        self.assertEqual(self.rec().returncode, 0)
+        committed = open(self.sp("ident", "alice", "authorized_keys")).read()
+        want = hashlib.sha256(committed.encode()).hexdigest()
+        os.unlink(self.sp("seed.consumed", "alice"))
+        self.seed("alice", AK2)                                   # different re-staged key
+        self.assertEqual(self.rec().returncode, 0)
+        self.assertEqual(self.marker("alice")["key_sha256"], want)
+        self.assertEqual(self.seeds(), [])
+
+    def test_missing_committed_keys_in_history_refuses_without_consuming(self):
+        self.seed("alice")
+        self.assertEqual(self.rec().returncode, 0)
+        os.unlink(self.sp("seed.consumed", "alice"))
+        os.unlink(self.sp("ident", "alice", "authorized_keys"))
+        self.seed("alice", AK2)
+        self.assertNotEqual(self.rec().returncode, 0)
+        self.assertEqual(self.seeds(), ["alice"])
+        self.assertFalse(os.path.exists(self.sp("seed.consumed", "alice")))
+
+    def test_interrupted_retirement_empty_entry_with_marker_is_recovered(self):
+        self.seed("alice")
+        self.assertEqual(self.rec().returncode, 0)
+        os.makedirs(self.sp("seed", "alice"))                    # crash after authorized_keys deleted, before the directory
+        r = self.rec()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.seeds(), [])
+
+    def test_empty_seed_entry_without_marker_stays_refused(self):
+        os.makedirs(self.sp("seed", "carol"))
+        self.assertNotEqual(self.rec().returncode, 0)
+        self.assertEqual(self.seeds(), ["carol"])
 
 
 if __name__ == "__main__":

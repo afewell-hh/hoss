@@ -313,6 +313,7 @@ topo_publish_bundle() {   # file sum
 topo_apply_all() {   # global guard first; committed pending adds are retired only after a verified publication
   topo_guard || return 1
   topo_apply_core || return 1
+  TORN=0   # published: any later teardown in this process must be a real, new one
   topo_retire_adds || return 1
   topo_retire_rots
 }
@@ -697,7 +698,8 @@ topo_rot_present() { ls "$TOPO_STATE"/pending/*.rot >/dev/null 2>&1 || ls -d "$T
 # failing add recovery or rotation intent can never strand a removed identity's live route; (3) admission gates (rotation intent, pending
 # add recovery). Any failure => nothing admitted or published.
 topo_guard() {
-  TORN=0
+  # TORN is deliberately NOT reset here: within one locked entry a verified withdrawal (finish_pending / rotation) stays valid across the
+  # repeated guards of reconcile -> add -> apply_all, because nothing is republished until topo_apply_all succeeds (it resets TORN).
   topo_guard_ledger || return 1
   topo_finish_pending || { tlog "pending removal not fully finished: nothing admitted or published"; return 1; }
   topo_guard_admit
@@ -1517,8 +1519,9 @@ topo_remove() {   # name
 # cluster effect and before any marker is written.
 # ---------------------------------------------------------------------------------------------------------------------------------
 SEED_NAMES=()
+SEED_EMPTY=()
 topo_seed_scan() {
-  SEED_NAMES=()
+  SEED_NAMES=(); SEED_EMPTY=()
   local d b f
   [ -e "$SEED_DIR" ] || [ -L "$SEED_DIR" ] || return 0
   { [ -d "$SEED_DIR" ] && [ ! -L "$SEED_DIR" ]; } || { tlog "seed state is not a plain directory; refusing"; return 1; }
@@ -1527,6 +1530,9 @@ topo_seed_scan() {
     b=$(basename "$d")
     { [ -d "$d" ] && [ ! -L "$d" ] && [[ $b =~ $NAME_RE ]] && ! [[ $b =~ $RESERVED_RE ]]; } || { tlog "unknown or malformed seed entry '$b'; refusing"; return 1; }
     f=$d/authorized_keys
+    # interrupted retirement: authorized_keys already deleted, directory not yet. Accepted ONLY when a consumption marker of that exact name
+    # exists (validated by the pass before anything is deleted); an empty entry without a marker stays a strict refusal.
+    if [ -z "$(find "$d" -mindepth 1 -maxdepth 1 2>/dev/null)" ] && [ -f "$SEEDC/$b" ] && [ ! -L "$SEEDC/$b" ]; then SEED_EMPTY+=("$b"); continue; fi
     { [ -f "$f" ] && [ ! -L "$f" ] && [ "$(find "$d" -mindepth 1 -maxdepth 1 | wc -l)" = 1 ]; } || { tlog "seed entry '$b' must hold exactly one regular authorized_keys file; refusing"; return 1; }
     topo_norm_keys "$f" >/dev/null || { tlog "seed entry '$b': authorized_keys must hold 1..16 unique plain ssh-ed25519/ssh-rsa keys (no options); refusing"; return 1; }
     SEED_NAMES+=("$b")
@@ -1553,7 +1559,7 @@ topo_seed_markers_validate() {
 # committed/removal history of a name -> H_uid H_gen H_op H_src. 0 found, 1 none, 2 unreadable/corrupt (refuse)
 topo_seed_hist() {   # name
   local n=$1 d x f pf
-  H_uid=; H_gen=; H_op=; H_src=
+  H_uid=; H_gen=; H_op=; H_src=; H_ksha=
   d=$TOPO_STATE/ident/$n
   if [ -e "$d" ] || [ -L "$d" ]; then
     { [ -d "$d" ] && [ ! -L "$d" ]; } || return 2
@@ -1568,7 +1574,9 @@ topo_seed_hist() {   # name
     [ -n "$d" ] || return 1
     H_src=tombstone
   fi
-  for f in uid gen op; do [ -f "$d/$f" ] && [ ! -L "$d/$f" ] || return 2; done
+  for f in uid gen op authorized_keys; do [ -f "$d/$f" ] && [ ! -L "$d/$f" ] || return 2; done
+  # the marker digest is rebuilt from the COMMITTED public keys of this history (never from newly staged keys)
+  H_ksha=$(topo_norm_keys "$d/authorized_keys" | sha256sum | cut -c1-64) && [[ $H_ksha =~ ^[0-9a-f]{64}$ ]] || return 2
   H_uid=$(cat "$d/uid") && H_gen=$(cat "$d/gen") && H_op=$(cat "$d/op") || return 2
   { [[ $H_uid =~ ^[1-9][0-9]{4,9}$ ]] && [[ $H_gen =~ ^[0-9a-f]{24}$ ]] && [[ $H_op =~ ^[0-9a-f]{24}$ ]]; } || return 2
   pf=$TOPO_STATE/pending/$n.add
@@ -1577,14 +1585,15 @@ topo_seed_hist() {   # name
 }
 
 topo_seed_retire() {   # name : delete the (already consumed) seed entry durably
-  { rm -rf "${SEED_DIR:?}/${1:?}" && sync; } || { tlog "cannot delete consumed seed entry $1; it stays and is retried"; return 1; }
+  # a successful durability barrier first: a marker whose rename succeeded but whose final sync failed must be on disk before any deletion
+  { sync && rm -rf "${SEED_DIR:?}/${1:?}" && sync; } || { tlog "cannot delete consumed seed entry $1; it stays and is retried"; return 1; }
 }
 
 # persist the marker from the validated history in H_*, THEN delete the entry. Never overwrites a marker.
 topo_seed_consume() {   # name
   local n=$1 ksha led
   topo_seed_hist "$n" || { tlog "seed $n: committed/removal history unreadable; seed retained"; return 1; }
-  ksha=$(topo_norm_keys "$SEED_DIR/$n/authorized_keys" | sha256sum | cut -c1-64) && led=$(topo_ledger_id) && [ -n "$ksha" ] || return 1
+  ksha=$H_ksha; led=$(topo_ledger_id) && [ -n "$ksha" ] || return 1
   if [ ! -e "$SEEDC/$n" ] && [ ! -L "$SEEDC/$n" ]; then
     { mkdir -p "$SEEDC" && chmod 0700 "$SEEDC" \
       && printf 'ledger=%s\nname=%s\nkey_sha256=%s\nuid=%s\ngen=%s\nop=%s\nsource=%s\nconsumed_at=%s\n' "$led" "$n" "$ksha" "$H_uid" "$H_gen" "$H_op" "$H_src" "$(topo_now)" \
@@ -1598,8 +1607,9 @@ topo_seed_pass() {
   local n cnt rc
   local -a marked=() hist=() todo=()
   topo_seed_scan || return 1
-  [ "${#SEED_NAMES[@]}" -gt 0 ] || return 0
+  [ "${#SEED_NAMES[@]}" -gt 0 ] || [ "${#SEED_EMPTY[@]}" -gt 0 ] || return 0
   topo_seed_markers_validate || return 1
+  for n in "${SEED_EMPTY[@]}"; do topo_seed_retire "$n" || return 1; done   # proven interrupted retirement (validated marker): finish it
   # classification and capacity are read-only: every refusal below happens before any marker, cluster call or UID reservation
   for n in "${SEED_NAMES[@]}"; do
     if [ -e "$SEEDC/$n" ]; then marked+=("$n"); continue; fi

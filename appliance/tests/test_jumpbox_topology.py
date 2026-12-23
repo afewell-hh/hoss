@@ -853,7 +853,7 @@ class StateLock(unittest.TestCase):
         self.assertEqual(s.count("flock -w"), 1)
         body = s[:s.index("topo_locked() {")]
         self.assertNotIn("flock", body)                 # internal functions never lock (no recursion)
-        for e in ("topo_locked topo_add", "topo_locked topo_remove", "topo_locked topo_apply_all"):
+        for e in ("topo_locked topo_add", "topo_locked topo_remove", "topo_locked topo_rotate", "topo_locked topo_reconcile"):
             self.assertIn(e, s)
 
 
