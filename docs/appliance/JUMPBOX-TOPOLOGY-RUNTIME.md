@@ -28,3 +28,7 @@ query is never absence. `evidence.json` (+ `.cleanup.json`) holds hashes, IDs an
 invalid id or pre-existing objects with that label refuse without deleting anything. Evidence is written on setup failure and on cleanup
 failure too (error class only, whitelisted keys); the original error is never masked and absence is never claimed for unowned/unverified state.
 Rollback: delete the test file and this doc.
+
+## PID-namespace proof (test_05)
+
+The runtime fixture reads each context's OWN `/proc/self/ns/pid` (frontend pod, both backend pods, the owned k3s container; plus a benign SSH `readlink` per operator) and requires all namespaces pairwise distinct and each operator to see its assigned backend's namespace. Evidence key `pid_namespaces` holds only inode ids. No cross-process /proc scanning. Unrun until the lead executes the topology runtime job; not installed isolation.

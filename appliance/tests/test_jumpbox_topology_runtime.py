@@ -61,7 +61,7 @@ FRONT_CAPEFF = "00000000000400e1"     # CHOWN SETUID SETGID SYS_CHROOT KILL
 BACKEND_CAPEFF = "00000000000400c1"   # CHOWN SETUID SETGID SYS_CHROOT
 RUNTIME_TESTS = ("test_01_add_two_identities_publish_whole_bundle", "test_02_reconcile_is_idempotent",
                  "test_03_enable_front_and_route_ssh_to_distinct_backends", "test_04_isolation_configured_and_actual",
-                 "test_99_all_runtime_checks_ran")
+                 "test_05_pid_namespaces_per_identity", "test_99_all_runtime_checks_ran")
 
 
 class _Deadline(Exception):
@@ -72,7 +72,7 @@ RUN_ID_RE = re.compile(r"[0-9a-f]{10}")
 # Only these top-level keys can ever reach the evidence files (hashes/IDs/outcomes; never keys, tokens, kubeconfigs or bundle bytes).
 EVIDENCE_KEYS = frozenset({"schema", "installed", "run", "base", "k3s_image", "k3s_image_id", "kubectl_sha256", "hhfctl_sha256", "hashes",
                            "tests", "created_container_ids", "limits", "source", "setup", "setup_complete", "outcome", "cleanup",
-                           "bundle_sha256", "backend_pods_ready", "ssh_identities", "isolation"})
+                           "bundle_sha256", "backend_pods_ready", "ssh_identities", "isolation", "pid_namespaces"})
 
 
 def resolve_run_id(env=None):
@@ -241,6 +241,33 @@ def ssh_argv(key, kh, ip, user, cmd):
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentityAgent=none", "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR", f"{user}@{ip}", cmd]
 
 
+PIDNS_RE = re.compile(r"pid:\[(\d{1,20})\]")
+
+
+def parse_pidns(text):
+    """`readlink /proc/self/ns/pid` output -> the namespace inode as a string. Exactly one well-formed `pid:[N]` line, else AssertionError."""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    if len(lines) != 1 or not PIDNS_RE.fullmatch(lines[0]):
+        raise AssertionError("unexpected PID namespace output")
+    return PIDNS_RE.fullmatch(lines[0]).group(1)
+
+
+def check_pidns_boundary(front, backends, control, observed):
+    """front/control: inode str; backends: {name: inode} (name -> backend pod); observed: {operator: (backend_name, inode seen over SSH)}.
+    Requires every namespace (front, each backend, control) to be pairwise distinct and each operator to have observed exactly its own
+    assigned backend's namespace. Returns the sanitized outcome (inode ids only)."""
+    ids = {"front": front, "control": control, **{"backend:" + k: v for k, v in backends.items()}}
+    if len(set(ids.values())) != len(ids):
+        raise AssertionError("PID namespaces are not pairwise distinct: " + ", ".join(sorted(ids)))
+    for op, (be, seen) in observed.items():
+        if be not in backends:
+            raise AssertionError(f"operator {op} has no assigned backend")
+        if seen != backends[be]:
+            raise AssertionError(f"operator {op} did not observe its assigned backend's PID namespace")
+    return {"front": front, "control": control, "backends": dict(backends),
+            "operators": {op: {"backend": be, "ns": seen} for op, (be, seen) in observed.items()}, "distinct": True}
+
+
 def kv(text):
     out = {}
     for line in text.splitlines():
@@ -260,6 +287,29 @@ class TopologyFixtureWiring(unittest.TestCase):
                 pod_flag({k: "false"}, k)
         with self.assertRaises(AssertionError):
             self.assertIs(pod_flag({"hostPID": True}, "hostPID"), False)
+
+    def test_parse_pidns_accepts_one_wellformed_line_only(self):
+        self.assertEqual(parse_pidns("pid:[4026532001]\n"), "4026532001")
+        for bad in ("", "pid:[]", "net:[4026532001]", "pid:[1]\npid:[2]", "pid:[12a]", "x pid:[1]"):
+            with self.assertRaises(AssertionError):
+                parse_pidns(bad)
+
+    def test_pidns_boundary_requires_distinct_and_matching_assignment(self):
+        be = {"hjb-alice-20001": "11", "hjb-bob-20002": "12"}
+        obs = {"alice": ("hjb-alice-20001", "11"), "bob": ("hjb-bob-20002", "12")}
+        out = check_pidns_boundary("10", be, "9", obs)
+        self.assertTrue(out["distinct"])
+        self.assertEqual(out["operators"]["bob"], {"backend": "hjb-bob-20002", "ns": "12"})
+        with self.assertRaises(AssertionError):
+            check_pidns_boundary("11", be, "9", obs)                       # front shares a backend namespace
+        with self.assertRaises(AssertionError):
+            check_pidns_boundary("10", {"a": "11", "b": "11"}, "9", {})    # backends share one namespace
+        with self.assertRaises(AssertionError):
+            check_pidns_boundary("10", be, "12", obs)                      # control collides
+        with self.assertRaises(AssertionError):
+            check_pidns_boundary("10", be, "9", {"alice": ("hjb-alice-20001", "12")})   # alice landed in bob's backend
+        with self.assertRaises(AssertionError):
+            check_pidns_boundary("10", be, "9", {"alice": ("missing", "11")})
 
     def test_source_mismatch_refused_before_any_mutation(self):
         import inspect
@@ -830,6 +880,31 @@ class TopologyRuntime(unittest.TestCase):
         self.assertIn("hoss_front_entry.py", txt)                       # the broker is PID 1 of the front's private PID namespace
         out["front"] = {"caps": sorted(fc["securityContext"]["capabilities"]["add"]), "limits": fc["resources"]["limits"], "capeff": FRONT_CAPEFF}
         self.ev["isolation"] = out
+
+    def test_05_pid_namespaces_per_identity(self):
+        """Benign positive check: each context reads ONLY ITS OWN /proc/self/ns/pid (no cross-process /proc scanning)."""
+        cls = type(self)
+        cmd = ["sh", "-c", "readlink /proc/self/ns/pid"]
+        bes = {}
+        for name in sorted(self.pods("hoss-backend", "app=hoss-backend")):
+            r = self.kc("exec", "-n", "hoss-backend", name, "--", *cmd)
+            self.assertEqual(r.returncode, 0, name)
+            bes[name] = parse_pidns(r.stdout.decode())
+        self.assertEqual(sorted(bes), [f"hjb-{n}-{u}" for n, u in IDENTITIES])
+        fp = list(self.pods("hoss-front", "app=hoss-front"))
+        self.assertEqual(len(fp), 1)
+        r = self.kc("exec", "-n", "hoss-front", fp[0], "--", *cmd)
+        self.assertEqual(r.returncode, 0)
+        front = parse_pidns(r.stdout.decode())
+        r = sh("docker", "exec", cls.k3s, "readlink", "/proc/self/ns/pid", timeout=60)
+        self.assertEqual(r.returncode, 0)
+        control = parse_pidns(r.stdout.decode())
+        observed = {}
+        for n, u in IDENTITIES:
+            rc, out, err = self.ssh(n, "readlink /proc/self/ns/pid")
+            self.assertEqual(rc, 0, f"{n} namespace probe failed: " + err[-300:])
+            observed[n] = (f"hjb-{n}-{u}", parse_pidns(out))
+        self.ev["pid_namespaces"] = check_pidns_boundary(front, bes, control, observed)
 
     def test_99_all_runtime_checks_ran(self):
         t = type(self).ev.get("tests", {})
