@@ -379,117 +379,163 @@ def wait_session_end(proc, secs, sleep=time.sleep, clock=time.monotonic):
 
 
 class OwnedRuns:
-    """Registry of subprocesses THIS fixture started (own session/process group). terminate_all() only ever signals those exact groups
-    (never a pid/name lookup), escalates TERM -> KILL within a bounded grace, and reaps them, so a worker blocked in run() returns."""
+    """Synchronous, single-owner runner for helper subprocesses THIS fixture starts (own session/process group).
+
+    Ownership rules (no generic daemon machinery, no worker threads):
+    * run() executes in the CALLING thread. The child is created and registered while the interrupting signals are blocked (main thread),
+      so an outer-deadline/SIGTERM exception can never land between creation and registration: it is delivered only once the child is
+      owned by the surrounding try/except, which stops it before the exception unwinds to the caller.
+    * The process group is signalled ONLY while the leader is still unreaped (its pid/pgid cannot be reused until it is reaped). After the
+      leader has been reaped nothing is ever signalled; there is no lookup by pid/name/group id.
+    * Once close()/terminate_all() ran, run() refuses to start anything new.
+    Known limit: if the leader exits on its own and is reaped by communicate(), descendants it left behind are not signalled (ownership of the
+    group was released); the real helper is a bash script whose children are all waited for."""
 
     def __init__(self):
         import threading
-        self.lock, self.procs = threading.Lock(), []
+        self.lock, self.procs, self.closed = threading.Lock(), [], False
 
-    def run(self, argv, env, timeout):
-        p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             start_new_session=True)
-        with self.lock:
-            self.procs.append(p)
+    def run(self, argv, env, timeout, on_started=None):
+        import threading
+        main = threading.current_thread() is threading.main_thread()
+        sigs = (signal.SIGALRM, signal.SIGTERM, signal.SIGINT)
+        p, old = None, None
         try:
+            if main:
+                old = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+            try:
+                with self.lock:
+                    if self.closed:
+                        raise RuntimeError("owned runs are closed: no new process may start")
+                    p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         text=True, start_new_session=True,
+                                         preexec_fn=(lambda: signal.pthread_sigmask(signal.SIG_SETMASK, [])) if main else None)
+                    self.procs.append(p)
+            finally:
+                if old is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, old)     # a deferred signal is delivered here, inside the outer try
+            if on_started is not None:
+                on_started()
             out, err = p.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self._stop(p, 5)
+        except BaseException:
+            if p is not None:
+                self._stop(p, 5)
             raise
         finally:
-            with self.lock:
-                if p in self.procs and p.poll() is not None:
-                    self.procs.remove(p)
+            if p is not None:
+                with self.lock:
+                    if p.returncode is not None and p in self.procs:
+                        self.procs.remove(p)
         return subprocess.CompletedProcess(argv, p.returncode, out, err)
 
     @staticmethod
-    def _stop(p, grace):
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            if p.poll() is not None:
-                break
-            try:
-                os.killpg(p.pid, sig)       # the group this fixture created via start_new_session
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
-                p.wait(grace if sig == signal.SIGTERM else 5)
-            except subprocess.TimeoutExpired:
-                pass
+    def _unreaped(p):
+        """True while the leader still exists (running or zombie) and has not been reaped by anyone."""
+        if p.returncode is not None:
+            return False
         try:
-            os.killpg(p.pid, signal.SIGKILL)   # leftover group members after the leader exited
+            os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return False
+        return True
+
+    @classmethod
+    def _stop(cls, p, grace):
+        """TERM then KILL the owned group while the leader is unreaped, then reap. Returns True once reaped. No signal after reaping."""
+        if not cls._unreaped(p):
+            return p.returncode is not None
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
             pass
+        end = time.monotonic() + grace
+        while time.monotonic() < end:
+            try:
+                if os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                    break                                   # leader exited, NOT reaped: group id still reserved
+            except ChildProcessError:
+                return p.returncode is not None
+            time.sleep(0.05)
+        if cls._unreaped(p):
+            try:
+                os.killpg(p.pid, signal.SIGKILL)            # leader (live or zombie) still owns the group: kills any leftovers
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            p.wait(5)                                       # reaps; ownership is released here
+        except subprocess.TimeoutExpired:
+            return False
+        for f in (p.stdout, p.stderr):
+            try:
+                f.close()
+            except Exception:
+                pass
+        return True
 
     def terminate_all(self, grace=5):
+        """Stop+reap everything still registered (only meaningful from the owning thread after run() unwound) and refuse new starts."""
         with self.lock:
+            self.closed = True
             ps = list(self.procs)
         for p in ps:
             self._stop(p, grace)
         with self.lock:
-            self.procs = [p for p in self.procs if p.poll() is None]
+            self.procs = [p for p in self.procs if p.returncode is None]
             return not self.procs
+
+    close = terminate_all
 
     def active(self):
         with self.lock:
-            return [p.pid for p in self.procs if p.poll() is None]
+            return [p.pid for p in self.procs if p.returncode is None]
 
 
-def observe_removal(procs, remove_fn, secs, total=960, clock=time.monotonic, sleep=time.sleep, on_abort=None):
-    """Runs remove_fn() in a worker while polling the sessions. Every session must be ACTIVE immediately before removal (else AssertionError).
+def observe_removal(procs, remove_fn, secs, clock=time.monotonic, sleep=time.sleep):
+    """Runs remove_fn(start_observer) SYNCHRONOUSLY in the calling thread (the real helper subprocess is owned and bounded by OwnedRuns.run,
+    which also stops+reaps it on any exception, e.g. the outer deadline). A small observation-only thread polls the sessions concurrently
+    once remove_fn calls start_observer() (i.e. after the helper process exists); it never mutates anything and is stopped and joined in
+    `finally`. Every session must be ACTIVE immediately before removal (else AssertionError).
 
-    Always waits for remove_fn to COMPLETE (sessions ending early never short-circuits it): returns (remove_fn result, removal_start,
-    {name: (end_time, returncode)}) with end times captured concurrently. Sessions still alive `secs` after remove_fn returned are absent
-    (judged as survivors). An exception raised by remove_fn is re-raised here. If remove_fn has not finished within `total` seconds a
-    TimeoutError is raised after a bounded join. Limitation: a Python thread cannot be cancelled; the real remove_fn is a subprocess with its
-    own timeout (< total), so it terminates itself; the worker is a daemon and the error message states if it was still alive."""
+    Returns (remove_fn result, removal_start, {name: (end_time, returncode)}). End times are captured concurrently while the helper runs; after
+    it returned, sessions still alive `secs` later are absent (judged as survivors). Exceptions from remove_fn propagate unchanged."""
     import threading
     for n, p in procs.items():
         if p.poll() is not None:
             raise AssertionError(f"{n} session had already ended before removal")
-    box, ended = {}, {}
+    ended, lock, stop, th = {}, threading.Lock(), threading.Event(), []
 
-    def work():
-        try:
-            box["r"] = remove_fn()
-        except BaseException as e:      # captured, never lost in the thread
-            box["e"] = e
-    t_start = clock()
-    th = threading.Thread(target=work, daemon=True)
-    th.start()
-    done_at = None
-
-    def abort():
-        # on_abort terminates the OWNED removal subprocess so the worker returns; then the worker is joined (bounded) BEFORE the caller can
-        # run fixture cleanup. Never raises over the original exception.
-        if on_abort is not None:
-            try:
-                on_abort()
-            except Exception:
-                pass
-        th.join(30)
-    try:
-        while True:
+    def poll_once():
+        with lock:
             for n, p in procs.items():
                 if n not in ended:
                     rc = p.poll()
                     if rc is not None:
                         ended[n] = (clock(), rc)
-            if not th.is_alive() and done_at is None:
-                done_at = clock()
-            if done_at is not None and (len(ended) == len(procs) or clock() - done_at >= secs):
-                break
-            if done_at is None and clock() - t_start >= total:
-                abort()
-                raise TimeoutError(f"removal not finished within {total}s" + (" (worker still running: cannot be cancelled)" if th.is_alive() else ""))
-            sleep(0.2)
-    except BaseException:       # includes the outer-deadline _Deadline / KeyboardInterrupt raised by signal handlers in this thread
-        if th.is_alive():
-            abort()
-        raise
-    th.join(5)
-    if "e" in box:
-        raise box["e"]
-    return box.get("r"), t_start, ended
+
+    def watch():
+        while not stop.is_set():
+            poll_once()
+            stop.wait(0.2)
+
+    def start():
+        if not th:
+            t = threading.Thread(target=watch, daemon=True)
+            th.append(t)
+            t.start()
+    t_start = clock()
+    try:
+        r = remove_fn(start)
+    finally:
+        stop.set()
+        for t in th:
+            t.join(10)
+    done_at = clock()
+    while True:
+        poll_once()
+        if len(ended) == len(procs) or clock() - done_at >= secs:
+            break
+        sleep(0.2)
+    return r, t_start, dict(ended)
 
 
 def judge_session_end(name, started, removal_start, observed, secs=SESSION_SECS):
@@ -681,95 +727,177 @@ class TopologyFixtureWiring(unittest.TestCase):
             def poll(self):
                 return self.after[1] if self.after and time.monotonic() - self.t0 >= self.after[0] else None
         with self.assertRaises(AssertionError):                                          # already ended before removal
-            observe_removal({"a": P((0, 0))}, lambda: "x", 1)
-        r, t, ended = observe_removal({"a": P((0.3, 255)), "b": P()}, lambda: (time.sleep(0.5), "done")[1], 1)
+            observe_removal({"a": P((0, 0))}, lambda start: "x", 1)
+        r, t, ended = observe_removal({"a": P((0.3, 255)), "b": P()}, lambda start: (start(), time.sleep(0.8), "done")[2], 1)
         self.assertEqual(r, "done")
         self.assertEqual(set(ended), {"a"})            # b never ended: absent, judged as survived
         self.assertEqual(ended["a"][1], 255)
         self.assertGreaterEqual(ended["a"][0], t)
+        self.assertLess(ended["a"][0] - t, 0.75)       # captured concurrently while the helper was still running
 
-    def test_observe_removal_waits_for_completion_and_propagates(self):
+    def test_observe_removal_waits_for_completion_propagates_and_joins_observer(self):
         import threading
+        before = threading.active_count()
+
         class P:
-            def __init__(self, end=None): self.end = end
-            def poll(self): return self.end.rc if self.end and self.end.t.is_set() else None
-        class E:
-            def __init__(self, rc): self.t, self.rc = threading.Event(), rc
-        # both sessions end well before remove_fn completes: the result must still be the completed one
-        ea, eb = E(255), E(255)
-        def slow():
-            ea.t.set(); eb.t.set()
-            time.sleep(1.5)
+            def __init__(self, ev=None): self.ev = ev
+            def poll(self): return 255 if self.ev is not None and self.ev.is_set() else None
+        ea, eb = threading.Event(), threading.Event()
+
+        def slow(start):
+            start(); ea.set(); eb.set()
+            time.sleep(1.0)
             return "finished"
         r, t, ended = observe_removal({"a": P(ea), "b": P(eb)}, slow, 0.2)
-        self.assertEqual(r, "finished")
-        self.assertEqual(set(ended), {"a", "b"})
-        # worker exception propagates
-        def boom():
+        self.assertEqual((r, set(ended)), ("finished", {"a", "b"}))
+        self.assertEqual(threading.active_count(), before, "observer thread not joined")
+
+        def boom(start):
+            start()
             raise RuntimeError("remove blew up")
         with self.assertRaises(RuntimeError):
             observe_removal({"a": P()}, boom, 0.2)
-        # timeout path: bounded, explicit error
-        ev = threading.Event()
-        t0 = time.monotonic()
-        with self.assertRaises(TimeoutError):
-            observe_removal({"a": P()}, lambda: ev.wait(3), 0.2, total=0.5)
-        self.assertLess(time.monotonic() - t0, 8)
-        ev.set()
-        # survivors (never end) are absent after secs; natural expiry rc 0 recorded but judged later
-        r, t, ended = observe_removal({"a": P(), "b": P(E(0))}, lambda: "ok", 0.3)
+        self.assertEqual(threading.active_count(), before)
+        r, t, ended = observe_removal({"a": P(), "b": P(threading.Event())}, lambda start: "ok", 0.3)
         self.assertEqual((r, set(ended)), ("ok", set()))
 
-    def test_outer_deadline_interrupt_terminates_owned_removal_before_cleanup(self):
-        # Docker-free: a REAL owned subprocess (benign sleep, own session) runs as the removal; the outer deadline (an exception raised in the
-        # main thread, exactly what the SIGALRM handler does) interrupts observe_removal. When the exception reaches the caller (where
-        # tearDownClass/_cleanup would begin) the owned subprocess must be dead+reaped and the worker finished.
-        import threading
-        runs = OwnedRuns()
-        pids, workers_before = [], threading.active_count()
-
-        class P:
-            def poll(self): return None
-        calls = {"n": 0}
-
-        def fake_sleep(_s):
-            calls["n"] += 1
-            if calls["n"] >= 3:
-                end = time.monotonic() + 5       # the subprocess must really be running before the deadline fires
-                while time.monotonic() < end and not (os.path.exists(os.path.join(self.tmpd, "pid")) and runs.active()):
-                    time.sleep(0.02)
-                raise _Deadline("outer deadline")      # interrupts the polling loop while the removal worker is mid-subprocess
+    # ---- OwnedRuns ownership lifecycle (Docker-free; benign sleeps in the fixture's own session; no pid probing of foreign processes) -----
+    @staticmethod
+    def _gone(pid, secs=5):
+        """True once pid is neither running nor an unreaped zombie of ours (a grandchild may linger as a zombie until its reaper runs)."""
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            try:
+                st = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
+            except (OSError, IndexError):
+                return True
+            if st == "Z":
+                return True
             time.sleep(0.05)
+        return False
 
-        def remove():
-            argv = ["sh", "-c", "echo $$ > %s; exec sleep 300" % os.path.join(self.tmpd, "pid")]
-            return runs.run(argv, {"PATH": os.environ["PATH"]}, 900)
+    @staticmethod
+    def _wait_file(path, secs=10):
+        end = time.monotonic() + secs
+        while time.monotonic() < end and not os.path.exists(path):
+            time.sleep(0.02)
+        return os.path.exists(path)
+
+    class _Alarm:
+        """Real SIGALRM whose handler raises _Deadline in the main thread, exactly like the fixture's outer deadline."""
+        def __init__(self, after): self.after = after
+        def __enter__(self):
+            self.old = signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(_Deadline("outer deadline")))
+            if self.after:
+                signal.setitimer(signal.ITIMER_REAL, self.after)
+            return self
+        def __exit__(self, *a):
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, self.old)
+
+    def _kill_recorder(self):
+        """Patches os.killpg; records for every call whether the leader was still unreaped at that moment (no post-reap signalling)."""
+        from unittest import mock
+        calls, real = [], os.killpg
+
+        def rec(pgid, sig):
+            try:
+                os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                calls.append((pgid, sig, True))
+            except ChildProcessError:
+                calls.append((pgid, sig, False))
+            return real(pgid, sig)
+        return calls, mock.patch.object(os, "killpg", rec)
+
+    def test_outer_interrupt_during_running_command_stops_and_reaps_before_unwinding(self):
         import tempfile
-        with tempfile.TemporaryDirectory() as self.tmpd:
+        import threading
+        runs, before = OwnedRuns(), threading.active_count()
+        with tempfile.TemporaryDirectory() as d:
+            pidf, kid = os.path.join(d, "pid"), os.path.join(d, "kid")
+            argv = ["sh", "-c", f"echo $$ > {pidf}; sleep 300 & echo $! > {kid}; wait"]
+            calls, patch = self._kill_recorder()
             t0 = time.monotonic()
-            with self.assertRaises(_Deadline):
-                observe_removal({"a": P()}, remove, 1, sleep=fake_sleep, on_abort=runs.terminate_all)
+            with patch, self._Alarm(1.0):
+                with self.assertRaises(_Deadline):
+                    observe_removal({"a": type("P", (), {"poll": lambda s: None})()},
+                                    lambda start: runs.run(argv, {"PATH": os.environ["PATH"]}, 900, on_started=start), 1)
             self.assertLess(time.monotonic() - t0, 30)
-            # state at the moment cleanup would begin:
+            # at the moment the exception reaches the caller (where tearDownClass/_cleanup would start):
             self.assertEqual(runs.active(), [])
-            self.assertEqual(threading.active_count(), workers_before, "removal worker still alive when cleanup would begin")
-            pid = int(open(os.path.join(self.tmpd, "pid")).read())
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)                         # reaped: no zombie, no live process
+            self.assertEqual(threading.active_count(), before)
+            self.assertTrue(self._gone(int(open(pidf).read())))
+            self.assertTrue(self._gone(int(open(kid).read())), "group member survived")
+            self.assertTrue(calls and all(c[2] for c in calls), f"a signal was sent after the leader was reaped: {calls}")
+            self.assertTrue(runs.terminate_all())             # repeated cleanup: idempotent, no further signals
+            self.assertTrue(runs.terminate_all())
+            self.assertEqual(len(calls), len([c for c in calls]))
 
-    def test_abort_path_without_interrupt_still_normal(self):
-        # retained: normal completion, error propagation and natural expiry are unchanged by the abort handling
-        runs = OwnedRuns()
+    def test_signal_between_creation_and_registration_is_deferred_and_child_is_stopped(self):
+        # the interrupt is raised exactly while Popen has returned but the child is not yet registered: signals are blocked there, the
+        # exception is delivered afterwards inside the owning try, so the already-created child is still stopped and reaped.
+        import tempfile
+        from unittest import mock
+        runs, made = OwnedRuns(), []
+        real = subprocess.Popen
 
-        class P:
-            def poll(self): return None
-        r = runs.run(["sh", "-c", "echo ok"], {"PATH": os.environ["PATH"]}, 30)
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, "ok"))
-        out, t, ended = observe_removal({"a": P()}, lambda: "fine", 0.2, on_abort=runs.terminate_all)
-        self.assertEqual((out, ended), ("fine", {}))
-        with self.assertRaises(RuntimeError):
-            observe_removal({"a": P()}, lambda: (_ for _ in ()).throw(RuntimeError("x")), 0.2, on_abort=runs.terminate_all)
+        def popen_then_interrupt(*a, **kw):
+            p = real(*a, **kw)
+            made.append(p)
+            os.kill(os.getpid(), signal.SIGALRM)          # pending (blocked) until the owner is in place
+            return p
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["sh", "-c", f"echo $$ > {d}/pid; exec sleep 300"]
+            calls, patch = self._kill_recorder()
+            with patch, self._Alarm(0), mock.patch.object(subprocess, "Popen", popen_then_interrupt):
+                with self.assertRaises(_Deadline):
+                    runs.run(argv, {"PATH": os.environ["PATH"]}, 900)
+        self.assertEqual(len(made), 1)
+        self.assertIsNotNone(made[0].returncode, "child was not reaped")
         self.assertEqual(runs.active(), [])
+        self.assertTrue(calls and all(c[2] for c in calls), calls)
+
+    def test_helper_timeout_and_exception_stop_the_group_and_propagate(self):
+        import tempfile
+        runs = OwnedRuns()
+        with tempfile.TemporaryDirectory() as d:
+            kid = os.path.join(d, "kid")
+            argv = ["sh", "-c", f"sleep 300 & echo $! > {kid}; wait"]
+            calls, patch = self._kill_recorder()
+            with patch:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    runs.run(argv, {"PATH": os.environ["PATH"]}, 1)
+                self.assertEqual(runs.active(), [])
+                self.assertTrue(self._wait_file(kid) and self._gone(int(open(kid).read())))
+                self.assertTrue(calls and all(c[2] for c in calls), calls)
+                n = len(calls)
+                self.assertTrue(runs.terminate_all())
+                self.assertEqual(len(calls), n, "cleanup signalled after ownership was released")
+
+        def boom(start):
+            start()
+            raise RuntimeError("helper failed")
+        runs2 = OwnedRuns()
+        with self.assertRaises(RuntimeError):
+            observe_removal({"a": type("P", (), {"poll": lambda s: None})()}, boom, 0.2)
+        self.assertEqual(runs2.active(), [])
+
+    def test_normal_completion_and_closed_runner_start_nothing(self):
+        import tempfile
+        runs = OwnedRuns()
+        calls, patch = self._kill_recorder()
+        with patch:
+            r = runs.run(["sh", "-c", "echo ok"], {"PATH": os.environ["PATH"]}, 30)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, "ok"))
+            self.assertEqual(runs.run(["sh", "-c", "exit 7"], {"PATH": os.environ["PATH"]}, 30).returncode, 7)
+            self.assertEqual(runs.active(), [])
+            self.assertTrue(runs.terminate_all())
+            self.assertTrue(runs.terminate_all())            # repeated cleanup
+        self.assertEqual(calls, [], "no process group may be signalled after normal reaping")
+        with tempfile.TemporaryDirectory() as d:             # cancellation prevents new starts
+            with self.assertRaises(RuntimeError):
+                runs.run(["sh", "-c", f"touch {d}/started"], {"PATH": os.environ["PATH"]}, 30)
+            self.assertFalse(os.path.exists(os.path.join(d, "started")))
 
     def test_marker_readback_output_parses_as_two_tokens(self):
         import inspect
@@ -1253,12 +1381,12 @@ class TopologyRuntime(unittest.TestCase):
         cls.wrap = wrap
 
     # ---------------------------------------------------------------- public CLI
-    def topo(self, *args, timeout=900):
+    def topo(self, *args, timeout=900, on_started=None):
         cls = type(self)
         env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
         env.update(HOSS_TOPO_STATE=os.path.join(cls.fx, "state"), HOSS_JUMPBOX_ASSETS=HOST, HOSS_K3S=cls.wrap, TMPDIR=os.path.join(cls.fx, "tmp"),
                    HOSS_TOPO_READY_WAIT="300", HOSS_TOPO_WAIT="120", HOSS_TOPO_LOCK_WAIT="60", HOSS_KC_TIMEOUT="60")
-        return cls.owned_runs.run(["bash", TOPO, *args], env, timeout)
+        return cls.owned_runs.run(["bash", TOPO, *args], env, timeout, on_started=on_started)
 
     def ssh(self, name, cmd, user=None, timeout=60):
         cls = type(self)
@@ -1441,8 +1569,7 @@ class TopologyRuntime(unittest.TestCase):
             # observing the sessions, each verified ACTIVE immediately before removal. A session counts as ended by removal only if it ended
             # after removal began, with a failure status, clearly before its natural expiry (front recycle drops every session).
             t0 = time.monotonic()
-            r, t_rm, ended = observe_removal(sess, lambda: self.topo("remove", bob[0]), 120,
-                                          on_abort=cls.owned_runs.terminate_all)
+            r, t_rm, ended = observe_removal(sess, lambda start: self.topo("remove", bob[0], on_started=start), 120)
             lc["remove_seconds"] = round(time.monotonic() - t0, 1)
             self.assertEqual(r.returncode, 0, "remove failed:\n" + r.stderr[-800:])
             for n, key in (("bob", "removed"), ("alice", "kept")):
