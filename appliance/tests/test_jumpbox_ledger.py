@@ -2013,10 +2013,19 @@ class Rotation(unittest.TestCase):
     def test_private_dir_removal_is_persisted_before_the_record_is_unlinked(self):
         self.start("alice", "bob")
         open(os.path.join(self.fake, "syncfail_dir"), "w").close()
-        pre = ('sync() { if [ -e "$FAKE/syncfail_dir" ] && [ -e "$TOPO_STATE/pending/alice.rot" ] && [ -z "$(ls -A "$TOPO_STATE/pending-private" 2>/dev/null)" ]; '
-               'then return 1; fi; command sync; }\n')
+        # Fault ONLY the sync that follows the private-directory removal: the matching terminal R7 record and a tombstone receipt exist, the
+        # private directory was observed present at an earlier sync (marker `seen`) and is now gone. The boundary is recorded in `fired`.
+        pre = ('sync() {\n'
+               '  if [ -e "$FAKE/syncfail_dir" ] && grep -qx "phase=R7" "$TOPO_STATE/pending/alice.rot" 2>/dev/null \\\n'
+               '     && ls "$TOPO_STATE"/ident/.removed-*/rm.receipt >/dev/null 2>&1; then\n'
+               '    if [ -n "$(ls -A "$TOPO_STATE/pending-private" 2>/dev/null)" ]; then : > "$FAKE/dir_seen"\n'
+               '    elif [ -e "$FAKE/dir_seen" ]; then : > "$FAKE/dir_fired"; return 1; fi\n'
+               '  fi\n'
+               '  command sync; }\n')
         r = self.run_topo("topo_remove alice\n", pre=pre)
         self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(os.path.exists(os.path.join(self.fake, "dir_seen")), "private directory never observed before disposal")
+        self.assertTrue(os.path.exists(os.path.join(self.fake, "dir_fired")), "fault did not fire at the post-directory-removal sync")
         t = self.tomb()
         self.assertTrue(os.path.exists(self.rot()))                                                      # last resumable record retained
         self.assertTrue(os.path.exists(os.path.join(t, "rm.receipt")))                                   # receipt durable before the record is lost
