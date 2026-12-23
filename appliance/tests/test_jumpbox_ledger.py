@@ -2568,10 +2568,26 @@ class SeedOnboarding(unittest.TestCase):
         self.seed("bob", AK2)
         mints = self.calls().count("create token")
         # separate locked reconcile with an injected identity-object cleanup failure: still pending, nothing admitted, nothing published
+        # Production credential cleanup is topo_sweep_secrets -> topo_del_by_uid, i.e. `kc delete --raw /api/v1/namespaces/hoss-backend/
+        # secrets/hjb-cred-<uid> -f DeleteOptions.json`. Fault exactly that request for the tombstoned identity's uid (never the frontend
+        # bundle, never carol's credential) and record a non-secret hit marker so the boundary cannot silently stop being exercised.
+        uid = self.rd("ident", tomb[0], "uid")
+        self.assertRegex(uid, r"^[1-9][0-9]{4,9}$")
+        cred = f"hjb-cred-{uid}"
+        self.assertTrue(os.path.exists(os.path.join(self.fake, "secrets", "hoss-backend", cred)),
+                        "prerequisite: the tombstoned identity's credential Secret must still exist before the faulted reconcile")
+        self.assertNotEqual(uid, self.rd("ident", "carol", "uid"))
+        hit = os.path.join(self.fake, "credhook")
+        if os.path.exists(hit):
+            os.unlink(hit)
         fail = ('eval "orig_$(declare -f kc)"\n'
-                'kc() { case "$*" in *"delete secret hjb-cred-"*) return 1;; esac; orig_kc "$@"; }\n')
+                'kc() { case "$*" in "delete --raw /api/v1/namespaces/hoss-backend/secrets/' + cred + ' "*) '
+                'echo "hit" >> "$FAKE/credhook"; return 1;; esac; orig_kc "$@"; }\n')
         self.ev_clear()
         r = self.run_topo("topo_locked topo_reconcile\n", pre=SEED_EV + fail)
+        self.assertTrue(os.path.exists(hit), "injected credential-delete fault was never hit (hook does not match the production request)\n" + r.stderr)
+        self.assertTrue(set(open(hit).read().split()) == {"hit"}, "only the faulted credential-delete request may be recorded")
+        self.assertTrue(os.path.exists(os.path.join(self.fake, "secrets", "hoss-backend", cred)), "faulted delete must leave the Secret in place")
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(os.path.exists(self.sp("ident", tomb[0], "cleaned")))
         self.assertEqual(self.idents(), ["carol"])                                              # no new admission
