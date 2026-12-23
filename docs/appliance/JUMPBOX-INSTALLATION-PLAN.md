@@ -1,8 +1,9 @@
 # HOSS jumpbox: installed controller / credential / installer contract plan (#83, epic #78)
 
-Status: **PLAN ONLY (docs checkpoint).** No script, manifest, config, builder, payload, installer, workflow or Makefile change accompanies it.
-Nothing described as "planned" here is installed, wired or accepted. Written at base `96f3e84de7bff4f0c06abef7368935e69109463d`
-without running any test (the agent job has no permission to execute interpreters; nothing was bypassed).
+Status: **PLAN ONLY (docs checkpoint, revision 2).** No script, manifest, config, builder, payload, installer, workflow or Makefile change accompanies it.
+Nothing described as "planned" here is installed, wired or accepted. Revision 1 was written at base `96f3e84de7bff4f0c06abef7368935e69109463d`; revision 2
+corrects it after review (findings and the lead's refresh decision are mapped in §10). No test was run (the agent job cannot execute interpreters; nothing was bypassed).
+Constants below (budgets, TTL, margins) are **initial provisional values** to be confirmed by the slice-1 tests; the *rules* that derive them are the contract.
 
 ## 0. What is accepted vs. what is still uninstalled
 
@@ -21,15 +22,21 @@ Still **uninstalled** (verified by reading the source at the base SHA):
   `jumpbox == true`. So no ISO can currently activate any jumpbox.
 * The installer code after line 44 (lines ~45-46, 81, 95-96, 146-160, 245-345, 377-410) is the **legacy single-pod** layout: it stages
   `hoss-jumpbox`, `manifests.yaml`, `audit-policy.yaml` only (`payload.py:17-19`), and its units call `/opt/bin/hoss-jumpbox reconcile`
-  (`hoss-install.sh:340`). `hoss-topology`, `topology.yaml`, `backend.yaml.tmpl` are not in `JUMPBOX_ASSETS`
+  (`hoss-install.sh:340`, `TimeoutStartSec=900`). `hoss-topology`, `topology.yaml`, `backend.yaml.tmpl` are not in `JUMPBOX_ASSETS`
   (asserted by `test_jumpbox_topology.Posture.test_old_single_pod_manifests_untouched`).
 * `appliance/jumpbox/host/topology.yaml:50` keeps the front at `replicas: 0`.
-* `hoss-topology` supports only `add NAME UID TOKEN CA AK`, `remove NAME`, `reconcile` (`hoss-topology:391-394`). It **has no refresh and no
-  mint command**: the token and CA are supplied as input files by whoever calls it, `add` refuses an existing name (`:336`), and the
-  UID is chosen by the caller (`:339-340`, only checked against durable reservations). The legacy agent `hoss-jumpbox:96` is the only
-  code that currently mints tokens (`kubectl create token`), and it serves the blocked shared-container design.
+* `hoss-topology` supports only `add NAME UID TOKEN CA AK`, `remove NAME`, `reconcile` (`hoss-topology:391-394`). It **has no refresh, no mint and
+  no seed command**: token and CA are input files, `add` refuses an existing name (`:336`), and the UID is chosen by the caller (`:339-340`,
+  only checked against durable reservations). The legacy agent `hoss-jumpbox:96` is the only code that mints tokens, and it serves the blocked
+  shared-container design.
+* `hoss-topology` defaults today: `WAIT=90`, `READY_WAIT=120` (`:21`), `LOCK_WAIT=600` (`:24`), per-call `HOSS_KC_TIMEOUT` default 60 (`:26`).
+  `backend_ready` waits `READY_WAIT` **per identity** (`:92-99`), so the unit-time worst case is not bounded by any single constant (§6).
 * `hoss-install.sh:357`: the k3s unit sets no kubelet pid limit (no `pod-max-pids`/`podPidsLimit` anywhere in `appliance/`), although
-  the architecture checkpoint §3 B2 assumes one. See §7.
+  the architecture checkpoint §3 B2 assumes one. See §6.
+* `appliance/jumpbox/host/audit-policy.yaml` attributes only `system:serviceaccounts:hoss-jumpbox` at Metadata for reads; the new layout's service
+  accounts would live in `hoss-backend` and are **not covered** (§4.6).
+* `hoss-backend-entry` re-reads the projected token every 10 s and keeps the previous copy if the new one is invalid (`:162-164`). That is **observed
+  source behaviour, not the chosen installed refresh contract** (§4.4).
 
 ## 1. Selection: layout discriminator (no accidental legacy activation)
 
@@ -49,117 +56,200 @@ Still **uninstalled** (verified by reading the source at the base SHA):
 ## 2. One authoritative durable ledger
 
 **Authority: `$TOPO_STATE` (default `/var/lib/hoss/topology`, `hoss-topology:12`), root 0700, on the state partition, written only by
-`hoss-topology` under its single host-wide lock** (`topo_locked`, `:378-385`; one bounded `flock` per public entry, no nested locks).
-It already records per identity `ident/<name>/{uid,gen,authorized_keys,relay,relay.pub,hostkey,hostkey.pub}`, `.removed-<name>.*` tombstones
-(never reused UIDs, `topo_uid_reserved` `:316-328`), `front/hostkey`, `front/dirty` retry intent.
+`hoss-topology` under its single host-wide lock** (`topo_locked`, `:378-385`). It already records per identity
+`ident/<name>/{uid,gen,authorized_keys,relay,relay.pub,hostkey,hostkey.pub}`, `.removed-<name>.*` tombstones (never reused UIDs,
+`topo_uid_reserved` `:316-328`), `front/hostkey`, `front/dirty` retry intent.
 The following are **not** authorities and must not allocate or retire anything in the new layout: the legacy host agent's
 `jumpbox/next-uid` and `jumpbox/retired/`, the legacy pod's `/data/identities` and `/data/retired-uids`, and `hoss-jumpbox-home.sh`'s
-slot images (these are *consequences* of ledger state, see below).
+slot images (these are *consequences* of ledger state).
 
-Planned additions to the one ledger (all under `$TOPO_STATE`, same lock, same durable-barrier pattern as the legacy `persist_replace`):
+Every durable write below uses one primitive: write temp file in the same directory, `sync`, `mv -T` (atomic rename), `sync` (the legacy
+`persist_replace` pattern); any failure aborts the current step and leaves the previous state.
+
+Planned ledger contents (all under `$TOPO_STATE`, one lock):
 
 | Item | Definition |
 |---|---|
-| `next-uid` | monotonic counter, `>= 20001`, always above every UID in active + tombstoned identities; durable (`sync`, rename, `sync`) **before** the identity directory is published; corrupt/missing-with-existing-identities => refuse (the logic the legacy agent already has in `hoss-jumpbox` `reserve_uid`, ported, not duplicated at runtime). The UID is **allocated by the controller**; the `UID` argument of today's `add` becomes controller-internal (an explicit-UID form may stay only behind the test seam). |
-| `ident/<name>/{uid,gen}` | `uid` immutable for the life of the identity; `gen` = identity generation, changes only on a **new onboarding** (add after remove), never on refresh. |
-| `ident/<name>/cred.state` (new) | `{expires_epoch, minted_epoch}` only (no secret) so refresh scheduling survives reboot; the token itself lives only in the Kubernetes Secret and a root-only scratch file. |
-| tombstone `.removed-*` | unchanged: keeps the UID reserved forever; `cleaned` marker only after cluster objects are deleted and verified. |
-| home | `mnt/<name>.<uid>`-keyed slot (`hoss-jumpbox-home.sh ensure NAME UID`, `purge NAME.UID`, `hoss-install.sh:253-325`); home is created at `add` and **retained** (never reused, never adopted) on remove; refresh never touches it. |
+| `next-uid` | monotonic counter, `>= 20001`. **Reserved-UID set = every UID in `ident/*`, `.removed-*`, `aborted/*` and `pending/*` records**; the counter is only a hint and is recomputed above the maximum of that set at every start. A burned counter value is therefore never "recovery": recovery is the pending record. Corrupt/missing counter with any existing record => recompute from the set; unreadable record => refuse. The UID is **allocated by the controller**; the caller-supplied `UID` of today's `add` stays only behind the test seam. |
+| `ident/<name>/{uid,gen}` | `uid` immutable for the life of the identity; `gen` = **identity generation**, new only on a new onboarding (add after remove), never on rotation. |
+| `ident/<name>/cred.epoch` | **credential epoch** `E >= 1` of the logical identity (same uid/home/host key/relay key/generation). Changes only through a completed rotation (§4.4). Distinct from `gen`. |
+| `ident/<name>/cred.state` | nonsecret scheduling metadata for the *current* epoch: `{epoch, issued_wall, server_expiry_wall, refresh_at_wall, granted_seconds}` (§4.3). No token/secret. |
+| `pending/<name>.add` | recoverable pending-add record (§3.1). |
+| `pending/<name>.rot` | durable rotation intent (§4.4). At most one per identity. |
+| `aborted/<uid>` | tombstone of a rolled-back add: keeps the UID reserved forever; written only after its cluster objects are verified absent. |
+| `.removed-<name>.<unique>` | tombstone from `remove`: unique suffix (not PID) with no-clobber rename; keeps UID reserved; `cleaned` marker only after SA(s), binding(s), Secret/Service/PVC/PV are deleted **and verified absent**. |
+| `seed.consumed/<name>` | permanent seed-consumption marker (§3.5); never deleted, not even after `remove`. |
+| home | `mnt/<name>.<uid>` slot (`hoss-jumpbox-home.sh ensure NAME UID`, `purge NAME.UID`, `hoss-install.sh:253-325`); created by `add`, **retained** (never reused, never adopted) on remove; rotation never touches it. |
 
-**State-machine invariants (all four commands):** (1) the durable intent is written *before* the first cluster side effect; (2) every step is
-checked, a failure returns non-zero and leaves the intent pending; (3) nothing is published after a failed teardown; (4) re-running the same
-command is idempotent; (5) UIDs are never reused or reassigned; (6) credentials never appear in argv, logs or evidence.
+**State-machine invariants (all commands):** (1) a durable intent that names every resource the step may create is written *before* the first side effect;
+(2) every step is checked, a failure returns non-zero and leaves the intent pending; (3) nothing is published after a failed teardown or a failed validation;
+(4) re-running is idempotent and resumes from the recorded phase; (5) UIDs are never reused or reassigned; (6) credentials never appear in argv, logs or evidence;
+(7) **staging/intent is discarded only after every effect it could have produced is either committed or verified absent**;
+(8) `add`, `remove`, `reconcile` (including seed and rotation) run under **one** `flock` taken **once** in the public entry point; internal phases are functions called
+under that lock and never re-acquire it, so there is no nesting and no second ledger writer (§6 for the bound).
 
 ## 3. Root-admin command surface and state machines
 
-Single entry: `/opt/bin/hoss-topology` (root, host; replaces `/opt/bin/hoss-jumpbox` in the new layout). Admin reaches it over host SSH `2222`
-(`hoss-install.sh:339`). Operators on port 22 can never reach it (the front has no shell; backends have no host access).
+Single entry: `/opt/bin/hoss-topology` (root, host; replaces `/opt/bin/hoss-jumpbox` in the new layout), reached over host SSH `2222`
+(`hoss-install.sh:339`). Operators on port 22 can never reach it.
 
-| Command | State machine | Existing? |
+| Command | Contract | Existing? |
 |---|---|---|
-| `add NAME AUTHORIZED_KEYS_FILE` | validate name/keys (existing `valid_ident`, `topo_norm_keys`) -> refuse if present -> finish pending removals -> capacity (8) -> reserve UID (durable) -> `home ensure` -> create SA + minimal binding + mint token + CA (§4) -> write `ident/<name>` (durable, atomic rename) -> `apply_all` (coordinated recycle, publish bundle last). | Partly. Today's `add` takes TOKEN/CA files and a caller UID. Mint + UID allocation + home ensure are **new**. |
-| `remove NAME` | rename to unique tombstone (UID stays reserved) -> `apply_all` finishes pending: scale front to 0 and verify, delete bundle Secret, recycle all backends and verify gone, delete this identity's Secret/Service/PVC/PV, **and (new)** its SA + binding -> write `cleaned`. | Yes, except SA/binding deletion is new. |
-| `refresh [NAME]` | **New; does not exist today.** For each active identity (or one): mint a fresh token for the *same* SA, write only `hjb-cred-<uid>` Secret (`token` key); no change to `uid`, `gen`, relay key, host key, bundle, home or pods. The running backend re-reads the projected Secret (`hoss-backend-entry:162-164`, 10 s poll; non-`subPath` Secret volume, `backend.yaml.tmpl:113-115`) and keeps the previous copy if the new one is invalid. Failure for one identity does not skip others; aggregate exit non-zero. |
-| `reconcile` | finish pending removals, then `apply_all` (existing); **plus** `refresh` for identities within the refresh window and re-assert SA/binding. Idempotent: unchanged state => no teardown, no republish (`hoss-topology` unchanged-reconcile behaviour). |
-| `list` | read-only, no lock, prints names and states. New (trivial). |
+| `add NAME AUTHORIZED_KEYS_FILE` | §3.1 pending-add state machine. | Partly: mint, UID allocation, home ensure, SA/binding, validation gate, pending record are **new**. |
+| `remove NAME` | rename to unique tombstone (UID stays reserved) -> pending removal finished by `apply_all`: front scaled to 0 and verified, bundle deleted, all backends deleted and verified gone, then identity Secret/Service/PVC/PV, **and (new)** every SA + binding of every epoch of this identity deleted and verified absent -> `cleaned`. Also cancels any `pending/<name>.rot` (the removal supersedes it; objects of the half-finished epoch are in the owned list and deleted). | Yes, except SA/binding deletion and epoch enumeration are new. |
+| `reconcile` | one locked pass, in this order: (a) finish pending removals, (b) finish pending adds (complete or roll back, §3.1), (c) process **seed** (§3.5), (d) finish pending rotations and start rotations for identities due (§4.4; all due identities are batched into one coordinated recycle), (e) `apply_all` (backends Ready, bundle last). Unchanged state => no teardown, no republish. | Partly: (a),(e) exist; (b),(c),(d) new. |
+| `rotate [NAME]` | admin-initiated epoch rotation now (same state machine as the scheduled one); no new credential concept. | New. |
+| `list` | read-only, no lock, prints names, generation, epoch, pending phases. | New. |
 
-Crash recovery: because intent precedes side effects, a crash/power loss at any point is recovered by the next `reconcile` (boot oneshot and timer, §6). A half-created identity is the `.new-*` staging
-directory (ignored by `apply_all`, reaped by a bounded cleanup) or an identity directory whose cluster objects are re-applied idempotently by generation. A pending
-tombstone is finished before anything publishes. **A crash between "UID reserved" and "identity published" burns that UID (never reused) — accepted cost.**
+There is **no separate `seed` or `refresh` command that takes the lock on its own** (the previous revision's `seed` and `refresh` are internal phases of `reconcile`).
 
-### 3.5 Fresh seed / onboarding
+### 3.1 `add`: pending-add record and recovery
 
-The installer does **not** allocate UIDs or write operator directories in the new layout (today it does: `hoss-install.sh:383-387` writes `state/jumpbox/operators/*/uid` and `next-uid`
-— legacy shape, replaced in the activation slice). It stages only the validated public keys of the seed as `$TOPO_STATE/seed/<name>/authorized_keys` (0700 tree, public keys only,
-existing seed validation `:146-160` incl. reserved-name and trailing-hyphen rules retained). First boot runs `hoss-topology seed`, a new
-subcommand that, under the lock, calls `add` for each seed entry that has no ledger identity and then removes the `seed/<name>` entry **only after** the identity is durably published. A seed
-for an already-present name is ignored (never re-adds, never changes keys); later key changes are admin `remove`+`add` (new identity), which is the safe, documented semantic.
-If a pre-ledger/legacy layout is found (`state/jumpbox/*`, or `$TOPO_STATE` without `next-uid` but with identities) the controller refuses with a diagnostic and does nothing.
+Phases, each durable before the next begins (record `pending/<name>.add` is rewritten by atomic rename at each phase change):
 
-## 4. Credential producer, authority, expiry, revocation, audit
+| Phase | Action (before moving on: checked + durable) | Effects that may now exist |
+|---|---|---|
+| A0 | **Write the pending record first**, containing: `name`, reserved `uid` (= max(reserved set)+1, validated), identity `gen`, `epoch=1`, key digest, optional `seed_src`, and the **exact owned resource identifiers**: SA `op-<uid>-e1`, ClusterRoleBinding `hoss-op-<uid>-e1`, Secret `hjb-cred-<uid>`, Service `hjb-<name>-<uid>`, PVC/PV `hjb-home-<uid>`, route entry `front-<uid>`/bundle membership, home slot id `<name>.<uid>`; phase `A0`. The UID is now reserved by the record itself. | none |
+| A1 | advance `next-uid` above `uid` (durable). A crash between A0 and A1 is harmless: the set-based recompute sees the record. | counter |
+| A2 | `home ensure NAME UID` (idempotent; slot mode 0700 root-first rule unchanged). | home slot |
+| A3 | create SA + binding (names above). | SA, binding |
+| A4 | mint + capture expiry (§4.3), then **API identity validation gate** (§4.5). Failure => stay at A4, retry next reconcile; nothing published. | token in root scratch only |
+| A5 | write `hjb-cred-<uid>` Secret (token, CA, relay pub, host key) after all A4 checks passed. | Secret |
+| A6 | **commit point:** staging directory (keys, relay key, host key, `gen`, `cred.epoch`, `cred.state`) atomically renamed to `ident/<name>`; phase `A6`. | identity directory |
+| A7 | `apply_all` (backends Ready, bundle last). | pods, Service, PVC/PV, bundle |
+| A8 | delete `pending/<name>.add` (durable) after A7 verified. | — |
 
-* **Authority.** The only holder of cluster-admin is root on the host: the k3s admin kubeconfig `/etc/rancher/k3s/k3s.yaml` (`hoss-topology:23`
-  exports it at `:23`; mode set by k3s). It is never mounted into any pod, image, ISO, Ignition payload or artifact. No Secret read by the front can contain
-  it: the front reads only `front-bundle` in ns `hoss-front` (Role `topology.yaml:27-42`, `get,list` Secrets in that namespace).
-* **Per-identity identity.** One ServiceAccount `op-<name>` per identity in a dedicated namespace (proposed: reuse `hoss-backend`; not a namespace the front can read), a ClusterRoleBinding to the
-  existing least-privilege `hoss-operator` ClusterRole (`nodes get/list/watch`; `topology.yaml:156`), name tied to the UID so a re-added name cannot inherit an old
-  binding: `hoss-op-<uid>`. Audit attribution is the SA user `system:serviceaccount:<ns>:op-<name>` through the existing API-server audit policy
-  (`appliance/jumpbox/host/audit-policy.yaml`, wired by `K3S_EXTRA` `hoss-install.sh:326`).
-* **Mint.** Root controller runs `kubectl create token op-<name> --duration=<TTL>` (default 1 h, the legacy value `hoss-jumpbox:17`; unchanged constant) with stdout redirected
-  to a file in a root-only 0700 scratch dir (`mktemp -d` under `$TOPO_STATE`, removed by trap), never in argv/env/log, then `kubectl create secret ... --from-file`. The CA
-  comes from `kube-root-ca.crt` in the SA's namespace (the legacy agent already waits for it per-namespace). Empty token/CA aborts that identity before any Secret write.
-* **Expiry/refresh.** Token lifetime is the only validity bound, because a bound token is not revoked by deleting a Secret. Refresh runs from the reconcile timer well before expiry (cadence
-  fraction of TTL, existing legacy cadence is 10 min). If refresh keeps failing, the operator's API calls start failing after expiry and the SSH path is **unaffected** (SSH access is the bundle, not the token).
-* **Revocation (what is and is not guaranteed).** Order for `remove`: (1) tombstone (desired state withdrawn); (2) bundle Secret deleted and front scaled to 0 and **verified** gone (no new
-  SSH admission anywhere, all front relays die with the PID namespace); (3) all backend pods deleted and **verified** gone (old sessions/processes of the old generation end with their pod);
-  (4) identity's Secret/Service/PVC/PV deleted; (5) **SA and binding deleted** (new): after this, the old token authenticates until it expires *unless* the SA UID no longer matches: Kubernetes
-  validates bound-token SA UID, so deleting the SA makes tokens for it fail authentication (a documented property of bound ServiceAccount tokens; **to be demonstrated by the §8 runtime check, not assumed**); (6) `cleaned`. If any step fails the command returns non-zero and states which step; "revoked" is claimed only
-  after step 6. If SA deletion fails, the honest statement is "SSH access removed; API token valid until expiry (<= TTL)".
-* **Whole-bundle publication ordering (existing, accepted at fixture level).** bundle published last, after all backends are Ready and verified; any desired-state change recycles front + all backends first
-  (`hoss-topology` `apply_all`; docs `JUMPBOX-ARCHITECTURE-CHECKPOINT.md` Step 5). Unchanged here.
-* **Never:** admin kubeconfig/token in operator Pods, images, ISO or artifacts; credentials in logs or argv; relay key or token in evidence.
+**Restart rule.** On the next `reconcile` (boot oneshot or timer) every `pending/*.add` is resolved before anything publishes:
+* phase **< A6** (identity not committed): **roll back by default** — delete every owned resource named in the record (SA, binding, Secret, Service, PVC/PV, route), **verify absent**, write `aborted/<uid>` (UID stays reserved), then delete the record and its staging. The home slot is retained (never reused: the UID is burned). If a delete fails the record stays and the command reports the exact resource; nothing is published meanwhile. An admin may instead re-run `add` only after the rollback finished (the name is free again; it will receive a new UID).
+* phase **>= A6**: **complete forward** (A7, A8) idempotently by generation.
+Staging and the pending record are never deleted while any owned resource is unverified. A burned counter alone is never accepted as evidence that nothing exists.
 
-### Failure / recovery matrix
+### 3.5 Fresh seed / onboarding and durable consumption
+
+The installer does **not** allocate UIDs or write operator directories in the new layout (today it does: `hoss-install.sh:383-387`, legacy shape, replaced in the activation slice).
+It stages only the validated public keys of the seed as `$TOPO_STATE/seed/<name>/authorized_keys` (0700 tree, public keys only; existing seed validation
+`:146-160` incl. reserved-name and trailing-hyphen rules retained). Seed is processed **inside `reconcile` step (c)**, under the one lock, by this ordered rule per `seed/<name>`:
+
+1. If `seed.consumed/<name>` exists, **or** `ident/<name>`, a `.removed-<name>.*` tombstone, an `aborted` record naming it, or a `pending/<name>.*` exists: **never add**. If the consumed marker is missing, write it (durable, with the key digest and the uid/gen found); then delete the seed entry. (Pending adds are handled by recovery, §3.1, not by seed.)
+2. Otherwise run `add` with `seed_src=<name>` recorded in the pending record (A0).
+3. When the add reaches A6 (commit), write `seed.consumed/<name>` = `{name, key_sha256, uid, gen, consumed_at}` (durable) **before** deleting `seed/<name>`; if the marker write fails the seed entry is kept and the step retried.
+4. Delete `seed/<name>` (durable). A crash anywhere after A6 is recovered by rule 1 (identity present => marker written, entry deleted, no add).
+
+`seed.consumed/<name>` is permanent: **a later `remove` does not delete it**, and the tombstone keeps the name+UID reserved, so replaying a seed (re-staged, copied back, or left by a crash) can never resurrect removed keys with a fresh UID. A seed entry for an already-present name is ignored (never re-adds, never changes keys); key changes are admin `remove` + `add` (new identity). More than 8 seed entries are refused by the installer and again by the controller. If a pre-ledger/legacy layout is found (`state/jumpbox/*`, or `$TOPO_STATE` with identities but no recoverable reserved set) the controller refuses with a diagnostic and does nothing.
+
+## 4. Credential producer, authority, expiry, rotation, revocation, audit
+
+### 4.1 Authority
+
+The only holder of cluster-admin is root on the host: the k3s admin kubeconfig `/etc/rancher/k3s/k3s.yaml` (`hoss-topology:23`). It is never mounted into any pod, image, ISO,
+Ignition payload or artifact. The front reads only `front-bundle` in ns `hoss-front` (Role `topology.yaml:27-42`, `get,list` Secrets in that namespace).
+
+### 4.2 Per-identity API identity (epoch-qualified names)
+
+One ServiceAccount **per identity per credential epoch** in `hoss-backend` (not readable by the front): `op-<uid>-e<epoch>`, and a ClusterRoleBinding `hoss-op-<uid>-e<epoch>` to the existing
+least-privilege `hoss-operator` ClusterRole (`nodes get/list/watch`; `topology.yaml:156`). Names are tied to the **UID** (never reused) and the **epoch**, so a re-added operator name or a
+rotated epoch can never match an old binding, and audit usernames are unambiguous (`system:serviceaccount:hoss-backend:op-<uid>-e<epoch>`; the controller maps uid -> operator name from the ledger, since the name is not in the username).
+Labels `hoss.dev/uid`, `hoss.dev/epoch` on every owned object let removal enumerate all epochs.
+
+### 4.3 Mint, authoritative expiry, TTL
+
+* The controller obtains the token through the Kubernetes **TokenRequest API response**, not by decoding the token. Planned form: `kubectl create --raw /api/v1/namespaces/hoss-backend/serviceaccounts/<sa>/token -f <request.json>` with a root-only 0700 scratch directory, request body `{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":<TTL>}}`, response written to a scratch file; the token and `status.expirationTimestamp` are extracted with `jq` from the **response**. This is the planned mechanism; that this raw call works with the pinned kubectl/k3s, and the response field names, are **UNVERIFIED** — I did not access the Kubernetes API reference in this job, so no citation is made; the first slice-1 fixture must confirm them (and the plain `kubectl create token` has no way to print the expiry, which is why it is not used). The token is never in argv, env, logs or evidence.
+* `TTL_REQUEST` is **not authoritative**: the API server may grant a shorter or longer lifetime. Persist only nonsecret `cred.state`: `issued_wall` (controller wall clock at response), `server_expiry_wall` (from the response), `granted_seconds = server_expiry - issued`.
+* **Hard maximum.** `TTL_MAX = TTL_REQUEST + SKEW` (`SKEW=120 s`). A grant longer than `TTL_MAX` is **rejected**: the new SA + binding are deleted and verified absent, nothing is published, exit non-zero (phase stays in the intent). A grant shorter than `TTL_MIN = 600 s` is rejected the same way (it cannot cover one rotation cycle). Grants in `[TTL_MIN, TTL_MAX]` are accepted as issued; scheduling uses `granted_seconds`, never the requested value.
+* **Schedule.** `refresh_at_wall = issued_wall + granted_seconds/2` (a rotation takes bounded minutes, §6, and is retried each reconcile). Rotation is due if `now >= refresh_at_wall`, **or `now < issued_wall` (clock regression/unset RTC), or `cred.state` is missing/unparseable** (treated as due, never as valid). The controller never relies on the guest clock for *safety*, only for *when to rotate*; expiry itself is enforced by the API server. Safety margin: rotation completes (or reports pending) well before `server_expiry_wall - 2*SKEW`.
+* **TTL value is a lead decision (operational impact).** Because rotation deliberately drops every operator SSH session (§4.4), a 1 h TTL (legacy `hoss-jumpbox:17`) would disconnect everyone about every 30 min. The plan therefore proposes **`TTL_REQUEST = 24 h`** (rotation about every 12 h, batched, adjustable by `rotate`), accepting that a failed revocation leaves the old token valid up to its expiry. Alternatives: shorter TTL with less exposure but frequent disconnects. Not decided here.
+
+### 4.4 Rotation (replaces same-SA mint-and-hot-copy)
+
+Same-SA re-mint leaves earlier tokens valid until their own expiry and contradicts revoke-before-refresh, so it is **not** used. Rotation moves the same logical identity (uid, home, generation, relay key, backend host key, front host key) from epoch `E` to `E+1`:
+
+| Phase | Action | If it fails |
+|---|---|---|
+| R0 | write `pending/<name>.rot` = `{name, uid, gen, from=E, to=E+1, owned: SA/binding names of both epochs, phase}` durable **before any effect**. Batch: all due identities are listed in one coordinated recycle. | nothing changed |
+| R1 | withdraw: delete bundle Secret, scale front to 0, **verify gone** (existing `topo_teardown_all` front part). | stays R1; old bundle may still be live until verified => reported "front not yet withdrawn" |
+| R2 | delete **all** backend pods (the old sessions/processes end with the pods) and **verify gone**. | stays R2 |
+| R3 | revoke old epoch: delete `hoss-op-<uid>-e<E>` binding then SA `op-<uid>-e<E>`, verify absent; then **verify the old credential is rejected** by presenting the old token (read from the old `hjb-cred-<uid>` into root scratch) to the API with `--token-file` and requiring an authentication/authorization refusal. | **no mint, no republish.** Stays R3; the report states exactly: "SSH withdrawn; old API credential NOT confirmed revoked; remains valid until `server_expiry_wall`" with the phase. If the old token is unavailable (Secret already gone) the check is recorded `verify=unavailable`, and the claim is downgraded to "old SA/binding deleted; token rejection not independently confirmed". |
+| R4 | create SA/binding `e<E+1>`; mint + capture expiry; enforce TTL bounds (§4.3). | stays R4 |
+| R5 | **API identity validation gate** (§4.5) on the new credential. | stays R5; nothing published |
+| R6 | write the new `hjb-cred-<uid>` Secret contents, update `cred.epoch` + `cred.state` (durable). | stays R6 |
+| R7 | `apply_all`: recreate backends, wait Ready, publish the bundle **last**; then delete `pending/<name>.rot`. | stays R7 (recoverable; nothing published until Ready) |
+
+Properties: the logical UID/home/host keys are untouched; replacements are admitted last; any phase failure keeps the intent and returns non-zero; "rotated" is claimed only after R7. **API unavailable:** R3 cannot be performed or verified, so rotation stalls at R1-R3 with the front already withdrawn (fail closed for SSH) while the old API token stays valid until `server_expiry_wall`; this is the honest limit of what a host-local controller can do and is reported as such. Operators lose SSH for the duration. `hoss-backend-entry`'s 10 s re-read loop still exists in the image; in this contract the Secret content changes only inside a rotation while no backend pod exists, so the loop never observes a hot swap.
+
+### 4.5 API identity validation gate (production, before any publication)
+
+Before the first Secret/bundle publication (add A4/A5, rotation R5/R6) and again before `apply_all` publishes the bundle for any identity whose credential was (re)issued in this run:
+
+1. API readiness: `/readyz` OK and `get nodes` shows the node Ready (admin credential, bounded retry `API_READY_CAP`).
+2. For the **credential that will actually be delivered** (read back from the Secret/scratch, not the in-memory copy), root runs, with `--token-file`, `--server`, `--certificate-authority` and an empty kubeconfig: `auth whoami` must return exactly `system:serviceaccount:hoss-backend:op-<uid>-e<epoch>`, and `get nodes` (or `auth can-i get nodes`) must be allowed. Bounded retry for RBAC/SA propagation (`VALIDATE_CAP`, 60 s, per-call timeout `K`). Wrong username, 401, 403 or timeout => **fail**.
+3. On failure: the intent (A4/R5) is retained, **nothing is published**, an exit status and message name the identity and phase; after `VALIDATE_ATTEMPTS=3` reconcile cycles the intent is marked `blocked` (visible in `list`) and still unpublished. A valid-looking token with a missing/wrong SA or missing binding therefore never reaches an operator. One failing identity blocks the whole bundle (existing whole-bundle fail-closed semantics; whether to publish the others is an open lead option).
+
+Entry validation (`hoss-backend-entry` syntax/ed25519 checks) and TCP Ready of the pod remain defence in depth but are **not** evidence that the credential works.
+
+### 4.6 Audit attribution (new namespace coverage)
+
+The new layout ships its own `audit-policy.yaml` revision with rule 1 as `userGroups: ["system:serviceaccounts:hoss-backend"]` Metadata (the `hoss-jumpbox` group stays only for the blocked legacy path; the mutation rule stays). `omitStages: RequestReceived` stays, bodies never logged. Planned checks:
+* unit test: the shipped policy's first rule matches `system:serviceaccounts:hoss-backend`;
+* evidence slice (own disposable cluster, benign): the validation gate's `get nodes` is a Metadata audit event whose `user.username` equals the expected `system:serviceaccount:hoss-backend:op-<uid>-e<epoch>`, verb `get`, resource `nodes`; the lead's run reads the audit file on the host. Production does **not** gate publication on the audit file (rotation/async lag); a missing event is logged as a warning only. Existing audit wiring alone (K3S_EXTRA `hoss-install.sh:326`) is not treated as proof of attribution.
+
+### 4.7 Revocation: what is and is not guaranteed (`remove`)
+
+Order: (1) tombstone; (2) bundle deleted, front scaled to 0 and **verified** gone; (3) all backend pods deleted and **verified** gone; (4) identity Secret/Service/PVC/PV deleted; (5) every epoch's SA and binding deleted and verified absent, then the old token presented and required to be rejected (as R3; Kubernetes validates the SA UID of a bound token, so deleting the SA is expected to invalidate it — **to be demonstrated by the §8 check, not assumed**); (6) `cleaned`. Failure at any step: non-zero, tombstone pending, retried first by every later `reconcile`. "Revoked" is claimed only after (6); if (5) fails the statement is "SSH access removed; API token valid until `server_expiry_wall`".
+
+### 4.8 Failure / recovery matrix
 
 | Failure | Behaviour required | Claim allowed |
 |---|---|---|
-| API unreachable at `add` | refuse before any ledger write (existing: query failure refuses `:341-343`) | nothing published |
-| List/query failure during teardown verification | not "gone" (existing `wait_gone` treats API error as not verified) | teardown incomplete, nothing republished |
-| Delete failure (bundle, pods, Secret, SA, binding) | non-zero, tombstone stays pending, next reconcile retries first | **not** revoked; state exact step |
-| Storage/persistence failure (ENOSPC, `sync` fail) on ledger/UID write | refuse before side effects; barrier failure on publish => identity not admitted | nothing admitted |
-| Crash mid-add | `.new-*` ignored; UID burned; reconcile re-applies by generation | no duplicate identity |
-| Crash mid-remove | tombstone pending => finished before any publish | access withdrawn at step 2 at the latest after next reconcile; until then front may still run the old bundle (**window = time until reconcile runs; closed by running `remove` again or the timer**) |
-| Partial restart (front up, one backend down) | publication requires Ready backends; otherwise nothing published | route absent => login refused |
-| Refresh failure | previous token continues until expiry; non-zero exit | no claim about token liveness past expiry |
-| Expired token | API calls return Unauthorized; SSH unaffected | n/a |
-| Valid-syntax but revoked/wrong-role token | rejected by the API server (authn/authz), not by entry validation | **only** claimed after §8 check |
+| API unreachable at `add`/rotation start | refuse before any effect; pending record only if already past A0/R0 | nothing published |
+| List/query failure during teardown verification | not "gone" (`wait_gone` treats API error as not verified) | teardown incomplete, nothing republished |
+| Delete failure (bundle, pods, Secret, SA, binding) | non-zero, tombstone/intent stays pending, next reconcile retries first | **not** revoked; state exact step |
+| Storage/persistence failure (ENOSPC, `sync` fail) on ledger/UID/pending write | refuse before side effects; barrier failure on commit => identity not admitted | nothing admitted |
+| Crash mid-add | recovery rule §3.1: < A6 roll back (verified), >= A6 complete forward; never discard staging with unverified effects | no duplicate identity, no leaked SA/binding/home reuse |
+| Crash after publication, before seed entry deletion | §3.5 rule 1: marker written, entry deleted, no add | no resurrection |
+| Seed replayed after `remove` | marker/tombstone => ignored | removed keys never return |
+| Crash mid-remove | tombstone pending => finished before any publish | access withdrawn at (2) at the latest after next reconcile; **window = time until the next reconcile or an admin `remove`/`reconcile` run** |
+| Crash/failure mid-rotation | intent resumes at recorded phase; front stays withdrawn until R7 | old API token valid until revoked at R3 or `server_expiry_wall` |
+| Revocation of old epoch fails | no mint, no republish | "old credential not confirmed revoked" + phase |
+| Valid-looking token, missing/wrong SA or binding | blocked at §4.5, retained intent | nothing published |
+| Server grants shorter/longer TTL than requested | §4.3 bounds: out-of-range rejected + new SA revoked | no claim beyond granted expiry |
+| Partial restart (front up, one backend down) | publication requires Ready backends | route absent => login refused |
+| Budget exhausted / process killed mid-operation | stop at a safe boundary or be killed; intent persisted; next reconcile resumes (§6) | pending phase reported |
+| Lock busy | bounded wait, refuse with "operation in progress since T" | no state change |
+| Expired token | API calls return Unauthorized; SSH unaffected unless rotation is stuck | n/a |
 
 ## 5. Scope of the accepted invalid-credential evidence
 
 The fixture test proves the **backend entry validation** rejects a malformed credential (exit 65, not Ready, nothing published; helper returned 1 after 106.2 s). It does **not** prove a
-syntactically valid but revoked, expired or wrong-role token is refused by the API. §8 plans API-level checks with the operator's own credential on an own cluster. No cryptanalysis, token
-disclosure/forgery or cross-user process probing is planned or permitted.
+syntactically valid but revoked, expired or wrong-role token is refused by the API; §4.5 makes that a production gate and §8 plans the API-level checks with the operator's own credential
+on an own cluster. No cryptanalysis, token disclosure/forgery or cross-user process probing is planned or permitted.
 
-## 6. Payload, mounts, units, resources (actual source mapping)
+## 6. Payload, mounts, units, resources, and the operation budget
 
-**Assets to ship (new layout), host side of the Ignition payload (`payload.py:70-75` mechanism, files land via `hoss-install.sh:327-345`):**
-`hoss-topology` (-> `/opt/bin/hoss-topology`), `topology.yaml`, `backend.yaml.tmpl`, `audit-policy.yaml` (-> `/etc/hoss/jumpbox/`), `hoss-jumpbox-home.sh` (already generated by the
-installer heredoc `:253-325`). `hoss-jumpbox` (legacy agent) and `manifests.yaml` stop shipping in the new layout. **Image:** the archive is copied from `$STAGE/jumpbox-image` to
-`state/k3s/agent/images/hoss-jumpbox-image.tar` (`:380`); k3s imports **both** tagged images from one archive, which is why the pull policy stays `Never`; the installer must additionally
-verify, offline, that both tags are present in the archive manifest (`tar`/`jq`; no `docker`, no network).
+**Assets to ship (new layout), host side of the Ignition payload (`payload.py:70-75`, files land via `hoss-install.sh:327-345`):**
+`hoss-topology` (-> `/opt/bin/hoss-topology`), `topology.yaml`, `backend.yaml.tmpl`, the new-namespace `audit-policy.yaml` (§4.6, -> `/etc/hoss/jumpbox/`), `hoss-jumpbox-home.sh` (generated by the
+installer heredoc `:253-325`). `hoss-jumpbox` (legacy agent) and `manifests.yaml` stop shipping. **Image:** the archive is copied from `$STAGE/jumpbox-image` to
+`state/k3s/agent/images/hoss-jumpbox-image.tar` (`:380`); k3s imports **both** tagged images from it (pull policy `Never`); the installer must verify offline that both tags are in the archive manifest (`tar`/`jq`).
 
-**Host tools actually relied on by `hoss-topology` and the installer (to be confirmed present on the pinned Flatcar image by the lead, not assumed):** `bash`, `jq` (used throughout; already required at `hoss-install.sh:37-39`), `ssh-keygen` (`hoss-topology:350`),
-`flock`, `timeout`, `sha256sum`, `sync`, `mktemp`, `mv -T`, `date`, `awk`/`sed`/`od`, `find`, `fallocate`, `mkfs.ext4`, `mount`, `stat`. **No host Python and no new packages** are planned; Python exists only inside the images.
-`flock`, `timeout` and `ssh-keygen` on the Flatcar host are called out as items to verify in the first runtime check (legacy notes already flag `flock`).
+**Host tools relied on (to be confirmed present on the pinned Flatcar image by the lead, not assumed):** `bash`, `jq`, `ssh-keygen`, `flock`, `timeout`, `sha256sum`, `sync`, `mktemp`, `mv -T`, `date`,
+`awk`/`sed`/`od`, `find`, `fallocate`, `mkfs.ext4`, `mount`, `stat`. No host Python, no new packages. `flock`, `timeout`, `ssh-keygen` are first-runtime-check items.
 
-**Ordering (systemd), source-derived:** `hoss-state.service` -> `hoss-jumpbox-home.service` (`Before=hoss-k3s.service`, `hoss-install.sh:338`) -> `hoss-k3s.service`
-(`Requires` the home unit via the `10-jumpbox-home.conf` drop-in `:333`) -> new `hoss-topology-reconcile.service` (oneshot, `After=hoss-k3s.service`, `Wants=hoss-k3s.service`, `TimeoutStartSec` >= `WAIT+READY_WAIT*8` budget, i.e. 900 s as today) + `.timer`
-(boot + 10 min, as `:341`), whose `ExecStart` is `/opt/bin/hoss-topology reconcile`. First boot also triggers `seed`. Host admin `sshd.socket` stays 2222 (`:339`), operators 22 via the front `hostPort`.
-I did **not** inspect Hedgehog/Fabricator systemd recipes; no external citation is made. Verify and cite in a later slice if used (mark unverified until then).
+**Units (source-derived ordering):** `hoss-state.service` -> `hoss-jumpbox-home.service` (`Before=hoss-k3s.service`, `:338`) -> `hoss-k3s.service` (`10-jumpbox-home.conf` `:333`) -> new
+`hoss-topology-reconcile.service` (oneshot, `After=hoss-k3s.service`, `Wants=hoss-k3s.service`) + `.timer` (boot + 10 min as `:341`); `ExecStart=/opt/bin/hoss-topology reconcile` (seed runs inside it, §3.5).
+Host admin `sshd.socket` stays 2222 (`:339`), operators on 22 via the front `hostPort`. Hedgehog/Fabricator systemd recipes were **not inspected**; no external citation (unverified).
 
-**Resource budget on 4 CPU / 8 GiB (from existing constants, unchanged here):** backends `requests 100m/128Mi, limits 250m/384Mi` x 8 (`backend.yaml.tmpl`; checked by `test_backend_pod_isolation`): 2 CPU / 3 GiB limits, 0.8 CPU / 1 GiB requests;
-front `requests 100m/128Mi, limits 500m/256Mi` (`topology.yaml`; pod PID budget 256, `JUMPBOX-ARCHITECTURE-CHECKPOINT.md` Step 4). Aggregate limits 2.5 CPU / 3.25 GiB, leaving 1.5 CPU / ~4.7 GiB for k3s, Flatcar and control. These were derived from the files; **no constant is changed by this plan.** **Open:** the k3s unit at `hoss-install.sh:357`
-sets no kubelet per-pod PID limit; the checkpoint's backend PID ceiling (§3, B2) therefore does not exist in code. Whether it is added (`--kubelet-arg=pod-max-pids=<n>` is the usual k3s flag form; **unverified against the pinned k3s**) is a lead decision in slice 3, with a runtime check that cgroup `pids.max` is actually exposed on the Flatcar guest.
+### 6.1 One enforced whole-operation budget (replaces "TimeoutStartSec >= WAIT+READY_WAIT*8 = 900")
+
+The previous rule was wrong: with defaults `WAIT=90`, `READY_WAIT=120`, `backend_ready` is called per identity, so `90 + 120*8 = 1050 > 900` even before API, teardown-of-all, rotation and cleanup work. A larger constant alone is not a bound, so the controller must **enforce** one:
+
+* **Deadline object.** At lock acquisition the controller computes `DEADLINE = start + OP_BUDGET`. Every external call is `timeout -k 5 min(K, remaining)` (`K=30`; `HOSS_KC_TIMEOUT` default 60 is lowered); every wait loop is bounded by `min(phase_cap, remaining)`. `remaining < RESERVE` (30 s) at a **safe boundary** (between phases/identities, never mid-phase) makes the run write its intent, release the lock and exit non-zero as "budget exhausted, resumes next reconcile". An independent watchdog (the legacy `HOSS_OP_TIMEOUT` pattern: `descendants`-walk kill of the whole tree, lock fd closed) fires at `OP_BUDGET + 30` as a backstop; all state is intent-recoverable so a kill is safe (§4.8).
+* **Phase caps** (initial; N = identities <= 8): lock wait `L=60`; precheck/API ready `60`; teardown (front scale-down verify `WAIT=90` + backend delete verify `WAIT=90` + route verify `30`) `210` **once per coordinated recycle**; revocation per identity (delete binding+SA `2K`, verify absent `K`, old-token rejection check `K`) `4K=120` x N; provision per identity (mint `K`, validation gate `VALIDATE_CAP=60`, Secret write `K`) `120` x N; backend readiness: pods start in parallel, so one shared cap `READY_WAIT=120` per pass plus `K` x N for polling => `120 + 8K`; publish `60`; cleanup/purge `60`.
+* **Derivation (N=8):** `60 + 60 + 210 + 8*120 + 8*120 + (120+240) + 60 + 60 = 2130 s` = `OP_BUDGET`. Systemd: `TimeoutStartSec = OP_BUDGET + 30 (watchdog) + 30 (stop/cleanup) = 2190`, written as a derived value, and **a unit test recomputes it from the controller's constants and fails if the unit is lower** (so the old mismatch cannot recur). Both values are provisional until the real-k3s run shows actual phase times; a steady-state reconcile with nothing pending or due is expected to take seconds.
+* **Lock.** Public commands wait for the lock at most `L=60` then refuse ("operation in progress since T, phase P"); they never wait the full budget. Consequence, stated honestly: an admin `remove` can be delayed by a running long reconcile for up to the remaining budget; mitigation is that all long phases are resumable and that `remove`'s urgent step (front withdrawal) is the first phase of both operations.
+* **Shutdown/recovery.** SIGTERM/stop: finish or abandon the current call at its timeout, persist phase, release the lock, exit non-zero; boot-time reconcile resumes. Nothing depends on the process surviving.
+
+**Resource budget on 4 CPU / 8 GiB (existing constants, unchanged):** backends `requests 100m/128Mi, limits 250m/384Mi` x 8: 2 CPU / 3 GiB limits, 0.8 CPU / 1 GiB requests; front `requests 100m/128Mi, limits 500m/256Mi`
+(pod PID budget 256). Aggregate limits 2.5 CPU / 3.25 GiB, leaving 1.5 CPU / ~4.7 GiB for k3s, Flatcar, control. **Open:** `hoss-install.sh:357` sets no kubelet per-pod PID limit, so the checkpoint's backend PID ceiling (§3, B2) does not exist in code; whether
+`--kubelet-arg=pod-max-pids=<n>` (usual form; **unverified against the pinned k3s**) is added is a lead decision in slice 3, with a runtime check that cgroup `pids.max` is exposed on the Flatcar guest.
 
 ## 7. Ordered implementation sequence (each slice: owner, prerequisite, checks, evidence, rollback)
 
@@ -167,20 +257,33 @@ Owners: jumpbox/** + shared config/build/payload/installer = #83 implementer; `.
 
 | # | Slice | Files | Prereq | Positive / negative checks | Evidence | Rollback |
 |---|---|---|---|---|---|---|
-| 1 | **Trusted credential/controller path** (not a fixture-only tweak): in `hoss-topology` add controller-allocated UID (`next-uid` barrier), SA + `hoss-op-<uid>` binding creation, mint-to-Secret, `refresh`, `seed`, SA/binding deletion in teardown; keep `add` arg compatibility behind the test seam. | `appliance/jumpbox/host/hoss-topology`, `topology.yaml` (namespace/RBAC for SAs only), `appliance/tests/test_jumpbox_topology.py` | this plan accepted | `+` add mints SA/token into the Secret only; refresh keeps uid/gen/home/pods; reconcile idempotent. `-` crash after UID reserve burns it; token never in argv/log (checked with a recording fake kubectl); corrupt/missing `next-uid` refuses; refresh failure of one identity does not skip others; remove failure at each step stays pending and does not claim revoked. | ordinary CI + current-head CODE and SECURITY; one bounded real-k3s check using the existing opt-in topology runtime fixture extended with: token authenticates (`auth whoami`, nodes get OK), is Forbidden for secrets/pods, **and after `remove` the old token is Unauthorized** (own cluster, benign) | revert commit; nothing installed |
-| 2 | **Builder/payload/config discriminator** (still no activation): `jumpbox.mode: per-identity`, `params.jumpbox_layout`, new asset tuple, trust-anchor rejection of legacy boolean/mixed values. | `hossfab/{config,build,payload}.py`, `tests/test_config.py`, `test_jumpbox.py` | 1 | `+` node-only build bytes unchanged (`PayloadPlumbing.test_node_only_ignition_unchanged` stays green). `-` legacy boolean, unknown layout string, both keys, container mode, env override all refused in builder AND installer. | ordinary CI + reviews | revert |
-| 3 | **Installer wiring behind the gate**: state/home mount ordering (existing), image archive placement + two-tag presence check, new units (reconcile oneshot/timer, seed), seed staging as public keys only, 2222/22, decision on kubelet pid flag, no legacy ledger writes. Activation stays refused until slice 4 passes. | `installer/hoss-install.sh`, `tests/test_jumpbox.py` (`InstallerJumpbox`) | 2 | fake-tool installer: units/files exact, no secrets in Ignition, legacy layout files absent, seed with 9 operators refused, missing tag in archive refused, home slot failure fails the install | ordinary CI + reviews; Linux root-run installer fixture | revert |
-| 4 | **Activation + exact-source offline proof (lead-run):** enable `per-identity`, front replicas via the controller after backends Ready, QEMU harness mode `--tests jumpbox` updated to the new asset set. | `topology.yaml` (replica enablement by controller), harness | 3 | `+` operator SSH to 22, host admin 2222, `hoss` context, Ready, reboot persistence, two instances with unique keys/identities, 8-operator budget. `-` removal drops sessions then refuses key; invalid credential; API-level revoked/expired token Unauthorized; unauthorized API verbs Forbidden. | lead KVM run, just-in-time VM with explicit 8 h STOP and verified scheduling, proactive stop/delete of **all** owned VM/disks/IP/firewall/subnet/VPC with absence evidence | revert activation commit; no destructive migration |
+| 1 | **Trusted credential/controller path** in `hoss-topology`: set-based UID reservation, pending-add record + recovery (§3.1), seed consumption markers (§3.5), epoch-qualified SA/binding, TokenRequest-response mint with server expiry + TTL bounds (§4.3), production validation gate (§4.5), rotation intent state machine (§4.4), full-epoch teardown, unique no-clobber tombstones, one-lock single-entry structure and deadline/watchdog budget (§6.1). `add` arg compatibility only behind the test seam. | `appliance/jumpbox/host/hoss-topology`, `topology.yaml` (SA namespace/RBAC), new-namespace `audit-policy.yaml`, `appliance/tests/test_jumpbox_topology.py` | this plan accepted | `+` add/rotate end with identity validated and Secret only then; rotation keeps uid/gen/home/host keys. `-` per-phase crash injection for add (< A6 rolls back verified, >= A6 completes), for seed (crash after publish before entry delete; replay after remove adds nothing), for rotation (each phase); old-epoch revocation failure => no mint/republish; wrong-SA/missing-binding token blocked at gate; overlong/short grant rejected and revoked; token never in argv/log (recording fake kubectl); corrupt/missing counter recomputed from set / refusal on unreadable record; budget: a fake slow API makes the run exit at a safe boundary and resume; unit-vs-constants timeout test. | ordinary CI + current-head CODE and SECURITY; one bounded real-k3s check on the existing opt-in topology runtime fixture (§8) | revert commit; nothing installed |
+| 2 | **Builder/payload/config discriminator** (still no activation): `jumpbox.mode: per-identity`, `params.jumpbox_layout`, new asset tuple, trust-anchor rejection of legacy boolean/mixed values. | `hossfab/{config,build,payload}.py`, `tests/test_config.py`, `test_jumpbox.py` | 1 | `+` node-only build bytes unchanged (`PayloadPlumbing.test_node_only_ignition_unchanged`). `-` legacy boolean, unknown layout string, both keys, container mode, env override all refused in builder AND installer. | ordinary CI + reviews | revert |
+| 3 | **Installer wiring behind the gate**: state/home ordering (existing), archive placement + two-tag presence check, reconcile oneshot/timer with derived `TimeoutStartSec` (§6.1), seed staging as public keys only, 2222/22, kubelet pid-flag decision, no legacy ledger writes. Activation stays refused until slice 4 passes. | `installer/hoss-install.sh`, `tests/test_jumpbox.py` (`InstallerJumpbox`) | 2 | fake-tool installer: units/files exact, unit timeout >= derived budget, no secrets in Ignition, legacy layout files absent, seed with 9 operators refused, missing tag refused, home slot failure fails the install | ordinary CI + reviews; Linux root-run installer fixture | revert |
+| 4 | **Activation + exact-source offline proof (lead-run):** enable `per-identity`, front replicas via the controller after backends Ready, QEMU harness mode `--tests jumpbox` updated. | `topology.yaml`, harness | 3 | `+` operator SSH 22, host admin 2222, `hoss` context, Ready, reboot persistence (including a reboot mid-rotation fixture), two instances with unique keys/identities, 8-operator budget. `-` removal drops sessions then refuses key; invalid credential; API-level revoked/expired token Unauthorized; unauthorized verbs Forbidden; audit event per §4.6. | lead KVM run, just-in-time VM with explicit 8 h STOP and verified scheduling, proactive stop/delete of **all** owned VM/disks/IP/firewall/subnet/VPC with absence evidence | revert activation commit; no destructive migration |
 | 5 | Rollback/migration notes, docs close-out | docs | 4 | doc review | — | revert |
 
 Every new head: standalone `@codex review` for CODE and SECURITY, finding dispositions, existing required CI, then lead acceptance before matching-head normal merge; only then Done. #84 shared-file handoff happens after slice 3 and is a separate lead decision.
 
-## 8. Runtime checks planned (own cluster only, benign)
+## 8. Runtime checks planned (own disposable cluster only, benign)
 
-* Operator credential **API checks**: `kubectl auth whoami` shows the SA; `get nodes` OK; `get secrets -A`, `get pods -A`, mutations (server-side dry run) Forbidden.
-* Lifecycle: after `remove`, the same token is rejected (Unauthorized/Forbidden) once the SA is gone; after TTL expiry (use a short test TTL) rejected; a token for a *different* SA without the binding is Forbidden. These are authn/authz behaviour checks, not disclosure tests.
-* No cryptanalytic reproduction, no token forgery/disclosure attempt, no probing of other users' processes.
+* Credential API checks with the operator's own SA token: `auth whoami` equals `system:serviceaccount:hoss-backend:op-<uid>-e<epoch>`; `get nodes` OK; `get secrets -A`, `get pods -A`, mutations (server-side dry run) Forbidden.
+* Lifecycle: after rotation the **epoch-E token is rejected** (R3 check) and the E+1 token works; after `remove` the same token is rejected once the SA is gone; a short test TTL expires and is rejected; a token for a *different* SA without the binding is Forbidden; a granted lifetime outside `[TTL_MIN, TTL_MAX]` is rejected and revoked (use a fixture API/flag that grants out-of-range, if the pinned API server supports it — **unverified**; otherwise cover this branch at unit level with a recorded response).
+* Audit: the validation `get nodes` appears with the expected username (§4.6).
+* These are authn/authz behaviour checks on our own fixtures, not disclosure tests. No cryptanalytic reproduction, token forging/disclosure attempt, or probing of other users' processes.
 
 ## 9. Rollback
 
 This documentation checkpoint: revert the commit. No runtime behaviour, build output or installer change exists to roll back.
+
+## 10. Revision 2: finding map
+
+| Item | Resolution in this document |
+|---|---|
+| CODE 5030231488 / 5030245408 (pending-add record, burned counter not recovery) | §2 reserved-UID set, §3.1 A0-A8, restart rule, invariant (7), one lock invariant (8) |
+| CODE 5030231500 (seed consumption/removal) | §3.5 rules 1-4, permanent `seed.consumed/<name>`, tombstones, §4.8 rows |
+| CODE 5030231508 (900 s vs 1050 s) | §6.1 deadline/watchdog, phase caps, derived 2190 s, unit-vs-constants test |
+| CODE 5030245422 (audit namespace) | §4.2 names, §4.6 policy + benign event check |
+| CODE 5030245434 (production readiness gate) | §4.5, A4/R5, blocked state, nothing published on failure |
+| CODE 5030245449 (authoritative expiry) | §4.3 response-based capture, nonsecret `cred.state`, short/long grant rules, margins; source citation intentionally absent (not accessed), mechanism marked unverified |
+| Lead decision (replace hot-copy refresh) | §4.4 credential epoch rotation, R0-R7, epoch-qualified names, honest API-unavailable limit, §3 command table (no standalone refresh), architecture doc corrected |

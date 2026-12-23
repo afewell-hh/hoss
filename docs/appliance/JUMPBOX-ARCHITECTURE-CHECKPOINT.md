@@ -12,8 +12,11 @@ path remains **UNINSTALLED**: the builder, trust anchor and installer still refu
 `front-bundle` Secret, Step 5); §2 "front pod PID limit 128" (Step 4 uses 256); §5/§6 `kubectl exec` host-key pinning and
 unaffected-backend non-recycling (the host pre-generates the backend host key into the credential Secret, B3's recommendation, and
 `hoss-topology` recycles the front and ALL backends on any desired-state change); §5 "host agent timer re-mints and rewrites"
-credentials and "Host agent `next-uid` unchanged" (`hoss-topology` has no refresh and no UID allocator today; both are slice 1 of the
-installation plan); B1/B3/B5/B6/B7 are partly resolved by the steps below, B2 (kubelet pid limit) and B5 (node-size admission) are still open.
+credentials (**and the hot-copy "refresh in place, no restart" in §5 and the Step "API access of operator" row; the backend entry's 10 s
+re-read loop is observed source behaviour, NOT the installed refresh contract**: refresh is a durable credential-epoch rotation that withdraws
+the front, ends and verifies old backend sessions, revokes and verifies the old API identity, then provisions/validates the new one and
+admits replacements last, so it deliberately drops every operator SSH session; `JUMPBOX-INSTALLATION-PLAN.md` §4) and "Host agent
+`next-uid` unchanged" (`hoss-topology` has no refresh and no UID allocator today; both are slice 1 of the installation plan); B1/B3/B5/B6/B7 are partly resolved by the steps below, B2 (kubelet pid limit) and B5 (node-size admission) are still open.
 
 Lead decision: option (a). Retained from the prior run: soft-before-hard `ulimit` ordering, fail-closed handling of an inaccessible
 surviving home slot before lost-ledger initialisation.
@@ -58,7 +61,7 @@ host agent (root, Flatcar host) --kubectl--> creates/reconciles backend pods, Se
 | Resources | requests cpu 100m / mem 128Mi; limits cpu **500m**, memory **384Mi**, ephemeral-storage 128Mi. **PID limit 128 per pod** via kubelet `podPidsLimit` (installer-set, allowed) — separate cgroup per backend so one identity's fork/memory/CPU exhaustion cannot touch another backend or the front. In-pod RLIMIT_NPROC per op uid is retained as defense in depth. |
 | Admission numbers | Max identities **8** (matches front N). Aggregate backend limits 8 x 500m = 4 CPU, 8 x 384Mi = 3 GiB: node must offer these; the installer refuses jumpbox mode when allocatable cpu < 5 or mem < 5 GiB (reserve: front 0.5 CPU/256Mi, k3s/system rest). Ninth identity refused at `add` with a clear error. |
 | Network | NetworkPolicy: backend ingress TCP 2200 only from front pod label; egress only to API ClusterIP 443 + kube-dns (as today); front egress only to backends:2200 + API + DNS. Backends cannot reach each other or the front. |
-| API access of operator | Per-identity ServiceAccount token (`hoss-operator` ClusterRole, nodes read) delivered as the credential Secret, refreshed in place by the backend sync (§6). |
+| API access of operator | Per-identity ServiceAccount token (`hoss-operator` ClusterRole, nodes read) delivered as the credential Secret; renewed only by the credential-epoch rotation of `JUMPBOX-INSTALLATION-PLAN.md` §4 (not refreshed in place; the "same generation => no restart" refresh in §5 is superseded). |
 
 ## 4. RBAC and secrets (exact)
 
