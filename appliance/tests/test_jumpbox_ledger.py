@@ -1122,33 +1122,8 @@ class Producer(unittest.TestCase):
         self.assert_nothing_published()
 
     # -- removal -----------------------------------------------------------------------------------------------------------------------
-    def test_removal_supersedes_committed_pending_add_and_deletes_epoch_objects_by_uid(self):
-        self.assertNotEqual(self.crash_then_reconcile(self.kill_before_phase("A6")).returncode, 99)
-        self.assertEqual(self.run_topo("topo_remove alice\n").returncode, 0)
-        self.assertEqual(self.ls(self.state, "pending"), [])
-        self.assertEqual(self.objs(), ([], []))
-        self.assertEqual(self.cred(), [])
-        self.assertEqual(self.routes(), [])
-        tomb = [d for d in self.ls(self.state, "ident") if d.startswith(".removed-alice")]
-        self.assertEqual(len(tomb), 1)
-        self.assertTrue(os.path.exists(self.sp("ident", tomb[0], "cleaned")))
-
-    def test_removal_of_committed_identity_deletes_sa_and_binding(self):
-        self.assertEqual(self.run_topo(self.add("alice") + self.add("bob")).returncode, 0)
-        self.assertEqual(self.objs(), (["op-20001-e1", "op-20002-e1"], ["hoss-op-20001-e1", "hoss-op-20002-e1"]))
-        self.assertEqual(self.run_topo("topo_remove alice\n").returncode, 0)
-        self.assertEqual(self.objs(), (["op-20002-e1"], ["hoss-op-20002-e1"]))                     # only alice's objects, bob untouched
-        self.assertEqual(self.routes(), ["front-bundle"])
-
-    def test_removal_refuses_to_delete_an_object_with_another_uid(self):
-        self.assertEqual(self.run_topo(self.add("alice")).returncode, 0)
-        open(os.path.join(self.fake, "crb", "hoss-op-20001-e1", "uid"), "w").write("99999999-2222-3333-4444-555555555555\n")
-        r = self.run_topo("topo_remove alice\n")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertTrue(os.path.isdir(os.path.join(self.fake, "crb", "hoss-op-20001-e1")))        # not ours any more: retained
-        self.assertEqual(self.routes(), [])                                                       # SSH withdrawal still done first
-        tomb = [d for d in self.ls(self.state, "ident") if d.startswith(".removed-alice")][0]
-        self.assertFalse(os.path.exists(self.sp("ident", tomb, "cleaned")))
+    # Plain removal tests live in class Rotation below ("Plain removal"): removal of a production identity requires the old-credential
+    # proof, which this fixture (no delivered-credential Secret readback, no own-identity rejection model) deliberately cannot provide.
 
     # -- global guard across separate invocations ----------------------------------------------------------------------------------------
     def test_rotation_intent_blocks_a_later_separate_add_and_reconcile(self):
@@ -1826,6 +1801,144 @@ class Rotation(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertTrue(os.path.isdir(os.path.join(self.fake, "sa", "op-20001-e2")))
         self.assertFalse(os.path.exists(self.sp("ident", self.tombs()[0], "cleaned")))
+
+    # -- Plain removal (no rotation pending): old-credential proof, durable terminal receipt, interruption recovery. Synthetic own-identity
+    #    fixtures only (the fake delivered-credential Secret and the fake API's 401/403/timeout/accept knobs); not a real API server. ----
+    kill_before_phase = Producer.kill_before_phase
+    crash_then_reconcile = Producer.crash_then_reconcile
+
+    def tomb(self):
+        t = self.tombs()
+        self.assertEqual(len(t), 1, t)
+        return self.sp("ident", t[0])
+
+    def mints(self):
+        return self.calls().count("create token")
+
+    def test_plain_removal_succeeds_with_proof_and_leaves_other_identity_untouched(self):
+        self.start("alice", "bob")
+        self.assertEqual(self.objs(), (["op-20001-e1", "op-20002-e1"], ["hoss-op-20001-e1", "hoss-op-20002-e1"]))
+        mints = self.mints()
+        r = self.run_topo("topo_remove alice\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.objs(), (["op-20002-e1"], ["hoss-op-20002-e1"]))                     # only alice's objects, bob untouched
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertEqual(self.ls(self.state, "pending"), [])
+        self.assertEqual(self.privdirs(), [])                                                       # private proof disposed
+        t = self.tomb()
+        for f in ("rm.receipt", "revoked", "cleaned"):
+            self.assertTrue(os.path.exists(os.path.join(t, f)), f)
+        self.assertEqual(self.mints(), mints)                                                       # removal never mints/recreates
+        self.assertTrue(os.path.isfile(self.sp("ident", self.tombs()[0], "uid")))                   # uid reservation retained
+
+    def test_removal_supersedes_committed_pending_add_and_deletes_epoch_objects_by_uid(self):
+        self.assertNotEqual(self.crash_then_reconcile(self.kill_before_phase("A6")).returncode, 99)
+        r = self.run_topo("topo_remove alice\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.ls(self.state, "pending"), [])
+        self.assertEqual(self.privdirs(), [])
+        self.assertEqual(self.objs(), ([], []))
+        self.assertEqual(self.cred(), [])
+        self.assertEqual(self.routes(), [])
+        self.assertTrue(os.path.exists(os.path.join(self.tomb(), "cleaned")))
+
+    def test_removal_refuses_to_delete_an_object_with_another_uid(self):
+        self.start("alice")
+        open(os.path.join(self.fake, "crb", "hoss-op-20001-e1", "uid"), "w").write("99999999-2222-3333-4444-555555555555\n")
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(os.path.isdir(os.path.join(self.fake, "crb", "hoss-op-20001-e1")))        # not ours any more: retained
+        self.assertEqual(self.routes(), [])                                                       # SSH withdrawal still done first
+        t = self.tomb()
+        self.assertFalse(os.path.exists(os.path.join(t, "cleaned")))
+        self.assertFalse(os.path.exists(os.path.join(t, "rm.receipt")))                           # no terminal claim without deletion+rejection
+
+    def test_unavailable_old_credential_proof_keeps_withdrawn_and_pending_without_minting(self):
+        self.start("alice", "bob")
+        self.flag("fail_get_credtoken")
+        mints = self.mints()
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.routes(), [])                                                         # SSH withdrawn first, stays withdrawn
+        self.assertEqual(self.objs(), (["op-20001-e1", "op-20002-e1"], ["hoss-op-20001-e1", "hoss-op-20002-e1"]))   # nothing deleted
+        t = self.tomb()
+        for f in ("cleaned", "revoked", "rm.receipt"):
+            self.assertFalse(os.path.exists(os.path.join(t, f)), f)
+        self.assertEqual(self.mints(), mints)
+        self.unflag("fail_get_credtoken")                                                           # proof available again: recovery completes
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.objs(), (["op-20002-e1"], ["hoss-op-20002-e1"]))
+        self.assertTrue(os.path.exists(os.path.join(self.tomb(), "cleaned")))
+        self.assertEqual(self.mints(), mints)
+
+    def test_failed_api_verification_keeps_record_and_proof_until_rejection_is_confirmed(self):
+        self.start("alice")
+        for mode in ("forbidden", "timeout", "accept"):
+            with self.subTest(mode):
+                self.flag("old_mode", mode)
+                r = self.reconcile() if self.tombs() else self.run_topo("topo_remove alice\n")
+                self.assertNotEqual(r.returncode, 0, r.stderr)
+                t = self.tomb()
+                for f in ("cleaned", "revoked", "rm.receipt"):
+                    self.assertFalse(os.path.exists(os.path.join(t, f)), f)
+                self.assertTrue(os.path.exists(self.rot()))                                         # resumable record retained
+                self.assertEqual(len(self.privdirs()), 1)                                           # proof retained
+                self.assertEqual(self.routes(), [])
+        self.unflag("old_mode")                                                                     # explicit 401 again
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.rot()))
+        self.assertEqual(self.privdirs(), [])
+        for f in ("rm.receipt", "revoked", "cleaned"):
+            self.assertTrue(os.path.exists(os.path.join(self.tomb(), f)), f)
+
+    def test_interruption_after_record_disposal_before_revoked_recovers_from_receipt(self):
+        self.start("alice", "bob")
+        pre = 'eval "orig_$(declare -f topo_rot_finish_removed)"\ntopo_rot_finish_removed() { orig_topo_rot_finish_removed "$@" && kill -KILL $$; }\n'
+        r = self.run_topo("topo_remove alice\n", pre=pre)
+        self.assertEqual(r.returncode, -9, r.stderr)                                                # real SIGKILL at exactly this boundary
+        t = self.tomb()
+        self.assertTrue(os.path.exists(os.path.join(t, "rm.receipt")))                              # durable terminal receipt survived
+        self.assertFalse(os.path.exists(os.path.join(t, "revoked")))
+        self.assertFalse(os.path.exists(os.path.join(t, "cleaned")))
+        self.assertFalse(os.path.exists(self.rot()))                                                # no record,
+        self.assertEqual(self.privdirs(), [])                                                       # no proof,
+        self.assertEqual(self.cred(), ["hjb-cred-20002"])                                           # and alice's Secret is gone
+        mints = self.mints()
+        self.flag("fail_get_credtoken")                                                             # a fresh capture could never succeed now
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for f in ("rm.receipt", "revoked", "cleaned"):
+            self.assertTrue(os.path.exists(os.path.join(self.tomb(), f)), f)
+        self.assertEqual(self.objs(), (["op-20002-e1"], ["hoss-op-20002-e1"]))
+        self.assertEqual(self.mints(), mints)
+        self.assertEqual(self.privdirs(), [])
+
+    def test_interruption_after_revoked_before_cleaned_recovers(self):
+        self.start("alice")
+        r = self.run_topo("topo_remove alice\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        t = self.tomb()
+        os.unlink(os.path.join(t, "cleaned"))                                                       # state of an interruption between the two writes
+        self.flag("fail_get_credtoken")
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(t, "cleaned")))
+
+    def test_receipt_bound_to_another_operation_is_not_honored(self):
+        self.start("alice")
+        self.flag("fail_get_credtoken")
+        self.assertNotEqual(self.run_topo("topo_remove alice\n").returncode, 0)
+        t = self.tomb()
+        open(os.path.join(t, "rm.receipt"), "w").write(
+            f"ledger={self.rd('ledger.id')}\nop={'0' * 24}\nname=alice\nuid=20001\nrop={'1' * 24}\nfrom_epoch=1\n")
+        self.assertNotEqual(self.reconcile().returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(t, "cleaned")))
+        os.unlink(os.path.join(t, "rm.receipt"))
+        open(os.path.join(t, "rm.receipt"), "w").write("garbage\n")
+        self.assertNotEqual(self.reconcile().returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(t, "cleaned")))
 
 
 if __name__ == "__main__":

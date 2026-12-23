@@ -153,7 +153,7 @@ topo_finish_pending() {
     ok=0
     # Production identity: the old credential (read-only, before ANY object/Secret is deleted) becomes a private proof bound to a removal
     # record; without it nothing is deleted and the tombstone stays pending (never mint/recreate anything to satisfy removal).
-    if [ -f "$d/sa.uid" ] && [ ! -e "$d/revoked" ]; then
+    if [ -f "$d/sa.uid" ] && [ ! -e "$d/revoked" ] && ! topo_rm_receipt_ok "$n" "$d"; then   # a bound terminal receipt = rejection already verified
       topo_rm_prove "$n" "$d" || { tlog "old-credential proof for removed identity $n unavailable: objects kept, tombstone pending (revocation not claimed)"; left=1; continue; }
     fi
     if [ -f "$d/sa.uid" ] && [ -f "$d/ledger" ] && [ ! -L "$d/ledger" ] && [ -f "$d/op" ] && [ ! -L "$d/op" ]; then   # production identity: UID-precondition delete
@@ -1288,7 +1288,24 @@ topo_rot_finish_removed() {   # name tombstone
   # Persist the terminal state in the record BEFORE any evidence (proof/checkpoint directory) is deleted: an interruption between the
   # directory deletion and the record deletion then recovers as R7 instead of blocking forever on evidence that was legitimately disposed.
   if [ "$R_phase" != R7 ]; then R_phase=R7; rot_put || { tlog "cannot persist terminal removal state; evidence kept"; return 1; }; fi
+  # Durable terminal RECEIPT in the tombstone (non-secret, bound to ledger/op/name/uid/rop/from-epoch) BEFORE the last resumable record is
+  # lost: an interruption after the record/proof disposal but before `revoked` then recovers from the receipt instead of trying a fresh
+  # capture (which can never succeed once the objects are gone).
+  topo_rm_receipt_put "$n" "$d" || { tlog "cannot persist the removal receipt; evidence kept"; return 1; }
   { rm -rf "$(rot_pdir "$R_rop")" && rm -f "$(rot_file "$n")" && sync; } || { tlog "cannot dispose the rotation record of removed identity $n"; return 1; }
+}
+
+# Terminal removal receipt (`rm.receipt` inside the tombstone). Written only after rejection was verified (or provably nothing was captured).
+topo_rm_receipt_put() {   # name tombstone  (uses R_* of the loaded record)
+  printf 'ledger=%s\nop=%s\nname=%s\nuid=%s\nrop=%s\nfrom_epoch=%s\n' "$R_led" "$R_op" "$R_nm" "$R_uid" "$R_rop" "$R_from" | durable_write "$2/rm.receipt" \
+    && topo_rm_receipt_ok "$1" "$2"
+}
+topo_rm_receipt_ok() {   # name tombstone : receipt exists and is bound to THIS tombstone's ledger/op/name/uid
+  local f=$2/rm.receipt
+  { [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$2/ledger" ] && [ -f "$2/op" ] && [ -f "$2/uid" ]; } || return 1
+  [ "$(pend_get "$f" ledger 2>/dev/null)" = "$(cat "$2/ledger")" ] && [ "$(pend_get "$f" op 2>/dev/null)" = "$(cat "$2/op")" ] \
+    && [ "$(pend_get "$f" name 2>/dev/null)" = "$1" ] && [ "$(pend_get "$f" uid 2>/dev/null)" = "$(cat "$2/uid")" ] \
+    && [[ $(pend_get "$f" rop 2>/dev/null) =~ ^[0-9a-f]{24}$ ]]
 }
 
 # 0 = nothing blocks a new explicit rotation of $1. Another identity's rotation that is COMMITTED (R6, current epoch == target) is complete as
