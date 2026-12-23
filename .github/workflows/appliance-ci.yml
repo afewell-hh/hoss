@@ -12,6 +12,11 @@ on:
       - '.github/workflows/appliance-ci.yml'
   workflow_dispatch:
     inputs:
+      topology_runtime:
+        description: Run bounded real Kubernetes jumpbox topology diagnostic
+        required: false
+        default: false
+        type: boolean
       backend_runtime:
         description: Run bounded real backend SSH and k3s component diagnostic
         required: false
@@ -51,6 +56,160 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  jumpbox-topology-runtime:
+    name: jumpbox real Kubernetes topology diagnostic
+    needs: appliance-tests
+    if: github.event_name == 'workflow_dispatch' && inputs.topology_runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Record private fixture ownership before runtime
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PYCTX'
+          import json, os, pathlib, subprocess, uuid
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          run_id = uuid.uuid4().hex[:10]
+          label = 'label=hossjb-topo=' + run_id
+          for args in (['ps', '-aq'], ['volume', 'ls', '-q'], ['network', 'ls', '-q'], ['images', '-aq']):
+              result = subprocess.run(['docker', *args, '--filter', label], capture_output=True, timeout=30)
+              assert result.returncode == 0 and not result.stdout.strip(), 'ownership preflight failed; no cleanup armed'
+          work = root / 'hoss-topology-work'
+          work.mkdir(mode=0o700)
+          (root / 'hoss-topology-owned.json').write_text(json.dumps({'run': run_id, 'source_sha': os.environ['GITHUB_SHA']}))
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              env.write('HOSS_TOPO_RUN_ID=' + run_id + '\n')
+          PYCTX
+      - name: Install verified real tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml openssh-client jq util-linux
+          mkdir -p "$RUNNER_TEMP/hoss-topology-tools"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/hoss-topology-tools/kubectl"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://github.com/githedgehog/fabric/releases/download/v0.148.2/hhfctl-linux-amd64-v0.148.2.tar.gz \
+            -o "$RUNNER_TEMP/hoss-topology-tools/hhfctl.tar.gz"
+          printf '%s  %s\n' \
+            9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c "$RUNNER_TEMP/hoss-topology-tools/kubectl" \
+            838da285e1a170cfad4678cc7f23ddd0cb22633d432257d77ae1b26834c37c8f "$RUNNER_TEMP/hoss-topology-tools/hhfctl.tar.gz" | sha256sum --check --strict
+          python3 - "$RUNNER_TEMP/hoss-topology-tools" <<'PY'
+          import pathlib, sys, tarfile
+          root = pathlib.Path(sys.argv[1])
+          with tarfile.open(root / "hhfctl.tar.gz") as archive:
+              files = [m for m in archive if m.isfile() and pathlib.PurePosixPath(m.name).name == "hhfctl"]
+              assert len(files) == 1, "release archive must contain exactly one regular hhfctl"
+              with archive.extractfile(files[0]) as source:
+                  (root / "hhfctl").write_bytes(source.read())
+          PY
+          printf '%s  %s\n' 36fb8aa8d9e48349e09013e5fa4f08f253d0de6a8076947fafa1c12172eafc3f "$RUNNER_TEMP/hoss-topology-tools/hhfctl" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/hoss-topology-tools/kubectl" "$RUNNER_TEMP/hoss-topology-tools/hhfctl"
+          printf '%s\n' "$RUNNER_TEMP/hoss-topology-tools" >> "$GITHUB_PATH"
+      - name: Real topology diagnostic without skips
+        working-directory: appliance/tests
+        env:
+          HOSS_TOPO_RUNTIME: '1'
+          HOSS_TOPO_HHFCTL: ${{ runner.temp }}/hoss-topology-tools/hhfctl
+          HOSS_TOPO_EVIDENCE: ${{ runner.temp }}/hoss-topology-runtime.json
+          TMPDIR: ${{ runner.temp }}/hoss-topology-work
+        run: |
+          set -Eeuo pipefail
+          timeout --kill-after=20s 1800s python3 - <<'PYTEST'
+          import json, os, pathlib, sys, unittest
+          import test_jumpbox_topology_runtime as fixture
+          suite = unittest.defaultTestLoader.loadTestsFromModule(fixture)
+          expected = suite.countTestCases()
+          result = unittest.TextTestRunner(verbosity=2, failfast=True).run(suite)
+          path = pathlib.Path(os.environ['HOSS_TOPO_EVIDENCE'])
+          ev = fixture.sanitized(fixture.TopologyRuntime.ev)
+          ok = (result.wasSuccessful() and expected > len(fixture.RUNTIME_TESTS)
+                and result.testsRun == expected and not result.skipped
+                and ev.get('source', {}).get('sha') == os.environ['GITHUB_SHA']
+                and ev.get('source', {}).get('sha_check') == 'matched'
+                and ev.get('run') == os.environ['HOSS_TOPO_RUN_ID']
+                and ev.get('setup_complete') is True
+                and ev.get('cleanup', {}).get('verified_absent') is True
+                and set(ev.get('tests', {})) == set(fixture.RUNTIME_TESTS)
+                and all(v == 'pass' for v in ev.get('tests', {}).values()))
+          ev['fixture_outcome'] = ev.get('outcome', 'unavailable')
+          ev['outcome'] = 'pass' if ok else 'fail'
+          ev['controller'] = {'expected_tests': expected, 'tests_run': result.testsRun,
+                              'skipped': len(result.skipped), 'errors': len(result.errors), 'failures': len(result.failures)}
+          # Only aggregate verdict metadata is added; source/test/cleanup facts are preserved.
+          path.write_text(json.dumps(ev, indent=1, sort_keys=True))
+          sys.exit(0 if ok else 1)
+          PYTEST
+      - name: Independently remove only this topology fixture and verify absence
+        if: always()
+        timeout-minutes: 5
+        run: |
+          python3 - <<'PYCLEAN'
+          import json, os, pathlib, re, shutil, subprocess, sys
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          context = root / 'hoss-topology-owned.json'
+          report = {'verified_absent': False, 'errors': [], 'remaining': {}}
+          if not context.is_file():
+              report['status'] = 'ownership_not_initialized; no Docker objects deleted'
+          else:
+              owned = json.loads(context.read_text())
+              run_id = owned.get('run', '')
+              assert re.fullmatch('[0-9a-f]{10}', run_id), 'invalid ownership record; refusing deletion'
+              report['run'] = run_id
+              report['source_sha'] = owned['source_sha']
+              label = 'label=hossjb-topo=' + run_id
+              kinds = {'container': (['ps', '-aq'], ['rm', '-f', '-v']),
+                       'network': (['network', 'ls', '-q'], ['network', 'rm']),
+                       'volume': (['volume', 'ls', '-q'], ['volume', 'rm', '-f']),
+                       'image': (['images', '-aq'], ['rmi', '-f'])}
+              def query(args):
+                  try:
+                      r = subprocess.run(['docker', *args, '--filter', label], capture_output=True, timeout=30)
+                      if r.returncode == 0:
+                          return sorted(set(r.stdout.decode().split()))
+                  except (OSError, subprocess.SubprocessError):
+                      pass
+                  return None
+              for kind, (listing, removal) in kinds.items():
+                  ids = query(listing)
+                  if ids is None:
+                      report['errors'].append('enumerate_' + kind)
+                      continue
+                  for object_id in ids:
+                      try:
+                          r = subprocess.run(['docker', *removal, object_id], capture_output=True, timeout=30)
+                          if r.returncode:
+                              report['errors'].append('remove_' + kind)
+                      except (OSError, subprocess.SubprocessError):
+                          report['errors'].append('remove_' + kind)
+              for kind, (listing, _) in kinds.items():
+                  ids = query(listing)
+                  if ids is None:
+                      report['errors'].append('verify_' + kind)
+                  else:
+                      report['remaining'][kind] = len(ids)
+              work = root / 'hoss-topology-work'
+              if work.exists():
+                  shutil.rmtree(work)
+              report['private_dir_removed'] = not work.exists()
+              report['verified_absent'] = (not report['errors'] and len(report['remaining']) == len(kinds)
+                                           and not any(report['remaining'].values()) and report['private_dir_removed'])
+          (root / 'hoss-topology-independent-cleanup.json').write_text(json.dumps(report, indent=1, sort_keys=True))
+          sys.exit(0 if not context.is_file() or report['verified_absent'] else 1)
+          PYCLEAN
+      - name: Preserve sanitized topology evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hoss-topology-runtime-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/hoss-topology-runtime.json
+            ${{ runner.temp }}/hoss-topology-runtime.json.cleanup.json
+            ${{ runner.temp }}/hoss-topology-independent-cleanup.json
+          if-no-files-found: warn
+          retention-days: 3
   jumpbox-backend-runtime:
     name: jumpbox backend component diagnostic
     needs: appliance-tests
@@ -118,7 +277,8 @@ jobs:
             kind=${args[0]}
             ids=$(docker "${args[@]}" --filter label=hossjb-backend)
             if [ -n "$ids" ]; then
-              if [ "$kind" = network ]; then docker network rm $ids; else docker "$kind" rm -f $ids; fi
+              mapfile -t owned_ids <<< "$ids"
+              if [ "$kind" = network ]; then docker network rm "${owned_ids[@]}"; else docker "$kind" rm -f "${owned_ids[@]}"; fi
             fi
             test -z "$(docker "${args[@]}" --filter label=hossjb-backend)"
           done
