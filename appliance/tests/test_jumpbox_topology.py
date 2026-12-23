@@ -80,6 +80,22 @@ class Posture(unittest.TestCase):
         self.assertEqual(vols["home"]["persistentVolumeClaim"]["claimName"], "hjb-home-20001")
         self.assertTrue(mounts["/run/hoss/cred"]["readOnly"])
 
+    def test_front_and_backend_ready_require_the_named_ssh_listener(self):
+        front = self.kind(self.base, "Deployment")[0]["spec"]["template"]["spec"]["containers"][0]
+        backend = self.kind(self.be, "Pod")[0]["spec"]["containers"][0]
+        for container in (front, backend):
+            with self.subTest(container=container["name"]):
+                probe = container["readinessProbe"]
+                self.assertEqual(probe["tcpSocket"], {"port": "ssh"})
+                self.assertNotIn("exec", probe)
+                ports = {p["name"]: p for p in container["ports"]}
+                self.assertEqual(ports[probe["tcpSocket"]["port"]]["containerPort"], 2200)
+                self.assertEqual(ports["ssh"]["protocol"], "TCP")
+                self.assertGreater(probe["timeoutSeconds"], 0)
+                self.assertLessEqual(probe["timeoutSeconds"], probe["periodSeconds"])
+                self.assertLess(probe["periodSeconds"] * probe["failureThreshold"], 120)
+                self.assertNotIn("livenessProbe", container)  # readiness must not restart a backend during initialization
+
     def test_backend_storage_is_static_local_pv_of_its_own_slot(self):
         pv = self.kind(self.be, "PersistentVolume")[0]["spec"]
         self.assertEqual(pv["local"]["path"], "/var/lib/hoss/jumpbox-home/mnt/alice.20001")

@@ -234,3 +234,12 @@ bundle); later onboarding works. State lock, never-reused uids and unique remova
 (real producer output fed to the real `hoss_front_stage`, fake kubectl; unit-level, NOT runtime acceptance). Still not done: installer/host
 agent wiring, enabling replicas/hostPort, real-cluster/Flatcar acceptance. Rollback: revert the commit.
 Consumer tests: `test_jumpbox_front_stage.py` (unit, needs ssh-keygen); `test_jumpbox_front_runtime.py` (opt-in; fixture supplies only the bundle).
+
+### Listener readiness (UNINSTALLED)
+
+Both frontend and backend containers now have TCP readiness probes on their named `ssh` port (2200). Their entries finish identity
+and credential preparation before starting sshd, so container startup alone no longer makes a backend eligible for bundle publication.
+Probes run every 2 seconds with a 1-second timeout; three failed probes remove readiness. This does not restart the container or replace
+the backend entry's initialization deadline. The host's default 120-second readiness wait leaves time for initialization and probe
+detection. Front replicas remain zero. Manifest contract checks cover the named port, bounded timing and absence of a liveness restart
+policy; actual kubelet readiness and coordinated publication still require the pending real-cluster integration proof.

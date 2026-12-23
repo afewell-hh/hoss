@@ -2,10 +2,8 @@
 # Not referenced by the installer, payload, Makefile or any systemd unit. The shared single-pod manifests.yaml is unchanged.
 # __API_IP__ is replaced by the host agent at apply time (same as manifests.yaml).
 #
-# FAIL CLOSED: the front Deployment is applied with replicas 0. It must stay 0 until the frontend image can stage its control
-# material from the hoss-front route Secrets (image-side sync is the NEXT checkpoint; the production frontend image today reads
-# /run/hoss/front/* that something trusted must stage). Backend pods use a command that does not exist in the current image
-# (/usr/local/bin/hoss-backend-entry), so they crash instead of silently running an untested workload.
+# FAIL CLOSED: the front Deployment stays at replicas 0 until integrated orchestration and offline acceptance justify activation.
+# The image stages the single front-bundle snapshot before authentication; the backend image validates its own identity before sshd.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -73,6 +71,11 @@ spec:
           image: localhost/hoss-front:appliance
           imagePullPolicy: Never
           ports: [{name: ssh, containerPort: 2200, hostPort: 22, protocol: TCP}]
+          readinessProbe:
+            tcpSocket: {port: ssh}
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 3
           securityContext:
             privileged: false
             allowPrivilegeEscalation: false

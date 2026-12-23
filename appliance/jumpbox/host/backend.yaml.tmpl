@@ -79,6 +79,13 @@ spec:
         - {name: HOSS_UID, value: "@UID@"}
         - {name: HOSS_GEN, value: "@GEN@"}
       ports: [{name: ssh, containerPort: 2200, protocol: TCP}]
+      # Credential/account preparation finishes before sshd starts. Pod Ready
+      # must mean the listener is reachable, not merely that PID 1 is running.
+      readinessProbe:
+        tcpSocket: {port: ssh}
+        periodSeconds: 2
+        timeoutSeconds: 1
+        failureThreshold: 3
       securityContext:
         privileged: false
         allowPrivilegeEscalation: false
