@@ -1798,7 +1798,7 @@ class Rotation(unittest.TestCase):
         raw = open(os.path.join(self.fake, "raw_deletes")).read()
         self.assertIn("serviceaccounts/op-20001-e2", raw)
         self.assertIn("clusterrolebindings/hoss-op-20001-e2", raw)
-        self.assert_rotated(3)                                                                          # epoch 2 is never reused
+        self.assert_rotated(3, others=("20002",))                                                       # epoch 2 is never reused; Bob retained
 
     def test_interrupted_r4_cleanup_refuses_a_replaced_receipted_serviceaccount(self):
         self.interrupted_r4()
