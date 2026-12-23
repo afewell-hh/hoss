@@ -703,6 +703,45 @@ def _read_ckpt(pdirs):
     return None
 
 
+RM_RECEIPT_KEYS = ("ledger", "op", "name", "uid", "rop", "from_epoch", "verified_epoch")
+
+
+def judge_removal_receipt(receipt, tomb, name, uid, epoch):
+    """Production plain-removal receipt (`rm.receipt`, nonsecret) judged against the tombstone's own nonsecret files. `receipt`/`tomb` are
+    dicts of already-read text (None/missing = absent). Returns sanitized booleans; RAISES on missing, stale, mismatched or incomplete evidence
+    so neither a prior rotation checkpoint, a bare deletion nor an inconclusive response can pass. No token is ever involved."""
+    if not receipt or not tomb:
+        raise AssertionError("removal receipt or tombstone evidence missing")
+    if sorted(receipt) != sorted(RM_RECEIPT_KEYS):
+        raise AssertionError("removal receipt has unexpected/missing fields")
+    for k in ("ledger", "op", "uid"):
+        if not tomb.get(k) or receipt[k] != tomb[k]:
+            raise AssertionError(f"removal receipt {k} does not match the tombstone")
+    if receipt["name"] != name or receipt["uid"] != str(uid):
+        raise AssertionError("removal receipt is bound to a different identity")
+    if not re.fullmatch(r"[0-9a-f]{24}", receipt["rop"]):
+        raise AssertionError("removal receipt operation id malformed")
+    if receipt["from_epoch"] != str(epoch) or receipt["verified_epoch"] != str(epoch):
+        raise AssertionError("removal receipt does not cover the delivered epoch")
+    if tomb.get("cred_epoch") != str(epoch):
+        raise AssertionError("tombstone committed epoch differs from the verified epoch")
+    if not (tomb.get("revoked") and tomb.get("cleaned")):
+        raise AssertionError("revoked/cleaned markers missing")
+    return {"receipt_bound_to_identity_ledger_op_uid": True, "from_epoch": int(receipt["from_epoch"]),
+            "verified_epoch": int(receipt["verified_epoch"]), "revoked_marker": True, "cleaned_marker": True}
+
+
+def judge_removal_disposal(pending_rot_exists, private_entries, uid_reserved):
+    """No operation record, no private proof directory, UID reservation retained. Raises otherwise."""
+    if pending_rot_exists:
+        raise AssertionError("removal operation record still present")
+    if private_entries:
+        raise AssertionError("private proof directory still present")
+    if not uid_reserved:
+        raise AssertionError("UID reservation not retained")
+    return {"operation_record_absent": True, "private_proof_absent": True, "uid_reservation_retained": True}
+
+
 def judge_rotation_observations(samples, name, uid, from_epoch):
     """Verdict on time-ordered rotation_sample() dicts. Returns allowlisted booleans only; raises AssertionError otherwise.
 
@@ -1545,11 +1584,39 @@ class TopologyFixtureWiring(unittest.TestCase):
         self.assertLess(body.index('self.topo("rotate"'), body.index('"delete", "--raw"'))
         self.assertLess(body.index('self.topo("rotate"'), body.index('self.topo("remove", n)'))
         self.assertEqual(body.count('self.topo("rotate"'), 1)
+        # plain production removal receipt evidence: one remove, after rotation, judged from the helper's own nonsecret files
+        self.assertEqual(body.count('self.topo("remove"'), 1)
+        self.assertLess(body.index('self.topo("remove"'), body.index("judge_removal_receipt("))
+        self.assertLess(body.index("judge_removal_receipt("), body.index("judge_removal_disposal("))
+        self.assertLess(body.index("judge_removal_disposal("), body.index('pr["limits"]'))
+        self.assertIn('"rm.receipt"', body)
+        self.assertIn('self.ssh("alice"', body[body.index("judge_removal_disposal("):])
+        self.assertIn("judge_removal_receipt(receipt, tinfo, n, uid, 2)", body)
+        for banned in ("old-epoch.token", "revoked.ckpt", "get\", \"--raw\""):
+            self.assertNotIn(banned, body[body.index('self.topo("remove"'):], banned)
         self.assertNotIn("PRODUCER_NAME_OTHER", body)
         self.assertEqual(sorted(RUNTIME_TESTS), sorted(set(RUNTIME_TESTS)))
         self.assertIn("producer", EVIDENCE_KEYS)
         self.assertNotIn(INVALID_IDENTITY[1], (20003,))                    # the allocator's next uid on a fresh run belongs to the producer case
         self.assertNotIn(PRODUCER_NAME, [n for n, _ in IDENTITIES] + [INVALID_IDENTITY[0]])
+
+    def test_removal_receipt_judges_accept_only_bound_complete_evidence(self):
+        rec = {"ledger": "L" * 8, "op": "o" * 8, "name": "prod", "uid": "20003", "rop": "a" * 24, "from_epoch": "2", "verified_epoch": "2"}
+        tomb = {"ledger": "L" * 8, "op": "o" * 8, "uid": "20003", "cred_epoch": "2", "revoked": True, "cleaned": True}
+        ok = judge_removal_receipt(rec, tomb, "prod", 20003, 2)
+        self.assertEqual((ok["from_epoch"], ok["verified_epoch"]), (2, 2))
+        bad = [(None, tomb), (rec, None), (dict(rec, verified_epoch="1"), tomb), (dict(rec, from_epoch="1"), tomb),
+               (dict(rec, uid="20004"), tomb), (dict(rec, name="alice"), tomb), (dict(rec, op="x" * 8), tomb), (dict(rec, ledger="M" * 8), tomb),
+               (dict(rec, rop="zz"), tomb), ({k: v for k, v in rec.items() if k != "rop"}, tomb), (dict(rec, extra="1"), tomb),
+               (rec, dict(tomb, cred_epoch="1")), (rec, dict(tomb, revoked=False)), (rec, dict(tomb, cleaned=False)),
+               (rec, {k: v for k, v in tomb.items() if k != "op"})]
+        for r, t in bad:
+            with self.assertRaises(AssertionError):
+                judge_removal_receipt(r, t, "prod", 20003, 2)
+        self.assertEqual(judge_removal_disposal(False, [], True)["uid_reservation_retained"], True)
+        for a in ((True, [], True), (False, ["rop"], True), (False, [], False)):
+            with self.assertRaises(AssertionError):
+                judge_removal_disposal(*a)
 
     def test_runtime_test_list_matches_methods(self):
         names = sorted(n for n in dir(TopologyRuntime) if n.startswith("test_"))
@@ -2306,6 +2373,39 @@ class TopologyRuntime(unittest.TestCase):
         self.assertEqual(len(tomb), 1)
         self.assertTrue(os.path.exists(os.path.join(state, "ident", tomb[0], "cleaned")))
         pr["removed_objects_verified_absent"] = True
+        # 7. production removal receipt: the helper's own nonsecret terminal receipt for the delivered epoch (2). Only nonsecret files of the
+        #    tombstone are read; no credential is read, derived or probed by this test.
+        td = os.path.join(state, "ident", tomb[0])
+        rf = lambda f: (open(os.path.join(td, f)).read().strip() if os.path.isfile(os.path.join(td, f)) else None)
+        receipt = kv(open(os.path.join(td, "rm.receipt")).read()) if os.path.isfile(os.path.join(td, "rm.receipt")) else None
+        tinfo = {"ledger": rf("ledger"), "op": rf("op"), "uid": rf("uid"),
+                 "cred_epoch": rf("cred.epoch"), "revoked": os.path.exists(os.path.join(td, "revoked")),
+                 "cleaned": os.path.exists(os.path.join(td, "cleaned"))}
+        pr["removal_receipt"] = judge_removal_receipt(receipt, tinfo, n, uid, 2)
+        # incomplete/stale/mismatched evidence must NOT be accepted by the same judge (negative controls on the real evidence)
+        for label, rec, tb in (("missing", None, tinfo), ("stale_epoch", dict(receipt, verified_epoch="1"), tinfo),
+                               ("from_epoch_stale", dict(receipt, from_epoch="1"), tinfo),
+                               ("other_uid", dict(receipt, uid=str(uid + 1)), tinfo), ("other_name", dict(receipt, name="alice"), tinfo),
+                               ("other_op", dict(receipt, op="0" * len(receipt["op"])), tinfo),
+                               ("no_revoked", receipt, dict(tinfo, revoked=False)), ("no_cleaned", receipt, dict(tinfo, cleaned=False))):
+            with self.assertRaises(AssertionError, msg=label):
+                judge_removal_receipt(rec, tb, n, uid, 2)
+        pending_rot = os.path.exists(os.path.join(state, "pending", f"{n}.rot"))
+        priv = os.listdir(pp) if os.path.isdir(pp) else []
+        reserved = rf("uid") == str(uid) and int(open(os.path.join(state, "next-uid")).read().strip()) > uid
+        pr["removal_disposal"] = judge_removal_disposal(pending_rot, priv, reserved)
+        for args in ((True, [], True), (False, ["x"], True), (False, [], False)):
+            with self.assertRaises(AssertionError):
+                judge_removal_disposal(*args)
+        # delivered objects of the removed identity are gone (checked above) and the unrelated identity is untouched and still served
+        self.assertEqual({f: idf("alice", f) for f in ("uid", "gen")}, alice_before)
+        ok, attempts, _rc, cat = poll_ssh(lambda: self.ssh("alice", "true"), 240, 5)
+        self.assertTrue(ok, f"unrelated identity could not log in after removal (attempts={attempts}, last_category={cat})")
+        rc, out, err = self.ssh("alice", "echo uid=$(id -u)")
+        self.assertEqual((rc, kv(out).get("uid")), (0, str(alice_before["uid"])), err[-300:])
+        pr["removal_unrelated_identity_preserved"] = True
+        pr["removal_scope"] = ("PRODUCTION receipt evidence: the helper's own bound nonsecret rm.receipt for the delivered epoch 2 of the disposable "
+                               "fixture identity, produced by one plain `remove`; this test handles no token and runs no independent rejection probe")
         pr["limits"] = ("component only: one explicit rotate of the disposable fixture identity (old-token rejection shown only through the production "
                         "checkpoint, observed as sanitized booleans); no plain-removal revocation proof, scheduled/batch rotation, all-identity validation, "
                         "seed, systemd/installer, watchdog or audit; credential expiry is not refreshed outside rotate")
