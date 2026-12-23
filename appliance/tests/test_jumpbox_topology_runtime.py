@@ -662,66 +662,119 @@ def rotation_sample(state, name, to_epoch):
     never opened); the nonsecret checkpoint and cred.state are key=value files. Read order matters for the judge: epoch, proof, checkpoint,
     and the record last-but-checkpoint so that 'proof absent' always implies the checkpoint already existed at the checkpoint read."""
     ident = os.path.join(state, "ident", name)
+
+    def pdirs():
+        base = os.path.join(state, "pending-private")
+        try:
+            return [os.path.join(base, d) for d in sorted(os.listdir(base))]
+        except OSError:
+            return []
+    # Causal read order within ONE sample (each later read happens after every earlier one):
+    #   1 checkpoint, 2 proof, 3 epoch, 4 proof again, 5 rotation record, 6 private directory, 7 checkpoint again.
+    d0 = pdirs()
+    ck = _read_ckpt(d0)
+    proof = _proof_exists(d0)
     try:
         epoch_ok = kv(open(os.path.join(ident, "cred.state")).read()).get("epoch") == str(to_epoch)
     except OSError:
         epoch_ok = False
+    proof_after = _proof_exists(pdirs())
     rot = os.path.exists(os.path.join(state, "pending", f"{name}.rot"))
-    pdirs = [os.path.join(state, "pending-private", d) for d in sorted(os.listdir(os.path.join(state, "pending-private")))] \
-        if os.path.isdir(os.path.join(state, "pending-private")) else []
-    proof = any(os.path.exists(os.path.join(d, "old-epoch.token")) for d in pdirs)
-    ck = None
+    d1 = pdirs()
+    private_dir = bool(d1)
+    ck_after = _read_ckpt(d1) is not None
+    return {"epoch_new": epoch_ok, "rot": rot, "proof": proof, "proof_after": proof_after, "ckpt": ck is not None, "ckpt_after": ck_after,
+            "ckpt_fields": ({k: ck.get(k) for k in ("name", "uid", "from_epoch")} if ck is not None else None), "private_dir": private_dir}
+
+
+def _proof_exists(pdirs):
+    """Existence check ONLY: the private old-credential proof is never opened."""
+    return any(os.path.exists(os.path.join(d, "old-epoch.token")) for d in pdirs)
+
+
+def _read_ckpt(pdirs):
+    """The nonsecret revocation checkpoint (key=value) or None."""
     for d in pdirs:
-        p = os.path.join(d, "revoked.ckpt")
         try:
-            ck = kv(open(p).read())
-            break
+            return kv(open(os.path.join(d, "revoked.ckpt")).read())
         except OSError:
             continue
-    return {"epoch_new": epoch_ok, "rot": rot, "proof": proof, "ckpt": ck is not None,
-            "ckpt_fields": ({k: ck.get(k) for k in ("name", "uid", "from_epoch")} if ck is not None else None), "private_dir": bool(pdirs)}
+    return None
 
 
 def judge_rotation_observations(samples, name, uid, from_epoch):
-    """Verdict on time-ordered rotation_sample() dicts. Returns allowlisted booleans only; raises AssertionError on any ordering violation:
-    the old-credential proof may only disappear once the matching rejection checkpoint exists; the new epoch may only be committed after the
-    checkpoint with the proof gone; the rotation record/private directory may only disappear after the checkpoint was observed. A run in
-    which the checkpoint was never observed is INCONCLUSIVE and fails (never passes silently)."""
+    """Verdict on time-ordered rotation_sample() dicts. Returns allowlisted booleans only; raises AssertionError otherwise.
+
+    Causality: inside one sample the reads are ordered (checkpoint, proof, epoch, proof, record, private dir, checkpoint). A state change
+    is accepted only with a WITNESS that the checkpoint existed BEFORE the change: an earlier observation in which the checkpoint was present
+    and the changing state was still in its old form (read after the checkpoint). A checkpoint first seen in the same or a later sample than
+    the change proves nothing about order, so such a run is INCONCLUSIVE ("inconclusive: ...") and fails; a change observed while the
+    checkpoint provably did not yet exist is a VIOLATION ("violation: ..."). The private directory is only judged as retired after it
+    was itself observed (the rotation record legitimately exists first)."""
     if not samples:
         raise AssertionError("no rotation observations recorded")
-    seen_proof = seen_ckpt = seen_rot = False
-    committed_ok = None
+
+    def fail(definite, msg):
+        raise AssertionError(("violation: " if definite else "inconclusive: ") + msg)
+    seen = {"proof": False, "rot": False, "pdir": False}
+    wit = {"proof": False, "epoch": False, "rot": False, "pdir": False}      # ckpt provably existed before that state changed
+    ckpt_ever = committed = proof_gone = False
     for s in samples:
-        if seen_proof and not s["proof"] and not (s["ckpt"] or seen_ckpt):
-            raise AssertionError("old-credential proof disappeared before a revocation checkpoint existed")
-        if s["epoch_new"] and not (seen_ckpt or s["ckpt"]) :
-            raise AssertionError("new credential epoch committed before the revocation checkpoint")
-        if s["epoch_new"] and s["proof"]:
-            raise AssertionError("new credential epoch committed while the old-credential proof still existed")
-        if s["epoch_new"] and committed_ok is None:
-            committed_ok = True
-        if seen_rot and not s["rot"] and not seen_ckpt:
-            raise AssertionError("rotation record retired before a revocation checkpoint was observed")
-        if seen_rot and not s["private_dir"] and not seen_ckpt:
-            raise AssertionError("private rotation directory retired before a revocation checkpoint was observed")
         if s["ckpt"]:
             f = s["ckpt_fields"] or {}
             if f.get("name") != name or f.get("uid") != str(uid) or f.get("from_epoch") != str(from_epoch):
-                raise AssertionError("revocation checkpoint does not describe this identity/epoch")
-        seen_proof |= s["proof"]; seen_ckpt |= s["ckpt"]; seen_rot |= s["rot"]
-    if not seen_ckpt:
-        raise AssertionError("revocation checkpoint never observed (inconclusive)")
-    if not seen_rot:
-        raise AssertionError("rotation record never observed (inconclusive)")
+                raise AssertionError("violation: revocation checkpoint does not describe this identity/epoch")
+        none_yet = not (ckpt_ever or s["ckpt"] or s["ckpt_after"])            # checkpoint absent even at the LAST read of this sample
+        if seen["proof"] and not s["proof_after"]:
+            if not (wit["proof"] or (s["ckpt"] and s["proof"])):
+                fail(none_yet, "old-credential proof disappeared without an earlier checkpoint-before-removal observation")
+            proof_gone = True
+        if s["epoch_new"] and not committed:
+            if not wit["epoch"]:
+                fail(none_yet, "new credential epoch observed without an earlier checkpoint-before-commit observation")
+            committed = True
+        if s["epoch_new"] and s["proof_after"]:
+            raise AssertionError("violation: new credential epoch committed while the old-credential proof still existed")
+        if seen["rot"] and not s["rot"] and not wit["rot"]:
+            fail(none_yet, "rotation record retired without an earlier checkpoint-before-retirement observation")
+        if seen["pdir"] and not s["private_dir"] and not wit["pdir"]:
+            fail(none_yet, "private rotation directory retired without an earlier checkpoint-before-retirement observation")
+        if s["ckpt"]:                                                          # witnesses apply to LATER samples only
+            wit["proof"] |= s["proof"]; wit["epoch"] |= not s["epoch_new"]; wit["rot"] |= s["rot"]; wit["pdir"] |= s["private_dir"]
+        seen["proof"] |= s["proof"] or s["proof_after"]; seen["rot"] |= s["rot"]; seen["pdir"] |= s["private_dir"]
+        ckpt_ever |= s["ckpt"] or s["ckpt_after"]
+    if not ckpt_ever:
+        raise AssertionError("inconclusive: revocation checkpoint never observed")
+    if not seen["rot"]:
+        raise AssertionError("inconclusive: rotation record never observed")
+    if not committed:
+        raise AssertionError("inconclusive: new credential epoch never observed")
     last = samples[-1]
-    if last["rot"] or last["private_dir"] or last["proof"]:
-        raise AssertionError("rotation intent/private evidence not retired after rotate returned")
-    return {"proof_observed_before_checkpoint": seen_proof, "checkpoint_observed": True, "proof_gone_only_after_checkpoint": True,
-            "new_epoch_committed_after_checkpoint": bool(committed_ok), "intent_retired_after_checkpoint": True, "samples": len(samples)}
+    if last["rot"] or last["private_dir"] or last["proof"] or last["proof_after"] or not last["epoch_new"]:
+        raise AssertionError("rotation intent/private evidence not retired (or epoch not committed) after rotate returned")
+    return {"proof_observed_before_checkpoint": seen["proof"], "checkpoint_observed": True, "proof_gone_only_after_checkpoint": proof_gone,
+            "new_epoch_committed_after_checkpoint": True, "intent_retired_after_checkpoint": True, "samples": len(samples)}
+
+
+def start_thread_signals_blocked(t):
+    """Start thread t with SIGALRM/SIGTERM/SIGINT blocked in the CALLING (main) thread, so the new thread inherits the blocked mask and the
+    kernel cannot pick it as the target of the fixture's interrupting signals (OwnedRuns.run only protects the main thread). The caller's
+    mask is restored afterwards; a signal pending meanwhile is then delivered to the main thread."""
+    import threading
+    if threading.current_thread() is not threading.main_thread():
+        t.start()
+        return
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM, signal.SIGTERM, signal.SIGINT))
+    try:
+        t.start()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
 class RotationWatcher:
-    """Background poller (0.1 s) of rotation_sample() while the production `rotate` runs. Reads no credential."""
+    """Background poller (20 ms) of rotation_sample() while the production `rotate` runs. Reads no credential. Its thread is started with
+    the interrupting signals blocked (inherited mask), so OwnedRuns' creation-and-registration protection holds while it is active."""
+    POLL = 0.02    # short: the checkpoint-before-change witness needs an observation inside that window
 
     def __init__(self, state, name, to_epoch):
         import threading
@@ -735,10 +788,10 @@ class RotationWatcher:
                 self.samples.append(rotation_sample(self.state, self.name, self.to))
             except OSError:
                 pass
-            self._stop.wait(0.1)
+            self._stop.wait(self.POLL)
 
     def __enter__(self):
-        self._t.start()
+        start_thread_signals_blocked(self._t)
         return self
 
     def __exit__(self, *a):
@@ -752,45 +805,138 @@ class RotationWatcher:
 
 
 class TopologyFixtureWiring(unittest.TestCase):
-    def test_rotation_judge_accepts_correct_order_and_rejects_violations(self):
-        def s(**k):
-            d = {"epoch_new": False, "rot": True, "proof": False, "ckpt": False, "ckpt_fields": None, "private_dir": True}
-            d.update(k)
-            if d["ckpt"] and d["ckpt_fields"] is None:
-                d["ckpt_fields"] = {"name": "dave", "uid": "20003", "from_epoch": "1"}
-            return d
-        good = [s(rot=False, private_dir=False), s(proof=True), s(proof=True, ckpt=True), s(ckpt=True), s(ckpt=True, epoch_new=True),
-                s(rot=False, private_dir=False)]
-        v = judge_rotation_observations(good, "dave", 20003, 1)
+    @staticmethod
+    def _rs(**k):
+        d = {"epoch_new": False, "rot": True, "proof": False, "proof_after": False, "ckpt": False, "ckpt_after": False,
+             "ckpt_fields": None, "private_dir": False}
+        d.update(k)
+        if d["ckpt"] and d["ckpt_fields"] is None:
+            d["ckpt_fields"] = {"name": "dave", "uid": "20003", "from_epoch": "1"}
+        return d
+
+    def _good_rotation(self):
+        s = self._rs
+        P = dict(private_dir=True, proof=True, proof_after=True)
+        C = dict(ckpt=True, ckpt_after=True)
+        return [s(), s(), s(**P), s(**P, **C), s(private_dir=True, **C), s(private_dir=True, epoch_new=True, **C),
+                s(rot=False, epoch_new=True)]
+
+    def test_rotation_judge_accepts_correct_order(self):
+        v = judge_rotation_observations(self._good_rotation(), "dave", 20003, 1)
         self.assertEqual(v["checkpoint_observed"], True)
-        self.assertTrue(v["new_epoch_committed_after_checkpoint"] and v["intent_retired_after_checkpoint"])
+        self.assertTrue(v["new_epoch_committed_after_checkpoint"] and v["intent_retired_after_checkpoint"] and v["proof_gone_only_after_checkpoint"])
         self.assertTrue(set(v) <= {"proof_observed_before_checkpoint", "checkpoint_observed", "proof_gone_only_after_checkpoint",
                                    "new_epoch_committed_after_checkpoint", "intent_retired_after_checkpoint", "samples"})
-        bad = {
-            "proof gone early": [s(proof=True), s(), s(ckpt=True), s(rot=False, private_dir=False)],
-            "epoch before ckpt": [s(proof=True), s(epoch_new=True), s(ckpt=True), s(rot=False, private_dir=False)],
-            "epoch with proof": [s(proof=True, ckpt=True, epoch_new=True), s(rot=False, private_dir=False)],
-            "retired before ckpt": [s(proof=True), s(rot=False, private_dir=False)],
-            "never ckpt": [s(proof=True), s(proof=True)],
-            "wrong ckpt": [s(proof=True), s(ckpt=True, ckpt_fields={"name": "dave", "uid": "1", "from_epoch": "1"}), s(rot=False, private_dir=False)],
-            "not retired": [s(proof=True), s(ckpt=True), s(ckpt=True, epoch_new=True)],
-            "never rot": [s(rot=False, private_dir=False, ckpt=True), s(rot=False, private_dir=False)],
-            "empty": [],
-        }
-        for label, samples in bad.items():
-            with self.subTest(label):
-                with self.assertRaises(AssertionError):
-                    judge_rotation_observations(samples, "dave", 20003, 1)
 
-    def test_rotation_sample_reads_only_nonsecret_state(self):
+    def test_rotation_judge_legitimate_startup_record_before_private_directory(self):
+        # R0: the record is durable before the private directory exists; any number of polls may see only the record (finding 5036084901)
+        for n in (1, 2, 5):
+            good = self._good_rotation()
+            good[0:2] = [self._rs() for _ in range(n)]
+            judge_rotation_observations(good, "dave", 20003, 1)
+
+    def test_rotation_judge_requires_causal_witnesses_and_separates_ambiguity_from_violation(self):
+        s = self._rs
+        P = dict(private_dir=True, proof=True, proof_after=True)
+        C = dict(ckpt=True, ckpt_after=True)
+        tail = s(rot=False, epoch_new=True)
+        # finding 5036084894: epoch commit + proof removal + checkpoint all first observed together => order unprovable => INCONCLUSIVE
+        interleave = [s(**P), s(private_dir=True, epoch_new=True, **C), tail]
+        with self.assertRaisesRegex(AssertionError, "^inconclusive"):
+            judge_rotation_observations(interleave, "dave", 20003, 1)
+        # checkpoint first seen only at a LATER read of the same sample (ckpt_after) still proves nothing about order
+        late = [s(**P), s(private_dir=True, epoch_new=True, ckpt_after=True), tail]
+        with self.assertRaisesRegex(AssertionError, "^inconclusive"):
+            judge_rotation_observations(late, "dave", 20003, 1)
+        # checkpoint provably absent when the changes were observed => definite VIOLATION
+        for label, samples in {
+            "proof gone, no checkpoint": [s(**P), s(private_dir=True), s(private_dir=True, epoch_new=True), tail],
+            "epoch with no checkpoint": [s(private_dir=True), s(private_dir=True, epoch_new=True), tail],
+            "dir retired, no checkpoint": [s(private_dir=True), s(private_dir=False)],
+            "epoch with proof still present": [s(**P, **C), s(private_dir=True, epoch_new=True, proof_after=True, **C), tail],
+            "wrong checkpoint": [s(**P), s(private_dir=True, ckpt=True, ckpt_after=True,
+                                           ckpt_fields={"name": "dave", "uid": "1", "from_epoch": "1"}), tail],
+        }.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(AssertionError, "^violation"):
+                    judge_rotation_observations(samples, "dave", 20003, 1)
+        # missing evidence is inconclusive, never a pass
+        for label, samples in {
+            "never checkpoint": [s(**P), s(**P)],
+            "never record": [s(rot=False, **P, **C), s(rot=False, private_dir=True, epoch_new=True, **C), s(rot=False, epoch_new=True)],
+            "never epoch": [s(**P, **C), s(private_dir=True, **C), s(rot=False)],
+        }.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(AssertionError, "^inconclusive"):
+                    judge_rotation_observations(samples, "dave", 20003, 1)
+        with self.assertRaises(AssertionError):
+            judge_rotation_observations(self._good_rotation()[:-1], "dave", 20003, 1)     # not retired
+        with self.assertRaises(AssertionError):
+            judge_rotation_observations([], "dave", 20003, 1)
+
+    def test_rotation_sample_reads_only_nonsecret_state_in_causal_order(self):
         import inspect
         src = inspect.getsource(rotation_sample)
-        for_proof = src.split("proof = ")[1].split("ck = None")[0]
-        self.assertIn("os.path.exists", for_proof)
-        self.assertNotIn("open(", for_proof)
-        self.assertNotIn("read()", for_proof)
-        for banned in ('"relay"', '"hostkey"', '"token"'):
+        self.assertNotIn("open(os.path.join(d", inspect.getsource(_proof_exists))
+        self.assertNotIn("open(", inspect.getsource(_proof_exists))
+        self.assertNotIn("read()", inspect.getsource(_proof_exists))
+        for banned in ('"relay"', '"hostkey"', '"token"', "old-epoch.token"):
             self.assertNotIn(banned, src)
+        order = [src.index(x) for x in ("ck = _read_ckpt(d0)", "proof = _proof_exists(d0)", "cred.state", "proof_after = _proof_exists(",
+                                       ".rot", "private_dir = bool(d1)", "ck_after = _read_ckpt(d1)")]
+        self.assertEqual(order, sorted(order))
+
+    def test_watcher_thread_inherits_blocked_interrupt_signals_and_caller_mask_is_restored(self):
+        import threading
+        got = {}
+        sigs = {signal.SIGALRM, signal.SIGTERM, signal.SIGINT}
+
+        def probe():
+            got["mask"] = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        t = threading.Thread(target=probe, daemon=True)
+        try:
+            start_thread_signals_blocked(t)
+        finally:
+            t.join(10)
+        self.assertTrue(sigs <= set(got["mask"]), got)
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), before)
+
+    def test_interrupt_during_registration_with_active_watcher_is_deferred_and_child_stopped(self):
+        # finding 5036084911: same creation-vs-registration interruption as the OwnedRuns regression, but with the rotation watcher thread
+        # ACTIVE. The interrupt may only be delivered to the main thread, after registration, so the helper is still stopped and reaped.
+        import tempfile
+        import threading
+        from unittest import mock
+        runs, made, base = OwnedRuns(), [], threading.active_count()
+        real = subprocess.Popen
+
+        def popen_then_interrupt(*a, **kw):
+            p = real(*a, **kw)
+            made.append(p)
+            os.kill(os.getpid(), signal.SIGALRM)
+            return p
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                argv = ["sh", "-c", "exec sleep 300"]
+                calls, patch = self._kill_recorder()
+                with patch, self._Alarm(0), mock.patch.object(subprocess, "Popen", popen_then_interrupt):
+                    with self.assertRaises(_Deadline):
+                        with RotationWatcher(d, "dave", 2) as w:
+                            self.assertTrue(w._t.is_alive())
+                            runs.run(argv, {"PATH": os.environ["PATH"]}, 900)
+            self.assertEqual(len(made), 1)
+            self.assertIsNotNone(made[0].returncode, "child was not reaped")
+            self.assertEqual(runs.active(), [])
+            self.assertTrue(calls and all(c[2] for c in calls), calls)
+            self.assertFalse(w._t.is_alive())
+            self.assertEqual(threading.active_count(), base)
+        finally:
+            runs.terminate_all()
+            for p in made:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(5)
 
     def test_query_failure_is_never_empty_or_absent(self):
         self.assertEqual(query_names(0, b""), [])
