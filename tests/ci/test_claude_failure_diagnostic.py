@@ -60,6 +60,23 @@ class SafeDiagnostic(unittest.TestCase):
                 self.assertEqual(result.stdout, f"Claude failure category: {category}\n")
                 self.assertEqual(result.stderr, "")
 
+    def test_isolated_interpreter_ignores_checkout_modules(self):
+        import os
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "json.py").write_text("raise RuntimeError('checkout module must not load')\n")
+            (root / "sitecustomize.py").write_text("raise RuntimeError('site hook must not load')\n")
+            (root / "claude-execution-output.json").write_text("[]")
+            result = subprocess.run([sys.executable, "-I", "-c", SOURCE], cwd=root,
+                                    env=dict(os.environ, RUNNER_TEMP=directory, PYTHONPATH=directory),
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "Claude failure category: unknown\n")
+            self.assertEqual(result.stderr, "")
+        workflow = WORKFLOW.read_text()
+        self.assertIn("shell: /bin/bash --noprofile --norc -p {0}", workflow)
+        self.assertIn('/usr/bin/env -i RUNNER_TEMP="$RUNNER_TEMP" /usr/bin/python3 -I -', workflow)
+
     def test_classifier_never_prints_sdk_content(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):

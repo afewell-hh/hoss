@@ -51,9 +51,9 @@ jobs:
       - name: Classify Claude failure without exposing execution output
         if: ${{ failure() && steps.claude.outcome == 'failure' }}
         timeout-minutes: 1
-        shell: bash
+        shell: /bin/bash --noprofile --norc -p {0}
         run: |
-          python3 - <<'PY'
+          /usr/bin/env -i RUNNER_TEMP="$RUNNER_TEMP" /usr/bin/python3 -I - <<'PY'
           # HOSS_SAFE_DIAGNOSTIC_BEGIN
           import json
           import os
