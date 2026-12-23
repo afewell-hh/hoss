@@ -48,3 +48,62 @@ jobs:
           # or https://code.claude.com/docs/en/cli-reference for available options
           # claude_args: '--allowed-tools Bash(gh pr *)'
 
+      - name: Classify Claude failure without exposing execution output
+        if: ${{ failure() && steps.claude.outcome == 'failure' }}
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          # HOSS_SAFE_DIAGNOSTIC_BEGIN
+          import json
+          import os
+
+          MAX_BYTES = 1048576
+          RULES = (
+              ("authentication", ("authentication_failed", "authentication_error", "invalid_api_key", "invalid api key", "not logged in", "oauth token has expired", "token expired")),
+              ("quota_or_rate_limit", ("rate_limit", "rate limit", "billing_error", "credit balance", "usage limit", "hit your limit", "quota exceeded")),
+              ("context_limit", ("prompt is too long", "context_length", "context window", "too many tokens")),
+              ("permission", ("permission_error", "permission denied", "access denied")),
+              ("service_or_network", ("server_error", "overloaded_error", "api_error", "connection error", "service unavailable")),
+          )
+
+          def classify(messages):
+              if not isinstance(messages, list):
+                  return "invalid_output"
+              texts = []
+              for message in messages:
+                  if not isinstance(message, dict):
+                      continue
+                  if message.get("type") == "result" and message.get("is_error") is True:
+                      if isinstance(message.get("result"), str):
+                          texts.append(message["result"])
+                      errors = message.get("errors", [])
+                      if isinstance(errors, list):
+                          texts.extend(e for e in errors if isinstance(e, str))
+                  elif message.get("type") == "assistant" and isinstance(message.get("error"), str):
+                      texts.append(message["error"])
+              # Never return SDK text: only a literal category can reach logs.
+              text = "\n".join(texts).lower()
+              for category, markers in RULES:
+                  if any(marker in text for marker in markers):
+                      return category
+              return "unknown"
+
+          def read_category(path):
+              try:
+                  with open(path, "rb") as source:
+                      raw = source.read(MAX_BYTES + 1)
+                  if len(raw) > MAX_BYTES:
+                      return "oversized_output"
+                  return classify(json.loads(raw))
+              except FileNotFoundError:
+                  return "missing_output"
+              except Exception:
+                  return "invalid_output"
+
+          if __name__ == "__main__":
+              path = os.path.join(os.environ.get("RUNNER_TEMP", ""), "claude-execution-output.json")
+              print("Claude failure category: " + read_category(path))
+          # HOSS_SAFE_DIAGNOSTIC_END
+          PY
+
