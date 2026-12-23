@@ -1723,7 +1723,14 @@ class Rotation(unittest.TestCase):
         self.assertEqual(self.phase(), "R6")                                                            # alice committed, publication blocked
         self.flag("clock_off", "0")
         cs = self.sp("ident", "bob", "cred.state")                                                      # bob's delivered credential is expired too
-        open(cs, "w").write(re.sub(r"server_expiry_wall=\d+", "server_expiry_wall=1", open(cs).read()))
+        with open(cs) as fh:                                                                            # read BEFORE truncating
+            orig = fh.read()
+        mod = re.sub(r"server_expiry_wall=\d+", "server_expiry_wall=1", orig)
+        self.assertNotEqual(mod, orig)
+        self.assertEqual(re.sub(r"server_expiry_wall=\d+", "", mod), re.sub(r"server_expiry_wall=\d+", "", orig))   # only expiry changed
+        with open(cs + ".tmp", "w") as fh:
+            fh.write(mod)
+        os.replace(cs + ".tmp", cs)
         self.assertNotEqual(self.reconcile().returncode, 0)                                             # bob blocks the whole bundle
         self.assertEqual(self.routes(), [])
         r = self.run_topo(self.add("carol"))                                                            # admission stays fail-closed
@@ -1748,7 +1755,8 @@ class Rotation(unittest.TestCase):
     def test_removal_terminal_state_is_durable_before_evidence_disposal(self):
         self.start("alice", "bob")
         self.crash("R2")
-        pre = 'eval "orig_$(declare -f rot_put)"\nrot_put() { orig_rot_put "$@"; [ "$R_phase" = R7 ] && kill -KILL $$; }\n'
+        pre = ('eval "orig_$(declare -f rot_put)"\n'
+               'rot_put() { orig_rot_put "$@" || return $?; if [ "$R_phase" = R7 ]; then kill -KILL $$; fi; return 0; }\n')
         r = self.run_topo("topo_remove alice\n", pre=pre)                                               # killed right after R7 is durable
         self.assertEqual(r.returncode, -9, r.stderr)
         self.assertEqual(self.phase(), "R7")
@@ -1771,7 +1779,9 @@ class Rotation(unittest.TestCase):
         self.assertIn("BLOCKED", r.stderr)
         self.assertFalse(os.path.exists(self.sp("ident", self.tombs()[0], "cleaned")))
 
-    KILL_AFTER_TCRB = 'eval "orig_$(declare -f rot_put)"\nrot_put() { orig_rot_put "$@"; [ "$R_phase" = R4 ] && [ "$R_tcrb" != - ] && kill -KILL $$; }\n'
+    # explicit status handling: a failed write is propagated, a successful one returns 0 unless we are at the intended kill point
+    KILL_AFTER_TCRB = ('eval "orig_$(declare -f rot_put)"\n'
+                       'rot_put() { orig_rot_put "$@" || return $?; if [ "$R_phase" = R4 ] && [ "$R_tcrb" != - ]; then kill -KILL $$; fi; return 0; }\n')
 
     def interrupted_r4(self):
         self.start("alice", "bob")
