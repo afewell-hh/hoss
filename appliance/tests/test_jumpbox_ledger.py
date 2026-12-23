@@ -1047,6 +1047,42 @@ class Producer(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(self.routes(), ["front-bundle"])
 
+    # Committed-add RECOVERY (topo_apply_all after a crash past the commit point): the clock moves DURING backend_ready, i.e. after the
+    # initial validity check and before the first bundle publication. Publication and front restoration are observed by recording hooks.
+    HOOKS = ('eval "orig_$(declare -f topo_publish_bundle)"\n'
+             'topo_publish_bundle() { echo publish >> "$FAKE/hook_log"; orig_topo_publish_bundle "$@"; }\n'
+             'eval "orig_$(declare -f topo_front_restore)"\n'
+             'topo_front_restore() { echo restore >> "$FAKE/hook_log"; orig_topo_front_restore "$@"; }\n')
+
+    def hook_log(self):
+        p = os.path.join(self.fake, "hook_log")
+        return open(p).read().split() if os.path.exists(p) else []
+
+    def committed_add_pending(self):
+        r = self.run_topo(self.add("alice"), pre=self.kill_before_phase("A6"))
+        self.assertEqual(r.returncode, -9, r.stderr)                          # real SIGKILL after commit, before publication
+        self.assertTrue(os.path.isdir(self.sp("ident", "alice")))
+        self.assertEqual(self.routes(), [])
+
+    def test_recovery_clock_advance_during_readiness_blocks_first_publication(self):
+        self.committed_add_pending()
+        advance = 'eval "orig_$(declare -f backend_ready)"\nbackend_ready() { orig_backend_ready "$@" && echo 3300 > "$FAKE/clock_off"; }\n'
+        r = self.run_topo("topo_apply_all\n", pre=self.HOOKS + advance)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("validity insufficient after readiness", r.stderr)
+        self.assertEqual(self.hook_log(), [])                                 # neither bundle publication nor front restoration attempted
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(len(self.ls(self.state, "pending")), 1)              # committed-add retry intent retained
+        self.assertTrue(os.path.isdir(self.sp("ident", "alice")))
+
+    def test_recovery_sufficient_lifetime_control_publishes_and_restores(self):
+        self.committed_add_pending()
+        r = self.run_topo("topo_apply_all\n", pre=self.HOOKS)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.hook_log(), ["publish", "restore"])
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertEqual(self.ls(self.state, "pending"), [])
+
     def test_clock_regression_during_readiness_blocks_publication(self):
         pre = 'eval "orig_$(declare -f backend_ready)"\nbackend_ready() { orig_backend_ready "$@" && echo -500 > "$FAKE/clock_off"; }\n'
         r = self.run_topo(self.add("alice"), pre=pre)
