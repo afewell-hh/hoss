@@ -699,16 +699,41 @@ topo_del_by_uid() {   # kind name ns|- expected_uid
   cur=$(kc get "$1" "$2" ${nsa[@]+"${nsa[@]}"} --ignore-not-found -o 'jsonpath={.metadata.uid}') || { tlog "cannot query $1 $2"; return 1; }
   [ -n "$cur" ] || return 0
   [ "$cur" = "$4" ] || { tlog "$1 $2 has a different UID than recorded; not ours, refusing to delete"; return 1; }
-  kc delete "$1" "$2" ${nsa[@]+"${nsa[@]}"} --ignore-not-found >/dev/null || { tlog "cannot delete $1 $2"; return 1; }
+  # The delete itself is API-enforced: DeleteOptions.preconditions.uid makes the server refuse (409) if the object was replaced between
+  # the check above and the delete, so a replacement can never be removed by this sequence.
+  local uri body rc=0
+  [[ $4 =~ ^[0-9a-f-]{8,64}$ ]] && [[ $2 =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || { tlog "invalid recorded UID or name for $1; refusing"; return 1; }
+  case "$1" in
+    serviceaccount) uri="/api/v1/namespaces/$NSB/serviceaccounts/$2";;
+    clusterrolebinding) uri="/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/$2";;
+    *) tlog "no UID-precondition delete for $1; refusing"; return 1;;
+  esac
+  body=$(mktemp) || return 1
+  printf '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"%s"}}\n' "$4" > "$body" || { rm -f "$body"; return 1; }
+  kc delete --raw "$uri" -f "$body" >/dev/null 2>&1 || rc=1
+  rm -f "$body"
   cur=$(kc get "$1" "$2" ${nsa[@]+"${nsa[@]}"} --ignore-not-found -o 'jsonpath={.metadata.uid}') || { tlog "cannot verify $1 $2 absent"; return 1; }
-  [ -z "$cur" ] || { tlog "$1 $2 still present"; return 1; }
+  if [ -n "$cur" ]; then
+    [ "$cur" = "$4" ] || { tlog "$1 $2 was replaced by a different UID; left untouched"; return 1; }
+    tlog "cannot delete $1 $2 (precondition or API failure)"; return 1
+  fi
+  return 0
 }
 
 # selector sweep of this ledger's SA/bindings (covers a crash after the API create but before the UID was recorded) + verify none remain
 topo_sweep_sel() {   # selector
-  local out
-  kc delete clusterrolebinding -l "$1" --ignore-not-found >/dev/null || { tlog "cannot delete owned bindings (outcome unknown)"; return 1; }
-  kc delete serviceaccount -n "$NSB" -l "$1" --ignore-not-found >/dev/null || { tlog "cannot delete owned ServiceAccounts (outcome unknown)"; return 1; }
+  local out l nm u
+  # enumerate owned objects WITH their UIDs, then delete each by UID precondition (never an unconditional selector delete)
+  l=$(kc get clusterrolebinding -l "$1" -o 'jsonpath={range .items[*]}{.metadata.name} {.metadata.uid}{"\n"}{end}') || { tlog "cannot list owned bindings"; return 1; }
+  while read -r nm u; do
+    [ -n "$nm" ] || continue
+    topo_del_by_uid clusterrolebinding "$nm" - "$u" || return 1
+  done <<<"$l"
+  l=$(kc get serviceaccount -n "$NSB" -l "$1" -o 'jsonpath={range .items[*]}{.metadata.name} {.metadata.uid}{"\n"}{end}') || { tlog "cannot list owned ServiceAccounts"; return 1; }
+  while read -r nm u; do
+    [ -n "$nm" ] || continue
+    topo_del_by_uid serviceaccount "$nm" "$NSB" "$u" || return 1
+  done <<<"$l"
   out=$(kc get clusterrolebinding -l "$1" -o name) || { tlog "cannot verify owned bindings absent"; return 1; }
   [ -z "$out" ] || { tlog "owned bindings still present"; return 1; }
   out=$(kc get serviceaccount -n "$NSB" -l "$1" -o name) || { tlog "cannot verify owned ServiceAccounts absent"; return 1; }
@@ -823,9 +848,10 @@ topo_add_prod_run() {
     || { tlog "cannot persist add intent; nothing created"; return 1; }
   topo_counter_advance "$uid" || { tlog "cannot advance uid counter; intent retained"; return 1; }
   t=$(mktemp -d "$TOPO_STATE/ident/.new-XXXXXX") || return 1
-  { ssh-keygen -q -t ed25519 -N '' -C "hoss-relay-$uid" -f "$t/relay" && ssh-keygen -q -t ed25519 -N '' -C "hoss-backend-$uid" -f "$t/hostkey" \
+  # the operation id is written FIRST so rollback can always recognise (and remove) this staging directory, even after a partial write
+  { printf '%s\n' "$op" > "$t/op" && ssh-keygen -q -t ed25519 -N '' -C "hoss-relay-$uid" -f "$t/relay" && ssh-keygen -q -t ed25519 -N '' -C "hoss-backend-$uid" -f "$t/hostkey" \
     && topo_norm_keys "$ak" > "$t/authorized_keys" && printf '%s\n' "$uid" > "$t/uid" && printf '%s\n' "$gen" > "$t/gen" \
-    && printf '%s\n' "$op" > "$t/op" && printf '%s\n' "$led" > "$t/ledger" && printf '1\n' > "$t/cred.epoch"; } >/dev/null \
+    && printf '%s\n' "$led" > "$t/ledger" && printf '1\n' > "$t/cred.epoch"; } >/dev/null \
     || { tlog "staging failed; intent retained for recovery"; return 1; }
   # A3: exact-labelled SA + binding, created (never applied over an existing object); the server UIDs are recorded after the create
   { printf 'apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: %s\n  namespace: %s\n  labels:\n' "$sa" "$NSB"; topo_prod_labels "$led" "$op" "$uid"

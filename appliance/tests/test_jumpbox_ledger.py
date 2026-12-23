@@ -587,8 +587,9 @@ class ConcurrentAllocation(unittest.TestCase):
 PWRAP = r'''#!/bin/bash
 [ "$1" = kubectl ] && shift
 S=$FAKE; echo "$*" >> "$S/calls"; env >> "$S/env.log"
-dirof() { case "$1" in serviceaccount) echo "$S/sa";; clusterrolebinding) echo "$S/crb";; esac; }
-key() { case "$1" in serviceaccount) echo sa;; clusterrolebinding) echo crb;; esac; }
+# kubectl accepts the kind in any case (a manifest says `kind: ServiceAccount`, the CLI says `serviceaccount`): normalise like it does
+dirof() { case "${1,,}" in serviceaccount) echo "$S/sa";; clusterrolebinding) echo "$S/crb";; esac; }
+key() { case "${1,,}" in serviceaccount) echo sa;; clusterrolebinding) echo crb;; esac; }
 parse() { name=""; ns=""; sel=""; out=""
   while [ $# -gt 0 ]; do case "$1" in -n) ns=$2; shift;; -l) sel=$2; shift;; -o) out=$2; shift;; -*) ;; *) [ -n "$name" ] || name=$1;; esac; shift; done; }
 match() { local pair k v got; for pair in ${sel//,/ }; do k=${pair%%=*}; v=${pair#*=}; k=${k#hoss.dev/}
@@ -622,7 +623,8 @@ case "$1 $2" in
   get\ serviceaccount|get\ clusterrolebinding)
     kind=$2; k=$(key "$kind"); base=$(dirof "$kind"); shift 2; parse "$@"
     if [ -n "$sel" ]; then
-      for d in "$base"/*; do [ -d "$d" ] && match "$d" && echo "$kind/$(basename "$d")"; done; exit 0
+      for d in "$base"/*; do [ -d "$d" ] && match "$d" || continue
+        case "$out" in *range*) echo "$(basename "$d") $(cat "$d/uid")";; *) echo "$kind/$(basename "$d")";; esac; done; exit 0
     fi
     d=$base/$name; [ -d "$d" ] || exit 0
     case "$out" in
@@ -630,6 +632,20 @@ case "$1 $2" in
       *ledger*) echo "$(sed -n 's/^ledger=//p' "$d/labels" 2>/dev/null)/$(sed -n 's/^op=//p' "$d/labels" 2>/dev/null)";;
       name) echo "$kind/$name";;
     esac; exit 0;;
+  "delete --raw")
+    # API-enforced UID precondition: kubectl delete --raw URI -f DeleteOptions.json ; 409 Conflict on a UID mismatch, 404 when absent
+    uri=$3; [ "$4" = -f ] || exit 1; want=$(jq -r '.preconditions.uid // empty' "$5") || exit 1; [ -n "$want" ] || exit 1
+    case "$uri" in
+      /api/v1/namespaces/*/serviceaccounts/*) base=$S/sa;;
+      /apis/rbac.authorization.k8s.io/v1/clusterrolebindings/*) base=$S/crb;;
+      *) exit 1;;
+    esac
+    [ -e "$S/fail_delete_${base##*/}" ] && exit 1
+    d=$base/${uri##*/}; [ -d "$d" ] || { echo "NotFound" >&2; exit 1; }
+    # replacement boundary: the object is swapped for a different one AFTER the caller's UID check and BEFORE the delete is processed
+    [ -e "$S/swap_before_delete" ] && echo "99999999-aaaa-bbbb-cccc-000000000001" > "$d/uid"
+    [ "$(cat "$d/uid")" = "$want" ] || { echo "Conflict: Precondition failed: UID in precondition: $want" >&2; exit 1; }
+    echo "$uri" >> "$S/raw_deletes"; rm -rf "$d"; exit 0;;
   delete\ serviceaccount|delete\ clusterrolebinding)
     kind=$2; k=$(key "$kind"); base=$(dirof "$kind"); shift 2; parse "$@"
     [ -e "$S/fail_delete_$k" ] && exit 1
@@ -959,6 +975,30 @@ class Producer(unittest.TestCase):
         self.assertIn("different UID", r.stderr)
         self.assertTrue(os.path.isdir(os.path.join(self.fake, "sa", "op-20001-e1")))
         self.assertEqual(self.routes(), [])
+
+    def test_replacement_between_uid_check_and_delete_is_not_deleted(self):
+        # the server-enforced UID precondition (not the earlier get/compare) protects an object swapped in at the delete boundary
+        self.flag("crash_create_crb")
+        self.assertNotEqual(self.run_topo(self.add("alice")).returncode, 0)
+        self.unflag("crash_create_crb")
+        self.flag("swap_before_delete")
+        r = self.run_topo("topo_apply_all\n")
+        self.assertNotEqual(r.returncode, 0)
+        sa = os.path.join(self.fake, "sa", "op-20001-e1")
+        self.assertTrue(os.path.isdir(sa))
+        self.assertEqual(open(os.path.join(sa, "uid")).read().strip(), "99999999-aaaa-bbbb-cccc-000000000001")
+        self.assertEqual(self.routes(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "raw_deletes")) and "serviceaccounts" in open(os.path.join(self.fake, "raw_deletes")).read())
+        self.assertEqual(len(self.ls(self.state, "pending")), 1)             # intent retained, nothing abandoned
+
+    def test_owned_deletes_use_uid_preconditions(self):
+        self.flag("crash_create_sa")
+        self.assertNotEqual(self.run_topo(self.add("alice")).returncode, 0)
+        self.unflag("crash_create_sa")
+        self.assertEqual(self.run_topo("topo_apply_all\n").returncode, 0)    # unknown-create ownership recovery by labels, still UID-guarded
+        raw = open(os.path.join(self.fake, "raw_deletes")).read()
+        self.assertIn("/api/v1/namespaces/hoss-backend/serviceaccounts/op-20001-e1", raw)
+        self.assertEqual(self.objs(), ([], []))
 
     def test_commit_crash_before_ack_completes_forward(self):
         r2 = self.crash_then_reconcile(self.kill_before_phase("A6"))
