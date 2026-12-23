@@ -149,7 +149,11 @@ topo_finish_pending() {
     b=$(basename "$d"); b=${b#.removed-}; n=${b%%.*}
     uid=$(cat "$d/uid") && valid_ident "$n" "$uid" || { tlog "pending removal state unreadable"; left=1; continue; }
     ok=0
-    kc delete secret "hjb-cred-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
+    if [ -f "$d/sa.uid" ] && [ -f "$d/ledger" ] && [ ! -L "$d/ledger" ] && [ -f "$d/op" ] && [ ! -L "$d/op" ]; then   # production identity: UID-precondition delete
+      topo_sweep_secrets "$(own_selector "$(cat "$d/ledger")" "$(cat "$d/op")")" || ok=1
+    else
+      kc delete secret "hjb-cred-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
+    fi
     kc delete service "hjb-$n-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
     kc delete pvc "hjb-home-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
     kc delete pv "hjb-home-$uid" --ignore-not-found >/dev/null || ok=1
@@ -289,6 +293,18 @@ topo_apply_all() {   # global guard first; committed pending adds are retired on
   topo_apply_core || return 1
   topo_retire_adds
 }
+# Every identity carrying a recorded server grant must still have >= TTL_MIN of remaining validity and an unregressed clock. Seam identities
+# (no cred.state) are unaffected. Any unreadable state fails closed.
+topo_creds_publishable() {   # names...
+  local n cs ex iss
+  for n in "$@"; do
+    cs=$TOPO_STATE/ident/$n/cred.state
+    [ -e "$cs" ] || [ -L "$cs" ] || continue
+    { [ -f "$cs" ] && [ ! -L "$cs" ] && ex=$(pend_get "$cs" server_expiry_wall) && iss=$(pend_get "$cs" issued_wall) \
+      && [[ $ex =~ ^[0-9]+$ ]] && [[ $iss =~ ^[0-9]+$ ]]; } || { tlog "credential state of $n unreadable"; return 1; }
+    topo_remaining_ok "$ex" "$iss" || { tlog "credential of $n: validity insufficient for publication"; return 1; }
+  done
+}
 topo_apply_core() {
   local d n fail=0 t sum cur chg=0 df=$FRONT_DIR/dirty
   local -a names=()
@@ -328,6 +344,9 @@ topo_apply_core() {
   for n in "${names[@]}"; do backend_ready "$n" || { tlog "backend $n not ready"; fail=$((fail+1)); }; done
   [ "$fail" -eq 0 ] || { rm -rf "$t"; tlog "backends not ready: nothing published"; return 1; }
   if [ "$chg" -eq 1 ]; then
+    # Readiness waits are sequential and can take minutes: recheck the server-issued validity (and clock regression) IMMEDIATELY before any
+    # publication/restoration. Failure leaves the front withdrawn (fail closed, retry intent kept); no rotation exists to repair it.
+    topo_creds_publishable "${names[@]}" || { rm -rf "$t"; tlog "credential validity insufficient after readiness: nothing published; retry pending"; return 1; }
     topo_publish_bundle "$t/bundle.json" "$sum" || { rm -rf "$t"; tlog "bundle publication failed; retry pending"; return 1; }
     topo_front_restore || { rm -rf "$t"; tlog "front replicas not restored; retry pending"; return 1; }
     { rm -f "$df" && sync; } || { rm -rf "$t"; return 1; }
@@ -533,9 +552,13 @@ topo_secret_provenance() {   # uid ledger op : 0 absent-or-ours, 1 foreign/unkno
 # none remain. Any API error => not verified (keep intent).
 topo_cleanup_owned() {   # ledger op uid [mode [sa_uid crb_uid]]
   local sel out; sel=$(own_selector "$1" "$2")
-  kc delete secret -n "$NSB" -l "$sel" --ignore-not-found >/dev/null || { tlog "cannot delete owned Secret (outcome unknown)"; return 1; }
-  out=$(kc get secrets -n "$NSB" -l "$sel" -o name) || { tlog "cannot verify owned Secret absent"; return 1; }
-  [ -z "$out" ] || { tlog "owned Secret still present"; return 1; }
+  if [ "${4:-}" = prod ]; then
+    topo_sweep_secrets "$sel" || return 1     # production: API-enforced UID-precondition deletes (retain intent on conflict)
+  else
+    kc delete secret -n "$NSB" -l "$sel" --ignore-not-found >/dev/null || { tlog "cannot delete owned Secret (outcome unknown)"; return 1; }
+    out=$(kc get secrets -n "$NSB" -l "$sel" -o name) || { tlog "cannot verify owned Secret absent"; return 1; }
+    [ -z "$out" ] || { tlog "owned Secret still present"; return 1; }
+  fi
   if [ "${4:-}" = prod ]; then topo_cleanup_prod_objs "$1" "$2" "$3" "${5:-}" "${6:-}" || return 1; fi
   out=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$3" -o name) || { tlog "cannot verify no pod for uid $3"; return 1; }
   [ -z "$out" ] || { tlog "unexpected pod for uncommitted uid $3; refusing to abandon it"; return 1; }
@@ -705,6 +728,7 @@ topo_del_by_uid() {   # kind name ns|- expected_uid
   [[ $4 =~ ^[0-9a-f-]{8,64}$ ]] && [[ $2 =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || { tlog "invalid recorded UID or name for $1; refusing"; return 1; }
   case "$1" in
     serviceaccount) uri="/api/v1/namespaces/$NSB/serviceaccounts/$2";;
+    secret) uri="/api/v1/namespaces/$NSB/secrets/$2";;
     clusterrolebinding) uri="/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/$2";;
     *) tlog "no UID-precondition delete for $1; refusing"; return 1;;
   esac
@@ -738,6 +762,18 @@ topo_sweep_sel() {   # selector
   [ -z "$out" ] || { tlog "owned bindings still present"; return 1; }
   out=$(kc get serviceaccount -n "$NSB" -l "$1" -o name) || { tlog "cannot verify owned ServiceAccounts absent"; return 1; }
   [ -z "$out" ] || { tlog "owned ServiceAccounts still present"; return 1; }
+}
+
+# Credential Secrets of one ledger+operation, deleted by UID precondition (an owned name replaced by a foreign object is never removed).
+topo_sweep_secrets() {   # selector
+  local out l nm u
+  l=$(kc get secrets -n "$NSB" -l "$1" -o 'jsonpath={range .items[*]}{.metadata.name} {.metadata.uid}{"\n"}{end}') || { tlog "cannot list owned Secrets"; return 1; }
+  while read -r nm u; do
+    [ -n "$nm" ] || continue
+    topo_del_by_uid secret "$nm" "$NSB" "$u" || return 1
+  done <<<"$l"
+  out=$(kc get secrets -n "$NSB" -l "$1" -o name) || { tlog "cannot verify owned Secrets absent"; return 1; }
+  [ -z "$out" ] || { tlog "owned Secret still present"; return 1; }
 }
 
 topo_cleanup_prod_objs() {   # ledger op uid [sa_uid [crb_uid]]  (precommit rollback)

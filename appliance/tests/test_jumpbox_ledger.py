@@ -632,9 +632,29 @@ case "$1 $2" in
       *ledger*) echo "$(sed -n 's/^ledger=//p' "$d/labels" 2>/dev/null)/$(sed -n 's/^op=//p' "$d/labels" 2>/dev/null)";;
       name) echo "$kind/$name";;
     esac; exit 0;;
+  "get secrets")
+    parse "${@:3}"
+    case "$out" in *range*)
+      names=$("$BASE_K" get secrets -n "$ns" -l "$sel" -o name) || exit 1
+      for l in $names; do b=${l#secret/}; [ -e "$S/secuid.$b" ] || cat /proc/sys/kernel/random/uuid > "$S/secuid.$b"; echo "$b $(cat "$S/secuid.$b")"; done
+      exit 0;; esac;;
+  "get secret")
+    parse "${@:3}"
+    case "$out" in *metadata.uid*)
+      [ -e "$S/fail_get_secret" ] && exit 1
+      [ -e "$S/secrets/$ns/$name" ] || exit 0
+      [ -e "$S/secuid.$name" ] || cat /proc/sys/kernel/random/uuid > "$S/secuid.$name"; cat "$S/secuid.$name"; exit 0;; esac;;
   "delete --raw")
     # API-enforced UID precondition: kubectl delete --raw URI -f DeleteOptions.json ; 409 Conflict on a UID mismatch, 404 when absent
     uri=$3; [ "$4" = -f ] || exit 1; want=$(jq -r '.preconditions.uid // empty' "$5") || exit 1; [ -n "$want" ] || exit 1
+    case "$uri" in /api/v1/namespaces/*/secrets/*)
+      sns=${uri#/api/v1/namespaces/}; sns=${sns%%/*}; snm=${uri##*/}
+      [ -e "$S/fail_delete_secret" ] && exit 1
+      [ -e "$S/secrets/$sns/$snm" ] || { echo "NotFound" >&2; exit 1; }
+      [ -e "$S/secuid.$snm" ] || cat /proc/sys/kernel/random/uuid > "$S/secuid.$snm"
+      [ -e "$S/swap_before_delete" ] && echo "99999999-aaaa-bbbb-cccc-000000000002" > "$S/secuid.$snm"
+      [ "$(cat "$S/secuid.$snm")" = "$want" ] || { echo "Conflict: Precondition failed: UID in precondition: $want" >&2; exit 1; }
+      echo "$uri" >> "$S/raw_deletes"; rm -f "$S/secrets/$sns/$snm" "$S/labels.$snm" "$S/secuid.$snm"; exit 0;; esac
     case "$uri" in
       /api/v1/namespaces/*/serviceaccounts/*) base=$S/sa;;
       /apis/rbac.authorization.k8s.io/v1/clusterrolebindings/*) base=$S/crb;;
@@ -990,6 +1010,47 @@ class Producer(unittest.TestCase):
         self.assertEqual(self.routes(), [])
         self.assertFalse(os.path.exists(os.path.join(self.fake, "raw_deletes")) and "serviceaccounts" in open(os.path.join(self.fake, "raw_deletes")).read())
         self.assertEqual(len(self.ls(self.state, "pending")), 1)             # intent retained, nothing abandoned
+
+    def test_credential_secret_rollback_uses_uid_precondition(self):
+        self.flag("ack_fail_cred")                                            # server created the Secret, the client saw a failure
+        self.assertNotEqual(self.run_topo(self.add("alice")).returncode, 0)
+        raw = open(os.path.join(self.fake, "raw_deletes")).read()
+        self.assertIn("/api/v1/namespaces/hoss-backend/secrets/hjb-cred-20001", raw)
+        self.assertEqual(self.cred(), [])
+        self.assertNotIn("delete secret -n hoss-backend -l", self.calls())    # no unconditional selector delete of credential Secrets
+
+    def test_replaced_credential_secret_is_not_deleted_and_intent_is_retained(self):
+        self.flag("ack_fail_cred")
+        self.flag("swap_before_delete")                                       # a different object appears at the delete boundary
+        r = self.run_topo(self.add("alice"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.cred(), ["hjb-cred-20001"])                     # replacement untouched
+        rd = os.path.join(self.fake, "raw_deletes")
+        self.assertFalse(os.path.exists(rd) and "/secrets/" in open(rd).read())
+        self.assertEqual(self.routes(), [])
+        self.assertGreaterEqual(len(self.ls(self.state, "pending")), 1)      # intent retained, nothing abandoned
+
+    def test_credential_valid_token_control_publishes(self):
+        self.assertEqual(self.run_topo(self.add("alice")).returncode, 0)
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_clock_advance_during_readiness_blocks_publication_then_recovers(self):
+        pre = 'eval "orig_$(declare -f backend_ready)"\nbackend_ready() { orig_backend_ready "$@" && echo 3300 > "$FAKE/clock_off"; }\n'
+        r = self.run_topo(self.add("alice"), pre=pre)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("insufficient", r.stderr)
+        self.assertEqual(self.routes(), [])                                   # nothing published, no stale Ready
+        self.flag("clock_off", "0")
+        r2 = self.run_topo("topo_apply_all\n")                                # committed-add recovery with sufficient validity
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_clock_regression_during_readiness_blocks_publication(self):
+        pre = 'eval "orig_$(declare -f backend_ready)"\nbackend_ready() { orig_backend_ready "$@" && echo -500 > "$FAKE/clock_off"; }\n'
+        r = self.run_topo(self.add("alice"), pre=pre)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("clock regressed", r.stderr)
+        self.assertEqual(self.routes(), [])
 
     def test_owned_deletes_use_uid_preconditions(self):
         self.flag("crash_create_sa")
