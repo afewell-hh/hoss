@@ -308,7 +308,9 @@ def check_pidns_boundary(front, backends, control, observed):
             "operators": {op: {"backend": be, "ns": seen} for op, (be, seen) in observed.items()}, "distinct": True}
 
 
-SESSION_SECS = 90          # a benign `sleep` session never outlives this, whatever happens to the test
+SESSION_SECS = 300         # a benign `sleep` session never outlives this, whatever happens to the test; long enough that natural expiry
+                           # cannot fall inside the removal helper + observation window (see judge_session_end)
+SESSION_EXPIRY_MARGIN = 10  # an end this close to natural expiry is not attributable to removal
 CONTAINER_ID_RE = re.compile(r"^[a-z0-9]+://([0-9a-f]{12,128})$")
 
 
@@ -374,6 +376,48 @@ def wait_session_end(proc, secs, sleep=time.sleep, clock=time.monotonic):
             return True, round(clock() - t0, 1)
         sleep(1)
     return proc.poll() is not None, round(clock() - t0, 1)
+
+
+def observe_removal(procs, remove_fn, secs, clock=time.monotonic, sleep=time.sleep):
+    """Runs remove_fn() while polling the sessions. Every session must be ACTIVE immediately before removal (else AssertionError).
+    Returns (remove_fn result, removal_start, {name: (end_time, returncode)}); sessions still alive `secs` after remove_fn returned are absent."""
+    import threading
+    for n, p in procs.items():
+        if p.poll() is not None:
+            raise AssertionError(f"{n} session had already ended before removal")
+    box, ended = {}, {}
+    t_start = clock()
+    th = threading.Thread(target=lambda: box.__setitem__("r", remove_fn()), daemon=True)
+    th.start()
+    done_at = None
+    while True:
+        for n, p in procs.items():
+            if n not in ended:
+                rc = p.poll()
+                if rc is not None:
+                    ended[n] = (clock(), rc)
+        if not th.is_alive() and done_at is None:
+            done_at = clock()
+        if len(ended) == len(procs) or (done_at is not None and clock() - done_at >= secs):
+            break
+        sleep(0.2)
+    th.join(5)
+    return box.get("r"), t_start, ended
+
+
+def judge_session_end(name, started, removal_start, observed, secs=SESSION_SECS):
+    """(True, why) only when the session ended AFTER removal began, with a failure status (an ordinary successful `sleep` exit is rc 0) and
+    clearly before its natural expiry. Otherwise (False, reason)."""
+    if observed is None:
+        return False, f"{name} session survived the removal"
+    end, rc = observed
+    if end < removal_start:
+        return False, f"{name} session ended before removal began"
+    if rc == 0:
+        return False, f"{name} session exited successfully (natural expiry), not because of removal"
+    if end >= started + secs - SESSION_EXPIRY_MARGIN:
+        return False, f"{name} session ended at its natural expiry window"
+    return True, "ended by removal"
 
 
 def kill_sessions(procs):
@@ -521,7 +565,7 @@ class TopologyFixtureWiring(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", a)
         self.assertIn("ServerAliveInterval=5", a)
         self.assertEqual(a[-1], f"echo SESSION-UP; exec sleep {SESSION_SECS}")
-        self.assertLessEqual(SESSION_SECS, 120)
+        self.assertLessEqual(SESSION_SECS, 600)
 
     def test_wait_session_end_is_bounded_and_reports_state(self):
         class P:
@@ -534,6 +578,39 @@ class TopologyFixtureWiring(unittest.TestCase):
         ended, secs = wait_session_end(P(10 ** 6, t), 5, sleep=sleep, clock=lambda: t[0])
         self.assertFalse(ended)
         self.assertLessEqual(secs, 6)
+
+    def test_session_end_judgement_rejects_natural_expiry_and_pre_removal_end(self):
+        S = SESSION_SECS
+        self.assertTrue(judge_session_end("b", 0, 100, (130, 255))[0])
+        self.assertFalse(judge_session_end("b", 0, 100, None)[0])                       # survived
+        self.assertFalse(judge_session_end("b", 0, 100, (130, 0))[0])                   # successful exit = natural expiry
+        self.assertFalse(judge_session_end("b", 0, 100, (S + 1, 255))[0])               # at/after expiry window
+        self.assertFalse(judge_session_end("b", 0, 100, (S - SESSION_EXPIRY_MARGIN, 255))[0])
+        self.assertFalse(judge_session_end("b", 0, 100, (90, 255))[0])                  # ended before removal began
+
+    def test_observe_removal_requires_active_sessions_and_records_end_times(self):
+        class P:
+            def __init__(self, after=None): self.t0, self.after = time.monotonic(), after
+            def poll(self):
+                return self.after[1] if self.after and time.monotonic() - self.t0 >= self.after[0] else None
+        with self.assertRaises(AssertionError):                                          # already ended before removal
+            observe_removal({"a": P((0, 0))}, lambda: "x", 1)
+        r, t, ended = observe_removal({"a": P((0.3, 255)), "b": P()}, lambda: (time.sleep(0.5), "done")[1], 1)
+        self.assertEqual(r, "done")
+        self.assertEqual(set(ended), {"a"})            # b never ended: absent, judged as survived
+        self.assertEqual(ended["a"][1], 255)
+        self.assertGreaterEqual(ended["a"][0], t)
+
+    def test_marker_readback_output_parses_as_two_tokens(self):
+        import inspect
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "m")
+            subprocess.run(["sh", "-c", f"printf %s MARK > {f}"], check=True)    # no trailing newline, exactly as the test writes it
+            out = subprocess.run(["sh", "-c", f"cat {f}; echo; echo uid=$(id -u)"], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(out.split(), ["MARK", f"uid={os.getuid()}"])
+        src = inspect.getsource(TopologyRuntime.test_06_remove_replaces_all_pods_and_retires_uid)
+        self.assertIn("cat /home/op/lifecycle.marker; echo; echo uid=", src)
 
     def test_kill_sessions_kills_and_tolerates_errors(self):
         calls = []
@@ -549,8 +626,8 @@ class TopologyFixtureWiring(unittest.TestCase):
     def test_lifecycle_test_wiring_order_scope_and_evidence(self):
         import inspect
         body = inspect.getsource(TopologyRuntime.test_06_remove_replaces_all_pods_and_retires_uid)
-        order = [body.index(x) for x in ('self.topo("remove"', "wait_session_end(sess[\"bob\"]", "check_replacement(", "poll_ssh(",
-                                         "cat /home/op/lifecycle.marker; echo uid", 'self.topo("add", "carol"')]
+        order = [body.index(x) for x in ('self.topo("remove"', "observe_removal(sess", "check_replacement(", "poll_ssh(",
+                                         "cat /home/op/lifecycle.marker; echo; echo uid", 'self.topo("add", "carol"')]
         self.assertEqual(order, sorted(order))
         self.assertIn("finally:", body)
         self.assertLess(body.index("finally:"), body.index("check_replacement("))
@@ -1175,6 +1252,7 @@ class TopologyRuntime(unittest.TestCase):
         self.assertEqual((rc, out.strip()), (0, marker), "marker write failed")
         # 1. one bounded benign session per identity (the removed one must end; the remaining one is observed)
         sess = {}
+        cls.session_started = {}
         try:
             for n, _u in IDENTITIES:
                 p = subprocess.Popen(session_argv(os.path.join(cls.fx, "keys", n), os.path.join(cls.fx, "known_hosts"), cls.ip, n),
@@ -1182,21 +1260,22 @@ class TopologyRuntime(unittest.TestCase):
                 cls.session_procs.append(p)
                 sess[n] = p
                 self.assertTrue(wait_session_up(p, 30), f"{n} benign session did not come up")
+                cls.session_started[n] = time.monotonic()
             old_front = summarize_pods(self.pods("hoss-front", "app=hoss-front"))
             old_backend = summarize_pods(self.pods("hoss-backend", "app=hoss-backend"))
             old_sum = type(self).bundle_sha
-            # 2. remove bob through the supported helper (it itself recycles front + ALL backends, verifies gone, then republishes)
+            # 2+3. remove bob through the supported helper (it itself recycles front + ALL backends, verifies gone, then republishes) while
+            # observing the sessions, each verified ACTIVE immediately before removal. A session counts as ended by removal only if it ended
+            # after removal began, with a failure status, clearly before its natural expiry (front recycle drops every session).
             t0 = time.monotonic()
-            r = self.topo("remove", bob[0])
+            r, t_rm, ended = observe_removal(sess, lambda: self.topo("remove", bob[0]), 120)
             lc["remove_seconds"] = round(time.monotonic() - t0, 1)
             self.assertEqual(r.returncode, 0, "remove failed:\n" + r.stderr[-800:])
-            # 3. benign sessions end within a deadline (front recycled: every session of every identity drops, per the documented contract)
-            ended_removed, t_removed = wait_session_end(sess["bob"], 120)
-            ended_kept, t_kept = wait_session_end(sess["alice"], 120)
-            lc["removed_session_ended"], lc["removed_session_end_seconds"] = ended_removed, t_removed
-            lc["kept_session_ended"], lc["kept_session_end_seconds"] = ended_kept, t_kept
-            self.assertTrue(ended_removed, "removed identity's session survived the removal")
-            self.assertTrue(ended_kept, "front recycle did not end the remaining identity's session (documented contract)")
+            for n, key in (("bob", "removed"), ("alice", "kept")):
+                ok, why = judge_session_end(n, cls.session_started[n], t_rm, ended.get(n))
+                lc[f"{key}_session_ended_by_removal"] = ok
+                lc[f"{key}_session_end_seconds"] = round(ended[n][0] - t_rm, 1) if n in ended else None
+                self.assertTrue(ok, why)
         finally:
             kill_sessions(list(sess.values()))
         # 4. old Pod/container identities are gone; replacements are exactly the remaining identity + one new front
@@ -1219,7 +1298,7 @@ class TopologyRuntime(unittest.TestCase):
         ok, attempts, last_rc, last_cat = poll_ssh(lambda: self.ssh("alice", "true"), 180, 5)
         lc["reconnect"] = {"ok": ok, "attempts": attempts, "last_category": last_cat, "seconds": round(time.monotonic() - t0, 1)}
         self.assertTrue(ok, f"remaining identity could not reconnect (attempts={attempts}, last_category={last_cat})")
-        rc, out, err = self.ssh("alice", "cat /home/op/lifecycle.marker; echo uid=$(id -u)")
+        rc, out, err = self.ssh("alice", "cat /home/op/lifecycle.marker; echo; echo uid=$(id -u)")
         self.assertEqual(rc, 0)
         self.assertEqual(out.split(), [marker, f"uid={alice[1]}"])
         lc["marker_intact"] = True
