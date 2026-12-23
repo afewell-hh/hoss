@@ -1,7 +1,20 @@
 # HOSS jumpbox: per-identity backend pod architecture checkpoint (#83, option (a))
 
-Status: **DESIGN ONLY. Nothing in this document is implemented.** No source, manifest, installer or test is changed by this
-checkpoint. Current code (single pod, per-uid RLIMITs, per-slot loop homes) stays as is until a follow-up implementation push.
+Status (updated; the original "design only, nothing implemented" claim of §1-§9 is **obsolete**): the frontend/per-identity-backend
+topology, broker, front/backend images, host controller `hoss-topology`, whole-bundle publication and the single two-image archive
+(`localhost/hoss-jumpbox:appliance` + `localhost/hoss-front:appliance`; SHA256 `23bc23db...504499d`, build 51289503816) are implemented and
+accepted at **fixture / component / packaging** level only (see Steps 2-5 below and `JUMPBOX-INSTALLATION-PLAN.md` §0). The appliance
+path remains **UNINSTALLED**: the builder, trust anchor and installer still refuse any jumpbox (`config.py`, `build.py`, `payload.py`,
+`hoss-install.sh:44`), the front stays at `replicas: 0`, and the installed controller/credential contract is a plan, not code
+(`JUMPBOX-INSTALLATION-PLAN.md`). No offline Flatcar/two-instance, reboot or eight-operator acceptance exists yet.
+
+**Superseded in this document:** §2 per-UID `front-<uid>` route Secrets and a front sync loop reading them (replaced by the single
+`front-bundle` Secret, Step 5); §2 "front pod PID limit 128" (Step 4 uses 256); §5/§6 `kubectl exec` host-key pinning and
+unaffected-backend non-recycling (the host pre-generates the backend host key into the credential Secret, B3's recommendation, and
+`hoss-topology` recycles the front and ALL backends on any desired-state change); §5 "host agent timer re-mints and rewrites"
+credentials and "Host agent `next-uid` unchanged" (`hoss-topology` has no refresh and no UID allocator today; both are slice 1 of the
+installation plan); B1/B3/B5/B6/B7 are partly resolved by the steps below, B2 (kubelet pid limit) and B5 (node-size admission) are still open.
+
 Lead decision: option (a). Retained from the prior run: soft-before-hard `ulimit` ordering, fail-closed handling of an inaccessible
 surviving home slot before lost-ledger initialisation.
 
@@ -97,7 +110,7 @@ Inspect configured values (`podPidsLimit`, pod `resources`, cgroup `pids.max`, `
 * **B7.** Existing entrypoint, manifests, tests (`SyncPath`, runtime, k3s, QEMU harness) assume the single pod; all need rework. None of that is done here.
 * **B8.** No tests were run for this checkpoint (docs only).
 
-## 10. Rollback
+## 10. Rollback (original checkpoint; each later step reverts by its own commit)
 
 Revert this document's commit; no runtime behavior changes.
 
