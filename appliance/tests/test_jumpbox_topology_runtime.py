@@ -378,16 +378,27 @@ def wait_session_end(proc, secs, sleep=time.sleep, clock=time.monotonic):
     return proc.poll() is not None, round(clock() - t0, 1)
 
 
-def observe_removal(procs, remove_fn, secs, clock=time.monotonic, sleep=time.sleep):
-    """Runs remove_fn() while polling the sessions. Every session must be ACTIVE immediately before removal (else AssertionError).
-    Returns (remove_fn result, removal_start, {name: (end_time, returncode)}); sessions still alive `secs` after remove_fn returned are absent."""
+def observe_removal(procs, remove_fn, secs, total=960, clock=time.monotonic, sleep=time.sleep):
+    """Runs remove_fn() in a worker while polling the sessions. Every session must be ACTIVE immediately before removal (else AssertionError).
+
+    Always waits for remove_fn to COMPLETE (sessions ending early never short-circuits it): returns (remove_fn result, removal_start,
+    {name: (end_time, returncode)}) with end times captured concurrently. Sessions still alive `secs` after remove_fn returned are absent
+    (judged as survivors). An exception raised by remove_fn is re-raised here. If remove_fn has not finished within `total` seconds a
+    TimeoutError is raised after a bounded join. Limitation: a Python thread cannot be cancelled; the real remove_fn is a subprocess with its
+    own timeout (< total), so it terminates itself; the worker is a daemon and the error message states if it was still alive."""
     import threading
     for n, p in procs.items():
         if p.poll() is not None:
             raise AssertionError(f"{n} session had already ended before removal")
     box, ended = {}, {}
+
+    def work():
+        try:
+            box["r"] = remove_fn()
+        except BaseException as e:      # captured, never lost in the thread
+            box["e"] = e
     t_start = clock()
-    th = threading.Thread(target=lambda: box.__setitem__("r", remove_fn()), daemon=True)
+    th = threading.Thread(target=work, daemon=True)
     th.start()
     done_at = None
     while True:
@@ -398,10 +409,15 @@ def observe_removal(procs, remove_fn, secs, clock=time.monotonic, sleep=time.sle
                     ended[n] = (clock(), rc)
         if not th.is_alive() and done_at is None:
             done_at = clock()
-        if len(ended) == len(procs) or (done_at is not None and clock() - done_at >= secs):
+        if done_at is not None and (len(ended) == len(procs) or clock() - done_at >= secs):
             break
+        if done_at is None and clock() - t_start >= total:
+            th.join(5)
+            raise TimeoutError(f"removal not finished within {total}s" + (" (worker still running: cannot be cancelled)" if th.is_alive() else ""))
         sleep(0.2)
     th.join(5)
+    if "e" in box:
+        raise box["e"]
     return box.get("r"), t_start, ended
 
 
@@ -601,6 +617,38 @@ class TopologyFixtureWiring(unittest.TestCase):
         self.assertEqual(ended["a"][1], 255)
         self.assertGreaterEqual(ended["a"][0], t)
 
+    def test_observe_removal_waits_for_completion_and_propagates(self):
+        import threading
+        class P:
+            def __init__(self, end=None): self.end = end
+            def poll(self): return self.end.rc if self.end and self.end.t.is_set() else None
+        class E:
+            def __init__(self, rc): self.t, self.rc = threading.Event(), rc
+        # both sessions end well before remove_fn completes: the result must still be the completed one
+        ea, eb = E(255), E(255)
+        def slow():
+            ea.t.set(); eb.t.set()
+            time.sleep(1.5)
+            return "finished"
+        r, t, ended = observe_removal({"a": P(ea), "b": P(eb)}, slow, 0.2)
+        self.assertEqual(r, "finished")
+        self.assertEqual(set(ended), {"a", "b"})
+        # worker exception propagates
+        def boom():
+            raise RuntimeError("remove blew up")
+        with self.assertRaises(RuntimeError):
+            observe_removal({"a": P()}, boom, 0.2)
+        # timeout path: bounded, explicit error
+        ev = threading.Event()
+        t0 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            observe_removal({"a": P()}, lambda: ev.wait(3), 0.2, total=0.5)
+        self.assertLess(time.monotonic() - t0, 8)
+        ev.set()
+        # survivors (never end) are absent after secs; natural expiry rc 0 recorded but judged later
+        r, t, ended = observe_removal({"a": P(), "b": P(E(0))}, lambda: "ok", 0.3)
+        self.assertEqual((r, set(ended)), ("ok", set()))
+
     def test_marker_readback_output_parses_as_two_tokens(self):
         import inspect
         import tempfile
@@ -626,7 +674,7 @@ class TopologyFixtureWiring(unittest.TestCase):
     def test_lifecycle_test_wiring_order_scope_and_evidence(self):
         import inspect
         body = inspect.getsource(TopologyRuntime.test_06_remove_replaces_all_pods_and_retires_uid)
-        order = [body.index(x) for x in ('self.topo("remove"', "observe_removal(sess", "check_replacement(", "poll_ssh(",
+        order = [body.index(x) for x in ("observe_removal(sess", 'self.topo("remove"', "check_replacement(", "poll_ssh(",
                                          "cat /home/op/lifecycle.marker; echo; echo uid", 'self.topo("add", "carol"')]
         self.assertEqual(order, sorted(order))
         self.assertIn("finally:", body)
