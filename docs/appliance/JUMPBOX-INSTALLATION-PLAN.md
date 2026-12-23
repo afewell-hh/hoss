@@ -212,7 +212,7 @@ Entry validation (`hoss-backend-entry` syntax/ed25519 checks) and TCP Ready of t
 
 The new layout ships its own `audit-policy.yaml` revision with rule 1 as `userGroups: ["system:serviceaccounts:hoss-backend"]` Metadata (the `hoss-jumpbox` group stays only for the blocked legacy path; the mutation rule stays). `omitStages: RequestReceived` stays, bodies never logged. Planned checks:
 * unit test: the shipped policy's first rule matches `system:serviceaccounts:hoss-backend`;
-* evidence slice (own disposable cluster, benign): the validation gate's `get nodes` is a Metadata audit event whose `user.username` equals the expected `system:serviceaccount:hoss-backend:op-<uid>-e<epoch>`, verb `get`, resource `nodes`; the lead's run reads the audit file on the host. Production does **not** gate publication on the audit file (rotation/async lag); a missing event is logged as a warning only. Existing audit wiring alone (K3S_EXTRA `hoss-install.sh:326`) is not treated as proof of attribution.
+* evidence slice (own disposable cluster, benign): the validation gate's `get nodes` is a Metadata audit event whose `user.username` equals the expected `system:serviceaccount:hoss-backend:op-<uid>-e<epoch>`, verb `list` (`kubectl get nodes` reads the collection), resource `nodes`; the lead's run reads the audit file on the host. Production does **not** gate publication on the audit file (rotation/async lag); a missing event is logged as a warning only. Existing audit wiring alone (K3S_EXTRA `hoss-install.sh:326`) is not treated as proof of attribution.
 
 ### 4.7 Revocation: what is and is not guaranteed (`remove`)
 

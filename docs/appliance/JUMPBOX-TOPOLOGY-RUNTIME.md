@@ -75,3 +75,26 @@ case would become Ready. Forcing it to fail readiness needs a product change (e.
 (2) Whole-bundle design: the failed `add` withdraws the bundle for everyone, so alice is also not admitted until a later successful
 `reconcile` (the intended front replica count is persisted for that). (3) Only the two most recent container instances are visible in
 Pod status. Not covered: revocation/refresh/audit, installer/offline/reboot, eight-user capacity. Unrun until the lead executes it.
+
+## Seed lifecycle and replay (test_06c; UNRUN by the author)
+
+Runs after `test_06b` and before `test_07`, with ONE fresh fixture identity (`erin`), distinct from alice, retired bob, dave and carol/20010. Public
+commands only (`reconcile`, `remove`); no fixture-seam `add`, no credential read. The test stages the identity's generated PUBLIC key in the
+root-private `state/seed/erin/authorized_keys` (what the future installer will do), mounts its bounded home slot (fixture-only; installed home
+provisioning is unproven) and runs `reconcile`; the controller allocates the next UID and creates the owned SA/binding/credential/backend.
+Required, each from an observation (a missing/ambiguous one fails): the permanent `seed.consumed/erin` marker (judge_seed_marker) binds
+ledger/name/uid/gen/op and a key digest equal to the digest of the committed keys, with source `commit`; the A0 provenance journal, if still
+observable, names exactly this identity/op/digest (otherwise it is recorded as `not_observable`, never as a pass); the seed entry is retired;
+SA/binding server UIDs equal the recorded receipts and carry the exact ownership labels; backend Pod Ready; front bundle names alice+erin; SSH
+login, the intended `op-<uid>-e1` username and node read through the delivered `hoss` context. An unchanged `reconcile` is judged from measured
+front/backend Pod uids and container IDs, bundle hash, identity state files, next-uid, marker and live SA/binding server UIDs (exit status is not
+evidence). `remove erin` is judged by the production bound current-epoch (1) receipt, revoked/cleaned markers, operation/proof disposal and retained
+UID reservation, owned-object absence, refused SSH, and alice's uid/gen/home marker/login. Replay re-stages the consumed seed with a DIFFERENT valid
+key and reconciles: judge_seed_replay requires unchanged marker, next-uid, identity dirs, owned SA/binding/credential Secret sets, bundle names and
+pending set, the replayed entry retired, no route/identity for the name, both keys refused, and alice's service intact. Evidence key `seed` holds
+booleans, fixed labels and judge outputs only.
+
+Limits: component level on a disposable cluster. No independent post-removal API authentication probe (the production receipt is the evidence).
+Not claimed: installer staging, systemd, scheduled/batch rotation, audit (plan §4.6 now states the validation event verb is `list`; implementation
+and runtime proof remain pending), operation watchdog, offline/reboot, or full appliance acceptance. Corrected wording: the producer case's
+`limits` no longer says "no plain-removal revocation proof" (the accepted 9240a4d result proves the production receipt and disposal).

@@ -63,11 +63,13 @@ RUNTIME_TESTS = ("test_01_add_two_identities_publish_whole_bundle", "test_02_rec
                  "test_03_enable_front_and_route_ssh_to_distinct_backends", "test_04_isolation_configured_and_actual",
                  "test_05_pid_namespaces_per_identity", "test_06_remove_replaces_all_pods_and_retires_uid",
                  "test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete",
+                 "test_06c_seed_lifecycle_and_replay_real_cluster",
                  "test_07_invalid_credential_never_ready_nothing_published", "test_99_all_runtime_checks_ran")
 # Fixture-seam negative case. Its uid is deliberately NOT the next allocator value: test_06b's production `add` takes the next uid
 # (20003 on a fresh run) from the helper's own allocator and must never collide with this fixture identity.
 INVALID_IDENTITY = ("carol", 20010)    # fresh name+uid (never the retired bob/20002); fixture-only, never a real credential
 PRODUCER_NAME = "dave"
+SEED_NAME = "erin"      # seed lifecycle identity: distinct from alice, retired bob, dave and carol/20010
 PRODUCER_TTL_MIN, PRODUCER_TTL_MAX = 1860, 3720   # helper's own bounds: cadence 600 + work 1020 + 2*skew 120 .. 3600 + skew 120
 # Passes the producer's non-empty check but NOT the backend entry's token charset rule (spaces): the entry exits 65 before sshd starts.
 INVALID_TOKEN = b"hossjb invalid fixture credential (not a token)\n"
@@ -83,7 +85,7 @@ RUN_ID_RE = re.compile(r"[0-9a-f]{10}")
 EVIDENCE_KEYS = frozenset({"schema", "installed", "run", "base", "k3s_image", "k3s_image_id", "kubectl_sha256", "hhfctl_sha256", "hashes",
                            "tests", "created_container_ids", "limits", "source", "setup", "setup_complete", "outcome", "cleanup",
                            "bundle_sha256", "backend_pods_ready", "ssh_identities", "isolation", "pid_namespaces", "front_ssh_wait", "lifecycle",
-                           "invalid_credential", "producer"})
+                           "invalid_credential", "producer", "seed"})
 
 
 def resolve_run_id(env=None):
@@ -740,6 +742,103 @@ def judge_removal_disposal(pending_rot_exists, private_entries, uid_reserved):
     if not uid_reserved:
         raise AssertionError("UID reservation not retained")
     return {"operation_record_absent": True, "private_proof_absent": True, "uid_reservation_retained": True}
+
+
+SEED_MARKER_FIELDS = ("ledger", "name", "key_sha256", "uid", "gen", "op", "source", "consumed_at")
+_HEX24, _HEX64 = re.compile(r"[0-9a-f]{24}"), re.compile(r"[0-9a-f]{64}")
+
+
+def norm_key_digest(text):
+    """sha256 of the controller's normalized key list (non-empty, non-comment lines, one per line), as the consumption marker records it."""
+    lines = [l for l in text.splitlines() if l and not l.startswith("#")]
+    if not lines:
+        raise AssertionError("no public key to digest")
+    return hashlib.sha256(("\n".join(lines) + "\n").encode()).hexdigest()
+
+
+def judge_seed_marker(marker, state, name, uid, keys_text, sources):
+    """Permanent seed-consumption marker (nonsecret) against the ACTUAL committed/removal state of the same identity. `marker` and `state`
+    ({ledger, uid, gen, op}) are dicts of already-read text (None = absent). RAISES on absent, extra/missing fields, another name/uid/gen/op/
+    ledger, a key digest that is not the digest of the committed keys, or a source outside `sources`. Returns fixed booleans only."""
+    if not marker or not state:
+        raise AssertionError("seed consumption marker or committed state missing")
+    if sorted(marker) != sorted(SEED_MARKER_FIELDS):
+        raise AssertionError("seed marker has unexpected/missing fields")
+    if any(not state.get(k) for k in ("ledger", "uid", "gen", "op")):
+        raise AssertionError("committed state evidence incomplete")
+    if marker["name"] != name or marker["uid"] != str(uid) or state["uid"] != str(uid):
+        raise AssertionError("seed marker is bound to a different identity/uid")
+    for k in ("ledger", "gen", "op"):
+        if marker[k] != state[k]:
+            raise AssertionError(f"seed marker {k} disagrees with the committed state")
+    if not _HEX24.fullmatch(marker["gen"]) or not _HEX24.fullmatch(marker["op"]) or not _HEX64.fullmatch(marker["key_sha256"]):
+        raise AssertionError("seed marker field malformed")
+    if marker["key_sha256"] != norm_key_digest(keys_text):
+        raise AssertionError("seed marker key digest is not the digest of the committed keys")
+    if marker["source"] not in sources:
+        raise AssertionError("seed marker provenance source not accepted here")
+    if not marker["consumed_at"].isdigit():
+        raise AssertionError("seed marker timestamp malformed")
+    return {"marker_valid": True, "marker_bound_to_committed_state": True, "key_digest_matches_committed_keys": True,
+            "source": marker["source"]}
+
+
+def judge_seed_journal(journal, name, marker):
+    """Seed provenance journal (A0 intent / absorbed add), if still observable, must name exactly this identity/op/key digest. `journal`
+    None = not observable (recorded as such, never as a pass). Returns a fixed string label."""
+    if journal is None:
+        return "not_observable"
+    if journal.get("seed_src") != name or journal.get("op") != marker["op"] or journal.get("keysha") != marker["key_sha256"]:
+        raise AssertionError("seed provenance journal is not bound to this identity/operation/key digest")
+    return "bound"
+
+
+def judge_seed_delivery(obs):
+    """Every delivery observation must be present and exactly True (derived from real comparisons by the caller). Unknown/missing => raise."""
+    keys = ("seed_entry_retired", "uid_allocated_by_controller", "sa_uid_receipt_matches_live", "crb_uid_receipt_matches_live",
+            "owned_labels_exact", "credential_secret_present", "backend_pod_ready", "front_bundle_names_identity", "ssh_login",
+            "sa_username_intended", "node_read")
+    if not isinstance(obs, dict) or sorted(obs) != sorted(keys):
+        raise AssertionError("seed delivery observations incomplete or unexpected")
+    bad = [k for k in keys if obs[k] is not True]
+    if bad:
+        raise AssertionError("seed delivery observation not satisfied: " + ",".join(bad))
+    return {k: True for k in keys}
+
+
+def judge_seed_noop(before, after):
+    """Unchanged reconcile: measured server object / Pod identities and state facts are identical and non-empty. Exit status is not an input."""
+    need = ("front_pods", "backend_pods", "bundle_sha256", "ident", "next_uid", "sa_uid", "crb_uid", "marker_text")
+    for snap in (before, after):
+        if not isinstance(snap, dict) or sorted(snap) != sorted(need):
+            raise AssertionError("no-op snapshot incomplete")
+        if not snap["front_pods"] or not snap["backend_pods"] or not snap["bundle_sha256"]:
+            raise AssertionError("no-op snapshot has no observed Pods/bundle (ambiguous)")
+    for k in need:
+        if before[k] != after[k]:
+            raise AssertionError(f"unchanged reconcile altered {k}")
+    return {"pod_identities_unchanged": True, "bundle_unchanged": True, "identity_state_unchanged": True, "server_uids_unchanged": True}
+
+
+def judge_seed_replay(before, after, name):
+    """Replay of a consumed seed: nothing may be created. before/after are snapshots of observed facts. Raises on any resurrection."""
+    need = ("marker_text", "next_uid", "ident_dirs", "owned_sa", "owned_crb", "cred_secrets", "bundle_names", "pending", "seed_entry_present")
+    for snap in (before, after):
+        if not isinstance(snap, dict) or sorted(snap) != sorted(need):
+            raise AssertionError("replay snapshot incomplete")
+        if not snap["marker_text"]:
+            raise AssertionError("consumption marker absent")
+    if after["seed_entry_present"]:
+        raise AssertionError("replayed seed entry was not retired")
+    for k in ("marker_text", "next_uid", "ident_dirs", "owned_sa", "owned_crb", "cred_secrets", "bundle_names", "pending"):
+        if before[k] != after[k]:
+            raise AssertionError(f"replay changed {k}")
+    if name in after["bundle_names"] or name in after["ident_dirs"]:
+        raise AssertionError("replayed identity reappeared")
+    if after["pending"]:
+        raise AssertionError("replay left a pending operation")
+    return {"no_new_uid": True, "no_new_identity_or_route": True, "no_owned_objects_created": True, "marker_unchanged": True,
+            "replayed_seed_retired": True}
 
 
 def judge_rotation_observations(samples, name, uid, from_epoch):
@@ -1618,6 +1717,127 @@ class TopologyFixtureWiring(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 judge_removal_disposal(*a)
 
+    SEED_STATE = {"ledger": "L" * 8, "uid": "20004", "gen": "a" * 24, "op": "b" * 24}
+    SEED_KEYS = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample x@y\n"
+
+    def seed_marker(self, **o):
+        m = {"ledger": "L" * 8, "name": "erin", "key_sha256": norm_key_digest(self.SEED_KEYS), "uid": "20004", "gen": "a" * 24, "op": "b" * 24,
+             "source": "commit", "consumed_at": "1700000000"}
+        m.update(o)
+        return m
+
+    def test_seed_marker_judge_accepts_only_bound_complete_evidence(self):
+        ok = judge_seed_marker(self.seed_marker(), self.SEED_STATE, "erin", 20004, self.SEED_KEYS, ("commit",))
+        self.assertEqual((ok["marker_valid"], ok["source"]), (True, "commit"))
+        bad = [(None, self.SEED_STATE), (self.seed_marker(), None), (self.seed_marker(uid="20005"), self.SEED_STATE),
+               (self.seed_marker(name="alice"), self.SEED_STATE), (self.seed_marker(gen="c" * 24), self.SEED_STATE),
+               (self.seed_marker(op="c" * 24), self.SEED_STATE), (self.seed_marker(ledger="M" * 8), self.SEED_STATE),
+               (self.seed_marker(key_sha256="0" * 64), self.SEED_STATE), (self.seed_marker(key_sha256="zz"), self.SEED_STATE),
+               (self.seed_marker(source="tombstone"), self.SEED_STATE), (self.seed_marker(source="x"), self.SEED_STATE),
+               (self.seed_marker(consumed_at="soon"), self.SEED_STATE), (dict(self.seed_marker(), extra="1"), self.SEED_STATE),
+               ({k: v for k, v in self.seed_marker().items() if k != "op"}, self.SEED_STATE),
+               (self.seed_marker(), dict(self.SEED_STATE, gen="")), (self.seed_marker(), {k: v for k, v in self.SEED_STATE.items() if k != "op"}),
+               (self.seed_marker(), dict(self.SEED_STATE, uid="20005")), (self.seed_marker(gen="A" * 24), dict(self.SEED_STATE, gen="A" * 24))]
+        for m, s in bad:
+            with self.assertRaises(AssertionError):
+                judge_seed_marker(m, s, "erin", 20004, self.SEED_KEYS, ("commit",))
+        with self.assertRaises(AssertionError):      # digest of DIFFERENT (newly staged) keys is never accepted
+            judge_seed_marker(self.seed_marker(), self.SEED_STATE, "erin", 20004, "ssh-ed25519 AAAAOTHERKEYOTHERKEY z@z\n", ("commit",))
+        with self.assertRaises(AssertionError):
+            norm_key_digest("# only a comment\n\n")
+
+    def test_seed_journal_judge_requires_binding_when_observable(self):
+        m = self.seed_marker()
+        self.assertEqual(judge_seed_journal(None, "erin", m), "not_observable")
+        self.assertEqual(judge_seed_journal({"seed_src": "erin", "op": m["op"], "keysha": m["key_sha256"]}, "erin", m), "bound")
+        for j in ({"seed_src": "alice", "op": m["op"], "keysha": m["key_sha256"]}, {"op": m["op"], "keysha": m["key_sha256"]},
+                  {"seed_src": "erin", "op": "c" * 24, "keysha": m["key_sha256"]}, {"seed_src": "erin", "op": m["op"], "keysha": "0" * 64}):
+            with self.assertRaises(AssertionError):
+                judge_seed_journal(j, "erin", m)
+
+    def test_seed_delivery_judge_fails_closed_on_incomplete_or_unknown(self):
+        keys = ("seed_entry_retired", "uid_allocated_by_controller", "sa_uid_receipt_matches_live", "crb_uid_receipt_matches_live",
+                "owned_labels_exact", "credential_secret_present", "backend_pod_ready", "front_bundle_names_identity", "ssh_login",
+                "sa_username_intended", "node_read")
+        good = {k: True for k in keys}
+        self.assertEqual(sorted(judge_seed_delivery(good)), sorted(keys))
+        for k in keys:
+            for bad in (dict(good, **{k: False}), dict(good, **{k: None}), dict(good, **{k: 1}), {x: True for x in keys if x != k}):
+                with self.assertRaises(AssertionError):
+                    judge_seed_delivery(bad)
+        for bad in (dict(good, extra=True), None, {}):
+            with self.assertRaises(AssertionError):
+                judge_seed_delivery(bad)
+
+    def seed_snap(self, **o):
+        s = {"front_pods": {"f": {"uid": "u1", "containers": ["aaaaaaaaaaaa"]}}, "backend_pods": {"b": {"uid": "u2", "containers": ["bbbbbbbbbbbb"]}},
+             "bundle_sha256": "s" * 64, "ident": {"uid": "20004", "gen": "g", "op": "o"}, "next_uid": "20005", "sa_uid": ["x"], "crb_uid": ["y"],
+             "marker_text": "m"}
+        s.update(o)
+        return s
+
+    def test_seed_noop_judge_requires_measured_identical_nonempty_observations(self):
+        self.assertTrue(judge_seed_noop(self.seed_snap(), self.seed_snap())["pod_identities_unchanged"])
+        for k, v in (("front_pods", {"f": {"uid": "u9", "containers": ["aaaaaaaaaaaa"]}}), ("backend_pods", {"b": {"uid": "u2", "containers": ["cccccccccccc"]}}),
+                     ("bundle_sha256", "t" * 64), ("ident", {"uid": "20004", "gen": "g2", "op": "o"}), ("next_uid", "20006"), ("sa_uid", ["z"]),
+                     ("crb_uid", []), ("marker_text", "n")):
+            with self.assertRaises(AssertionError, msg=k):
+                judge_seed_noop(self.seed_snap(), self.seed_snap(**{k: v}))
+        for k in ("front_pods", "backend_pods", "bundle_sha256"):     # empty observations are ambiguous, never a "no-op"
+            with self.assertRaises(AssertionError, msg=k):
+                judge_seed_noop(self.seed_snap(**{k: {} if k.endswith("pods") else ""}), self.seed_snap(**{k: {} if k.endswith("pods") else ""}))
+        with self.assertRaises(AssertionError):
+            judge_seed_noop({k: v for k, v in self.seed_snap().items() if k != "ident"}, self.seed_snap())
+
+    def replay_snap(self, **o):
+        s = {"marker_text": "m", "next_uid": "20005", "ident_dirs": ["alice", ".removed-erin.1"], "owned_sa": ["serviceaccount/a"],
+             "owned_crb": ["clusterrolebinding/a"], "cred_secrets": ["secret/hjb-cred-20001"], "bundle_names": ["alice"], "pending": [],
+             "seed_entry_present": False}
+        s.update(o)
+        return s
+
+    def test_seed_replay_judge_rejects_every_resurrection_and_ambiguity(self):
+        b = self.replay_snap()
+        self.assertTrue(judge_seed_replay(b, self.replay_snap(), "erin")["no_new_uid"])
+        for mut in ({"next_uid": "20006"}, {"ident_dirs": ["alice", ".removed-erin.1", "erin"]}, {"bundle_names": ["alice", "erin"]},
+                    {"owned_sa": ["serviceaccount/a", "serviceaccount/n"]}, {"owned_crb": []}, {"cred_secrets": ["secret/x"]},
+                    {"marker_text": "other"}, {"marker_text": None}, {"marker_text": ""}, {"pending": ["erin.add"]}, {"seed_entry_present": True}):
+            with self.assertRaises(AssertionError, msg=str(mut)):
+                judge_seed_replay(b, self.replay_snap(**mut), "erin")
+        with self.assertRaises(AssertionError):
+            judge_seed_replay(self.replay_snap(marker_text=None), self.replay_snap(marker_text=None), "erin")
+        with self.assertRaises(AssertionError):      # incomplete snapshot
+            judge_seed_replay(b, {k: v for k, v in b.items() if k != "pending"}, "erin")
+
+    def test_seed_case_wiring_public_interface_order_scope_and_hygiene(self):
+        import inspect
+        body = inspect.getsource(TopologyRuntime.test_06c_seed_lifecycle_and_replay_real_cluster)
+        helpers = inspect.getsource(TopologyRuntime._seed_snapshot) + inspect.getsource(TopologyRuntime._bundle)
+        # public commands only: reconcile / remove; never the fixture seam, never a credential read, never a mocked production gate
+        self.assertNotIn('self.topo("add"', body)
+        for banned in ('"create", "token"', "FIXTURE_SEAM", "docker logs", '["token"]', "b64decode(sec", "mock", "patch("):
+            self.assertNotIn(banned, body + helpers, banned)
+        self.assertEqual(body.count('self.topo("reconcile"'), 3)      # seed, unchanged, replay
+        self.assertEqual(body.count('self.topo("remove"'), 1)
+        order = [body.index(x) for x in ('os.makedirs(os.path.join(sd, n), mode=0o700)', 'self.topo("reconcile"', "judge_seed_marker(", "judge_seed_delivery(",
+                                         "judge_seed_noop(", 'self.topo("remove"', "judge_removal_receipt(", "judge_removal_disposal(",
+                                         'os.makedirs(os.path.join(sd, n), mode=0o700, exist_ok=True)', "judge_seed_replay(", 'self.ev["seed"]')]
+        self.assertEqual(order, sorted(order))
+        self.assertLess(body.index("before, _n1 = self._seed_snapshot"), body.index("after, _n2 = self._seed_snapshot"))
+        self.assertLess(body.index("after, _n2 = self._seed_snapshot"), body.index("judge_seed_noop("))
+        # no pass label is written from a planned action: every recorded value comes from a judge or a real comparison
+        self.assertIn("seed", EVIDENCE_KEYS)
+        self.assertNotIn(SEED_NAME, [x for x, _ in IDENTITIES] + [INVALID_IDENTITY[0], PRODUCER_NAME, "bob"])
+        i = RUNTIME_TESTS.index("test_06c_seed_lifecycle_and_replay_real_cluster")
+        self.assertEqual((RUNTIME_TESTS[i - 1], RUNTIME_TESTS[i + 1]), ("test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete",
+                                                                       "test_07_invalid_credential_never_ready_nothing_published"))
+        self.assertIn("NOT installed/offline acceptance", body)
+        self.assertIn("no independent post-removal API authentication probe", body.lower())
+        # the stale producer wording is corrected (production bound receipt exists; no independent authentication probe)
+        pb = inspect.getsource(TopologyRuntime.test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete)
+        self.assertNotIn("no plain-removal revocation proof", pb)
+        self.assertIn("NO independent post-removal API authentication probe", pb)
+
     def test_runtime_test_list_matches_methods(self):
         names = sorted(n for n in dir(TopologyRuntime) if n.startswith("test_"))
         self.assertEqual(names, sorted(RUNTIME_TESTS))
@@ -2407,9 +2627,228 @@ class TopologyRuntime(unittest.TestCase):
         pr["removal_scope"] = ("PRODUCTION receipt evidence: the helper's own bound nonsecret rm.receipt for the delivered epoch 2 of the disposable "
                                "fixture identity, produced by one plain `remove`; this test handles no token and runs no independent rejection probe")
         pr["limits"] = ("component only: one explicit rotate of the disposable fixture identity (old-token rejection shown only through the production "
-                        "checkpoint, observed as sanitized booleans); no plain-removal revocation proof, scheduled/batch rotation, all-identity validation, "
-                        "seed, systemd/installer, watchdog or audit; credential expiry is not refreshed outside rotate")
+                        "checkpoint, observed as sanitized booleans) and one plain remove (production bound current-epoch receipt, revoked/cleaned markers and "
+                        "operation/proof disposal; NO independent post-removal API authentication probe was run); no scheduled/batch rotation, "
+                        "all-identity validation, systemd/installer, watchdog or audit; credential expiry is not refreshed outside rotate. Seed onboarding "
+                        "is a separate case (evidence key `seed`)")
         self.ev["producer"] = pr
+
+    # ---- seed lifecycle helpers (nonsecret observations only; no credential, key or bundle content is ever recorded)
+    def _bundle(self):
+        import base64
+        raw = base64.b64decode(self.kcj("get", "secret", "front-bundle", "-n", "hoss-front")["data"]["bundle.json"])
+        return [i["name"] for i in json.loads(raw)["identities"]], hashlib.sha256(raw).hexdigest()
+
+    def _names(self, *a):
+        rc, out = self._q(*a, "-o", "name")
+        return sorted(query_names(rc, out))
+
+    def _fileval(self, path):
+        try:
+            return open(path).read().strip()
+        except FileNotFoundError:
+            return None
+
+    def _seed_snapshot(self, n, uid=None):
+        """One snapshot of ACTUAL observed facts (server object UIDs, Pod/container identities, bundle, state files)."""
+        cls = type(self)
+        state = os.path.join(cls.fx, "state")
+        names, bsha = self._bundle()
+        snap = {"front_pods": summarize_pods(self.pods("hoss-front", "app=hoss-front")),
+                "backend_pods": summarize_pods(self.pods("hoss-backend", "app=hoss-backend")),
+                "bundle_sha256": bsha, "next_uid": self._fileval(os.path.join(state, "next-uid")),
+                "marker_text": self._fileval(os.path.join(state, "seed.consumed", n))}
+        ident = os.path.join(state, "ident", n)
+        snap["ident"] = {f: self._fileval(os.path.join(ident, f)) for f in ("uid", "gen", "op", "ledger", "authorized_keys")} if os.path.isdir(ident) else None
+        snap["sa_uid"] = self._uids("get", "serviceaccount", "-n", "hoss-backend", "-l", "hoss.dev/uid")      # live SERVER object UIDs
+        snap["crb_uid"] = self._uids("get", "clusterrolebinding", "-l", "hoss.dev/uid")
+        return snap, names
+
+    def _uids(self, *a):
+        rc, out = self._q(*a, "-o", 'jsonpath={range .items[*]}{.metadata.uid}{"\\n"}{end}')
+        return sorted(query_names(rc, out))
+
+    def _read_state(self, d):
+        return {f: self._fileval(os.path.join(d, f)) for f in ("ledger", "uid", "gen", "op")}
+
+    def test_06c_seed_lifecycle_and_replay_real_cluster(self):
+        """SEED lifecycle + replay (component level on the disposable fixture cluster; NOT installed/offline acceptance). Prerequisites: 01-06b.
+        Only public commands: the test stages ONE fresh identity's generated PUBLIC authorized_keys in the root-private seed directory
+        (state/seed/<name>/authorized_keys, what the future installer will do) and runs the public locked `reconcile`; the controller allocates
+        the UID and creates the owned identity/credential. Fixture-only: the bounded home slot is mounted by the test (installed home
+        provisioning remains unproven). Then: unchanged reconcile (measured no-op), plain `remove` (production bound receipt), and a replay of
+        the consumed seed with a DIFFERENT valid key (must create nothing). No token, private key, kubeconfig or log is read or recorded;
+        every recorded value is a fixed boolean/label or a numeric nonsecret fact derived from a real observation."""
+        cls = type(self)
+        n = SEED_NAME
+        state = os.path.join(cls.fx, "state")
+        sd = os.path.join(state, "seed")
+        seed = {}
+        alice_dir = os.path.join(state, "ident", "alice")
+        alice_before = self._read_state(alice_dir)
+        self.assertTrue(alice_before["uid"] and alice_before["gen"])              # fixture-seam identity: uid/gen at least
+        rc, _o, err = self.ssh("alice", "umask 077; printf seed-case-marker > /home/op/seed.alice.marker")
+        self.assertEqual(rc, 0, err[-200:])
+        alice_uid = self._fileval(os.path.join(alice_dir, "uid"))
+        alice_gen = self._fileval(os.path.join(alice_dir, "gen"))
+        # 1. stage ONE fresh seed through the trusted root-private directory
+        uid = int(open(os.path.join(state, "next-uid")).read().strip())
+        self.assertGreaterEqual(uid, 20003)
+        self.assertNotIn(uid, [u for _n, u in IDENTITIES] + [INVALID_IDENTITY[1]])
+        cls._mount_slot(n, uid)
+        kp = os.path.join(cls.fx, "keys", n)
+        sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hossjb-topo", "-f", kp, check=True)
+        keys_text = open(kp + ".pub").read()
+        os.makedirs(os.path.join(sd, n), mode=0o700)
+        sf = os.path.join(sd, n, "authorized_keys")
+        with open(sf, "w") as f:
+            f.write(keys_text)
+        os.chmod(sf, 0o600)
+        r = self.topo("reconcile", timeout=900)
+        self.assertEqual(r.returncode, 0, "seed reconcile failed:\n" + r.stderr[-800:])
+        ident = os.path.join(state, "ident", n)
+        st = self._read_state(ident)
+        self.assertEqual(st["uid"], str(uid))                                           # the controller allocated exactly the next UID
+        sa_name, crb_name, sa_user = f"op-{uid}-e1", f"hoss-op-{uid}-e1", f"system:serviceaccount:hoss-backend:op-{uid}-e1"
+        # 2. exact bindings: marker vs actual committed state, seed retirement, provenance
+        mk = os.path.join(state, "seed.consumed", n)
+        marker = kv(open(mk).read()) if os.path.isfile(mk) else None
+        seed["marker"] = judge_seed_marker(marker, st, n, uid, open(os.path.join(ident, "authorized_keys")).read(), ("commit",))
+        self.assertNotEqual(norm_key_digest(keys_text), "")
+        journal = None
+        for jp in (os.path.join(state, "pending", f"{n}.add"), os.path.join(ident, "absorbed-add")):
+            if os.path.isfile(jp):
+                journal = kv(open(jp).read()); break
+        seed["provenance_journal"] = judge_seed_journal(journal, n, marker)
+        obs = {"seed_entry_retired": not os.path.exists(os.path.join(sd, n)),
+               "uid_allocated_by_controller": st["uid"] == str(uid) and int(open(os.path.join(state, "next-uid")).read().strip()) > uid}
+        sa = self.kcj("get", "serviceaccount", sa_name, "-n", "hoss-backend")
+        crb = self.kcj("get", "clusterrolebinding", crb_name)
+        obs["sa_uid_receipt_matches_live"] = sa["metadata"]["uid"] == self._fileval(os.path.join(ident, "sa.uid"))
+        obs["crb_uid_receipt_matches_live"] = crb["metadata"]["uid"] == self._fileval(os.path.join(ident, "crb.uid"))
+        want = {"hoss.dev/ledger": st["ledger"], "hoss.dev/op": st["op"], "hoss.dev/uid": str(uid), "hoss.dev/epoch": "1"}
+        obs["owned_labels_exact"] = all(o["metadata"]["labels"].get(k) == v for o in (sa, crb) for k, v in want.items()) and \
+            [(s["kind"], s["name"], s["namespace"]) for s in crb["subjects"]] == [("ServiceAccount", sa_name, "hoss-backend")]
+        sec = self.kcj("get", "secret", f"hjb-cred-{uid}", "-n", "hoss-backend")
+        obs["credential_secret_present"] = sorted(sec["data"]) == ["authorized_keys", "ca.crt", "hostkey", "relay.pub", "token"]   # key names only
+        self.until("seed backend Pod ready", lambda: all(c.get("ready") for p in self.pods("hoss-backend", f"hoss.dev/uid={uid}").values()
+                                                         for c in p["status"].get("containerStatuses", [])) and self.pods("hoss-backend", f"hoss.dev/uid={uid}"), 240)
+        obs["backend_pod_ready"] = True
+        names, _bs = self._bundle()
+        obs["front_bundle_names_identity"] = sorted(names) == sorted(["alice", n])
+        self.until("front Deployment ready", lambda: self.kc("get", "deployment", "hoss-front", "-n", "hoss-front", "-o",
+                                                              "jsonpath={.status.readyReplicas}").stdout.strip() == b"1", 240)
+        ok, attempts, _rc, cat = poll_ssh(lambda: self.ssh(n, "true"), 240, 5)
+        obs["ssh_login"] = ok
+        self.assertTrue(ok, f"seeded identity could not log in (attempts={attempts}, last_category={cat})")
+        rc, out, err = self.ssh(n, "echo who=$(kubectl --context hoss auth whoami -o jsonpath='{.status.userInfo.username}' 2>&1); "
+                                   "echo nodes=$(kubectl --context hoss get nodes --no-headers 2>&1 | awk '{print $2}' | tr '\\n' ,); echo uid=$(id -u)")
+        self.assertEqual(rc, 0, err[-300:])
+        a = kv(out)
+        obs["sa_username_intended"] = a.get("who") == sa_user and a.get("uid") == str(uid)
+        obs["node_read"] = a.get("nodes", "").startswith("Ready")
+        seed["delivery"] = judge_seed_delivery(obs)
+        # negative controls on the same judge (real evidence, one deficiency at a time)
+        for k in obs:
+            with self.assertRaises(AssertionError, msg=k):
+                judge_seed_delivery(dict(obs, **{k: False}))
+        # 3. unchanged public reconcile: measured identities, not an exit status
+        before, _n1 = self._seed_snapshot(n)
+        r = self.topo("reconcile", timeout=900)
+        self.assertEqual(r.returncode, 0, "unchanged reconcile failed:\n" + r.stderr[-800:])
+        after, _n2 = self._seed_snapshot(n)
+        seed["unchanged_reconcile"] = judge_seed_noop(before, after)
+        self.assertEqual({f: self._fileval(os.path.join(ident, f)) for f in ("uid", "gen", "op")}, {f: st[f] for f in ("uid", "gen", "op")})
+        # 4. plain removal through the real helper
+        r = self.topo("remove", n, timeout=900)
+        self.assertEqual(r.returncode, 0, "seed identity remove failed:\n" + r.stderr[-800:])
+        tomb = [d for d in os.listdir(os.path.join(state, "ident")) if d.startswith(f".removed-{n}.")]
+        self.assertEqual(len(tomb), 1)
+        td = os.path.join(state, "ident", tomb[0])
+        rf = lambda f: self._fileval(os.path.join(td, f))
+        receipt = kv(open(os.path.join(td, "rm.receipt")).read()) if os.path.isfile(os.path.join(td, "rm.receipt")) else None
+        tinfo = {"ledger": rf("ledger"), "op": rf("op"), "uid": rf("uid"), "cred_epoch": rf("cred.epoch"),
+                 "revoked": os.path.exists(os.path.join(td, "revoked")), "cleaned": os.path.exists(os.path.join(td, "cleaned"))}
+        seed["removal_receipt"] = judge_removal_receipt(receipt, tinfo, n, uid, 1)
+        for label, rec, tb in (("missing", None, tinfo), ("stale_epoch", dict(receipt, verified_epoch="2"), tinfo),
+                               ("other_uid", dict(receipt, uid=str(uid + 1)), tinfo), ("other_name", dict(receipt, name="alice"), tinfo),
+                               ("no_revoked", receipt, dict(tinfo, revoked=False)), ("no_cleaned", receipt, dict(tinfo, cleaned=False))):
+            with self.assertRaises(AssertionError, msg=label):
+                judge_removal_receipt(rec, tb, n, uid, 1)
+        pp = os.path.join(state, "pending-private")
+        priv = os.listdir(pp) if os.path.isdir(pp) else []
+        reserved = rf("uid") == str(uid) and int(open(os.path.join(state, "next-uid")).read().strip()) > uid
+        seed["removal_disposal"] = judge_removal_disposal(os.path.exists(os.path.join(state, "pending", f"{n}.rot")), priv, reserved)
+        # tombstone keeps the same bound marker facts (history now `tombstone`-readable); the marker itself is never touched by removal
+        jt = os.path.join(td, "absorbed-add")
+        seed["provenance_journal_after_removal"] = judge_seed_journal(kv(open(jt).read()) if os.path.isfile(jt) else None, n, marker)
+        seed["marker_after_removal"] = judge_seed_marker(kv(open(mk).read()) if os.path.isfile(mk) else None, tinfo | {"gen": rf("gen")}, n, uid,
+                                                         open(os.path.join(td, "authorized_keys")).read(), ("commit",))
+        absent = lambda *x: (lambda y: y.returncode == 0 and not y.stdout.strip())(self.kc("get", *x, "--ignore-not-found", "-o", "name"))
+        seed["owned_objects_absent"] = all((absent("serviceaccount", sa_name, "-n", "hoss-backend"), absent("clusterrolebinding", crb_name),
+                                            absent("secret", f"hjb-cred-{uid}", "-n", "hoss-backend"),
+                                            absent("pods", "-n", "hoss-backend", "-l", f"hoss.dev/uid={uid}")))
+        self.assertTrue(seed["owned_objects_absent"])
+        self.until("front Deployment ready after seed removal", lambda: self.kc("get", "deployment", "hoss-front", "-n", "hoss-front", "-o",
+                                                                                 "jsonpath={.status.readyReplicas}").stdout.strip() == b"1", 240)
+        names, _bs = self._bundle()
+        self.assertEqual(names, ["alice"])
+        ok, attempts, _rc, cat = poll_ssh(lambda: self.ssh("alice", "true"), 240, 5)
+        self.assertTrue(ok, f"unrelated identity could not log in after seed removal (attempts={attempts}, last_category={cat})")
+        rc, out, err = self.ssh("alice", "echo uid=$(id -u); echo m=$(cat /home/op/seed.alice.marker)")
+        self.assertEqual((rc, kv(out).get("uid"), kv(out).get("m")), (0, alice_uid, "seed-case-marker"), err[-200:])
+        self.assertEqual((self._fileval(os.path.join(alice_dir, "uid")), self._fileval(os.path.join(alice_dir, "gen"))), (alice_uid, alice_gen))
+        rc, _o, err = self.ssh(n, "true")
+        seed["removed_key_refused"] = rc != 0 and classify_ssh_failure(rc, err) not in ("ok", "host_key_mismatch")
+        self.assertTrue(seed["removed_key_refused"], "removed seed identity can still log in")
+        seed["removal_unrelated_identity_preserved"] = True
+        # 5. replay: re-stage the consumed seed with a DIFFERENT valid key; nothing may be created
+        def replay_snapshot():
+            names, bsha = self._bundle()
+            return {"marker_text": self._fileval(mk), "next_uid": self._fileval(os.path.join(state, "next-uid")),
+                    "ident_dirs": sorted(os.listdir(os.path.join(state, "ident"))),
+                    "owned_sa": self._names("get", "serviceaccount", "-n", "hoss-backend", "-l", "hoss.dev/uid"),
+                    "owned_crb": self._names("get", "clusterrolebinding", "-l", "hoss.dev/uid"),
+                    "cred_secrets": self._names("get", "secrets", "-n", "hoss-backend", "-l", "hoss.dev/uid"),
+                    "bundle_names": names,
+                    "pending": sorted(os.listdir(os.path.join(state, "pending"))) if os.path.isdir(os.path.join(state, "pending")) else [],
+                    "seed_entry_present": os.path.exists(os.path.join(sd, n))}
+        rb = replay_snapshot()
+        alice_pods = summarize_pods(self.pods("hoss-backend", "app=hoss-backend"))
+        kp2 = os.path.join(cls.fx, "keys", n + "-replay")
+        sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hossjb-topo", "-f", kp2, check=True)
+        os.makedirs(os.path.join(sd, n), mode=0o700, exist_ok=True)
+        with open(sf, "w") as f:
+            f.write(open(kp2 + ".pub").read())
+        os.chmod(sf, 0o600)
+        self.assertNotEqual(norm_key_digest(open(kp2 + ".pub").read()), norm_key_digest(keys_text))
+        r = self.topo("reconcile", timeout=900)
+        self.assertEqual(r.returncode, 0, "replay reconcile failed:\n" + r.stderr[-800:])
+        ra = replay_snapshot()
+        seed["replay"] = judge_seed_replay(rb, ra, n)
+        for who in (n, n + "-replay"):                                               # neither the old nor the replayed key admits the name
+            rc, _o, err = self.ssh(who, "true", user=n)
+            self.assertNotEqual(rc, 0, "a consumed seed's key was admitted")
+            self.assertNotIn(classify_ssh_failure(rc, err), ("ok", "host_key_mismatch"))
+        seed["replay"]["old_and_replayed_keys_refused"] = True
+        ok, attempts, _rc, cat = poll_ssh(lambda: self.ssh("alice", "true"), 180, 5)
+        self.assertTrue(ok, f"unrelated operator service broken by the replay (attempts={attempts}, last_category={cat})")
+        self.assertEqual(summarize_pods(self.pods("hoss-backend", "app=hoss-backend")).keys(), alice_pods.keys())
+        seed["replay"]["unrelated_operator_service_intact"] = True
+        # replay negative controls: the judge must reject every resurrection shape
+        for label, mut in (("new_uid", {"next_uid": "99999"}), ("identity_created", {"ident_dirs": ra["ident_dirs"] + [n]}),
+                           ("route", {"bundle_names": ra["bundle_names"] + [n]}), ("sa", {"owned_sa": ra["owned_sa"] + ["serviceaccount/x"]}),
+                           ("marker_changed", {"marker_text": "x"}), ("seed_left", {"seed_entry_present": True}),
+                           ("pending", {"pending": ["x.add"]})):
+            with self.assertRaises(AssertionError, msg=label):
+                judge_seed_replay(rb, dict(ra, **mut), n)
+        with self.assertRaises(AssertionError):
+            judge_seed_replay(rb, dict(ra, marker_text=None), n)
+        seed["scope"] = ("component only, disposable fixture cluster: seed onboarding via public reconcile, unchanged-reconcile no-op measured by Pod/container/"
+                         "server-object identities, plain remove judged by the production bound removal receipt, replay of the consumed seed. The home slot "
+                         "is mounted by the fixture (installed home provisioning unproven). No independent post-removal API authentication probe; no "
+                         "installer staging, systemd, scheduled/batch rotation, audit, operation watchdog, offline/reboot or full appliance claim")
+        self.ev["seed"] = seed
 
     def test_07_invalid_credential_never_ready_nothing_published(self):
         """ONE controlled negative case through the public CLI. Prerequisites: tests 01-06. Fresh identity carol/20010 with its own bounded
