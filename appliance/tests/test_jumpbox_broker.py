@@ -68,6 +68,20 @@ class Schema(unittest.TestCase):
         self.assertEqual(B.validate_message(b"[" * 100000)[2] in ("bad_message", "too_large"), True)
 
 
+class PeerCredentials(unittest.TestCase):
+    def test_unsigned_kernel_uid_round_trips_the_full_admitted_range(self):
+        import struct
+        # This is a wire-format fixture, not a kernel credential claim. Supply
+        # the Linux option number on non-Linux test hosts; Live covers real sockets.
+        with mock.patch.object(B.socket, "SO_PEERCRED", getattr(socket, "SO_PEERCRED", 17), create=True):
+            for uid in (20001, 2147483647, 2147483648, 3000000000, 3999999999):
+                with self.subTest(uid=uid):
+                    conn = mock.Mock()
+                    conn.getsockopt.return_value = struct.pack("iII", 1234, uid, uid)
+                    self.assertEqual(B.peer_uid(conn), uid)
+                    conn.getsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+
+
 class Live(unittest.TestCase):
     """A broker running in a thread on a socket under a private temp dir; transport = controlled sleep/cat/sh executables."""
 

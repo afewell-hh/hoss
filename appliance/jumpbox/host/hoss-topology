@@ -33,7 +33,10 @@ TORN=0
 declare -F kc >/dev/null || kc() { timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl "$@" 9>&-; }
 tlog() { echo "hoss-topology: $*" >&2; }
 
-valid_ident() { [[ $1 =~ $NAME_RE ]] && ! [[ $1 =~ $RESERVED_RE ]] && [[ $2 =~ ^[1-9][0-9]{4,9}$ ]] && [ "$2" -ge 20001 ] && [ "$2" -le 3999999999 ]; }
+# The pinned Alpine images reserve UID 65534 for nobody. All other base-account
+# UIDs (including hbtrans) are below the admitted range. Reject it before any
+# credential/state creation or withdrawal, matching both image consumers.
+valid_ident() { [[ $1 =~ $NAME_RE ]] && ! [[ $1 =~ $RESERVED_RE ]] && [[ $2 =~ ^[1-9][0-9]{4,9}$ ]] && [ "$2" -ge 20001 ] && [ "$2" -le 3999999999 ] && [ "$2" -ne 65534 ]; }
 
 # Validate + normalise an operator authorized_keys file to stdout: plain ssh-ed25519/ssh-rsa keys only (no options), 1..16 unique,
 # comments/blank lines dropped. Mirrors the consumer (hoss_front_stage.py) so a bad key is refused BEFORE any state is written.
@@ -81,12 +84,17 @@ topo_front_scale_zero() {
 
 # After a verified publication: give the front back its intended replicas (if it had any). Never done before publication.
 topo_front_restore() {
-  local f=$FRONT_DIR/replicas r present
+  local f=$FRONT_DIR/replicas r present cur
   [ -e "$f" ] || return 0
   r=$(cat "$f") && [[ $r =~ ^[1-9][0-9]*$ ]] || { tlog "intended front replicas state corrupt"; return 1; }
   present=$(kc get deployment hoss-front -n "$NSF" --ignore-not-found -o name) || return 1
   [ -n "$present" ] || return 0
   kc scale deployment hoss-front -n "$NSF" --replicas="$r" >/dev/null || { tlog "cannot restore front replicas"; return 1; }
+  cur=$(kc get deployment hoss-front -n "$NSF" -o 'jsonpath={.spec.replicas}') || { tlog "cannot verify front restoration"; return 1; }
+  [ "$cur" = "$r" ] || { tlog "front restoration not verified"; return 1; }
+  # Only an unfinished transition owns restoration intent. A later explicit
+  # administrator scale-to-zero must not resurrect this completed transition.
+  rm -f "$f" && sync || { tlog "cannot retire front restoration intent"; return 1; }
 }
 
 topo_teardown_all() {
@@ -213,7 +221,7 @@ topo_validate_bundle() {   # file
     and all(.identities[];
       (keys == ["authorized_keys", "backend_host", "backend_pin", "gen", "name", "relay_key", "uid"])
       and (.name | re("\\A[a-z]([a-z0-9-]{0,29}[a-z0-9])?\\z"))
-      and (.uid | type == "number" and . == floor and . >= 20001 and . <= 3999999999)
+      and (.uid | type == "number" and . == floor and . >= 20001 and . <= 3999999999 and . != 65534)
       and (.gen | re("\\A[A-Za-z0-9-]{8,64}\\z"))
       and (.authorized_keys | type == "array" and length >= 1 and length <= 16 and ((unique | length) == length)
            and all(.[]; length <= 600 and re("\\Assh-(ed25519|rsa) [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?\\z")))

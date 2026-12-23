@@ -164,6 +164,8 @@ case "$verb" in
   scale)
     [ -e "$S/fail_scale" ] && exit 1
     r=""; for a in "$@"; do case "$a" in --replicas=*) r=${a#--replicas=};; esac; done
+    [ "$r" -gt 0 ] && [ -e "$S/fail_restore" ] && exit 1
+    [ "$r" -gt 0 ] && [ -e "$S/ignore_restore" ] && exit 0
     echo "scale $r" >> "$S/scales"; echo "$r" > "$S/deploy_replicas"
     [ "$r" -gt 0 ] && mkdir -p "$S/pods/hoss-front" && touch "$S/pods/hoss-front/hoss-front-live"
     [ "$r" = 0 ] && rm -f "$S/pods/hoss-front"/hoss-front-live   # controller stops its pods when scaled down (the stuck Pending one is deleted explicitly)
@@ -373,7 +375,7 @@ class Lifecycle(unittest.TestCase):
     def mkbase(self):
         base = os.path.join(self.t, "base")
         os.makedirs(base, exist_ok=True)
-        for n, c in (("passwd", "root:x:0:0:r:/root:/bin/sh\nhbtrans:x:19001:19001:t:/var/empty:/sbin/nologin\n"),
+        for n, c in (("passwd", "root:x:0:0:r:/root:/bin/sh\nhbtrans:x:19001:19001:t:/var/empty:/sbin/nologin\nnobody:x:65534:65534:nobody:/:/sbin/nologin\n"),
                      ("group", "root:x:0:\nhoss-operators:x:20000:\nhbtrans:x:19001:\n"), ("shadow", "root:*:19000:0:99999:7:::\n")):
             open(os.path.join(base, n), "w").write(c)
         return base
@@ -408,6 +410,31 @@ class Lifecycle(unittest.TestCase):
         r, out = self.build("after.json")
         self.assertEqual(open(out, "rb").read(), before)                  # snapshot unchanged and still accepted by the real consumer
         self.stage_ok(out)
+
+    def test_reserved_numeric_uid_refused_before_credentials_state_or_withdrawal(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        r, out = self.build("before.json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        before = open(out, "rb").read()
+        calls = open(os.path.join(self.fake, "calls")).read()
+        idents, routes = self.ident_dirs(), self.routes()
+        r = self.run_topo(self.add("bob", 65534))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.ident_dirs(), idents)
+        self.assertEqual(self.routes(), routes)
+        self.assertEqual(open(os.path.join(self.fake, "calls")).read(), calls)
+        r, out = self.build("after.json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(open(out, "rb").read(), before)
+        self.stage_ok(out)
+
+    def test_numeric_identity_boundaries_and_reserved_base_uid(self):
+        for uid in (20001, 65533, 65535, 2147483648, 3000000000, 3999999999):
+            with self.subTest(uid=uid):
+                self.assertEqual(self.run_topo(f"valid_ident alice {uid}\n").returncode, 0)
+        for uid in (20000, 65534, 4000000000):
+            with self.subTest(uid=uid):
+                self.assertNotEqual(self.run_topo(f"valid_ident alice {uid}\n").returncode, 0)
 
     def deploy(self, n):
         open(os.path.join(self.fake, "deploy_replicas"), "w").write(f"{n}\n")
@@ -465,6 +492,43 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.run_topo("topo_remove alice\n").returncode, 0)
         self.assertNotIn("scale 1", self.scales())
         self.assertEqual(open(os.path.join(self.fake, "deploy_replicas")).read().strip(), "0")
+
+    def test_completed_restore_cannot_override_a_later_explicit_disable(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        self.deploy(1)
+        self.assertEqual(self.run_topo("topo_remove alice\n").returncode, 0)
+        intent = os.path.join(self.state, "front", "replicas")
+        self.assertFalse(os.path.exists(intent))
+        self.deploy(0)  # administrator explicitly disables the front after the completed transition
+        before = len(self.scales())
+        r = self.run_topo(self.add("carol", 20003))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(open(os.path.join(self.fake, "deploy_replicas")).read().strip(), "0")
+        self.assertNotIn("scale 1", self.scales()[before:])
+        self.assertFalse(os.path.exists(intent))
+
+    def test_restore_intent_survives_failed_or_unverified_restoration_then_retires(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        self.deploy(1)
+        intent = os.path.join(self.state, "front", "replicas")
+        dirty = os.path.join(self.state, "front", "dirty")
+        flag = os.path.join(self.fake, "fail_restore")
+        open(flag, "w").close()
+        self.assertNotEqual(self.run_topo("topo_remove alice\n").returncode, 0)
+        self.assertEqual(open(intent).read().strip(), "1")
+        self.assertTrue(os.path.exists(dirty))
+        os.unlink(flag)
+        flag = os.path.join(self.fake, "ignore_restore")
+        open(flag, "w").close()  # API reports scale success but desired replicas remain zero
+        self.assertNotEqual(self.run_topo("topo_apply_all\n").returncode, 0)
+        self.assertTrue(os.path.exists(intent))
+        self.assertTrue(os.path.exists(dirty))
+        os.unlink(flag)
+        r = self.run_topo("topo_apply_all\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(open(os.path.join(self.fake, "deploy_replicas")).read().strip(), "1")
+        self.assertFalse(os.path.exists(intent))
+        self.assertFalse(os.path.exists(dirty))
 
     def test_bundle_is_consumed_by_the_real_stage_validator(self):
         self.assertEqual(self.run_topo(self.add("bob", 20002) + self.add("alice", 20001)).returncode, 0)
@@ -608,6 +672,7 @@ class Lifecycle(unittest.TestCase):
         d = json.loads(json.dumps(good)); d["extra"] = 1; mut["unknown top key"] = d
         d = json.loads(json.dumps(good)); d["schema"] = "hoss.front-bundle/v2"; mut["schema"] = d
         d = json.loads(json.dumps(good)); d["identities"][0]["uid"] = d["identities"][1]["uid"]; mut["dup uid"] = d
+        d = json.loads(json.dumps(good)); d["identities"][0]["uid"] = 65534; mut["reserved base uid"] = d
         d = json.loads(json.dumps(good)); d["identities"][1]["name"] = d["identities"][0]["name"]; mut["dup name"] = d
         d = json.loads(json.dumps(good)); d["identities"][0]["backend_pin"] = "ssh-rsa AAAA"; mut["pin"] = d
         d = json.loads(json.dumps(good)); d["identities"][0]["authorized_keys"] = ['command="x" ' + AK.strip()]; mut["key options"] = d

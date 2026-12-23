@@ -90,7 +90,9 @@ def _close_all(fds):
 def peer_uid(conn):
     """The ONLY source of caller identity: kernel-reported credentials of the connected socket."""
     cred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-    _pid, uid, _gid = __import__("struct").unpack("3i", cred)
+    # Linux struct ucred: signed pid_t, unsigned uid_t and gid_t. Operator UIDs
+    # may exceed INT_MAX; treating them as signed denies an otherwise valid route.
+    _pid, uid, _gid = __import__("struct").unpack("iII", cred)
     return uid
 
 
