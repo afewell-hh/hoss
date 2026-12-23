@@ -330,7 +330,9 @@ class Lifecycle(unittest.TestCase):
         for suffix in ("1", "12345"):
             d = os.path.join(ident, ".removed-alice." + suffix)
             os.makedirs(d)
-            open(os.path.join(d, "uid"), "w").write("20009\n")
+            open(os.path.join(d, "uid"), "w").write("20009\n" if suffix == "1" else "20010\n")
+            open(os.path.join(d, "op"), "w").write(("a" if suffix == "1" else "b") * 24 + "\n")   # the validated ledger requires op + ledger markers
+            open(os.path.join(d, "ledger"), "w").write(open(os.path.join(self.state, "ledger.id")).read())
             open(os.path.join(d, "cleaned"), "w").close()
         r = self.run_topo("topo_remove alice\n")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -338,7 +340,7 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.routes(), ["front-bundle"])
         self.assertIn("hjb-alice-20001", open(os.path.join(self.fake, "deleted_other")).read())   # intended cleanup actually ran
         for suffix in ("1", "12345"):                                   # pre-existing tombstones untouched, nothing nested in them
-            self.assertEqual(sorted(os.listdir(os.path.join(ident, ".removed-alice." + suffix))), ["cleaned", "uid"])
+            self.assertEqual(sorted(os.listdir(os.path.join(ident, ".removed-alice." + suffix))), ["cleaned", "ledger", "op", "uid"])
         new = [d for d in os.listdir(ident) if d.startswith(".removed-alice.") and d not in (".removed-alice.1", ".removed-alice.12345")]
         self.assertEqual(len(new), 1)
         self.assertTrue(os.path.exists(os.path.join(ident, new[0], "cleaned")))

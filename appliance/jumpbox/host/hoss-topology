@@ -362,37 +362,72 @@ topo_ledger_init() {
   printf '%s\n' "$id" | durable_write "$TOPO_STATE/ledger.id" && printf '%s\n' "$LEDGER_VERSION" | durable_write "$TOPO_STATE/ledger.version" || return 1
 }
 
-# Highest UID in ANY reservation: ident/* (active), .removed-* tombstones, aborted/*, pending/*.add. Prints it (0 when none); every record
-# must be readable and valid, a duplicate UID across distinct records is corruption. .new-* staging is covered by its pending record.
+# Full ledger validation + highest UID. Every record in ident/* (active), .removed-* tombstones, aborted/*, pending/*.add must be readable,
+# well formed and bound to THIS ledger id with a valid operation id; nothing unknown is tolerated (no repair/adoption). Prints the highest
+# UID (0 when none). Per UID the ONLY legitimate overlap is ONE pending add plus ONE other record of the SAME operation and name
+# (committed identity, removal tombstone, or aborted marker: the crash windows rename-before-phase-ack, removal-absorption and
+# aborted-persisted-before-intent-disposal). Any other repeat (two pendings, two non-pending records, different op or name) is two
+# DISTINCT operations sharing a UID => refuse. .new-* staging is covered by its pending record.
 # return 0 ok, 2 unusable (refuse)
 topo_reserved_max() {
-  local d b v max=0 f
-  local -A seen=()
+  local d b v max=0 f n o l g led kind
+  local -A skind=() sop=() sname=()
+  led=$(topo_ledger_id) && [[ $led =~ ^[0-9a-f]{32}$ ]] || { tlog "ledger id unreadable; refusing"; return 2; }
+  _reg() {   # uid kind op name : record one reservation; 0 ok, 1 conflict
+    local u=$1 k=$2 op=$3 nm=$4
+    if [ -z "${skind[$u]:-}" ]; then skind[$u]=$k; sop[$u]=$op; sname[$u]=$nm; return 0; fi
+    { [ "${skind[$u]}" != both ] && { [ "${skind[$u]}" = pending ] || [ "$k" = pending ]; } && [ "${skind[$u]}" != "$k" ] \
+      && [ "${sop[$u]}" = "$op" ] && [ "${sname[$u]}" = "$nm" ]; } || return 1
+    skind[$u]=both
+  }
   for d in "$TOPO_STATE"/ident/* "$TOPO_STATE"/ident/.[!.]*; do
     [ -e "$d" ] || [ -L "$d" ] || continue
     b=$(basename "$d")
     case "$b" in .new-*) continue;; esac
     { [ -d "$d" ] && [ ! -L "$d" ]; } || { tlog "unexpected non-directory in identity state: $b"; return 2; }
+    case "$b" in
+      .removed-*) kind=tomb; n=${b#.removed-}; n=${n%%.*};;
+      .*) tlog "unknown record in identity state: $b; refusing"; return 2;;
+      *) kind=active; n=$b;;
+    esac
+    { [[ $n =~ $NAME_RE ]] && ! [[ $n =~ $RESERVED_RE ]]; } || { tlog "identity state name invalid: $b"; return 2; }
     [ -f "$d/uid" ] && [ ! -L "$d/uid" ] && v=$(cat "$d/uid") || { tlog "identity state unreadable: $b"; return 2; }
     [[ $v =~ ^[1-9][0-9]{4,9}$ ]] || { tlog "identity state corrupt: $b"; return 2; }
-    [ -z "${seen[$v]:-}" ] || { tlog "duplicate uid $v in ledger; refusing"; return 2; }
-    seen[$v]=1; [ "$v" -le "$max" ] || max=$v
+    { [ -f "$d/op" ] && [ ! -L "$d/op" ] && o=$(cat "$d/op") && [[ $o =~ ^[0-9a-f]{24}$ ]] \
+      && [ -f "$d/ledger" ] && [ ! -L "$d/ledger" ] && l=$(cat "$d/ledger") && [ "$l" = "$led" ]; } \
+      || { tlog "identity state $b lacks a valid operation/ledger marker; refusing"; return 2; }
+    if [ -e "$d/absorbed-add" ]; then
+      { [ -f "$d/absorbed-add" ] && [ ! -L "$d/absorbed-add" ] && [ "$(pend_get "$d/absorbed-add" op 2>/dev/null)" = "$o" ] \
+        && [ "$(pend_get "$d/absorbed-add" uid 2>/dev/null)" = "$v" ]; } || { tlog "absorbed add record of $b inconsistent; refusing"; return 2; }
+    fi
+    _reg "$v" "$kind" "$o" "$n" || { tlog "duplicate uid $v across conflicting ledger records ($b); refusing"; return 2; }
+    [ "$v" -le "$max" ] || max=$v
   done
   for f in "$TOPO_STATE"/aborted/*; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     b=$(basename "$f")
     { [ -f "$f" ] && [ ! -L "$f" ] && [[ $b =~ ^[1-9][0-9]{4,9}$ ]]; } || { tlog "aborted record corrupt: $b"; return 2; }
-    [ -z "${seen[$b]:-}" ] || { tlog "duplicate uid $b in ledger; refusing"; return 2; }
-    seen[$b]=1; [ "$b" -le "$max" ] || max=$b
+    { l=$(pend_get "$f" ledger) && o=$(pend_get "$f" op) && n=$(pend_get "$f" name) && [ "$l" = "$led" ] && [[ $o =~ ^[0-9a-f]{24}$ ]] \
+      && [[ $n =~ $NAME_RE ]]; } || { tlog "aborted record $b body invalid or from another ledger; refusing"; return 2; }
+    _reg "$b" aborted "$o" "$n" || { tlog "duplicate uid $b across conflicting ledger records (aborted); refusing"; return 2; }
+    [ "$b" -le "$max" ] || max=$b
   done
   for f in "$TOPO_STATE"/pending/*.add; do
     [ -e "$f" ] || [ -L "$f" ] || continue
-    v=$(pend_get "$f" uid) && [[ $v =~ ^[1-9][0-9]{4,9}$ ]] || { tlog "pending record unreadable: $(basename "$f")"; return 2; }
-    # an absorbed/retired duplicate of a committed identity is expected: a pending add shares the uid of ITS identity once committed
-    seen[$v]=1; [ "$v" -le "$max" ] || max=$v
+    b=$(basename "$f")
+    { [ -f "$f" ] && [ ! -L "$f" ] && n=$(pend_get "$f" name) && v=$(pend_get "$f" uid) && o=$(pend_get "$f" op) && l=$(pend_get "$f" ledger) \
+      && g=$(pend_get "$f" gen) && [ "$b" = "$n.add" ] && [[ $n =~ $NAME_RE ]] && [[ $v =~ ^[1-9][0-9]{4,9}$ ]] && [[ $o =~ ^[0-9a-f]{24}$ ]] \
+      && [[ $g =~ ^[0-9a-f]{24}$ ]] && [[ $(pend_get "$f" keysha) =~ ^[0-9a-f]{64}$ ]] && [[ $(pend_get "$f" phase) =~ ^A[0-9]$ ]]; } \
+      || { tlog "pending record unreadable or corrupt: $b"; return 2; }
+    [ "$l" = "$led" ] || { tlog "pending add $b belongs to another ledger; refusing"; return 2; }
+    _reg "$v" pending "$o" "$n" || { tlog "duplicate uid $v across conflicting ledger records (identity conflicts with another operation: $b); refusing"; return 2; }
+    [ "$v" -le "$max" ] || max=$v
   done
   printf '%s\n' "$max"
 }
+
+# the single validation barrier (used by the guard): any unusable record refuses
+topo_ledger_validate() { topo_reserved_max >/dev/null || return 1; }
 
 pend_get() {   # file key  -> value of key=value line (exactly one)
   local n; n=$(grep -c "^$2=" "$1") || return 1
@@ -417,6 +452,7 @@ topo_next_uid() {
 # A uid is reserved by ANY ledger record (active, .removed-*, aborted, pending). 0 = free, 1 = reserved, 2 = state unusable (refuse).
 topo_uid_reserved() {   # uid
   local d v b f
+  topo_reserved_max >/dev/null || return 2   # full validation first: an invalid ledger is never consulted piecemeal
   for d in "$TOPO_STATE"/ident/* "$TOPO_STATE"/ident/.[!.]*; do
     [ -e "$d" ] || [ -L "$d" ] || continue
     b=$(basename "$d")
@@ -504,7 +540,7 @@ topo_recover_adds() {
     id=$TOPO_STATE/ident/$n
     if [ -e "$id" ] || [ -L "$id" ]; then
       { [ -d "$id" ] && [ ! -L "$id" ] && [ -f "$id/op" ] && [ -f "$id/uid" ]; } && idop=$(cat "$id/op") && iduid=$(cat "$id/uid") || { tlog "identity $n unreadable; refusing"; return 1; }
-      if [ "$idop" = "$op" ] && [ "$iduid" = "$uid" ] && [ "$(cat "$id/gen" 2>/dev/null)" = "$gen" ]; then
+      if [ "$idop" = "$op" ] && [ "$iduid" = "$uid" ] && [ "$(cat "$id/gen" 2>/dev/null)" = "$gen" ] && [ "$(cat "$id/ledger" 2>/dev/null)" = "$led" ]; then
         # actual rename commit wins a lost phase acknowledgement; a failed barrier is retried and MUST succeed before admission/publication
         sync || { tlog "commit persistence barrier failed for $n; not admitting"; return 1; }
         if [ "$phase" != A6 ]; then pend_write "$n" "$led" "$op" "$uid" "$gen" "$(pend_get "$f" keysha)" A6 || return 1; fi
@@ -540,10 +576,12 @@ topo_retire_adds() {
 # pending-add recovery, rotation intents fail closed (rotation itself is a later slice; no dummy implementation).
 topo_guard() {
   topo_ledger_init || return 1
+  topo_ledger_validate || { tlog "ledger validation failed: nothing admitted, published or mutated"; return 1; }
   if ls "$TOPO_STATE"/pending/*.rot >/dev/null 2>&1 || ls -d "$TOPO_STATE"/pending-private/* >/dev/null 2>&1; then
     tlog "rotation/revocation intent present: nothing admitted or published (rotation recovery is not implemented in this slice)"; return 1
   fi
   topo_recover_adds || return 1
+  topo_ledger_validate || { tlog "ledger validation failed after recovery; refusing"; return 1; }
   # orphan staging (no pending record owns it; it holds only local keys, no cluster effect)
   local t op
   for t in "$TOPO_STATE"/ident/.new-*; do
@@ -599,7 +637,9 @@ topo_add() {   # name uid|auto token ca authorized_keys
 
 topo_remove() {   # name
   local n=$1 gone
-  [[ $n =~ $NAME_RE ]] && [ -d "$TOPO_STATE/ident/$n" ] || { tlog "no such identity"; return 1; }
+  [[ $n =~ $NAME_RE ]] || { tlog "no such identity"; return 1; }
+  topo_guard || return 1   # full ledger validation BEFORE any destructive local mutation (the tombstone rename below)
+  [ -d "$TOPO_STATE/ident/$n" ] || { tlog "no such identity"; return 1; }
   ident_field "$n" uid >/dev/null || return 1
   # 1. withdraw from desired state (rename, no new space). The un-cleaned .removed dir IS the durable recovery intent: it keeps the
   #    uid reserved (never reused) and is finished by every add/reconcile before anything can be published.

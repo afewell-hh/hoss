@@ -2,8 +2,9 @@
 
 Runs the REAL helper (sourced, or the real script for the concurrency case) against the fake kubectl of test_jumpbox_topology extended with
 ownership labels and a few fault hooks. Crash points are injected by overriding exactly one helper function or `sync` in the sourced shell.
-Fixture-level only: not k3s, not Flatcar, not installed. The selector semantics of the fake are an approximation (it deletes every Secret in
-the namespace); real server behaviour is for the lead's own-cluster diagnostic. Written unrun by the agent (no interpreter permission)."""
+Fixture-level only: not k3s, not Flatcar, not installed. The fake models Secret existence and exact `hoss.dev/ledger=..,hoss.dev/op=..`
+selector matching for get/list/delete (foreign, unlabelled and other-identity Secrets are retained; absent => no output, existing but
+unlabelled => "/"); real server behaviour is for the lead's own-cluster diagnostic. Written unrun by the agent (no interpreter permission)."""
 import os
 import shutil
 import subprocess
@@ -25,9 +26,23 @@ def _patch(fake):
          '[ -e "$S/ack_fail_cred" ] && case "$nm" in hjb-cred-*) rm -f "$S/ack_fail_cred"; exit 1;; esac; exit 0;; esac'),
         ('-o) jp=$2; shift;; *) name=$1;;', '-o) jp=$2; shift;; --ignore-not-found) ;; *) name=$1;;'),
         ('      pod) [ -e "$S/pods/$ns/$name" ]',
-         '      secret) [ -e "$S/fail_get_secret" ] && exit 1; [ -e "$S/labels.$name" ] && cat "$S/labels.$name"; exit 0;;\n      pod) [ -e "$S/pods/$ns/$name" ]'),
-        ('then rm -f "$S/secrets/$ns"/*; else', 'then rm -f "$S/secrets/$ns"/* "$S"/labels.hjb-cred-*; else'),
+         # models real kubectl: absent => no output; existing but unlabelled => "/" (empty ledger/op); labelled => "ledger/op"
+         '      secret) [ -e "$S/fail_get_secret" ] && exit 1; if [ -e "$S/secrets/$ns/$name" ]; then '
+         'if [ -e "$S/labels.$name" ]; then cat "$S/labels.$name"; else echo "/"; fi; fi; exit 0;;\n      pod) [ -e "$S/pods/$ns/$name" ]'),
+        # selector delete: ONLY Secrets whose recorded ledger/op labels match exactly; foreign, unlabelled and other identities are retained
+        ('then rm -f "$S/secrets/$ns"/*; else',
+         'then case "$sel" in hoss.dev/ledger=*,hoss.dev/op=*) '
+         'want=$(echo "$sel" | sed -n \'s#^hoss.dev/ledger=\\([0-9a-f]*\\),hoss.dev/op=\\([0-9a-f]*\\)$#\\1/\\2#p\'); '
+         'for p in "$S/secrets/$ns"/*; do [ -e "$p" ] || continue; b=$(basename "$p"); '
+         '[ -n "$want" ] && [ -e "$S/labels.$b" ] && [ "$(cat "$S/labels.$b")" = "$want" ] && rm -f "$p" "$S/labels.$b"; done;; '
+         '*) rm -f "$S/secrets/$ns"/*;; esac; else'),
         ('      secrets) case "$jp"', '      secrets) [ -e "$S/fail_get_secrets" ] && [ "$ns" = hoss-backend ] && exit 1; case "$jp"'),
+        # selector list: exact ledger/op match only
+        ('for p in "$S/secrets/$ns"/*; do [ -e "$p" ] && echo "secret/$(basename "$p")"; done; exit 0;;',
+         'for p in "$S/secrets/$ns"/*; do [ -e "$p" ] || continue; b=$(basename "$p"); '
+         'case "$sel" in hoss.dev/ledger=*,hoss.dev/op=*) '
+         'want=$(echo "$sel" | sed -n \'s#^hoss.dev/ledger=\\([0-9a-f]*\\),hoss.dev/op=\\([0-9a-f]*\\)$#\\1/\\2#p\'); '
+         '[ -n "$want" ] && [ -e "$S/labels.$b" ] && [ "$(cat "$S/labels.$b")" = "$want" ] || continue;; esac; echo "secret/$b"; done; exit 0;;'),
     ]
     for old, new in reps:
         assert old in fake, old
@@ -200,12 +215,20 @@ class Ledger(unittest.TestCase):
         self.assertTrue(os.path.exists(self.sp("aborted", "20001")))
 
     def test_foreign_or_unknown_existing_secret_is_never_touched(self):
+        os.makedirs(os.path.join(self.fake, "secrets", "hoss-backend"))
+        open(os.path.join(self.fake, "secrets", "hoss-backend", "hjb-cred-20001"), "w").close()
         open(os.path.join(self.fake, "labels.hjb-cred-20001"), "w").write("other/other\n")
         r = self.run_topo(self.add("alice", 20001))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("other ownership", r.stderr)
         self.assertFalse(os.path.exists(self.sp("pending", "alice.add")))                    # refused before any intent/side effect
-        os.unlink(os.path.join(self.fake, "labels.hjb-cred-20001"))
+        self.assertTrue(os.path.exists(os.path.join(self.fake, "secrets", "hoss-backend", "hjb-cred-20001")))   # foreign Secret retained
+        os.unlink(os.path.join(self.fake, "labels.hjb-cred-20001"))                          # existing but UNLABELLED: still foreign, not "absent"
+        r = self.run_topo(self.add("alice", 20001))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("other ownership", r.stderr)
+        self.assertFalse(os.path.exists(self.sp("pending", "alice.add")))
+        os.unlink(os.path.join(self.fake, "secrets", "hoss-backend", "hjb-cred-20001"))
         self.flag("fail_get_secret")
         r = self.run_topo(self.add("alice", 20001))
         self.assertNotEqual(r.returncode, 0)
@@ -278,6 +301,132 @@ class Ledger(unittest.TestCase):
         self.assertFalse(os.path.exists(self.sp("pending", "alice.add")))
         self.assertEqual((self.routes(), self.pods()), ([], []))
         self.assertFalse(os.path.exists(self.sp("aborted", "20001")))
+
+    # -- full-ledger validation barrier -----------------------------------------------------------------------------------------------
+    def calls_len(self):
+        p = os.path.join(self.fake, "calls")
+        return len(open(p).read().splitlines()) if os.path.exists(p) else 0
+
+    def assert_refused_everywhere(self, label, expect="", victim="alice", others=("carol",)):
+        """reconcile, add and remove all refuse BEFORE any cluster call or destructive local mutation; nothing is repaired."""
+        before = (self.calls_len(), sorted(os.listdir(self.sp("ident"))), self.cred_secrets(), self.routes())
+        for body in ("topo_apply_all\n", self.add(others[0]), f"topo_remove {victim}\n"):
+            r = self.run_topo(body)
+            self.assertNotEqual(r.returncode, 0, (label, body))
+            if expect:
+                self.assertIn(expect, r.stderr, (label, body))
+        after = (self.calls_len(), sorted(os.listdir(self.sp("ident"))), self.cred_secrets(), self.routes())
+        self.assertEqual(before, after, label)
+
+    def two_identities(self):
+        self.assertEqual(self.run_topo(self.add("alice") + self.add("bob")).returncode, 0)
+
+    def test_corrupt_active_reservation_is_refused_on_reconcile_add_and_remove(self):
+        self.two_identities()
+        for label, mutate in (("duplicate-uid", lambda: open(self.sp("ident", "bob", "uid"), "w").write("20001\n")),
+                              ("no-op-marker", lambda: os.unlink(self.sp("ident", "bob", "op"))),
+                              ("foreign-ledger", lambda: open(self.sp("ident", "bob", "ledger"), "w").write("f" * 32 + "\n")),
+                              ("bad-uid", lambda: open(self.sp("ident", "bob", "uid"), "w").write("garbage\n"))):
+            good = {f: open(self.sp("ident", "bob", f)).read() for f in os.listdir(self.sp("ident", "bob"))}
+            mutate()
+            self.assert_refused_everywhere(label)
+            for f in os.listdir(self.sp("ident", "bob")):
+                os.unlink(self.sp("ident", "bob", f))
+            for f, c in good.items():
+                open(self.sp("ident", "bob", f), "w").write(c)
+        self.assertEqual(self.reconcile().returncode, 0)                                     # untouched ledger works again
+
+    def test_corrupt_or_mismatched_aborted_records_are_refused(self):
+        self.two_identities()
+        led = self.rd("ledger.id")
+        op = "1" * 24
+        ab = self.sp("aborted", "20099")
+        for label, body in (("garbage-body", "garbage\n"),
+                            ("foreign-ledger", f"ledger={'e' * 32}\nop={op}\nname=carol\n"),
+                            ("bad-op", f"ledger={led}\nop=zz\nname=carol\n"),
+                            ("bad-name", f"ledger={led}\nop={op}\nname=Bad;name\n"),
+                            ("empty", "")):
+            open(ab, "w").write(body)
+            self.assert_refused_everywhere(label)
+        open(ab, "w").write(f"ledger={led}\nop={op}\nname=carol\n")                        # a valid aborted record is accepted and burns its uid
+        self.assertEqual(self.reconcile().returncode, 0)
+        self.assertEqual(self.run_topo("topo_next_uid\n").stdout.strip(), "20100")
+        # an aborted marker may never share a uid with a committed identity (it was never rolled back)
+        open(self.sp("aborted", "20001"), "w").write(f"ledger={led}\nop={op}\nname=carol\n")
+        self.assert_refused_everywhere("aborted-vs-active", "duplicate")
+
+    def seed_pending(self, name, uid, op, phase="A0", led=None):
+        led = led or self.rd("ledger.id")
+        return (f'pend_write {name} {led} {op} {uid} {"c" * 24} {"d" * 64} {phase}\n')
+
+    def test_two_distinct_pending_operations_reserving_one_uid_are_refused(self):
+        self.assertEqual(self.run_topo(self.add("alice")).returncode, 0)
+        self.assertEqual(self.run_topo(self.seed_pending("carol", 20050, "1" * 24) + self.seed_pending("dave", 20050, "2" * 24)).returncode, 0)
+        self.assert_refused_everywhere("two-pending", "duplicate", others=("erin",))
+        self.assertTrue(os.path.exists(self.sp("pending", "carol.add")) and os.path.exists(self.sp("pending", "dave.add")))   # intents preserved
+        self.assertFalse(os.path.exists(self.sp("aborted", "20050")))
+        r = self.run_topo("topo_next_uid\n")
+        self.assertNotEqual(r.returncode, 0)                                                 # counter repair needs the entire valid set
+        # same op but a different name is still a different logical operation
+        os.unlink(self.sp("pending", "dave.add"))
+        self.assertEqual(self.run_topo(self.seed_pending("dave", 20050, "1" * 24)).returncode, 0)
+        self.assert_refused_everywhere("same-op-different-name", "duplicate", others=("erin",))
+
+    def test_pending_with_foreign_ledger_or_committed_marker_mismatch_is_refused(self):
+        self.assertEqual(self.run_topo(self.add("alice"), pre=OVERRIDE_PHASE_A6).returncode != 0, True)
+        self.assertTrue(os.path.isdir(self.sp("ident", "alice")))                           # committed, journal says A5
+        good = self.rd("ident", "alice", "ledger")
+        open(self.sp("ident", "alice", "ledger"), "w").write("f" * 32 + "\n")              # committed identity marker from another ledger
+        self.assert_refused_everywhere("committed-ledger-marker")
+        self.assertTrue(os.path.exists(self.sp("pending", "alice.add")))
+        open(self.sp("ident", "alice", "ledger"), "w").write(good + "\n")
+        p = open(self.sp("pending", "alice.add")).read().replace(good, "e" * 32)
+        open(self.sp("pending", "alice.add"), "w").write(p)                                 # pending record from another ledger
+        self.assert_refused_everywhere("pending-ledger")
+
+    def test_same_operation_crash_overlaps_recover_idempotently(self):
+        # aborted marker persisted, then the intent disposal fails: pending + aborted of ONE operation coexist
+        r = self.run_topo(self.add("alice"), pre="secret_apply() { return 1; }\n")
+        self.assertNotEqual(r.returncode, 0)
+        rm_fail = 'rm() { case "$*" in *pending/alice.add*) return 1;; esac; command rm "$@"; }\n'
+        r = self.run_topo("topo_apply_all\n", pre=rm_fail)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(os.path.exists(self.sp("aborted", "20001")) and os.path.exists(self.sp("pending", "alice.add")))
+        r = self.run_topo("topo_next_uid\n")                                                 # read-only: the legitimate overlap validates, uid burned
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "20002"), r.stderr)
+        self.assertTrue(os.path.exists(self.sp("pending", "alice.add")))
+        r = self.reconcile()                                                                 # idempotent recovery, never "corruption"
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(self.sp("aborted", "20001")))
+        self.assertFalse(os.path.exists(self.sp("pending", "alice.add")))
+        self.assertEqual(self.run_topo(self.add("bob")).returncode, 0)
+        self.assertEqual(self.rd("ident", "bob", "uid"), "20002")                            # burned uid never reused
+
+    # -- fake fidelity: exact ownership selector semantics -----------------------------------------------------------------------------
+    def test_rollback_deletes_only_matching_ownership_and_keeps_other_secrets(self):
+        self.assertEqual(self.run_topo(self.add("alice")).returncode, 0)
+        d = os.path.join(self.fake, "secrets", "hoss-backend")
+        open(os.path.join(d, "hjb-cred-30000"), "w").close()                                 # foreign, labelled with another ledger/op
+        open(os.path.join(self.fake, "labels.hjb-cred-30000"), "w").write("other/other\n")
+        open(os.path.join(d, "hjb-cred-30001"), "w").close()                                 # existing but unlabelled
+        self.flag("ack_fail_cred")                                                           # bob's Secret is created, the client sees a failure
+        self.assertNotEqual(self.run_topo(self.add("bob")).returncode, 0)
+        self.assertEqual(self.cred_secrets(), ["hjb-cred-20001", "hjb-cred-20002", "hjb-cred-30000", "hjb-cred-30001"])
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.cred_secrets(), ["hjb-cred-20001", "hjb-cred-30000", "hjb-cred-30001"])   # ONLY bob's operation was cleaned
+        self.assertTrue(os.path.exists(self.sp("aborted", "20002")))
+        self.assertEqual(self.pods(), ["hjb-alice-20001"])
+
+    def test_fake_distinguishes_absent_from_existing_unlabelled(self):
+        out = lambda n: self.run_topo(f'kc get secret {n} -n hoss-backend --ignore-not-found -o x\n').stdout.strip()
+        self.assertEqual(out("hjb-cred-40000"), "")                                          # absent: no output
+        d = os.path.join(self.fake, "secrets", "hoss-backend")
+        os.makedirs(d)
+        open(os.path.join(d, "hjb-cred-40000"), "w").close()
+        self.assertEqual(out("hjb-cred-40000"), "/")                                         # present, no labels
+        open(os.path.join(self.fake, "labels.hjb-cred-40000"), "w").write("aa/bb\n")
+        self.assertEqual(out("hjb-cred-40000"), "aa/bb")
 
     # -- global guard -------------------------------------------------------------------------------------------------------------------
     def test_rotation_intent_makes_every_entry_fail_closed(self):
