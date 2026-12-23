@@ -151,6 +151,11 @@ topo_finish_pending() {
     b=$(basename "$d"); b=${b#.removed-}; n=${b%%.*}
     uid=$(cat "$d/uid") && valid_ident "$n" "$uid" || { tlog "pending removal state unreadable"; left=1; continue; }
     ok=0
+    # Production identity: the old credential (read-only, before ANY object/Secret is deleted) becomes a private proof bound to a removal
+    # record; without it nothing is deleted and the tombstone stays pending (never mint/recreate anything to satisfy removal).
+    if [ -f "$d/sa.uid" ] && [ ! -e "$d/revoked" ]; then
+      topo_rm_prove "$n" "$d" || { tlog "old-credential proof for removed identity $n unavailable: objects kept, tombstone pending (revocation not claimed)"; left=1; continue; }
+    fi
     if [ -f "$d/sa.uid" ] && [ -f "$d/ledger" ] && [ ! -L "$d/ledger" ] && [ -f "$d/op" ] && [ ! -L "$d/op" ]; then   # production identity: UID-precondition delete
       topo_sweep_secrets "$(own_selector "$(cat "$d/ledger")" "$(cat "$d/op")")" || ok=1
     else
@@ -169,6 +174,10 @@ topo_finish_pending() {
     # Removal supersedes a pending rotation of THIS identity: with every epoch's objects now deleted, the old-credential rejection must
     # still be proven (proof or matching checkpoint) before the rotation record is disposed and the tombstone is marked cleaned.
     if [ "$ok" -eq 0 ] && [ -e "$TOPO_STATE/pending/$n.rot" ]; then topo_rot_finish_removed "$n" "$d" || ok=1; fi
+    # Durable "rejection verified, proof/record disposed" marker BEFORE cleaned (interruption between the two recovers without a proof).
+    if [ "$ok" -eq 0 ] && [ -f "$d/sa.uid" ] && [ ! -e "$d/revoked" ]; then
+      { [ ! -e "$TOPO_STATE/pending/$n.rot" ] && [ ! -L "$TOPO_STATE/pending/$n.rot" ] && : > "$d/revoked" && sync; } || { tlog "revocation record of $n not disposed/marked"; ok=1; }
+    fi
     if [ "$ok" -eq 0 ] && : > "$d/cleaned" && sync; then :; else tlog "identity object cleanup failed for $n"; left=1; fi
   done
   [ "$left" -eq 0 ]
@@ -1239,6 +1248,28 @@ topo_retire_rots() {
     topo_rot_load "$n" && [ "$R_phase" = R6 ] && cur=$(topo_rot_cur_epoch "$R_dir") && [ "$cur" = "$R_to" ] || { tlog "rotation of $n not complete; record kept"; return 1; }
     { rm -rf "$(rot_pdir "$R_rop")" && sync && rm -f "$f" && sync; } || { tlog "cannot retire rotation record of $n"; return 1; }
   done
+}
+
+# Plain removal (no rotation pending): bind a removal record (phase R0) to the tombstone, capture the current delivered credential as the
+# root-private proof (read-only; before any deletion), advance to R1. A record already present must be bound to THIS tombstone (else
+# block); R0 is re-captured (never treated as "nothing captured"). Later phases are driven by topo_rot_finish_removed.
+topo_rm_prove() {   # name tombstone
+  local n=$1 d=$2 cur rc=0
+  { [ ! -L "$d/sa.uid" ] && [ ! -L "$d/crb.uid" ] && [ -f "$d/crb.uid" ] && [ -f "$d/op" ] && [ ! -L "$d/op" ] && [ -f "$d/gen" ] && [ -f "$d/ledger" ]; } || return 1
+  mkdir -p "$TOPO_STATE/pending" && chmod 0700 "$TOPO_STATE/pending" || return 1
+  rot_scratch || return 1
+  if [ -e "$(rot_file "$n")" ] || [ -L "$(rot_file "$n")" ]; then
+    { topo_rot_load "$n" && [ "$R_dir" = "$d" ]; } || { tlog "a rotation/revocation record for $n is not bound to this tombstone"; rc=1; }
+  else
+    cur=$(topo_rot_cur_epoch "$d") \
+      && R_led=$(cat "$d/ledger") && R_op=$(cat "$d/op") && R_rop=$(rand_hex 12) && R_nm=$n && R_uid=$(cat "$d/uid") && R_gen=$(cat "$d/gen") \
+      && R_from=$cur && R_to=$((cur + 1)) && R_phase=R0 && R_fsa=$(cat "$d/sa.uid") && R_fcrb=$(cat "$d/crb.uid") && R_started=0 && R_tsa=- && R_tcrb=- \
+      && rot_put && topo_rot_load "$n" && [ "$R_dir" = "$d" ] || rc=1
+  fi
+  if [ "$rc" -eq 0 ] && [ "$R_phase" = R0 ]; then topo_rot_capture && R_phase=R1 && rot_put || rc=1; fi
+  rm -f "$SCR/old.kubeconfig" "$SCR/ca.crt"
+  rot_scratch_end
+  return $rc
 }
 
 # Removal supersedes rotation: all epochs' objects are already deleted by the caller; the old-token rejection must still be proven
