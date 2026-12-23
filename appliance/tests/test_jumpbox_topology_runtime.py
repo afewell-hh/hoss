@@ -718,7 +718,8 @@ def judge_rotation_observations(samples, name, uid, from_epoch):
     def fail(definite, msg):
         raise AssertionError(("violation: " if definite else "inconclusive: ") + msg)
     seen = {"proof": False, "rot": False, "pdir": False}
-    wit = {"proof": False, "epoch": False, "rot": False, "pdir": False}      # ckpt provably existed before that state changed
+    wit = {"proof": False, "epoch": False, "rot": False, "pdir": False,      # ckpt provably existed before that state changed
+           "gone": False}      # proof removal provably preceded the epoch commit (proof absent while epoch still old, earlier sample)
     ckpt_ever = committed = proof_gone = False
     for s in samples:
         if s["ckpt"]:
@@ -730,16 +731,24 @@ def judge_rotation_observations(samples, name, uid, from_epoch):
             if not (wit["proof"] or (s["ckpt"] and s["proof"])):
                 fail(none_yet, "old-credential proof disappeared without an earlier checkpoint-before-removal observation")
             proof_gone = True
+        if s["epoch_new"] and s["proof_after"]:
+            raise AssertionError("violation: new credential epoch committed while the old-credential proof still existed")
+        if committed and (s["proof"] or s["proof_after"]):
+            raise AssertionError("violation: old-credential proof observed after the new epoch was already committed")
         if s["epoch_new"] and not committed:
             if not wit["epoch"]:
                 fail(none_yet, "new credential epoch observed without an earlier checkpoint-before-commit observation")
+            if not wit["gone"]:
+                # proof-gone and epoch-new first seen together (or proof removal never seen with the epoch still old): the commit may
+                # have preceded the removal, so the ordering is unprovable
+                fail(False, "new credential epoch observed without an earlier proof-absent/old-epoch witness (removal-before-commit unproven)")
             committed = True
-        if s["epoch_new"] and s["proof_after"]:
-            raise AssertionError("violation: new credential epoch committed while the old-credential proof still existed")
         if seen["rot"] and not s["rot"] and not wit["rot"]:
             fail(none_yet, "rotation record retired without an earlier checkpoint-before-retirement observation")
         if seen["pdir"] and not s["private_dir"] and not wit["pdir"]:
             fail(none_yet, "private rotation directory retired without an earlier checkpoint-before-retirement observation")
+        if seen["proof"] and not s["proof"] and not s["epoch_new"]:           # proof read absent, THEN epoch read still old (later sample use only)
+            wit["gone"] = True
         if s["ckpt"]:                                                          # witnesses apply to LATER samples only
             wit["proof"] |= s["proof"]; wit["epoch"] |= not s["epoch_new"]; wit["rot"] |= s["rot"]; wit["pdir"] |= s["private_dir"]
         seen["proof"] |= s["proof"] or s["proof_after"]; seen["rot"] |= s["rot"]; seen["pdir"] |= s["private_dir"]
@@ -874,6 +883,29 @@ class TopologyFixtureWiring(unittest.TestCase):
             judge_rotation_observations(self._good_rotation()[:-1], "dave", 20003, 1)     # not retired
         with self.assertRaises(AssertionError):
             judge_rotation_observations([], "dave", 20003, 1)
+
+    def test_rotation_judge_requires_proof_removal_witness_before_epoch_commit(self):
+        s = self._rs
+        P = dict(private_dir=True, proof=True, proof_after=True)
+        C = dict(ckpt=True, ckpt_after=True)
+        tail = s(rot=False, epoch_new=True)
+        # finding 5036483299: checkpoint+proof+old epoch, then checkpoint+NO proof+NEW epoch. Removal and commit were first seen together
+        # (removal in (prev.read4, cur.read2), commit in (prev.read3, cur.read3)), so the commit may have come first => INCONCLUSIVE.
+        ambiguous = [s(), s(**P, **C), s(private_dir=True, epoch_new=True, **C), tail]
+        with self.assertRaisesRegex(AssertionError, "^inconclusive.*removal-before-commit"):
+            judge_rotation_observations(ambiguous, "dave", 20003, 1)
+        # valid witnessed trace: an intermediate sample read the proof absent while the epoch was still old
+        witnessed = [s(), s(**P, **C), s(private_dir=True, **C), s(private_dir=True, epoch_new=True, **C), tail]
+        v = judge_rotation_observations(witnessed, "dave", 20003, 1)
+        self.assertTrue(v["new_epoch_committed_after_checkpoint"] and v["proof_gone_only_after_checkpoint"])
+        # definite ordering violations: proof still present at/after the commit
+        with self.assertRaisesRegex(AssertionError, "^violation"):
+            judge_rotation_observations([s(), s(**P, **C), s(private_dir=True, epoch_new=True, proof=True, proof_after=True, **C), tail],
+                                        "dave", 20003, 1)
+        later_proof = [s(), s(**P, **C), s(private_dir=True, **C), s(private_dir=True, epoch_new=True, **C),
+                       s(private_dir=True, epoch_new=True, proof=True, proof_after=True, **C), tail]
+        with self.assertRaisesRegex(AssertionError, "^violation"):
+            judge_rotation_observations(later_proof, "dave", 20003, 1)
 
     def test_rotation_sample_reads_only_nonsecret_state_in_causal_order(self):
         import inspect
