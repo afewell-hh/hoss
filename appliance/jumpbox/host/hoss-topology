@@ -31,6 +31,11 @@ BUNDLE_SECRET=front-bundle; BUNDLE_SCHEMA=hoss.front-bundle/v1; MAX_BUNDLE=26214
 RESERVED_RE='^(root|bin|daemon|sys|adm|tty|disk|lp|mem|kmem|wheel|floppy|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|console|audio|cdrom|dialout|ftp|sshd|input|tape|video|netdev|kvm|games|shadow|www-data|users|ntp|abuild|utmp|ping|nogroup|guest|nobody|smmsp|locate|xfs|at|core|hbtrans|hoss-operators)$'
 KEY_RE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?$'
 TORN=0
+SEED_DIR=$TOPO_STATE/seed; SEEDC=$TOPO_STATE/seed.consumed
+# Internal onboarding switches (shell variables, never read from the environment: assigned here and only by topo_seed_pass):
+# SEED_SRC=<name> records seed provenance in the pending add (A0, before any effect); NOAPPLY=1 makes topo_add_prod_run stop after the A6
+# commit so the seed pass can publish ONCE for the whole processed set.
+SEED_SRC=; NOAPPLY=0
 # fd 9 (the state lock) is closed for kubectl children so an orphaned child can never keep the lock alive.
 declare -F kc >/dev/null || kc() { timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl "$@" 9>&-; }
 tlog() { echo "hoss-topology: $*" >&2; }
@@ -476,6 +481,9 @@ topo_reserved_max() {
       && [[ $g =~ ^[0-9a-f]{24}$ ]] && [[ $(pend_get "$f" keysha) =~ ^[0-9a-f]{64}$ ]] && [[ $(pend_get "$f" phase) =~ ^A[0-9]$ ]]; } \
       || { tlog "pending record unreadable or corrupt: $b"; return 2; }
     [ "$l" = "$led" ] || { tlog "pending add $b belongs to another ledger; refusing"; return 2; }
+    if grep -q '^seed_src=' "$f"; then   # seed provenance, when present, must name exactly this identity
+      [ "$(pend_get "$f" seed_src 2>/dev/null)" = "$n" ] || { tlog "pending add $b has inconsistent seed provenance; refusing"; return 2; }
+    fi
     _reg "$v" pending "$o" "$n" || { tlog "duplicate uid $v across conflicting ledger records (identity conflicts with another operation: $b); refusing"; return 2; }
     [ "$v" -le "$max" ] || max=$v
   done
@@ -542,7 +550,7 @@ topo_counter_advance() {   # uid
 #   rewrite, or set from $PEND_EXTRA (newline separated) when the record is first written.
 pend_write() {   # name ledger op uid gen keysha phase
   local f=$TOPO_STATE/pending/$1.add ex=${PEND_EXTRA:-}
-  if [ -z "$ex" ] && [ -f "$f" ]; then ex=$(grep -E '^(mode|epoch|sa|crb|sa_uid|crb_uid)=' "$f" || true); fi
+  if [ -z "$ex" ] && [ -f "$f" ]; then ex=$(grep -E '^(mode|epoch|sa|crb|sa_uid|crb_uid|seed_src)=' "$f" || true); fi
   { printf 'ledger=%s\nop=%s\nname=%s\nuid=%s\ngen=%s\nkeysha=%s\nphase=%s\n' "$2" "$3" "$1" "$4" "$5" "$6" "$7"
     [ -z "$ex" ] || printf '%s\n' "$ex"; } | durable_write "$f"
 }
@@ -653,13 +661,15 @@ topo_retire_adds() {
 # stays subject to validation (refused).
 topo_clean_atomic_tmp() {
   local f b
+  local sc_re='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?\.tmp\.[0-9]+$'
   local ab_re='^[1-9][0-9]{4,9}\.tmp\.[0-9]+$' pe_re='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?\.(add|rot)\.tmp\.[0-9]+$' nu_re='^next-uid\.tmp\.[0-9]+$'
   for f in "$TOPO_STATE"/aborted/*.tmp.* "$TOPO_STATE"/pending/*.add.tmp.* "$TOPO_STATE"/pending/*.rot.tmp.* "$TOPO_STATE"/next-uid.tmp.* \
-           "$TOPO_STATE"/pending-private/*/*.tmp.* "$TOPO_STATE"/ident/*/*.tmp.*; do
+           "$TOPO_STATE"/pending-private/*/*.tmp.* "$TOPO_STATE"/ident/*/*.tmp.* "$TOPO_STATE"/seed.consumed/*.tmp.*; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     b=$(basename "$f")
     case "$f" in
       "$TOPO_STATE"/aborted/*) [[ $b =~ $ab_re ]] || continue;;
+      "$TOPO_STATE"/seed.consumed/*) [[ $b =~ $sc_re ]] || continue;;
       "$TOPO_STATE"/pending/*) [[ $b =~ $pe_re ]] || continue;;
       "$TOPO_STATE"/pending-private/*) [[ $b =~ ^(revoked\.ckpt|old-epoch\.token)\.tmp\.[0-9]+$ ]] || continue;;
       "$TOPO_STATE"/ident/*) [[ $b =~ ^(cred\.state|cred\.epoch|sa\.uid|crb\.uid)\.tmp\.[0-9]+$ ]] || continue;;
@@ -908,7 +918,9 @@ topo_add_prod_run() {
   [ -z "$(kc get serviceaccount "$sa" -n "$NSB" --ignore-not-found -o name)" ] && [ -z "$(kc get clusterrolebinding "$crb" --ignore-not-found -o name)" ] \
     || { tlog "ServiceAccount/binding for uid $uid already exist; refusing"; return 1; }
   # A0: durable intent (reserves the uid; names the owned objects) BEFORE the first side effect
-  PEND_EXTRA=$(printf 'mode=prod\nepoch=1\nsa=%s\ncrb=%s' "$sa" "$crb") pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A0 \
+  local pex; pex=$(printf 'mode=prod\nepoch=1\nsa=%s\ncrb=%s' "$sa" "$crb")
+  [ -z "$SEED_SRC" ] || pex=$(printf '%s\nseed_src=%s' "$pex" "$SEED_SRC")   # seed provenance is part of the A0 intent itself
+  PEND_EXTRA=$pex pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A0 \
     || { tlog "cannot persist add intent; nothing created"; return 1; }
   topo_counter_advance "$uid" || { tlog "cannot advance uid counter; intent retained"; return 1; }
   t=$(mktemp -d "$TOPO_STATE/ident/.new-XXXXXX") || return 1
@@ -959,6 +971,7 @@ topo_add_prod_run() {
   sync || { tlog "post-commit barrier failed; intent retained, not admitted"; return 1; }
   pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A6 || { tlog "phase ack failed; recovery will see the committed identity"; return 1; }
   rm -rf "$SCR/token" "$SCR/user.kubeconfig"
+  [ "$NOAPPLY" != 1 ] || return 0   # seed pass: committed (A6) and journaled; the caller publishes once for the whole set
   topo_apply_all
 }
 
@@ -1486,6 +1499,138 @@ topo_remove() {   # name
   topo_apply_all || { tlog "removal of $n pending: nothing published; rerun reconcile after fixing"; return 1; }
 }
 
+# ---------------------------------------------------------------------------------------------------------------------------------
+# #83 first-boot seed onboarding + durable consumption (plan §3.5). Runs ONLY inside `reconcile` (topo_reconcile), under the one lock the
+# public entry already holds: nothing here takes a lock or calls a public entry. Installer staging and scheduling are NOT wired (deferred).
+#   $TOPO_STATE/seed/<name>/authorized_keys   root-private PUBLIC keys, staged by the (future) installer; only this one file per entry
+#   $TOPO_STATE/seed.consumed/<name>          permanent key=value marker: ledger name key_sha256 uid gen op source consumed_at. NEVER deleted
+#                                             (not by remove, not by anything here); a different ledger id or any malformed field refuses.
+# Rule per seed (ordered): (1) a marker, a committed identity of that name, or removal history (.removed-<name>.*) means CONSUMED: the
+# missing marker is persisted from that validated history, THEN the entry is deleted; no add, no key change, whatever the staged keys are.
+# (2) otherwise the guard (run first by reconcile and again by every onboarding) has already finished/rolled back every pending add and
+# removal, so no unresolved attempt exists; a verified-rolled-back attempt left only aborted/<uid> (never proof of onboarding): the seed is
+# retried with a FRESH uid. (3) onboarding is topo_add_prod with seed_src=<name> journaled in the A0 intent; NOAPPLY stops it after A6.
+# (4) after the A6 commit: marker (durable) -> seed entry deleted (durable). Publication happens ONCE afterwards (topo_apply_all).
+# Partial pass: seeds are processed in name order and committed one by one (each commit durable + journaled + consumed). The first failure
+# stops the pass with non-zero status BEFORE any publication; earlier commits stay (pending A6 records) and are published, with
+# everything else, by the next reconcile. There is NO all-or-nothing claim across seeds. Capacity/shape/key problems refuse before any
+# cluster effect and before any marker is written.
+# ---------------------------------------------------------------------------------------------------------------------------------
+SEED_NAMES=()
+topo_seed_scan() {
+  SEED_NAMES=()
+  local d b f
+  [ -e "$SEED_DIR" ] || [ -L "$SEED_DIR" ] || return 0
+  { [ -d "$SEED_DIR" ] && [ ! -L "$SEED_DIR" ]; } || { tlog "seed state is not a plain directory; refusing"; return 1; }
+  for d in "$SEED_DIR"/* "$SEED_DIR"/.[!.]*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    b=$(basename "$d")
+    { [ -d "$d" ] && [ ! -L "$d" ] && [[ $b =~ $NAME_RE ]] && ! [[ $b =~ $RESERVED_RE ]]; } || { tlog "unknown or malformed seed entry '$b'; refusing"; return 1; }
+    f=$d/authorized_keys
+    { [ -f "$f" ] && [ ! -L "$f" ] && [ "$(find "$d" -mindepth 1 -maxdepth 1 | wc -l)" = 1 ]; } || { tlog "seed entry '$b' must hold exactly one regular authorized_keys file; refusing"; return 1; }
+    topo_norm_keys "$f" >/dev/null || { tlog "seed entry '$b': authorized_keys must hold 1..16 unique plain ssh-ed25519/ssh-rsa keys (no options); refusing"; return 1; }
+    SEED_NAMES+=("$b")
+  done
+  [ "${#SEED_NAMES[@]}" -le "$MAX_IDENTITIES" ] || { tlog "more than $MAX_IDENTITIES seed entries; refusing"; return 1; }
+}
+
+topo_seed_markers_validate() {
+  local led f b
+  [ -e "$SEEDC" ] || [ -L "$SEEDC" ] || return 0
+  { [ -d "$SEEDC" ] && [ ! -L "$SEEDC" ]; } || { tlog "seed.consumed is not a plain directory; refusing"; return 1; }
+  led=$(topo_ledger_id) || return 1
+  for f in "$SEEDC"/* "$SEEDC"/.[!.]*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    b=$(basename "$f")
+    { [ -f "$f" ] && [ ! -L "$f" ] && [[ $b =~ $NAME_RE ]] && [ "$(pend_get "$f" ledger 2>/dev/null)" = "$led" ] && [ "$(pend_get "$f" name 2>/dev/null)" = "$b" ] \
+      && [[ $(pend_get "$f" key_sha256 2>/dev/null) =~ ^[0-9a-f]{64}$ ]] && [[ $(pend_get "$f" uid 2>/dev/null) =~ ^[1-9][0-9]{4,9}$ ]] \
+      && [[ $(pend_get "$f" gen 2>/dev/null) =~ ^[0-9a-f]{24}$ ]] && [[ $(pend_get "$f" op 2>/dev/null) =~ ^[0-9a-f]{24}$ ]] \
+      && [[ $(pend_get "$f" source 2>/dev/null) =~ ^(commit|history|tombstone)$ ]] && [[ $(pend_get "$f" consumed_at 2>/dev/null) =~ ^[0-9]+$ ]]; } \
+      || { tlog "seed consumption marker '$b' is corrupt or from another ledger; refusing"; return 1; }
+  done
+}
+
+# committed/removal history of a name -> H_uid H_gen H_op H_src. 0 found, 1 none, 2 unreadable/corrupt (refuse)
+topo_seed_hist() {   # name
+  local n=$1 d x f pf
+  H_uid=; H_gen=; H_op=; H_src=
+  d=$TOPO_STATE/ident/$n
+  if [ -e "$d" ] || [ -L "$d" ]; then
+    { [ -d "$d" ] && [ ! -L "$d" ]; } || return 2
+    H_src=history
+  else
+    d=
+    for x in "$TOPO_STATE"/ident/.removed-"$n".*; do
+      [ -e "$x" ] || [ -L "$x" ] || continue
+      { [ -d "$x" ] && [ ! -L "$x" ]; } || return 2
+      d=$x; break
+    done
+    [ -n "$d" ] || return 1
+    H_src=tombstone
+  fi
+  for f in uid gen op; do [ -f "$d/$f" ] && [ ! -L "$d/$f" ] || return 2; done
+  H_uid=$(cat "$d/uid") && H_gen=$(cat "$d/gen") && H_op=$(cat "$d/op") || return 2
+  { [[ $H_uid =~ ^[1-9][0-9]{4,9}$ ]] && [[ $H_gen =~ ^[0-9a-f]{24}$ ]] && [[ $H_op =~ ^[0-9a-f]{24}$ ]]; } || return 2
+  pf=$TOPO_STATE/pending/$n.add
+  if [ "$H_src" = history ] && [ -f "$pf" ] && [ "$(pend_get "$pf" seed_src 2>/dev/null)" = "$n" ] && [ "$(pend_get "$pf" op 2>/dev/null)" = "$H_op" ]; then H_src=commit; fi
+  return 0
+}
+
+topo_seed_retire() {   # name : delete the (already consumed) seed entry durably
+  { rm -rf "${SEED_DIR:?}/${1:?}" && sync; } || { tlog "cannot delete consumed seed entry $1; it stays and is retried"; return 1; }
+}
+
+# persist the marker from the validated history in H_*, THEN delete the entry. Never overwrites a marker.
+topo_seed_consume() {   # name
+  local n=$1 ksha led
+  topo_seed_hist "$n" || { tlog "seed $n: committed/removal history unreadable; seed retained"; return 1; }
+  ksha=$(topo_norm_keys "$SEED_DIR/$n/authorized_keys" | sha256sum | cut -c1-64) && led=$(topo_ledger_id) && [ -n "$ksha" ] || return 1
+  if [ ! -e "$SEEDC/$n" ] && [ ! -L "$SEEDC/$n" ]; then
+    { mkdir -p "$SEEDC" && chmod 0700 "$SEEDC" \
+      && printf 'ledger=%s\nname=%s\nkey_sha256=%s\nuid=%s\ngen=%s\nop=%s\nsource=%s\nconsumed_at=%s\n' "$led" "$n" "$ksha" "$H_uid" "$H_gen" "$H_op" "$H_src" "$(topo_now)" \
+         | durable_write "$SEEDC/$n"; } || { tlog "cannot persist the consumption marker for seed $n; seed retained for retry"; return 1; }
+  fi
+  topo_seed_markers_validate || return 1
+  topo_seed_retire "$n"
+}
+
+topo_seed_pass() {
+  local n cnt rc
+  local -a marked=() hist=() todo=()
+  topo_seed_scan || return 1
+  [ "${#SEED_NAMES[@]}" -gt 0 ] || return 0
+  topo_seed_markers_validate || return 1
+  # classification and capacity are read-only: every refusal below happens before any marker, cluster call or UID reservation
+  for n in "${SEED_NAMES[@]}"; do
+    if [ -e "$SEEDC/$n" ]; then marked+=("$n"); continue; fi
+    topo_seed_hist "$n"; rc=$?
+    case $rc in 0) hist+=("$n");; 1) todo+=("$n");; *) tlog "seed $n: history unreadable/corrupt; refusing"; return 1;; esac
+  done
+  cnt=$(find "$TOPO_STATE/ident" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l) || return 1
+  [ $((cnt + ${#todo[@]})) -le "$MAX_IDENTITIES" ] || { tlog "seed capacity: $cnt identities + ${#todo[@]} new seeds exceed $MAX_IDENTITIES; nothing onboarded"; return 1; }
+  for n in "${marked[@]}"; do topo_seed_retire "$n" || return 1; done
+  for n in "${hist[@]}"; do topo_seed_consume "$n" || return 1; done
+  [ "${#todo[@]}" -gt 0 ] || return 0
+  if [ "$ROT_PENDING" != 0 ]; then
+    tlog "rotation/revocation intent committed but unpublished: seed onboarding deferred to the next reconcile (nothing admitted)"
+    return 0
+  fi
+  for n in "${todo[@]}"; do
+    SEED_SRC=$n; NOAPPLY=1
+    topo_add_prod "$n" "$SEED_DIR/$n/authorized_keys"; rc=$?
+    SEED_SRC=; NOAPPLY=0
+    [ "$rc" -eq 0 ] || { tlog "seed onboarding of $n failed: seed retained, nothing published in this pass (earlier commits of this pass stay journaled and publish on the next reconcile)"; return 1; }
+    topo_seed_consume "$n" || return 1
+  done
+}
+
+# public `reconcile`: guard, seed pass (commits only, no publication), then ONE coherent publication of everything.
+topo_reconcile() {
+  topo_guard || return 1
+  topo_seed_pass || return 1
+  topo_apply_all
+}
+
 # ONE host-wide bounded lock, taken once per public entry (add/remove/reconcile) and held across validation + uid reservation,
 # pending-removal recovery, durable state mutation and cluster publication. Internal functions never take it (no nested-lock
 # deadlock). Fail closed: if the lock cannot be created/acquired within LOCK_WAIT seconds nothing runs. It is released when the
@@ -1511,6 +1656,6 @@ case "${1:-}" in
     else tlog "usage: add NAME AUTHORIZED_KEYS"; exit 64; fi;;
   remove) shift; [ $# -eq 1 ] || { tlog "usage: remove NAME"; exit 64; }; topo_locked topo_remove "$1";;
   rotate) shift; [ $# -eq 1 ] || { tlog "usage: rotate NAME"; exit 64; }; topo_locked topo_rotate "$1";;
-  reconcile) topo_locked topo_apply_all;;
+  reconcile) topo_locked topo_reconcile;;
   *) tlog "usage: add|remove|rotate|reconcile"; exit 64;;
 esac
