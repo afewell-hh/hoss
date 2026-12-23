@@ -51,6 +51,21 @@ jobs:
       - name: Classify Claude failure without exposing execution output
         if: ${{ failure() && steps.claude.outcome == 'failure' }}
         timeout-minutes: 1
+        # Apply before the shell process starts, not only inside the Python
+        # command: the failed agent may have updated subsequent-step environment.
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+          PATH: /usr/bin:/bin
+          LD_PRELOAD: ''
+          LD_LIBRARY_PATH: ''
+          LD_AUDIT: ''
+          GLIBC_TUNABLES: ''
+          GCONV_PATH: ''
+          LOCPATH: ''
+          BASH_ENV: ''
+          ENV: ''
+          LANG: C
+          LC_ALL: C
         shell: /bin/bash --noprofile --norc -p {0}
         run: |
           /usr/bin/env -i RUNNER_TEMP="$RUNNER_TEMP" /usr/bin/python3 -I - <<'PY'

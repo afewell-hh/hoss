@@ -83,6 +83,19 @@ class SafeDiagnostic(unittest.TestCase):
             self.assertEqual(NS["classify"]([{"type": "result", "is_error": True, "errors": [{"unexpected": "SENSITIVE"}]}]), "unknown")
         self.assertEqual(output.getvalue(), "")
 
+    def test_shell_launch_has_defensive_step_environment(self):
+        # Configuration check only: no native loader payload is built or run.
+        step = WORKFLOW.read_text().split("- name: Classify Claude failure", 1)[1]
+        launch, body = step.split("        run: |", 1)
+        self.assertIn("        env:\n", launch)
+        for variable in ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH", "BASH_ENV", "ENV"):
+            self.assertIn(f"          {variable}: ''\n", launch)
+        self.assertIn("          RUNNER_TEMP: ${{ runner.temp }}\n", launch)
+        self.assertIn("          PATH: /usr/bin:/bin\n", launch)
+        self.assertIn("          LC_ALL: C\n", launch)
+        self.assertIn("shell: /bin/bash --noprofile --norc -p {0}", launch)
+        self.assertIn('/usr/bin/env -i RUNNER_TEMP="$RUNNER_TEMP" /usr/bin/python3 -I -', body)
+
 
 if __name__ == "__main__":
     unittest.main()
