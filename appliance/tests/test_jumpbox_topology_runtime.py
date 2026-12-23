@@ -159,6 +159,12 @@ def setup_with_evidence(state, boot, cleanup, write, restore):
 
 def absent(kind, ref, runner=sh):
     """True = verified absent; False = exists. Any other failure (daemon down, permission) raises: a failed query is NOT absence."""
+    if kind == "network":
+        # `network inspect` error wording varies by CLI version: use a SUCCESSFUL listing and exact-name membership instead.
+        r = runner("docker", "network", "ls", "--format", "{{.Name}}", timeout=60)
+        if r.returncode != 0:
+            raise QueryFailed(f"network ls for {ref}")
+        return ref not in r.stdout.decode().split()
     r = runner("docker", kind, "inspect", ref, timeout=60)
     if r.returncode == 0:
         return False
@@ -237,6 +243,15 @@ class TopologyFixtureWiring(unittest.TestCase):
         self.assertFalse(absent("container", "x", runner=lambda *a, **k: self.R(0, b"[{}]")))
         with self.assertRaises(QueryFailed):
             absent("container", "x", runner=lambda *a, **k: self.R(1, b"", b"Cannot connect to the Docker daemon"))
+
+    def test_absent_network_uses_exact_name_listing(self):
+        ls = lambda out, rc=0: (lambda *a, **k: self.R(rc, out, b"whatever wording"))
+        self.assertFalse(absent("network", "net-a", runner=ls(b"bridge\nnet-a\nhost\n")))
+        self.assertTrue(absent("network", "net-a", runner=ls(b"bridge\nhost\n")))
+        self.assertTrue(absent("network", "net-a", runner=ls(b"")))
+        self.assertTrue(absent("network", "net-a", runner=ls(b"net-a2\nxnet-a\nnet\n")))   # similar names are not the same network
+        with self.assertRaises(QueryFailed):
+            absent("network", "net-a", runner=ls(b"", 1))                                   # failed listing is never absence
 
     def test_reaper_deletes_only_label_enumerated_objects_and_verifies(self):
         calls, state = [], {"container": ["c1", "c2"], "network": ["n1"], "volume": [], "image": ["i1"]}
