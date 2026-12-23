@@ -645,6 +645,67 @@ class AuxSupervision(Live):
         self.assertFalse(alive(pid))
 
 
+class OrphanReapOrdering(unittest.TestCase):
+    """Mocked OS return ordering for the PID-1 orphan loop: an owned leader is only PEEKED (WNOWAIT), its own group is cleaned while it is
+    still unreaped, it is then reaped by exact pid, and only then is admission released. Unowned/aux orphans are reaped by exact pid."""
+
+    class R:
+        def __init__(self, pid): self.si_pid = pid
+
+    def make(self, owned, aux_pid=None):
+        b = object.__new__(B.Broker)
+        b.children, b.aux, b._stop, b.reap_orphans = {}, None, False, True
+        self.events = []
+        b._finish = lambda rec, st: (self.events.append(("finish", rec.pid, st)), b.children.pop(rec.pid, None))
+        b._killpg = lambda rec, sig: self.events.append(("killpg", rec.pid, sig))
+        b._aux_check = lambda: None
+        for pid in owned:
+            b.children[pid] = mock.Mock(pid=pid)
+        if aux_pid:
+            b.aux = mock.Mock(pid=aux_pid, returncode=None)
+        return b
+
+    def run_reap(self, b, queue):
+        q = list(queue)
+
+        def waitid(idtype, _id, opts):
+            self.events.append(("waitid", idtype, bool(opts & os.WNOWAIT)))
+            if idtype == os.P_PID:
+                return None            # owned-leader pass: nothing exited yet
+            return self.R(q[0]) if q else None
+
+        def waitpid(pid, opts):
+            self.events.append(("waitpid", pid))
+            self.assertEqual(pid, q.pop(0), "only the peeked pid may be reaped (never wildcard)")
+            return pid, 0
+        with mock.patch.object(B.os, "waitid", waitid), mock.patch.object(B.os, "waitpid", waitpid):
+            b._reap()
+
+    def test_owned_leader_group_cleaned_before_reap_and_release_after(self):
+        b = self.make([501])
+        self.run_reap(b, [501])
+        ev = [e for e in self.events if e[0] in ("killpg", "waitpid", "finish")]
+        self.assertEqual([e[0] for e in ev], ["killpg", "waitpid", "finish"])
+        self.assertEqual(ev[0][1:], (501, B.signal.SIGKILL))
+        self.assertNotIn(501, b.children)
+        self.assertTrue(all(e[2] for e in self.events if e[0] == "waitid" and e[1] == os.P_ALL))   # peeks never reap
+
+    def test_unowned_and_aux_orphans_reaped_by_exact_pid_without_signals_or_release(self):
+        b = self.make([501], aux_pid=700)
+        self.run_reap(b, [999, 700])
+        self.assertEqual([e for e in self.events if e[0] in ("killpg", "finish")], [])
+        self.assertEqual([e[1] for e in self.events if e[0] == "waitpid"], [999, 700])
+        self.assertTrue(b._stop)
+        self.assertEqual(b.aux.returncode, 0)
+        self.assertIn(501, b.children)       # unrelated owned child untouched
+
+    def test_mixed_order_owned_then_unowned(self):
+        b = self.make([501])
+        self.run_reap(b, [999, 501])
+        kinds = [e[0] for e in self.events if e[0] in ("killpg", "waitpid", "finish")]
+        self.assertEqual(kinds, ["waitpid", "killpg", "waitpid", "finish"])
+
+
 class FrontHarnessBookkeeping(unittest.TestCase):
     """Docker-free checks of the frontend runtime harness' cleanup ownership rules (CODE 5016783185) and ssh argv."""
 

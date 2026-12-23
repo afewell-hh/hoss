@@ -374,6 +374,16 @@ class Broker:
             if a.returncode is not None:
                 return
 
+    def _reap_owned(self, pid, rec):
+        """Owned leader exited but is still UNREAPED (its pgid is reserved): clean only its own group, reap exactly this pid, and only
+        then release admission."""
+        self._killpg(rec, signal.SIGKILL)
+        try:
+            _, st = os.waitpid(pid, 0)
+        except ChildProcessError:
+            st = 0
+        self._finish(rec, st)
+
     def _reap(self):
         self._aux_check()
         for pid, rec in list(self.children.items()):
@@ -384,28 +394,27 @@ class Broker:
                 continue
             if r is None:
                 continue
-            self._killpg(rec, signal.SIGKILL)    # leader exited (not yet reaped, pgid still reserved): remove leftovers
-            try:
-                _, st = os.waitpid(pid, 0)
-            except ChildProcessError:
-                st = 0
-            self._finish(rec, st)
-        if self.reap_orphans:            # PID 1 duty: reap re-parented orphans, never the owned children's accounting
+            self._reap_owned(pid, rec)
+        if self.reap_orphans:            # PID 1 duty: reap re-parented orphans; owned leaders are never reaped before group cleanup
             while True:
                 try:
-                    pid, st = os.waitpid(-1, os.WNOHANG)
+                    r = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)   # peek only: nothing is reaped here
                 except ChildProcessError:
                     break
-                if pid == 0:
+                if r is None or not r.si_pid:
                     break
+                pid = r.si_pid
+                rec = self.children.get(pid)
+                if rec is not None:
+                    self._reap_owned(pid, rec)
+                    continue
+                try:
+                    _, st = os.waitpid(pid, 0)      # reap exactly the peeked pid (auxiliary or unowned orphan)
+                except ChildProcessError:
+                    continue
                 if self.aux is not None and pid == self.aux.pid:
                     self.aux.returncode = os.waitstatus_to_exitcode(st)
                     self._stop = True
-                    continue
-                rec = self.children.get(pid)
-                if rec:
-                    self._killpg(rec, signal.SIGKILL)   # same group cleanup as the owned-child path before the slot is released
-                    self._finish(rec, st)
 
     def poll(self, timeout=0.1):
         for key, _ in self.sel.select(timeout):
