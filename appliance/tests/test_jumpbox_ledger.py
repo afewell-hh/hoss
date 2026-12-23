@@ -2581,7 +2581,19 @@ class SeedOnboarding(unittest.TestCase):
         self.assertEqual(self.pend_files(), ["alice.add"])
         if phase:   # lost phase acknowledgement: the rename commit is visible, the journal still says an earlier phase
             pf = self.sp("pending", "alice.add")
-            open(pf, "w").write(re.sub(r"(?m)^phase=A6$", "phase=" + phase, open(pf).read()))
+            with open(pf) as f:          # read and CLOSE first: open(pf, "w") truncates before an inner read would run
+                orig = f.read()
+            self.assertEqual(len(re.findall(r"(?m)^phase=.*$", orig)), 1, orig)
+            self.assertEqual(len(re.findall(r"(?m)^phase=A6$", orig)), 1, orig)
+            self.assertEqual({k: self.rd("ident", "alice", k) for k in ("uid", "gen", "op")},
+                             {k: re.search(r"(?m)^%s=(.*)$" % k, orig).group(1) for k in ("uid", "gen", "op")})
+            mod = re.sub(r"(?m)^phase=A6$", "phase=" + phase, orig)
+            self.assertEqual([a for a, b in zip(orig.split("\n"), mod.split("\n")) if a != b], ["phase=A6"])
+            self.assertEqual(len(orig.split("\n")), len(mod.split("\n")))
+            open(pf + ".tmp", "w").write(mod)
+            os.replace(pf + ".tmp", pf)
+            with open(pf) as f:
+                self.assertEqual(f.read(), mod)
         return {k: self.rd("ident", "alice", k) for k in ("uid", "gen", "op", "authorized_keys")}
 
     def _repair_flow(self, phase):
