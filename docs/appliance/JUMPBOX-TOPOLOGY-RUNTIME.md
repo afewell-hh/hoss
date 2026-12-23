@@ -12,7 +12,7 @@ HOSS_TOPO_RUNTIME=1 HOSS_TOPO_HHFCTL=/path/to/verified/hhfctl [HOSS_TOPO_EVIDENC
 
 Tools: docker >= 26, bash, jq, flock, ssh, ssh-keygen, kubectl v1.37.3 on PATH (sha256 pinned in `test_jumpbox_backend_runtime.KUBECTL_SHA256`),
 hhfctl v0.148.2 binary (sha256 `36fb8aa8…afc3f`, checked). Opted in, a missing tool/image/cluster FAILS.
-Expected: 5 runtime tests + 17 Docker-free wiring tests, 0 skipped (`evidence.tests` lists each runtime test). CI should assert that count.
+Expected: runtime tests 01-06 (+ the 99 summary) plus the Docker-free wiring tests, 0 skipped (`evidence.tests` lists each runtime test). CI should assert that count.
 
 Covered: two identities added through the real CLI; real kubelet readiness (shipped TCP probes); one whole `front-bundle`; reconcile is a
 no-op when unchanged; shipped front at replicas 0 until the fixture scales it to 1; real SSH through the front to each backend (distinct uid,
@@ -28,6 +28,17 @@ query is never absence. `evidence.json` (+ `.cleanup.json`) holds hashes, IDs an
 invalid id or pre-existing objects with that label refuse without deleting anything. Evidence is written on setup failure and on cleanup
 failure too (error class only, whitelisted keys); the original error is never masked and absence is never claimed for unowned/unverified state.
 Rollback: delete the test file and this doc.
+
+## Removal/replacement lifecycle (test_06)
+
+After test_01-05 the fixture (a) writes a bounded own-home marker for the remaining identity (alice) over the real front, (b) opens one
+benign, self-expiring (`sleep`, <= 90 s) SSH session per identity, (c) removes bob through the public `hoss-topology remove`, then checks:
+both sessions end within 120 s (the front is recycled, so every session drops: the documented contract); every old front/backend Pod uid and
+container ID is gone and the replacements are exactly alice's backend plus one new front (bob's backend absent); the bundle names only
+alice; alice reconnects through the replacement front with her marker intact; bob is refused; and `hoss-topology add carol 20002 ...` (the
+retired UID) is refused as "reserved" without changing identity state or Pods. Evidence key `lifecycle` holds booleans, seconds, Pod uids,
+12-hex container IDs and bundle hashes only. Sessions are killed in cleanup on success and failure. Not covered: invalid-credential case,
+credential revocation/refresh/audit, installer/offline/reboot, eight-user capacity. Unrun until the lead executes it.
 
 ## PID-namespace proof (test_05)
 

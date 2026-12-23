@@ -5,7 +5,7 @@ UNRUN by the implementer (the agent job denies python/docker); the lead runs it 
         timeout --kill-after=20s 1800s python3 -m unittest -f -v test_jumpbox_topology_runtime
     tools: docker (>=26), bash, jq, flock, ssh, ssh-keygen, the digest-verified static kubectl v1.37.3 on PATH, and the verified hhfctl v0.148.2
     binary (sha256 HHFCTL_SHA256) at HOSS_TOPO_HHFCTL. When opted in a missing tool, image or cluster FAILS (never skips).
-    Expected result when opted in: 5 runtime tests + 17 Docker-free wiring tests, 0 skipped. The evidence JSON lists every runtime test.
+    Expected result when opted in: runtime tests 01-06 (+ the 99 summary) plus the Docker-free wiring tests, 0 skipped. The evidence JSON lists every runtime test.
     Optional HOSS_TOPO_RUN_ID=<10 lowercase hex> lets CI pre-record ownership (default: random). It is validated before any docker call;
     an invalid value, or pre-existing objects already carrying that label, refuse without deleting anything. Evidence (+ .cleanup.json) is also
     written when setUpClass or cleanup fails (exception class only, whitelisted keys); the original failure is always the one raised.
@@ -61,7 +61,8 @@ FRONT_CAPEFF = "00000000000400e1"     # CHOWN SETUID SETGID SYS_CHROOT KILL
 BACKEND_CAPEFF = "00000000000400c1"   # CHOWN SETUID SETGID SYS_CHROOT
 RUNTIME_TESTS = ("test_01_add_two_identities_publish_whole_bundle", "test_02_reconcile_is_idempotent",
                  "test_03_enable_front_and_route_ssh_to_distinct_backends", "test_04_isolation_configured_and_actual",
-                 "test_05_pid_namespaces_per_identity", "test_99_all_runtime_checks_ran")
+                 "test_05_pid_namespaces_per_identity", "test_06_remove_replaces_all_pods_and_retires_uid",
+                 "test_99_all_runtime_checks_ran")
 
 
 class _Deadline(Exception):
@@ -72,7 +73,7 @@ RUN_ID_RE = re.compile(r"[0-9a-f]{10}")
 # Only these top-level keys can ever reach the evidence files (hashes/IDs/outcomes; never keys, tokens, kubeconfigs or bundle bytes).
 EVIDENCE_KEYS = frozenset({"schema", "installed", "run", "base", "k3s_image", "k3s_image_id", "kubectl_sha256", "hhfctl_sha256", "hashes",
                            "tests", "created_container_ids", "limits", "source", "setup", "setup_complete", "outcome", "cleanup",
-                           "bundle_sha256", "backend_pods_ready", "ssh_identities", "isolation", "pid_namespaces", "front_ssh_wait"})
+                           "bundle_sha256", "backend_pods_ready", "ssh_identities", "isolation", "pid_namespaces", "front_ssh_wait", "lifecycle"})
 
 
 def resolve_run_id(env=None):
@@ -307,6 +308,84 @@ def check_pidns_boundary(front, backends, control, observed):
             "operators": {op: {"backend": be, "ns": seen} for op, (be, seen) in observed.items()}, "distinct": True}
 
 
+SESSION_SECS = 90          # a benign `sleep` session never outlives this, whatever happens to the test
+CONTAINER_ID_RE = re.compile(r"^[a-z0-9]+://([0-9a-f]{12,128})$")
+
+
+def summarize_pods(pods):
+    """{pod name: pod object} -> {name: {"uid": metadata.uid, "containers": sorted 12-hex container IDs}}. Allowlisted IDs only; the
+    containerID scheme prefix is stripped and anything not well-formed is refused (never echoed)."""
+    out = {}
+    for name, p in pods.items():
+        cs = []
+        for c in (p.get("status") or {}).get("containerStatuses") or []:
+            m = CONTAINER_ID_RE.match(c.get("containerID") or "")
+            if not m:
+                raise AssertionError("pod container ID missing or malformed")
+            cs.append(m.group(1)[:12])
+        out[name] = {"uid": p["metadata"]["uid"], "containers": sorted(cs)}
+    return out
+
+
+def check_replacement(old_front, new_front, old_backend, new_backend, removed, kept):
+    """Removal/replacement lifecycle (pure). removed/kept: backend pod names. Every OLD front/backend Pod and container identity must be gone
+    (new uid + disjoint container IDs for survivors, absent for the removed backend) and the replacements must be exactly the expected set."""
+    if set(old_backend) != set(removed) | set(kept):
+        raise AssertionError("old backend inventory does not match the removed+kept identities")
+    if set(new_backend) != set(kept):
+        raise AssertionError("replacement backend set is not exactly the remaining identities")
+    for name in removed:
+        if name in new_backend:
+            raise AssertionError("removed identity's backend Pod still exists")
+    old_ids = {v["uid"] for v in list(old_front.values()) + list(old_backend.values())}
+    old_ctr = {c for v in list(old_front.values()) + list(old_backend.values()) for c in v["containers"]}
+    if not old_ctr or not all(v["containers"] for v in list(old_front.values()) + list(old_backend.values())):
+        raise AssertionError("old inventory lacks container IDs")
+    if len(new_front) != 1:
+        raise AssertionError("expected exactly one replacement front Pod")
+    for name, v in list(new_front.items()) + list(new_backend.items()):
+        if not v["containers"]:
+            raise AssertionError("replacement Pod has no container ID")
+        if v["uid"] in old_ids or set(v["containers"]) & old_ctr:
+            raise AssertionError("a replacement reuses an old Pod or container identity")
+    return {"old_front": old_front, "new_front": new_front, "old_backend": old_backend, "new_backend": new_backend,
+            "removed": sorted(removed), "kept": sorted(kept), "all_old_identities_gone": True}
+
+
+def session_argv(key, kh, ip, user, secs=SESSION_SECS):
+    """Benign, self-expiring session: prints a marker line then sleeps at most `secs`. Keepalives make a dropped front visible quickly."""
+    a = ssh_argv(key, kh, ip, user, f"echo SESSION-UP; exec sleep {int(secs)}")
+    return a[:1] + ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"] + a[1:]
+
+
+def wait_session_up(proc, secs, select_mod=None):
+    """True when the session printed exactly its marker line within `secs`."""
+    import select as _select
+    sm = select_mod or _select
+    r, _, _ = sm.select([proc.stdout], [], [], secs)
+    return bool(r) and proc.stdout.readline().strip() == "SESSION-UP"
+
+
+def wait_session_end(proc, secs, sleep=time.sleep, clock=time.monotonic):
+    """(ended, seconds): polls proc until it exits or `secs` elapse. Never blocks past the deadline."""
+    t0 = clock()
+    while clock() - t0 < secs:
+        if proc.poll() is not None:
+            return True, round(clock() - t0, 1)
+        sleep(1)
+    return proc.poll() is not None, round(clock() - t0, 1)
+
+
+def kill_sessions(procs):
+    for p in procs:
+        try:
+            if p.poll() is None:
+                p.kill()
+            p.wait(10)
+        except Exception:
+            pass
+
+
 def kv(text):
     out = {}
     for line in text.splitlines():
@@ -390,6 +469,99 @@ class TopologyFixtureWiring(unittest.TestCase):
             check_pidns_boundary("10", be, "9", {"alice": ("hjb-alice-20001", "12")})   # alice landed in bob's backend
         with self.assertRaises(AssertionError):
             check_pidns_boundary("10", be, "9", {"alice": ("missing", "11")})
+
+    # ---- removal/replacement lifecycle helpers (Docker-free)
+    @staticmethod
+    def pod(uid, ids):
+        return {"metadata": {"uid": uid}, "status": {"containerStatuses": [{"containerID": "containerd://" + i} for i in ids]}}
+
+    def test_summarize_pods_allowlists_ids_and_refuses_malformed(self):
+        s = summarize_pods({"p": self.pod("u1", ["b" * 64, "a" * 64])})
+        self.assertEqual(s, {"p": {"uid": "u1", "containers": ["a" * 12, "b" * 12]}})
+        for bad in ("", "nonsense", "containerd://XYZ", "containerd://abc"):
+            with self.assertRaises(AssertionError):
+                summarize_pods({"p": {"metadata": {"uid": "u"}, "status": {"containerStatuses": [{"containerID": bad}]}}})
+        self.assertEqual(summarize_pods({"p": {"metadata": {"uid": "u"}}}), {"p": {"uid": "u", "containers": []}})
+
+    def lifecycle_fixture(self):
+        c = lambda ch: [ch * 12]
+        old_f = {"f-old": {"uid": "uf0", "containers": c("1")}}
+        old_b = {"hjb-alice-20001": {"uid": "ua0", "containers": c("2")}, "hjb-bob-20002": {"uid": "ub0", "containers": c("3")}}
+        new_f = {"f-new": {"uid": "uf1", "containers": c("4")}}
+        new_b = {"hjb-alice-20001": {"uid": "ua1", "containers": c("5")}}
+        return old_f, new_f, old_b, new_b
+
+    def test_check_replacement_accepts_full_replacement_and_rejects_every_survivor(self):
+        of, nf, ob, nb = self.lifecycle_fixture()
+        out = check_replacement(of, nf, ob, nb, ["hjb-bob-20002"], ["hjb-alice-20001"])
+        self.assertTrue(out["all_old_identities_gone"])
+        rm, kp = ["hjb-bob-20002"], ["hjb-alice-20001"]
+        bad = {
+            "removed backend survives": (of, nf, ob, dict(nb, **{"hjb-bob-20002": {"uid": "ub1", "containers": ["6" * 12]}})),
+            "kept backend same pod uid": (of, nf, ob, {"hjb-alice-20001": {"uid": "ua0", "containers": ["5" * 12]}}),
+            "kept backend same container": (of, nf, ob, {"hjb-alice-20001": {"uid": "ua1", "containers": ["2" * 12]}}),
+            "front same pod": (of, {"f-old": {"uid": "uf0", "containers": ["4" * 12]}}, ob, nb),
+            "front same container": (of, {"f-new": {"uid": "uf1", "containers": ["1" * 12]}}, ob, nb),
+            "two fronts": (of, dict(nf, x={"uid": "ux", "containers": ["7" * 12]}), ob, nb),
+            "no front": (of, {}, ob, nb),
+            "replacement without container ids": (of, nf, ob, {"hjb-alice-20001": {"uid": "ua1", "containers": []}}),
+            "unexpected extra backend": (of, nf, ob, dict(nb, **{"hjb-carol-20003": {"uid": "uc", "containers": ["8" * 12]}})),
+        }
+        for label, (a, b, c, d) in bad.items():
+            with self.subTest(label), self.assertRaises(AssertionError):
+                check_replacement(a, b, c, d, rm, kp)
+        with self.assertRaises(AssertionError):      # old inventory not matching the claimed identities
+            check_replacement(of, nf, {"hjb-alice-20001": ob["hjb-alice-20001"]}, nb, rm, kp)
+        with self.assertRaises(AssertionError):      # old inventory without container IDs cannot prove anything
+            check_replacement(of, nf, {k: {"uid": v["uid"], "containers": []} for k, v in ob.items()}, nb, rm, kp)
+
+    def test_session_argv_is_benign_bounded_and_strict(self):
+        a = session_argv("/k", "/kh", "1.2.3.4", "alice")
+        self.assertEqual(a[0], "ssh")
+        self.assertIn("StrictHostKeyChecking=yes", a)
+        self.assertIn("ServerAliveInterval=5", a)
+        self.assertEqual(a[-1], f"echo SESSION-UP; exec sleep {SESSION_SECS}")
+        self.assertLessEqual(SESSION_SECS, 120)
+
+    def test_wait_session_end_is_bounded_and_reports_state(self):
+        class P:
+            def __init__(self, ends_at, t): self.ends_at, self.t = ends_at, t
+            def poll(self): return 0 if self.t[0] >= self.ends_at else None
+        t = [0.0]
+        sleep = lambda s: t.__setitem__(0, t[0] + s)
+        self.assertEqual(wait_session_end(P(3, t), 10, sleep=sleep, clock=lambda: t[0]), (True, 3.0))
+        t[0] = 0.0
+        ended, secs = wait_session_end(P(10 ** 6, t), 5, sleep=sleep, clock=lambda: t[0])
+        self.assertFalse(ended)
+        self.assertLessEqual(secs, 6)
+
+    def test_kill_sessions_kills_and_tolerates_errors(self):
+        calls = []
+        class P:
+            def poll(self): return None
+            def kill(self): calls.append("kill")
+            def wait(self, t): calls.append("wait")
+        class Bad(P):
+            def kill(self): raise OSError("x")
+        kill_sessions([Bad(), P()])
+        self.assertEqual(calls, ["kill", "wait"])
+
+    def test_lifecycle_test_wiring_order_scope_and_evidence(self):
+        import inspect
+        body = inspect.getsource(TopologyRuntime.test_06_remove_replaces_all_pods_and_retires_uid)
+        order = [body.index(x) for x in ('self.topo("remove"', "wait_session_end(sess[\"bob\"]", "check_replacement(", "poll_ssh(",
+                                         "cat /home/op/lifecycle.marker; echo uid", 'self.topo("add", "carol"')]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("finally:", body)
+        self.assertLess(body.index("finally:"), body.index("check_replacement("))
+        self.assertIn('self.ev["lifecycle"]', body)
+        self.assertIn("lifecycle", EVIDENCE_KEYS)
+        for banned in ("docker\", \"exec", "kill -", "pkill", "/proc/[", "ps -e", "docker logs", "capture_output", "stderr=subprocess.PIPE"):
+            self.assertNotIn(banned, body, banned)
+        self.assertIn("test_06_remove_replaces_all_pods_and_retires_uid", RUNTIME_TESTS)
+        self.assertLess(RUNTIME_TESTS.index("test_06_remove_replaces_all_pods_and_retires_uid"), RUNTIME_TESTS.index("test_99_all_runtime_checks_ran"))
+        self.assertIn("kill_sessions(", inspect.getsource(TopologyRuntime._cleanup))
+        self.assertIn("session_procs = []", inspect.getsource(TopologyRuntime.setUpClass))
 
     def test_source_mismatch_refused_before_any_mutation(self):
         import inspect
@@ -656,6 +828,7 @@ class TopologyRuntime(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.run_id = cls.reaper = cls.fx = None
+        cls.session_procs = []      # benign SSH sessions started by the lifecycle test; always killed in cleanup
         cls.owned = False           # becomes True only after every collision/ownership preflight passed (nothing created before)
         cls.ev = {"schema": "hoss.topology-runtime-evidence/v1", "installed": False, "run": None, "base": BASE, "k3s_image": K3S_IMAGE,
                   "kubectl_sha256": KUBECTL_SHA256, "hhfctl_sha256": HHFCTL_SHA256, "hashes": {}, "tests": {}, "created_container_ids": [],
@@ -712,6 +885,7 @@ class TopologyRuntime(unittest.TestCase):
 
     @classmethod
     def _cleanup(cls):
+        kill_sessions(getattr(cls, "session_procs", []))
         return cleanup_report(cls.owned, cls.reaper, cls.fx)
 
     # ---------------------------------------------------------------- helpers
@@ -988,6 +1162,80 @@ class TopologyRuntime(unittest.TestCase):
             self.assertEqual(rc, 0, f"{n} namespace probe failed: " + err[-300:])
             observed[n] = (f"hjb-{n}-{u}", parse_pidns(out))
         self.ev["pid_namespaces"] = check_pidns_boundary(front, bes, control, observed)
+
+    def test_06_remove_replaces_all_pods_and_retires_uid(self):
+        """Removal lifecycle through the supported helper. Prerequisites: tests 01-05 (alice+bob admitted, front enabled and routing)."""
+        cls = type(self)
+        alice, bob = IDENTITIES
+        kept, removed = [f"hjb-{alice[0]}-{alice[1]}"], [f"hjb-{bob[0]}-{bob[1]}"]
+        marker = f"hossjb-lifecycle-{cls.run_id}"
+        lc = {}
+        # 0. own-home marker for the remaining identity (bounded slot; written and read back over the real front)
+        rc, out, err = self.ssh("alice", f"umask 077; printf %s {marker} > /home/op/lifecycle.marker && cat /home/op/lifecycle.marker")
+        self.assertEqual((rc, out.strip()), (0, marker), "marker write failed")
+        # 1. one bounded benign session per identity (the removed one must end; the remaining one is observed)
+        sess = {}
+        try:
+            for n, _u in IDENTITIES:
+                p = subprocess.Popen(session_argv(os.path.join(cls.fx, "keys", n), os.path.join(cls.fx, "known_hosts"), cls.ip, n),
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                cls.session_procs.append(p)
+                sess[n] = p
+                self.assertTrue(wait_session_up(p, 30), f"{n} benign session did not come up")
+            old_front = summarize_pods(self.pods("hoss-front", "app=hoss-front"))
+            old_backend = summarize_pods(self.pods("hoss-backend", "app=hoss-backend"))
+            old_sum = type(self).bundle_sha
+            # 2. remove bob through the supported helper (it itself recycles front + ALL backends, verifies gone, then republishes)
+            t0 = time.monotonic()
+            r = self.topo("remove", bob[0])
+            lc["remove_seconds"] = round(time.monotonic() - t0, 1)
+            self.assertEqual(r.returncode, 0, "remove failed:\n" + r.stderr[-800:])
+            # 3. benign sessions end within a deadline (front recycled: every session of every identity drops, per the documented contract)
+            ended_removed, t_removed = wait_session_end(sess["bob"], 120)
+            ended_kept, t_kept = wait_session_end(sess["alice"], 120)
+            lc["removed_session_ended"], lc["removed_session_end_seconds"] = ended_removed, t_removed
+            lc["kept_session_ended"], lc["kept_session_end_seconds"] = ended_kept, t_kept
+            self.assertTrue(ended_removed, "removed identity's session survived the removal")
+            self.assertTrue(ended_kept, "front recycle did not end the remaining identity's session (documented contract)")
+        finally:
+            kill_sessions(list(sess.values()))
+        # 4. old Pod/container identities are gone; replacements are exactly the remaining identity + one new front
+        self.until("replacement front Deployment ready", lambda: self.kc("get", "deployment", "hoss-front", "-n", "hoss-front", "-o",
+                                                                          "jsonpath={.status.readyReplicas}").stdout.strip() == b"1", 240)
+        self.until("replacement backend ready", lambda: all(
+            c.get("ready") for p in self.pods("hoss-backend", "app=hoss-backend").values() for c in p["status"].get("containerStatuses", [])) and
+            sorted(self.pods("hoss-backend", "app=hoss-backend")) == kept, 240)
+        new_front = summarize_pods(self.pods("hoss-front", "app=hoss-front"))
+        new_backend = summarize_pods(self.pods("hoss-backend", "app=hoss-backend"))
+        lc["pods"] = check_replacement(old_front, new_front, old_backend, new_backend, removed, kept)
+        import base64
+        raw = base64.b64decode(self.kcj("get", "secret", "front-bundle", "-n", "hoss-front")["data"]["bundle.json"])
+        self.assertEqual([(i["name"], i["uid"]) for i in json.loads(raw)["identities"]], [alice])
+        new_sum = hashlib.sha256(raw).hexdigest()
+        self.assertNotEqual(new_sum, old_sum)
+        lc["bundle_sha256_before"], lc["bundle_sha256_after"] = old_sum, new_sum
+        # 5. remaining identity reconnects through the replacement front; its own-home marker is intact; the removed one is refused
+        t0 = time.monotonic()
+        ok, attempts, last_rc, last_cat = poll_ssh(lambda: self.ssh("alice", "true"), 180, 5)
+        lc["reconnect"] = {"ok": ok, "attempts": attempts, "last_category": last_cat, "seconds": round(time.monotonic() - t0, 1)}
+        self.assertTrue(ok, f"remaining identity could not reconnect (attempts={attempts}, last_category={last_cat})")
+        rc, out, err = self.ssh("alice", "cat /home/op/lifecycle.marker; echo uid=$(id -u)")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.split(), [marker, f"uid={alice[1]}"])
+        lc["marker_intact"] = True
+        rc, out, err = self.ssh("bob", "true")
+        lc["removed_identity_refused"] = rc != 0
+        self.assertNotEqual(rc, 0, "removed identity can still log in")
+        # 6. the retired UID is refused by the supported assignment interface and nothing is mutated
+        before = sorted(os.listdir(os.path.join(cls.fx, "state", "ident")))
+        c = os.path.join(cls.fx, "creds")
+        r = self.topo("add", "carol", str(bob[1]), f"{c}/bob.token", f"{c}/ca", f"{c}/bob.ak")
+        self.assertNotEqual(r.returncode, 0, "retired uid was accepted")
+        self.assertIn("reserved", r.stderr)
+        self.assertEqual(sorted(os.listdir(os.path.join(cls.fx, "state", "ident"))), before)
+        self.assertEqual(sorted(self.pods("hoss-backend", "app=hoss-backend")), kept)
+        lc["retired_uid_refused"] = True
+        self.ev["lifecycle"] = lc
 
     def test_99_all_runtime_checks_ran(self):
         t = type(self).ev.get("tests", {})
