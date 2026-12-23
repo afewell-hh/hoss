@@ -8,6 +8,12 @@ import unittest
 
 from helpers import ROOT
 
+# Fixture identity used when the runner itself is root. The production agent refuses add/remove/reconcile at uid 0, so the behavioural
+# fixtures must genuinely run unprivileged: each child is spawned with setuid/setgid to this numeric identity (no passwd entry needed).
+# Supported: Linux, runner root (drop via subprocess user=/group=) or an ordinary user (no drop). Root with no ability to switch uid
+# (e.g. no CAP_SETUID) FAILS setUp with a clear message; it never skips and never fakes an euid.
+CHILD_UID = CHILD_GID = 65534
+
 AGENT = os.path.join(ROOT, "jumpbox", "host", "hoss-jumpbox")
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample alice@laptop"
 
@@ -16,6 +22,7 @@ KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample alice@laptop"
 FAKE = r'''#!/bin/bash
 [ "$1" = kubectl ] && shift
 S=$FAKE/secrets; mkdir -p "$S"
+id -u >> "$FAKE/euids"
 case "$1 $2" in
   "get --raw") [ -n "${FAIL_READYZ:-}" ] && exit 1; exit 0;;
   "get endpointslices") [ -n "${NO_IP:-}" ] && exit 0; [ -n "${SLICE_EMPTY:-}" ] && exit 0
@@ -73,6 +80,29 @@ class HostAgent(unittest.TestCase):
         self.hometool = os.path.join(self.t, "home-tool")
         open(self.hometool, "w").write(HOMETOOL)
         os.chmod(self.hometool, 0o755)
+        self.agent = AGENT
+        self.spawn = {}
+        if os.geteuid() == 0:
+            # root runner: stage the helper in the task-private dir and hand ONLY that dir to the unprivileged child identity
+            self.agent = os.path.join(self.t, "hoss-jumpbox")
+            shutil.copyfile(AGENT, self.agent)
+            os.chmod(self.agent, 0o755)
+            self.spawn = dict(user=CHILD_UID, group=CHILD_GID, extra_groups=[])
+            self.chown_scratch()
+            try:
+                r = subprocess.run(["id", "-u"], capture_output=True, text=True, timeout=30, **self.spawn)
+            except OSError as e:
+                self.fail("root-run fixture setup unavailable: cannot switch to uid %d (%s); run as an ordinary user or with CAP_SETUID" % (CHILD_UID, e))
+            self.assertEqual(r.stdout.strip(), str(CHILD_UID), "fixture child did not drop privileges")
+
+    def chown_scratch(self):
+        """Give the unprivileged child ownership of this test's private temp dir only (never outside it; symlinks are not followed)."""
+        if os.geteuid() != 0:
+            return
+        os.lchown(self.t, CHILD_UID, CHILD_GID)
+        for d, dirs, files in os.walk(self.t):
+            for n in dirs + files:
+                os.lchown(os.path.join(d, n), CHILD_UID, CHILD_GID)
 
     def env(self, **kw):
         e = dict(os.environ, HOSS_JUMPBOX_STATE=self.state, HOSS_JUMPBOX_ASSETS=self.assets, HOSS_K3S=self.k3s,
@@ -82,10 +112,34 @@ class HostAgent(unittest.TestCase):
         return e
 
     def run_agent(self, *args, **kw):
-        return subprocess.run(["bash", AGENT, *args], env=self.env(**kw), capture_output=True, text=True, timeout=120)
+        self.chown_scratch()
+        return subprocess.run(["bash", self.agent, *args], env=self.env(**kw), capture_output=True, text=True, timeout=120, **self.spawn)
 
     def popen(self, *args):
-        return subprocess.Popen(["bash", AGENT, *args], env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.chown_scratch()
+        return subprocess.Popen(["bash", self.agent, *args], env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                **self.spawn)
+
+    def test_fixture_children_are_unprivileged(self):
+        r = self.run_agent("add", "alice", self.keyf)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        euids = open(os.path.join(self.fake, "euids")).read().split()
+        self.assertTrue(euids)
+        self.assertNotIn("0", euids)
+        if os.geteuid() == 0:
+            self.assertEqual(set(euids), {str(CHILD_UID)})
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs a root runner: proves the production guard at real uid 0")
+    def test_real_root_invocation_refuses_before_lock_cluster_or_state(self):
+        env = self.env()
+        env.pop("HOSS_JUMPBOX_TEST_NONROOT")          # no seam: genuine uid 0, repository agent unmodified
+        for args in (("add", "alice", self.keyf), ("remove", "alice"), ("reconcile",)):
+            r = subprocess.run(["bash", AGENT, *args], env=env, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(r.returncode, 0, args)
+            self.assertIn("unavailable", r.stderr)
+            self.assertFalse(os.path.exists(self.state), "state/lock created before the guard: %s" % (args,))
+            self.assertFalse(os.path.exists(os.path.join(self.fake, "euids")), "cluster tool reached before the guard")
+            self.assertFalse(os.path.exists(os.path.join(self.fake, "secrets")))
 
     def secrets(self):
         d = os.path.join(self.fake, "secrets")
