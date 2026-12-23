@@ -4,6 +4,7 @@
 #   hoss-topology add NAME AUTHORIZED_KEYS_FILE   PRODUCTION (slice 1B): auto UID, epoch-1 SA/binding, TokenRequest, identity gate, then as below
 #   hoss-topology add NAME UID TOKEN_FILE CA_FILE AUTHORIZED_KEYS_FILE   FIXTURE SEAM ONLY (needs HOSS_TOPO_FIXTURE_SEAM=1): generate per-generation keys, stage, start backend, publish route LAST
 #   hoss-topology remove NAME                                             withdraw, recycle front + ALL backends, verify gone, re-apply the rest
+#   hoss-topology rotate NAME                                             explicit credential-epoch rotation (slice 1C; resumable via reconcile)
 #   hoss-topology reconcile                                               idempotent re-apply of desired state (no teardown when unchanged)
 # State (root-only, outside every operator-writable path): $TOPO_STATE/ident/<name>/{uid,gen,authorized_keys,relay,relay.pub,hostkey,hostkey.pub}
 #   and $TOPO_STATE/front/{hostkey (stable per-install front SSH host key, generated once, never regenerated), dirty (retry intent)}
@@ -140,9 +141,10 @@ topo_finish_pending() {
   [ "${#pend[@]}" -gt 0 ] || return 0
   topo_teardown_all || { tlog "pending removal teardown incomplete: nothing published"; return 1; }
   TORN=1   # front bundle withdrawn, front + all backends verified gone: the caller must not repeat the teardown
-  if topo_rot_present; then
-    # SSH withdrawal is verified; revocation completion needs the (deferred) rotation recovery. Keep tombstone pending, touch no intent.
-    tlog "removal withdrawn (route and backends verified gone); object cleanup and token revocation NOT completed: rotation/revocation intent pending"
+  if topo_rot_present && ! topo_rot_validate_all; then
+    # SSH withdrawal is verified; a rotation/revocation record that cannot be validated (garbage, foreign ledger, orphan private dir) is
+    # never interpreted or mutated here. Keep the tombstone pending and touch no intent.
+    tlog "removal withdrawn (route and backends verified gone); object cleanup and token revocation NOT completed: rotation/revocation intent pending and not recoverable"
     return 1
   fi
   for d in "${pend[@]}"; do
@@ -159,8 +161,11 @@ topo_finish_pending() {
     kc delete pv "hjb-home-$uid" --ignore-not-found >/dev/null || ok=1
     if [ -f "$d/sa.uid" ]; then   # production identity: UID-aware deletion of every epoch's SA/binding (foreign/other-UID objects refuse)
       { [ ! -L "$d/sa.uid" ] && [ -f "$d/crb.uid" ] && [ ! -L "$d/crb.uid" ] && [ -f "$d/ledger" ] \
-        && topo_delete_epoch_objs "$(cat "$d/ledger")" "$uid" "$(cat "$d/sa.uid")" "$(cat "$d/crb.uid")"; } || ok=1
+        && topo_delete_epoch_objs "$(cat "$d/ledger")" "$uid" "$(cat "$d/sa.uid")" "$(cat "$d/crb.uid")" "$(cat "$d/cred.epoch" 2>/dev/null || echo 1)"; } || ok=1
     fi
+    # Removal supersedes a pending rotation of THIS identity: with every epoch's objects now deleted, the old-credential rejection must
+    # still be proven (proof or matching checkpoint) before the rotation record is disposed and the tombstone is marked cleaned.
+    if [ "$ok" -eq 0 ] && [ -e "$TOPO_STATE/pending/$n.rot" ]; then topo_rot_finish_removed "$n" "$d" || ok=1; fi
     if [ "$ok" -eq 0 ] && : > "$d/cleaned" && sync; then :; else tlog "identity object cleanup failed for $n"; left=1; fi
   done
   [ "$left" -eq 0 ]
@@ -291,7 +296,8 @@ topo_publish_bundle() {   # file sum
 topo_apply_all() {   # global guard first; committed pending adds are retired only after a verified publication
   topo_guard || return 1
   topo_apply_core || return 1
-  topo_retire_adds
+  topo_retire_adds || return 1
+  topo_retire_rots
 }
 # Every identity carrying a recorded server grant must still have >= TTL_MIN of remaining validity and an unregressed clock. Seam identities
 # (no cred.state) are unaffected. Any unreadable state fails closed.
@@ -321,7 +327,7 @@ topo_apply_core() {
     [ -e "$cs" ] || [ -L "$cs" ] || continue
     { [ -f "$cs" ] && [ ! -L "$cs" ] && ex=$(pend_get "$cs" server_expiry_wall) && [[ $ex =~ ^[0-9]+$ ]] && now=$(topo_now) && [[ $now =~ ^[0-9]+$ ]]; } \
       || { tlog "credential state of $n unreadable; nothing published"; return 1; }
-    [ "$ex" -gt "$now" ] || { tlog "credential of $n expired at epoch $ex and rotation is not implemented; nothing published"; return 1; }
+    [ "$ex" -gt "$now" ] || { tlog "credential of $n expired at epoch $ex; nothing published (run: rotate $n)"; return 1; }
   done
   cur=$(topo_published) || { tlog "cannot read the published front bundle; nothing changed"; return 1; }
   if [ "${#names[@]}" -eq 0 ]; then   # zero identities: no admission and no (invalid, empty) bundle
@@ -356,8 +362,8 @@ topo_apply_core() {
 
 # ---------------------------------------------------------------------------------------------------------------------------------
 # #83 slice 1A: versioned ledger, monotonic UID allocation, pending-add journal, recovery. See docs/appliance/JUMPBOX-INSTALLATION-PLAN.md
-# §2, §3.0, §3.1. NOT implemented here (later slices): TokenRequest/SA epoch producer, rotation (a rotation intent makes the global guard
-# fail closed), seed producer, API credential gate, global pass watchdog, installer activation. The `add` UID argument is a TEMPORARY
+# §2, §3.0, §3.1. Rotation (slice 1C, below) is driven by the global guard; an unusable rotation record or orphan private rotation state
+# makes the guard fail closed. NOT implemented here (later slices): seed producer, global pass watchdog, installer activation. The `add` UID argument is a TEMPORARY
 # compatibility seam: a numeric UID is an explicit caller-chosen value (still refused when reserved anywhere); `auto` lets the controller
 # allocate max(counter, highest reservation+1). The Secret here is still built from caller-supplied token/CA files.
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -635,13 +641,16 @@ topo_retire_adds() {
 # stays subject to validation (refused).
 topo_clean_atomic_tmp() {
   local f b
-  local ab_re='^[1-9][0-9]{4,9}\.tmp\.[0-9]+$' pe_re='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?\.add\.tmp\.[0-9]+$' nu_re='^next-uid\.tmp\.[0-9]+$'
-  for f in "$TOPO_STATE"/aborted/*.tmp.* "$TOPO_STATE"/pending/*.add.tmp.* "$TOPO_STATE"/next-uid.tmp.*; do
+  local ab_re='^[1-9][0-9]{4,9}\.tmp\.[0-9]+$' pe_re='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?\.(add|rot)\.tmp\.[0-9]+$' nu_re='^next-uid\.tmp\.[0-9]+$'
+  for f in "$TOPO_STATE"/aborted/*.tmp.* "$TOPO_STATE"/pending/*.add.tmp.* "$TOPO_STATE"/pending/*.rot.tmp.* "$TOPO_STATE"/next-uid.tmp.* \
+           "$TOPO_STATE"/pending-private/*/*.tmp.* "$TOPO_STATE"/ident/*/*.tmp.*; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     b=$(basename "$f")
     case "$f" in
       "$TOPO_STATE"/aborted/*) [[ $b =~ $ab_re ]] || continue;;
       "$TOPO_STATE"/pending/*) [[ $b =~ $pe_re ]] || continue;;
+      "$TOPO_STATE"/pending-private/*) [[ $b =~ ^(revoked\.ckpt|old-epoch\.token)\.tmp\.[0-9]+$ ]] || continue;;
+      "$TOPO_STATE"/ident/*) [[ $b =~ ^(cred\.state|cred\.epoch|sa\.uid|crb\.uid)\.tmp\.[0-9]+$ ]] || continue;;
       *) [[ $b =~ $nu_re ]] || continue;;
     esac
     { [ -f "$f" ] && [ ! -L "$f" ]; } || { tlog "atomic-write temporary $b is not a regular file; refusing"; return 1; }
@@ -673,8 +682,13 @@ topo_guard() {
 }
 
 topo_guard_admit() {
+  ROT_PENDING=0
   if topo_rot_present; then
-    tlog "rotation/revocation intent present: nothing admitted or published (rotation recovery is not implemented in this slice)"; return 1
+    # Global pending-rotation barrier: every entry first validates and drives the durable rotation record (plan §4.4). Any unusable record,
+    # unverified revocation or unfinished step => nothing admitted or published. A record that is committed (R6) but not yet published
+    # stays present until a verified publication; add/rotate (which would admit new state) refuse while it does (ROT_PENDING).
+    topo_rot_recover || { tlog "rotation/revocation intent present and not completed: nothing admitted or published"; return 1; }
+    ! topo_rot_present || ROT_PENDING=1
   fi
   topo_recover_adds || return 1
   topo_ledger_validate || { tlog "ledger validation failed after recovery; refusing"; return 1; }
@@ -783,14 +797,15 @@ topo_cleanup_prod_objs() {   # ledger op uid [sa_uid [crb_uid]]  (precommit roll
 }
 
 # removal: every epoch of THIS ledger's identity (labels ledger+uid), the recorded epoch-1 objects first by recorded UID
-topo_delete_epoch_objs() {   # ledger uid sa_uid crb_uid
-  topo_del_by_uid serviceaccount "op-$2-e1" "$NSB" "$3" || return 1
-  topo_del_by_uid clusterrolebinding "hoss-op-$2-e1" - "$4" || return 1
+topo_delete_epoch_objs() {   # ledger uid sa_uid crb_uid [epoch]
+  local e=${5:-1}
+  topo_del_by_uid serviceaccount "op-$2-e$e" "$NSB" "$3" || return 1
+  topo_del_by_uid clusterrolebinding "hoss-op-$2-e$e" - "$4" || return 1
   topo_sweep_sel "hoss.dev/ledger=$1,hoss.dev/uid=$2"
 }
 
-topo_prod_labels() {   # led op uid
-  printf '    hoss.dev/ledger: "%s"\n    hoss.dev/op: "%s"\n    hoss.dev/uid: "%s"\n    hoss.dev/epoch: "1"\n' "$1" "$2" "$3"
+topo_prod_labels() {   # led op uid [epoch]
+  printf '    hoss.dev/ledger: "%s"\n    hoss.dev/op: "%s"\n    hoss.dev/uid: "%s"\n    hoss.dev/epoch: "%s"\n' "$1" "$2" "$3" "${4:-1}"
 }
 
 # Server grant bounds. $1 = expiry epoch, $2 = issued epoch. Returns 0 ok.
@@ -808,9 +823,9 @@ topo_remaining_ok() {   # expiry issued
 
 # Capture the TokenRequest response into root-private scratch ($SCR/resp.json), validate its shape, extract token (0600 file) and expiry.
 # The token never enters argv/env/logs. Sets MINT_EXP (expiry epoch) and MINT_ISSUED.
-topo_mint() {   # uid
+topo_mint() {   # uid [epoch]
   local ets
-  kc create token "op-$1-e1" -n "$NSB" --duration="${TTL_REQUEST}s" -o json > "$SCR/resp.json" || { tlog "TokenRequest failed"; return 1; }
+  kc create token "op-$1-e${2:-1}" -n "$NSB" --duration="${TTL_REQUEST}s" -o json > "$SCR/resp.json" || { tlog "TokenRequest failed"; return 1; }
   chmod 0600 "$SCR/resp.json" || return 1
   jq -e '(.status | type == "object") and (.status.token | type == "string" and length >= 20 and length <= 8192 and test("\\A[A-Za-z0-9._~+/=-]+\\z"))
          and (.status.expirationTimestamp | type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z\\z"))' \
@@ -823,8 +838,8 @@ topo_mint() {   # uid
 }
 
 # §4.5 gate, for the credential that will actually be delivered ($SCR/token + $SCR/ca.crt). Bounded retry only for propagation.
-topo_gate() {   # uid
-  local uid=$1 want="system:serviceaccount:$NSB:op-$1-e1" i who ok=0
+topo_gate() {   # uid [epoch]
+  local uid=$1 want="system:serviceaccount:$NSB:op-$1-e${2:-1}" i who ok=0
   UKC=$SCR/user.kubeconfig
   printf 'apiVersion: v1\nkind: Config\nclusters:\n- name: hoss\n  cluster:\n    server: %s\n    certificate-authority: %s\nusers:\n- name: op\n  user:\n    tokenFile: %s\ncontexts:\n- name: hoss\n  context:\n    cluster: hoss\n    user: op\ncurrent-context: hoss\n' \
     "$API_SERVER" "$SCR/ca.crt" "$SCR/token" > "$UKC" && chmod 0600 "$UKC" || return 1
@@ -862,6 +877,7 @@ topo_add_prod_run() {
   topo_norm_keys "$ak" >/dev/null || { tlog "authorized_keys must hold 1..16 unique plain ssh-ed25519/ssh-rsa keys (no options); refusing"; return 1; }
   [[ $TTL_REQUEST =~ ^[0-9]+$ ]] && [[ $VALIDATE_WAIT =~ ^[0-9]+$ ]] && [ "$TTL_REQUEST" -ge "$TTL_MIN" ] || { tlog "TTL constants invalid; refusing"; return 1; }
   topo_guard || return 1
+  [ "$ROT_PENDING" = 0 ] || { tlog "rotation/revocation intent present (committed, publication pending): nothing admitted; run reconcile"; return 1; }
   [ ! -e "$TOPO_STATE/ident/$n" ] || { tlog "identity $n exists"; return 1; }
   [ ! -e "$TOPO_STATE/pending/$n.add" ] || { tlog "a pending add exists for $n"; return 1; }
   cnt=$(find "$TOPO_STATE/ident" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l) || return 1
@@ -934,6 +950,327 @@ topo_add_prod_run() {
   topo_apply_all
 }
 
+# ---------------------------------------------------------------------------------------------------------------------------------
+# #83 slice 1C: explicit `rotate NAME` + resumable durable credential-epoch transaction (plan §4.4 R0-R7). The identity's uid, home, gen and
+# SSH keys never change; only the ServiceAccount/binding/token epoch does, and an epoch identity (op-<uid>-e<N>) is never reused.
+#   pending/<name>.rot  nonsecret key=value record (atomic rewrites): ledger op rop name uid gen from to phase from_sa_uid from_crb_uid
+#                       to_started to_sa_uid to_crb_uid.  op = the identity's operation id, rop = this rotation's operation id.
+#   pending-private/<rop>/old-epoch.token   root-private OLD credential proof (0600 in a 0700 dir), captured BEFORE any mutation
+#   pending-private/<rop>/revoked.ckpt      nonsecret rejection checkpoint, written durably BEFORE the proof is unlinked
+# Phases: R0 intent (proof captured), R1 proof captured, R2 whole front + ALL backends withdrawn and verified, old binding+SA deleted by
+# recorded server UID (precondition), R3 explicit old-token rejection (HTTP 401, or TokenReview authenticated:false without an error;
+# 403/timeout/network never count) -> checkpoint -> proof unlinked, R4 mint epoch E+1 (grant/lifetime/identity/node-read gates, Secret,
+# atomic cred.state commit), R6 committed; the record and private directory are retired only after a VERIFIED publication of the whole
+# bundle. Every failure retains the intent; every phase resumes from the durable record under the single state lock (reconcile).
+# Not here: batch/scheduled rotation, a rotation-pass watchdog, installer/systemd activation, real-API evidence.
+# ---------------------------------------------------------------------------------------------------------------------------------
+ROT_PENDING=0
+rot_file() { printf '%s/pending/%s.rot' "$TOPO_STATE" "$1"; }
+rot_pdir() { printf '%s/pending-private/%s' "$TOPO_STATE" "$1"; }
+rot_proof() { printf '%s/old-epoch.token' "$(rot_pdir "$R_rop")"; }
+rot_ckpt() { printf '%s/revoked.ckpt' "$(rot_pdir "$R_rop")"; }
+
+# the identity directory (active, else an open removal tombstone) a record is bound to by name + operation
+topo_rot_ident_dir() {   # name op
+  local d=$TOPO_STATE/ident/$1
+  if [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/op" ] && [ "$(cat "$d/op")" = "$2" ]; then printf '%s\n' "$d"; return 0; fi
+  topo_tombstone_for_op "$1" "$2"
+}
+
+# Strictly parse + validate pending/<name>.rot into R_* globals. Anything unexpected => 1 (never interpreted, never mutated).
+topo_rot_load() {   # name
+  local n=$1 f d
+  f=$(rot_file "$n")
+  { [[ $n =~ $NAME_RE ]] && [ -f "$f" ] && [ ! -L "$f" ]; } || return 1
+  R_led=$(pend_get "$f" ledger) && R_op=$(pend_get "$f" op) && R_rop=$(pend_get "$f" rop) && R_nm=$(pend_get "$f" name) \
+    && R_uid=$(pend_get "$f" uid) && R_gen=$(pend_get "$f" gen) && R_from=$(pend_get "$f" from) && R_to=$(pend_get "$f" to) \
+    && R_phase=$(pend_get "$f" phase) && R_fsa=$(pend_get "$f" from_sa_uid) && R_fcrb=$(pend_get "$f" from_crb_uid) \
+    && R_started=$(pend_get "$f" to_started) && R_tsa=$(pend_get "$f" to_sa_uid) && R_tcrb=$(pend_get "$f" to_crb_uid) || return 1
+  [ "$R_nm" = "$n" ] && [ "$R_led" = "$(topo_ledger_id)" ] && valid_ident "$n" "$R_uid" || return 1
+  [[ $R_op =~ ^[0-9a-f]{24}$ ]] && [[ $R_rop =~ ^[0-9a-f]{24}$ ]] && [[ $R_gen =~ ^[0-9a-f]{24}$ ]] || return 1
+  [[ $R_from =~ ^[1-9][0-9]{0,5}$ ]] && [[ $R_to =~ ^[1-9][0-9]{0,5}$ ]] && [ "$R_to" -gt "$R_from" ] || return 1
+  [[ $R_phase =~ ^R(0|1|2|3|4|6)$ ]] && [[ $R_started =~ ^[01]$ ]] || return 1
+  [[ $R_fsa =~ ^[0-9a-f-]{8,64}$ ]] && [[ $R_fcrb =~ ^[0-9a-f-]{8,64}$ ]] && [[ $R_tsa =~ ^([0-9a-f-]{8,64}|-)$ ]] && [[ $R_tcrb =~ ^([0-9a-f-]{8,64}|-)$ ]] || return 1
+  d=$(topo_rot_ident_dir "$n" "$R_op") || return 1
+  [ ! -e "$d/cleaned" ] && [ -f "$d/uid" ] && [ "$(cat "$d/uid")" = "$R_uid" ] && [ -f "$d/gen" ] && [ "$(cat "$d/gen")" = "$R_gen" ] \
+    && [ -f "$d/ledger" ] && [ "$(cat "$d/ledger")" = "$R_led" ] || return 1
+  R_dir=$d
+}
+
+# atomic rewrite of the whole record from the R_* globals
+rot_put() {
+  printf 'ledger=%s\nop=%s\nrop=%s\nname=%s\nuid=%s\ngen=%s\nfrom=%s\nto=%s\nphase=%s\nfrom_sa_uid=%s\nfrom_crb_uid=%s\nto_started=%s\nto_sa_uid=%s\nto_crb_uid=%s\n' \
+    "$R_led" "$R_op" "$R_rop" "$R_nm" "$R_uid" "$R_gen" "$R_from" "$R_to" "$R_phase" "$R_fsa" "$R_fcrb" "$R_started" "$R_tsa" "$R_tcrb" \
+    | durable_write "$(rot_file "$R_nm")"
+}
+
+# every rotation record parses and is bound to a ledger identity (or its open tombstone); every private dir belongs to a record
+topo_rot_validate_all() {
+  local f n d
+  local -A rops=()
+  for f in "$TOPO_STATE"/pending/*.rot; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    n=$(basename "$f"); n=${n%.rot}
+    topo_rot_load "$n" || { tlog "rotation record $n.rot is unusable (corrupt, foreign ledger or unbound to an identity)"; return 1; }
+    rops[$R_rop]=1
+  done
+  for d in "$TOPO_STATE"/pending-private/*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    { [ -d "$d" ] && [ ! -L "$d" ] && [ -n "${rops[$(basename "$d")]:-}" ]; } || { tlog "orphan or unexpected private rotation state: $(basename "$d")"; return 1; }
+  done
+  return 0
+}
+
+rot_scratch() {   # root-private scratch (the lock is held); ROT_SCR_OWN=1 when created here
+  ROT_SCR_OWN=0
+  { [ -n "${SCR:-}" ] && [ -d "$SCR" ]; } && return 0
+  SCR=$(mktemp -d "$TOPO_STATE/.tmp-XXXXXX") && ROT_SCR_OWN=1
+}
+rot_scratch_end() { if [ "${ROT_SCR_OWN:-0}" = 1 ]; then rm -rf "$SCR"; SCR=; ROT_SCR_OWN=0; fi; }
+
+# matching nonsecret checkpoint of THIS rotation (ledger, operation, name, uid, from_epoch)
+topo_rot_ckpt_ok() {
+  local c; c=$(rot_ckpt)
+  { [ -f "$c" ] && [ ! -L "$c" ]; } || return 1
+  [ "$(pend_get "$c" ledger 2>/dev/null)" = "$R_led" ] && [ "$(pend_get "$c" operation 2>/dev/null)" = "$R_rop" ] \
+    && [ "$(pend_get "$c" name 2>/dev/null)" = "$R_nm" ] && [ "$(pend_get "$c" uid 2>/dev/null)" = "$R_uid" ] \
+    && [ "$(pend_get "$c" from_epoch 2>/dev/null)" = "$R_from" ] && [[ $(pend_get "$c" verified_at 2>/dev/null) =~ ^[0-9]+$ ]]
+}
+topo_rot_have_evidence() {   # the old-credential proof is present, or a matching checkpoint proves its rejection
+  local p; p=$(rot_proof)
+  topo_rot_ckpt_ok && return 0
+  { [ -f "$p" ] && [ ! -L "$p" ] && [ -s "$p" ]; }
+}
+
+topo_fetch_ca() {   # -> $SCR/ca.crt
+  local ca i=0
+  while :; do
+    ca=$(kc get configmap kube-root-ca.crt -n "$NSB" -o 'jsonpath={.data.ca\.crt}' 2>/dev/null) || ca=
+    [ -n "$ca" ] && break
+    i=$((i + 1)); [ "$i" -lt "$VALIDATE_WAIT" ] || break; sleep 1
+  done
+  { [ -n "$ca" ] && [ "${#ca}" -le 16384 ] && grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$ca" && ! grep -q 'PRIVATE KEY' <<<"$ca"; } \
+    || { tlog "cluster CA unavailable or malformed"; return 1; }
+  printf '%s\n' "$ca" > "$SCR/ca.crt"
+}
+topo_write_kubeconfig() {   # out tokenfile   (token by file path only; never argv)
+  printf 'apiVersion: v1\nkind: Config\nclusters:\n- name: hoss\n  cluster:\n    server: %s\n    certificate-authority: %s\nusers:\n- name: op\n  user:\n    tokenFile: %s\ncontexts:\n- name: hoss\n  context:\n    cluster: hoss\n    user: op\ncurrent-context: hoss\n' \
+    "$API_SERVER" "$SCR/ca.crt" "$2" > "$1" && chmod 0600 "$1"
+}
+
+# R0: capture the current delivered credential as the root-private old-credential proof, before any mutation
+topo_rot_capture() {
+  local pd p b64 who want="system:serviceaccount:$NSB:op-$R_uid-e$R_from"
+  pd=$(rot_pdir "$R_rop"); p=$(rot_proof)
+  mkdir -p "$TOPO_STATE/pending-private" && chmod 0700 "$TOPO_STATE/pending-private" && mkdir -p "$pd" && chmod 0700 "$pd" || return 1
+  { [ -f "$p" ] && [ ! -L "$p" ] && [ -s "$p" ]; } && return 0   # already captured (crash before the phase write)
+  topo_secret_provenance "$R_uid" "$R_led" "$R_op" || return 1
+  b64=$(kc get secret "hjb-cred-$R_uid" -n "$NSB" -o 'jsonpath={.data.token}') && [ -n "$b64" ] \
+    || { tlog "cannot read the current credential (the old-credential proof); rotation refused before any mutation"; return 1; }
+  printf '%s' "$b64" | base64 -d 2>/dev/null | durable_write "$p"
+  { [ -f "$p" ] && [ -s "$p" ] && [ "$(wc -c < "$p")" -le 8192 ] && grep -Eq '^[A-Za-z0-9._~+/=-]{20,8192}$' "$p"; } \
+    || { rm -f "$p"; tlog "current credential is not a usable token; rotation refused before any mutation"; return 1; }
+  # sanity (does not require the old token to still be valid): it must not authenticate as a DIFFERENT identity
+  if topo_fetch_ca && topo_write_kubeconfig "$SCR/old.kubeconfig" "$p"; then
+    UKC=$SCR/old.kubeconfig
+    who=$(uc auth whoami -o 'jsonpath={.status.userInfo.username}' 2>/dev/null) || who=
+    [ -z "$who" ] || [ "$who" = "$want" ] || { rm -f "$p"; tlog "current credential authenticates as another identity; rotation refused"; return 1; }
+    rm -f "$SCR/old.kubeconfig"
+  fi
+  sync
+}
+
+# independent API-side rejection signal: TokenReview of the old token, authenticated false and no review error
+topo_tokenreview_rejected() {   # proof file
+  local out rc
+  jq -n --rawfile t "$1" '{apiVersion: "authentication.k8s.io/v1", kind: "TokenReview", spec: {token: ($t | rtrimstr("\n"))}}' > "$SCR/tr.json" 2>/dev/null || return 1
+  chmod 0600 "$SCR/tr.json" || return 1
+  out=$(kc create -f "$SCR/tr.json" -o json 2>/dev/null); rc=$?
+  rm -f "$SCR/tr.json"
+  [ "$rc" -eq 0 ] && jq -e '.kind == "TokenReview" and (.status | type == "object") and ((.status.authenticated // false) == false) and ((.status.error // "") == "")' <<<"$out" >/dev/null 2>&1
+}
+# Explicit rejection ONLY: HTTP 401 (never 403, timeout or network failure), or a successful TokenReview reporting not-authenticated.
+topo_old_rejected() {   # proof file
+  local i out rc
+  topo_write_kubeconfig "$SCR/old.kubeconfig" "$1" || return 1
+  UKC=$SCR/old.kubeconfig
+  for ((i = 0; i < VALIDATE_WAIT || i == 0; i++)); do
+    out=$(uc get nodes --no-headers 2>&1); rc=$?
+    if [ "$rc" -ne 0 ]; then
+      if grep -Eqi 'unauthorized|must be logged in' <<<"$out" && ! grep -qi 'forbidden' <<<"$out"; then rm -f "$SCR/old.kubeconfig"; return 0; fi
+      if topo_tokenreview_rejected "$1"; then rm -f "$SCR/old.kubeconfig"; return 0; fi
+    fi
+    [ "$i" -ge $((VALIDATE_WAIT - 1)) ] || sleep 1
+  done
+  rm -f "$SCR/old.kubeconfig"
+  tlog "old credential rejection NOT confirmed (still accepted, 403, timeout or network failure): revocation is not claimed"; return 1
+}
+
+# R3/R3c: explicit rejection -> durable checkpoint -> only then unlink the proof. Missing proof without a MATCHING checkpoint blocks.
+topo_rot_confirm() {
+  local p c; p=$(rot_proof); c=$(rot_ckpt)
+  if topo_rot_ckpt_ok; then { rm -f "$p" && sync; } || return 1; return 0; fi
+  if [ -e "$c" ] || [ -L "$c" ]; then tlog "revocation checkpoint does not match this rotation: BLOCKED (nothing minted or published)"; return 1; fi
+  { [ -f "$p" ] && [ ! -L "$p" ] && [ -s "$p" ]; } || { tlog "old-credential proof missing and no matching revocation checkpoint: BLOCKED (nothing minted or published)"; return 1; }
+  topo_fetch_ca || return 1
+  topo_old_rejected "$p" || return 1
+  printf 'ledger=%s\noperation=%s\nname=%s\nuid=%s\nfrom_epoch=%s\nverified_at=%s\n' "$R_led" "$R_rop" "$R_nm" "$R_uid" "$R_from" "$(topo_now)" | durable_write "$c" \
+    && topo_rot_ckpt_ok || { tlog "cannot persist the revocation checkpoint; proof kept"; return 1; }
+  { rm -f "$p" && sync; } || { tlog "cannot unlink the old-credential proof"; return 1; }
+}
+
+topo_rot_withdraw() {   # whole front + ALL backends withdrawn and verified gone; durable republication intent
+  [ "$TORN" = 1 ] || topo_teardown_all || { tlog "withdrawal incomplete: no revocation attempted"; return 1; }
+  TORN=1
+  mkdir -p "$FRONT_DIR" && chmod 0700 "$FRONT_DIR" && { : > "$FRONT_DIR/dirty" && sync; } || return 1
+}
+
+topo_rot_delete_old() {   # old binding first, then the ServiceAccount: by recorded server UID (API precondition); foreign/replaced objects refuse
+  local sa="op-$R_uid-e$R_from" crb="hoss-op-$R_uid-e$R_from" out
+  topo_del_by_uid clusterrolebinding "$crb" - "$R_fcrb" || return 1
+  topo_del_by_uid serviceaccount "$sa" "$NSB" "$R_fsa" || return 1
+  topo_sweep_sel "hoss.dev/ledger=$R_led,hoss.dev/uid=$R_uid,hoss.dev/epoch=$R_from" || return 1
+  out=$(kc get serviceaccount "$sa" -n "$NSB" --ignore-not-found -o name) && [ -z "$out" ] || { tlog "old ServiceAccount still present"; return 1; }
+  out=$(kc get clusterrolebinding "$crb" --ignore-not-found -o name) && [ -z "$out" ] || { tlog "old binding still present"; return 1; }
+}
+
+topo_rot_cur_epoch() {   # identdir
+  local e
+  e=$(pend_get "$1/cred.state" epoch 2>/dev/null) || e=$(cat "$1/cred.epoch" 2>/dev/null) || return 1
+  [[ $e =~ ^[1-9][0-9]{0,5}$ ]] && printf '%s\n' "$e"
+}
+# cred.state (one atomic file) is the commit; the derived files are recomputed from it idempotently (also by recovery)
+topo_rot_derive() {   # identdir
+  local d=$1 e s c
+  e=$(pend_get "$d/cred.state" epoch) && s=$(pend_get "$d/cred.state" sa_uid) && c=$(pend_get "$d/cred.state" crb_uid) \
+    && [[ $e =~ ^[1-9][0-9]{0,5}$ ]] && [[ $s =~ ^[0-9a-f-]{8,64}$ ]] && [[ $c =~ ^[0-9a-f-]{8,64}$ ]] || return 1
+  printf '%s\n' "$s" | durable_write "$d/sa.uid" && printf '%s\n' "$c" | durable_write "$d/crb.uid" && printf '%s\n' "$e" | durable_write "$d/cred.epoch"
+}
+
+# R4: mint epoch E+1. FORBIDDEN before the rejection checkpoint exists and the proof is gone.
+topo_rot_issue() {
+  local d=$R_dir uid=$R_uid cur sa crb out issued exp
+  { topo_rot_ckpt_ok && [ ! -e "$(rot_proof)" ] && [ ! -L "$(rot_proof)" ]; } || { tlog "mint forbidden: no verified old-credential rejection checkpoint"; return 1; }
+  cur=$(topo_rot_cur_epoch "$d") || { tlog "current credential epoch unreadable"; return 1; }
+  if [ "$cur" = "$R_to" ]; then topo_rot_derive "$d" || return 1; return 0; fi   # already committed (crash after the commit)
+  [ "$cur" = "$R_from" ] || { tlog "credential epoch $cur matches neither rotation endpoint; refusing"; return 1; }
+  if [ "$R_started" = 1 ]; then   # a previous attempt may have left epoch objects: delete by UID, then NEVER reuse that epoch number
+    topo_sweep_sel "hoss.dev/ledger=$R_led,hoss.dev/uid=$uid,hoss.dev/epoch=$R_to" || return 1
+    R_to=$((R_to + 1)); R_started=0; R_tsa=-; R_tcrb=-
+    rot_put || return 1
+  fi
+  R_started=1; rot_put || return 1   # durable BEFORE the first create
+  sa="op-$uid-e$R_to"; crb="hoss-op-$uid-e$R_to"
+  out=$(kc get serviceaccount "$sa" -n "$NSB" --ignore-not-found -o name) && [ -z "$out" ] || { tlog "ServiceAccount $sa exists or cannot be queried; refusing"; return 1; }
+  out=$(kc get clusterrolebinding "$crb" --ignore-not-found -o name) && [ -z "$out" ] || { tlog "binding $crb exists or cannot be queried; refusing"; return 1; }
+  { printf 'apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: %s\n  namespace: %s\n  labels:\n' "$sa" "$NSB"; topo_prod_labels "$R_led" "$R_op" "$uid" "$R_to"
+    printf 'automountServiceAccountToken: false\n'; } > "$SCR/sa.yaml" || return 1
+  { printf 'apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: %s\n  labels:\n' "$crb"; topo_prod_labels "$R_led" "$R_op" "$uid" "$R_to"
+    printf 'roleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: hoss-operator\nsubjects:\n- kind: ServiceAccount\n  name: %s\n  namespace: %s\n' "$sa" "$NSB"; } > "$SCR/crb.yaml" || return 1
+  kc create -f "$SCR/sa.yaml" >/dev/null || { tlog "ServiceAccount create outcome unknown/failed; intent retained (leftovers are swept by UID on retry)"; return 1; }
+  R_tsa=$(kc get serviceaccount "$sa" -n "$NSB" -o 'jsonpath={.metadata.uid}') && [[ $R_tsa =~ ^[0-9a-f-]{8,64}$ ]] && rot_put \
+    || { R_tsa=-; tlog "cannot record the new ServiceAccount UID; intent retained"; return 1; }
+  kc create -f "$SCR/crb.yaml" >/dev/null || { tlog "binding create outcome unknown/failed; intent retained"; return 1; }
+  R_tcrb=$(kc get clusterrolebinding "$crb" -o 'jsonpath={.metadata.uid}') && [[ $R_tcrb =~ ^[0-9a-f-]{8,64}$ ]] && rot_put \
+    || { R_tcrb=-; tlog "cannot record the new binding UID; intent retained"; return 1; }
+  topo_obj_prov serviceaccount "$sa" "$NSB" "$R_led" "$R_op" && topo_obj_prov clusterrolebinding "$crb" - "$R_led" "$R_op" || return 1
+  topo_fetch_ca || return 1
+  topo_mint "$uid" "$R_to" || { tlog "credential mint failed"; return 1; }
+  issued=$MINT_ISSUED; exp=$MINT_EXP
+  topo_grant_ok "$exp" "$issued" || return 1
+  topo_gate "$uid" "$R_to" || { tlog "API identity gate failed for the new epoch"; return 1; }
+  topo_remaining_ok "$exp" "$issued" || { tlog "new credential validity insufficient before admission"; return 1; }
+  topo_secret_provenance "$uid" "$R_led" "$R_op" || return 1
+  secret_apply "$NSB" "hjb-cred-$uid" "hoss.dev/uid=$uid $(own_labels "$R_led" "$R_op")" --from-file=token="$SCR/token" --from-file=ca.crt="$SCR/ca.crt" \
+    --from-file=relay.pub="$d/relay.pub" --from-file=hostkey="$d/hostkey" --from-file=authorized_keys="$d/authorized_keys" \
+    || { tlog "credential Secret rewrite outcome unknown/failed; intent retained"; return 1; }
+  topo_remaining_ok "$exp" "$issued" || { tlog "new credential validity insufficient at the commit point"; return 1; }
+  printf 'epoch=%s\nsa_uid=%s\ncrb_uid=%s\nissued_wall=%s\nserver_expiry_wall=%s\ngranted_seconds=%s\n' "$R_to" "$R_tsa" "$R_tcrb" "$issued" "$exp" "$((exp - issued))" \
+    | durable_write "$d/cred.state" || { tlog "cannot commit the new epoch; intent retained"; return 1; }
+  topo_rot_derive "$d" || { tlog "committed epoch derived files not written; recovery repeats them"; return 1; }
+  rm -f "$SCR/token" "$SCR/user.kubeconfig" "$SCR/ca.crt"
+}
+
+# Drive one rotation of an ACTIVE identity as far as it can go (R_* loaded). Any failure keeps the durable intent.
+topo_rot_drive() {   # name
+  local n=$1
+  topo_rot_load "$n" || return 1
+  [ "$R_dir" = "$TOPO_STATE/ident/$n" ] || return 1
+  if [ "$R_phase" = R0 ]; then topo_rot_capture || return 1; R_phase=R1; rot_put || return 1; fi
+  if [ "$R_phase" != R6 ]; then topo_rot_have_evidence || { tlog "old-credential proof missing and no matching revocation checkpoint: BLOCKED"; return 1; }; fi
+  if [ "$R_phase" = R1 ]; then topo_rot_withdraw || return 1; R_phase=R2; rot_put || return 1; fi
+  if [ "$R_phase" = R2 ]; then topo_rot_withdraw || return 1; topo_rot_delete_old || return 1; R_phase=R3; rot_put || return 1; fi
+  if [ "$R_phase" = R3 ]; then topo_rot_confirm || return 1; R_phase=R4; rot_put || return 1; fi
+  if [ "$R_phase" = R4 ]; then topo_rot_issue || return 1; R_phase=R6; rot_put || return 1; fi
+  return 0
+}
+
+# guard step 3: validate every record, then resume each (single lock held by the caller)
+topo_rot_recover() {
+  local f n rc=0
+  topo_rot_validate_all || return 1
+  rot_scratch || return 1
+  for f in "$TOPO_STATE"/pending/*.rot; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f"); n=${n%.rot}
+    topo_rot_drive "$n" || { tlog "rotation of $n not completed (intent retained)"; rc=1; break; }
+  done
+  rot_scratch_end
+  return $rc
+}
+
+# after a VERIFIED publication of the whole bundle: committed rotations are complete; drop the private directory, then the record
+topo_retire_rots() {
+  local f n cur
+  for f in "$TOPO_STATE"/pending/*.rot; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f"); n=${n%.rot}
+    topo_rot_load "$n" && [ "$R_phase" = R6 ] && cur=$(topo_rot_cur_epoch "$R_dir") && [ "$cur" = "$R_to" ] || { tlog "rotation of $n not complete; record kept"; return 1; }
+    { rm -rf "$(rot_pdir "$R_rop")" && sync && rm -f "$f" && sync; } || { tlog "cannot retire rotation record of $n"; return 1; }
+  done
+}
+
+# Removal supersedes rotation: all epochs' objects are already deleted by the caller; the old-token rejection must still be proven
+# (proof or matching checkpoint) before the record is disposed and the tombstone may be marked cleaned.
+topo_rot_finish_removed() {   # name tombstone
+  local n=$1 d=$2 p rc=0
+  topo_rot_load "$n" || { tlog "rotation record of removed identity $n unusable: tombstone kept"; return 1; }
+  [ "$R_dir" = "$d" ] || return 0   # bound to a re-added identity of the same name: not this tombstone's
+  p=$(rot_proof)
+  rot_scratch || return 1
+  if [ "$R_phase" = R6 ]; then :
+  elif [ "$R_phase" = R0 ] && [ ! -e "$p" ] && ! topo_rot_ckpt_ok; then :   # nothing was captured or mutated yet
+  else topo_rot_confirm || rc=1; fi
+  rot_scratch_end
+  [ "$rc" -eq 0 ] || return 1
+  { rm -rf "$(rot_pdir "$R_rop")" && rm -f "$(rot_file "$n")" && sync; } || { tlog "cannot dispose the rotation record of removed identity $n"; return 1; }
+}
+
+# explicit root-admin rotation of ONE identity (batch/scheduled rotation is deferred: a single rotation may be pending)
+topo_rotate() {   # name
+  local n=$1 d f k cur
+  [[ $n =~ $NAME_RE ]] || { tlog "no such identity"; return 1; }
+  topo_guard || return 1
+  d=$TOPO_STATE/ident/$n
+  { [ -d "$d" ] && [ ! -L "$d" ]; } || { tlog "no such identity"; return 1; }
+  f=$(rot_file "$n")
+  if [ -e "$f" ]; then   # the guard already drove it as far as possible; a committed (R6) one is complete as far as revocation goes
+    topo_rot_load "$n" && [ "$R_phase" = R6 ] || { tlog "a rotation of $n is already pending: run reconcile"; return 1; }
+    { rm -rf "$(rot_pdir "$R_rop")" && rm -f "$f" && sync; } || return 1
+  fi
+  ! topo_rot_present || { tlog "another rotation/revocation intent is pending: one rotation at a time; run reconcile"; return 1; }
+  [ ! -e "$TOPO_STATE/pending/$n.add" ] || { tlog "a pending add exists for $n"; return 1; }
+  for k in uid op gen ledger sa.uid crb.uid cred.state cred.epoch relay.pub hostkey authorized_keys; do
+    { [ -f "$d/$k" ] && [ ! -L "$d/$k" ]; } || { tlog "identity $n has no production credential state ($k); rotation unsupported"; return 1; }
+  done
+  cur=$(topo_rot_cur_epoch "$d") || return 1
+  R_led=$(cat "$d/ledger") && R_op=$(cat "$d/op") && R_rop=$(rand_hex 12) && R_nm=$n && R_uid=$(cat "$d/uid") && R_gen=$(cat "$d/gen") \
+    && R_from=$cur && R_to=$((cur + 1)) && R_phase=R0 && R_fsa=$(cat "$d/sa.uid") && R_fcrb=$(cat "$d/crb.uid") && R_started=0 && R_tsa=- && R_tcrb=- || return 1
+  rot_put || { tlog "cannot persist the rotation intent; nothing changed"; return 1; }
+  topo_rot_load "$n" || { tlog "rotation intent failed validation"; return 1; }
+  topo_apply_all
+}
+
 topo_add() {   # name uid|auto token ca authorized_keys   -- FIXTURE SEAM ONLY (CLI requires HOSS_TOPO_FIXTURE_SEAM=1)
   local n=$1 uid=$2 tok=$3 ca=$4 ak=$5 t gen cnt out led op ksha
   [[ $n =~ $NAME_RE ]] && ! [[ $n =~ $RESERVED_RE ]] || { tlog "invalid identity"; return 1; }
@@ -941,6 +1278,7 @@ topo_add() {   # name uid|auto token ca authorized_keys   -- FIXTURE SEAM ONLY (
   topo_norm_keys "$ak" >/dev/null || { tlog "authorized_keys must hold 1..16 unique plain ssh-ed25519/ssh-rsa keys (no options); refusing"; return 1; }
   mkdir -p "$TOPO_STATE" && chmod 0700 "$TOPO_STATE" || return 1
   topo_guard || return 1
+  [ "$ROT_PENDING" = 0 ] || { tlog "rotation/revocation intent present (committed, publication pending): nothing admitted; run reconcile"; return 1; }
   [ ! -e "$TOPO_STATE/ident/$n" ] || { tlog "identity $n exists"; return 1; }
   [ ! -e "$TOPO_STATE/pending/$n.add" ] || { tlog "a pending add exists for $n"; return 1; }
   topo_finish_pending || return 1
@@ -1024,6 +1362,7 @@ case "${1:-}" in
     elif [ $# -eq 5 ]; then tlog "caller-supplied token/CA/UID is a FIXTURE-ONLY seam (HOSS_TOPO_FIXTURE_SEAM=1); production usage: add NAME AUTHORIZED_KEYS"; exit 64
     else tlog "usage: add NAME AUTHORIZED_KEYS"; exit 64; fi;;
   remove) shift; [ $# -eq 1 ] || { tlog "usage: remove NAME"; exit 64; }; topo_locked topo_remove "$1";;
+  rotate) shift; [ $# -eq 1 ] || { tlog "usage: rotate NAME"; exit 64; }; topo_locked topo_rotate "$1";;
   reconcile) topo_locked topo_apply_all;;
-  *) tlog "usage: add|remove|reconcile"; exit 64;;
+  *) tlog "usage: add|remove|rotate|reconcile"; exit 64;;
 esac

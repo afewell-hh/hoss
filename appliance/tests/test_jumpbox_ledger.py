@@ -879,7 +879,7 @@ class Producer(unittest.TestCase):
         r = self.run_topo("topo_apply_all\n")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("expired", r.stderr)
-        self.assertIn("not implemented", r.stderr)
+        self.assertIn("rotate alice", r.stderr)                                      # the operator is pointed at the explicit rotation command
 
     # -- secrecy -----------------------------------------------------------------------------------------------------------------------
     def test_token_never_in_argv_env_logs_or_state(self):
@@ -1172,6 +1172,546 @@ class Producer(unittest.TestCase):
         self.assertEqual(self.routes(), [])
         self.assertEqual(self.objs(), (["op-20001-e1"], ["hoss-op-20001-e1"]))                     # no revocation claimed or attempted
         self.assertTrue(os.path.exists(self.sp("pending", "alice.rot")))
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# #83 slice 1C: credential-epoch rotation (`rotate NAME`) and its durable recovery, against the PWRAP fake plus ROTWRAP (stores/returns the
+# delivered credential Secret token, models TokenReview) and ROT_PRE (an own-identity `uc` whose old token turns 401/403/timeout/accepted
+# once its ServiceAccount is gone). Component evidence only: not a real API server, not k3s, not installed. Benign own-identity fixtures.
+ROTWRAP = r'''#!/bin/bash
+[ "$1" = kubectl ] && shift
+S=$FAKE
+case "$1 $2 $3" in
+  "create secret generic")
+    case "$4" in hjb-cred-*) for a in "$@"; do case "$a" in --from-file=token=*) cp "${a#--from-file=token=}" "$S/credtoken.${4#hjb-cred-}";; esac; done;; esac;;
+  "get secret hjb-cred-"*)
+    case "$*" in *data.token*)
+      [ -e "$S/fail_get_credtoken" ] && exit 1
+      [ -e "$S/secrets/hoss-backend/$3" ] || { echo NotFound >&2; exit 1; }
+      base64 -w0 "$S/credtoken.${3#hjb-cred-}"; exit 0;; esac;;
+esac
+case "$1 $2" in
+  "create -f")
+    if grep -q TokenReview "$3" 2>/dev/null; then
+      echo tr >> "$S/tr_calls"
+      case "$(cat "$S/tr_mode" 2>/dev/null)" in
+        rejected) echo '{"kind":"TokenReview","status":{}}';;
+        error) echo '{"kind":"TokenReview","status":{"error":"boom"}}';;
+        accepted) echo '{"kind":"TokenReview","status":{"authenticated":true}}';;
+        *) exit 1;;
+      esac; exit 0
+    fi;;
+esac
+exec "$PW_K" "$@"
+'''
+ROT_PRE = PRE + r'''
+uc() { local tf tok f sa="" mode
+  tf=$(awk '/tokenFile:/{print $2}' "$UKC"); tok=$(cat "$tf") || return 1; echo "uc $*" >> "$FAKE/uc_calls"
+  for f in "$FAKE"/tokens/*; do [ -e "$f" ] && [ "$(cat "$f")" = "$tok" ] && sa=$(basename "$f"); done
+  [ -n "$sa" ] || { echo "error: You must be logged in to the server (Unauthorized)" >&2; return 1; }
+  if [ ! -d "$FAKE/sa/$sa" ]; then      # the token's ServiceAccount is gone: what the API answers is a test knob
+    mode=$(cat "$FAKE/old_mode" 2>/dev/null || true)
+    case "$mode" in
+      forbidden) echo 'Error from server (Forbidden): nodes is forbidden: User cannot list resource' >&2; return 1;;
+      timeout) echo 'Unable to connect to the server: net/http: request canceled (Client.Timeout exceeded)' >&2; return 124;;
+      accept) echo "node1   Ready   control-plane   1d   v1"; return 0;;
+      *) echo "error: You must be logged in to the server (Unauthorized)" >&2; return 1;;
+    esac
+  fi
+  case "$1 $2" in
+    "auth whoami") if [ -e "$FAKE/whoami_override" ]; then cat "$FAKE/whoami_override"; else echo "system:serviceaccount:hoss-backend:$sa"; fi;;
+    "get nodes") [ -e "$FAKE/no_node_perm" ] && { echo Forbidden >&2; return 1; }
+                 [ -d "$FAKE/crb/hoss-$sa" ] || { echo Forbidden >&2; return 1; }; echo "node1   Ready   control-plane   1d   v1";;
+  esac; }
+'''
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("ssh-keygen") and shutil.which("jq") and shutil.which("base64"), "bash, ssh-keygen, jq and base64 required")
+class Rotation(unittest.TestCase):
+    """#83 slice 1C: `rotate NAME` + the resumable durable epoch transaction (host/hoss-topology). Crash points are real SIGKILLs of the
+    controller shell immediately before a given durable record write. The old-token rejection answers (401/403/timeout/still-accepted,
+    TokenReview) are fixture knobs: they exercise the controller's decision logic, they do NOT prove real API revocation."""
+
+    OLD = "eyJhbGciOiJSUzI1NiJ9.SECRETTOKENVALUE0123456789.op-20001-e1"
+
+    def setUp(self):
+        Producer.setUp(self)
+        self.pw = self.k
+        self.k = os.path.join(self.t, "kubectl.rot")
+        open(self.k, "w").write(ROTWRAP)
+        os.chmod(self.k, 0o755)
+
+    def run_topo(self, body, pre="", **env):
+        env.setdefault("PW_K", self.pw)
+        return Producer.run_topo(self, body, pre=ROT_PRE + pre, **env)
+
+    add = Producer.add
+    flag = Producer.flag
+    unflag = Producer.unflag
+    sp = Producer.sp
+    rd = Producer.rd
+    ls = Producer.ls
+    objs = Producer.objs
+    cred = Producer.cred
+    routes = Producer.routes
+    calls = Producer.calls
+
+    def pods(self):
+        d = os.path.join(self.fake, "pods", "hoss-backend")
+        return sorted(f for f in os.listdir(d) if not f.endswith(".meta")) if os.path.isdir(d) else []
+
+    def kill_at(self, phase):
+        return f'eval "orig_$(declare -f rot_put)"\nrot_put() {{ [ "$R_phase" = {phase} ] && kill -KILL $$; orig_rot_put "$@"; }}\n'
+
+    def start(self, *names):
+        r = self.run_topo("".join(self.add(n) for n in (names or ("alice",))))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def crash(self, phase, name="alice"):
+        r = self.run_topo(f"topo_rotate {name}\n", pre=self.kill_at(phase))
+        self.assertEqual(r.returncode, -9, r.stderr)
+
+    def reconcile(self, **kw):
+        return self.run_topo("topo_apply_all\n", **kw)
+
+    def rot(self, name="alice"):
+        return self.sp("pending", name + ".rot")
+
+    def privdirs(self):
+        return self.ls(self.state, "pending-private")
+
+    def phase(self, name="alice"):
+        return dict(l.strip().split("=", 1) for l in open(self.rot(name))).get("phase")
+
+    def live_uid(self, kind, nm):
+        return open(os.path.join(self.fake, kind, nm, "uid")).read().strip()
+
+    def assert_rotated(self, epoch, others=()):
+        n = f"op-20001-e{epoch}"
+        self.assertEqual(self.objs(), ([n] + [f"op-{u}-e1" for u in others], [f"hoss-{n}"] + [f"hoss-op-{u}-e1" for u in others]))
+        self.assertEqual(self.rd("ident", "alice", "cred.epoch"), str(epoch))
+        self.assertEqual(self.rd("ident", "alice", "sa.uid"), self.live_uid("sa", n))
+        self.assertEqual(self.rd("ident", "alice", "crb.uid"), self.live_uid("crb", f"hoss-{n}"))
+        st = dict(l.split("=") for l in open(self.sp("ident", "alice", "cred.state")).read().split())
+        self.assertEqual(st["epoch"], str(epoch))
+        self.assertTrue(1860 <= int(st["granted_seconds"]) <= 3720)
+        self.assertFalse(os.path.exists(self.rot()))
+        self.assertEqual(self.privdirs(), [])
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertIn("hjb-alice-20001", self.pods())
+
+    # -- success -----------------------------------------------------------------------------------------------------------------------
+    def test_successful_rotation_keeps_the_logical_identity_and_never_reuses_an_epoch(self):
+        self.start("alice", "bob")
+        keep = {f: open(self.sp("ident", "alice", f), "rb").read() for f in ("uid", "gen", "op", "ledger", "authorized_keys", "relay", "relay.pub", "hostkey", "hostkey.pub")}
+        bob = open(self.sp("ident", "bob", "cred.state")).read()
+        old = open(os.path.join(self.fake, "tokens", "op-20001-e1")).read().strip()
+        self.assertEqual(old, self.OLD)
+        pre = 'eval "orig_$(declare -f topo_mint)"\n' \
+              'topo_mint() { cp "$TOPO_STATE"/pending-private/*/revoked.ckpt "$FAKE/ckpt.seen" && [ ! -e "$TOPO_STATE"/pending-private/*/old-epoch.token ] && orig_topo_mint "$@"; }\n'
+        r = self.run_topo("topo_rotate alice\n", pre=pre)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_rotated(2, others=("20002",))
+        for f, v in keep.items():
+            self.assertEqual(open(self.sp("ident", "alice", f), "rb").read(), v, f)                 # uid/home/gen/SSH keys never change
+        self.assertEqual(open(self.sp("ident", "bob", "cred.state")).read(), bob)
+        lab = open(os.path.join(self.fake, "sa", "op-20001-e2", "labels")).read()
+        self.assertIn("op=" + self.rd("ident", "alice", "op"), lab)
+        self.assertIn("epoch=2", lab)
+        ck = dict(l.strip().split("=", 1) for l in open(os.path.join(self.fake, "ckpt.seen")))       # checkpoint existed BEFORE the mint
+        self.assertEqual((ck["name"], ck["uid"], ck["from_epoch"], ck["ledger"]), ("alice", "20001", "1", self.rd("ledger.id")))
+        self.assertRegex(ck["operation"], r"^[0-9a-f]{24}$")
+        self.assertNotIn(TOKEN_MARK, " ".join(ck.values()))
+        c = self.calls()                                                                              # order: withdraw -> delete old -> mint new
+        self.assertLess(c.rindex("delete pod -n hoss-backend"), c.index("delete --raw /apis/rbac.authorization.k8s.io/v1/clusterrolebindings/hoss-op-20001-e1"))
+        self.assertLess(c.index("clusterrolebindings/hoss-op-20001-e1"), c.index("serviceaccounts/op-20001-e1"))
+        self.assertLess(c.index("serviceaccounts/op-20001-e1"), c.index("create token op-20001-e2"))
+        self.assertLess(c.index("create token op-20001-e2"), c.rindex("create secret generic hjb-cred-20001"))
+        new = open(os.path.join(self.fake, "tokens", "op-20001-e2")).read().strip()
+        self.assertNotEqual(new, old)
+        self.assertEqual(open(os.path.join(self.fake, "credtoken.20001")).read().strip(), new)         # the delivered credential is the NEW one
+        r = self.run_topo("topo_rotate alice\n")                                                       # a second rotation is e3: e2 is never reused
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_rotated(3, others=("20002",))
+
+    def test_no_token_in_argv_env_logs_or_state_after_rotation(self):
+        self.start()
+        r = self.run_topo("topo_rotate alice\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(TOKEN_MARK, r.stdout + r.stderr + self.calls() + open(os.path.join(self.fake, "env.log")).read())
+        self.assertNotIn(TOKEN_MARK, open(os.path.join(self.fake, "uc_calls")).read())
+        for root, _, files in os.walk(self.state):
+            for f in files:
+                self.assertNotIn(TOKEN_MARK.encode(), open(os.path.join(root, f), "rb").read(), os.path.join(root, f))
+        self.assertEqual([d for d in self.ls(self.state) if d.startswith(".tmp-")], [])
+
+    def test_proof_is_root_private_and_captured_before_any_mutation(self):
+        self.start()
+        self.crash("R2")                                                                               # killed after capture + withdrawal, before R2 is recorded
+        self.assertEqual(self.phase(), "R1")
+        pd = self.sp("pending-private", self.privdirs()[0])
+        self.assertEqual(oct(os.stat(pd).st_mode & 0o777), "0o700")
+        self.assertEqual(oct(os.stat(os.path.join(pd, "old-epoch.token")).st_mode & 0o777), "0o600")
+        self.assertEqual(open(os.path.join(pd, "old-epoch.token")).read().strip(), self.OLD)
+        self.assertEqual(self.objs(), (["op-20001-e1"], ["hoss-op-20001-e1"]))                         # nothing revoked yet
+        # a capture failure refuses before ANY mutation: no withdrawal, no deletes
+        shutil.rmtree(self.fake, True); os.makedirs(self.fake); shutil.rmtree(self.state, True)
+        self.start()
+        self.flag("fail_get_credtoken")
+        before = self.calls()
+        r = self.run_topo("topo_rotate alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.phase(), "R0")
+        added = self.calls()[len(before):]
+        self.assertNotIn("delete", added)
+        self.assertNotIn("create token", added)
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertEqual(self.objs(), (["op-20001-e1"], ["hoss-op-20001-e1"]))
+
+    # -- every durable phase: crash then reconcile ----------------------------------------------------------------------------------
+    def test_crash_before_each_durable_phase_record_then_reconcile_completes(self):
+        for phase in ("R1", "R2", "R3", "R4", "R6"):
+            with self.subTest(phase):
+                shutil.rmtree(self.fake, True); os.makedirs(self.fake); shutil.rmtree(self.state, True)
+                self.start()
+                self.crash(phase)
+                self.assertTrue(os.path.exists(self.rot()))                                            # intent retained across the crash
+                r = self.reconcile()
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assert_rotated(2)
+                self.assertEqual(self.reconcile().returncode, 0)                                       # idempotent afterwards
+
+    def test_crash_before_the_intent_record_changes_nothing(self):
+        self.start()
+        r = self.run_topo("topo_rotate alice\n", pre='eval "orig_$(declare -f rot_put)"\nrot_put() { kill -KILL $$; }\n')
+        self.assertEqual(r.returncode, -9)
+        self.assertFalse(os.path.exists(self.rot()))
+        self.assertEqual(self.objs(), (["op-20001-e1"], ["hoss-op-20001-e1"]))
+        self.assertEqual(self.reconcile().returncode, 0)
+        self.assertEqual(self.rd("ident", "alice", "cred.epoch"), "1")
+
+    def test_crash_after_commit_before_publication_recovers_without_reminting(self):
+        self.start()
+        pre = 'eval "orig_$(declare -f topo_publish_bundle)"\ntopo_publish_bundle() { kill -KILL $$; }\n'
+        r = self.run_topo("topo_rotate alice\n", pre=pre)
+        self.assertEqual(r.returncode, -9, r.stderr)
+        self.assertEqual(self.phase(), "R6")
+        self.assertEqual(self.routes(), [])                                                            # whole bundle published LAST: not yet
+        self.assertEqual(self.rd("ident", "alice", "cred.epoch"), "2")
+        n_tokens = self.calls().count("create token")
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls().count("create token"), n_tokens)                                 # no second mint
+        self.assert_rotated(2)
+
+    def test_crash_after_mint_before_commit_deletes_leftovers_by_uid_and_bumps_the_epoch(self):
+        self.start()
+        pre = 'eval "orig_$(declare -f topo_mint)"\ntopo_mint() { orig_topo_mint "$@"; kill -KILL $$; }\n'
+        r = self.run_topo("topo_rotate alice\n", pre=pre)
+        self.assertEqual(r.returncode, -9, r.stderr)
+        self.assertEqual(self.objs(), (["op-20001-e2"], ["hoss-op-20001-e2"]))
+        self.assertEqual(self.rd("ident", "alice", "cred.epoch"), "1")                                 # uncommitted
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_rotated(3)                                                                         # e2 swept by UID, never reused
+        self.assertEqual(self.reconcile().returncode, 0)
+
+    # -- missing proof / checkpoint mismatch -------------------------------------------------------------------------------------------
+    def test_old_proof_missing_without_a_matching_checkpoint_blocks_before_any_revocation(self):
+        self.start()
+        self.crash("R2")
+        os.unlink(self.sp("pending-private", self.privdirs()[0], "old-epoch.token"))
+        before = self.calls()
+        r = self.reconcile()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("BLOCKED", r.stderr)
+        self.assertEqual(self.objs(), (["op-20001-e1"], ["hoss-op-20001-e1"]))                         # never revoked, never claimed
+        self.assertNotIn("delete --raw", self.calls()[len(before):])
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.phase(), "R1")
+
+    def test_checkpoint_mismatch_or_absence_blocks_minting(self):
+        for mode in ("uid", "operation", "from_epoch", "ledger", "gone"):
+            with self.subTest(mode):
+                shutil.rmtree(self.fake, True); os.makedirs(self.fake); shutil.rmtree(self.state, True)
+                self.start()
+                self.crash("R4")                                                                       # rejection verified + checkpoint durable + proof unlinked
+                ck = self.sp("pending-private", self.privdirs()[0], "revoked.ckpt")
+                self.assertTrue(os.path.exists(ck))
+                self.assertFalse(os.path.exists(os.path.join(os.path.dirname(ck), "old-epoch.token")))
+                if mode == "gone":
+                    os.unlink(ck)
+                else:
+                    txt = open(ck).read().replace(mode + "=", mode + "=0", 1)
+                    open(ck, "w").write(txt)
+                r = self.reconcile()
+                self.assertNotEqual(r.returncode, 0)
+                self.assertRegex(r.stderr, "BLOCKED")
+                self.assertNotIn("create token op-20001-e2", self.calls())                             # mint forbidden
+                self.assertEqual(self.routes(), [])
+                self.assertTrue(os.path.exists(self.rot()))
+
+    def test_mint_is_forbidden_before_the_rejection_checkpoint_even_if_called_directly(self):
+        self.start()
+        self.crash("R2")
+        r = self.run_topo('topo_rot_load alice && SCR=$(mktemp -d "$TOPO_STATE/.tmp-XXXXXX") && topo_rot_issue\n')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("mint forbidden", r.stderr)
+        self.assertNotIn("create token op-20001-e2", self.calls())
+        self.assertNotIn("create -f", self.calls().split("delete pod")[-1])
+
+    # -- explicit rejection only: 403 / timeout / still-accepted never count -----------------------------------------------------------------
+    def test_forbidden_timeout_or_accepted_old_token_never_claims_revocation(self):
+        for mode in ("forbidden", "timeout", "accept"):
+            with self.subTest(mode):
+                shutil.rmtree(self.fake, True); os.makedirs(self.fake); shutil.rmtree(self.state, True)
+                self.start()
+                self.flag("old_mode", mode)
+                r = self.run_topo("topo_rotate alice\n")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("NOT confirmed", r.stderr)
+                self.assertEqual(self.objs(), ([], []))                                                # old identity objects deleted; nothing minted
+                self.assertNotIn("create token op-20001-e2", self.calls())
+                self.assertEqual(self.routes(), [])
+                self.assertEqual(self.phase(), "R3")
+                pd = self.sp("pending-private", self.privdirs()[0])
+                self.assertTrue(os.path.exists(os.path.join(pd, "old-epoch.token")))                   # proof kept: nothing was proven
+                self.assertFalse(os.path.exists(os.path.join(pd, "revoked.ckpt")))
+                self.assertNotEqual(self.reconcile().returncode, 0)                                    # retry while still unproven: still refused
+                self.assertNotIn("create token op-20001-e2", self.calls())
+                self.unflag("old_mode")                                                                # the API now answers 401
+                r = self.reconcile()
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assert_rotated(2)
+
+    def test_tokenreview_not_authenticated_is_an_independent_rejection_signal_but_errors_are_not(self):
+        self.start()
+        self.flag("old_mode", "forbidden")
+        self.flag("tr_mode", "error")                                                                  # review answered with an error: inconclusive
+        self.assertNotEqual(self.run_topo("topo_rotate alice\n").returncode, 0)
+        self.assertNotIn("create token op-20001-e2", self.calls())
+        self.flag("tr_mode", "accepted")                                                               # review says authenticated: still valid
+        self.assertNotEqual(self.reconcile().returncode, 0)
+        self.assertNotIn("create token op-20001-e2", self.calls())
+        self.flag("tr_mode", "rejected")                                                               # successful review, not authenticated, no error
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_rotated(2)
+
+    # -- ownership / UID precondition, ambiguous API outcomes ------------------------------------------------------------------------------
+    def test_wrong_uid_old_objects_are_refused_and_nothing_is_minted(self):
+        self.start()
+        open(os.path.join(self.fake, "sa", "op-20001-e1", "uid"), "w").write("99999999-2222-3333-4444-555555555555\n")
+        r = self.run_topo("topo_rotate alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(os.path.isdir(os.path.join(self.fake, "sa", "op-20001-e1")))                   # not ours any more: untouched
+        self.assertNotIn("create token op-20001-e2", self.calls())
+        self.assertEqual(self.routes(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.sp("pending-private", self.privdirs()[0]), "revoked.ckpt")))
+        self.assertTrue(os.path.exists(self.rot()))
+
+    def test_ambiguous_delete_keeps_the_intent_then_retry_completes(self):
+        self.start()
+        self.flag("fail_delete_sa")
+        r = self.run_topo("topo_rotate alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.phase(), "R2")
+        self.assertNotIn("create token op-20001-e2", self.calls())
+        self.assertEqual(self.routes(), [])
+        self.unflag("fail_delete_sa")
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_rotated(2)
+
+    def test_ambiguous_create_leaves_a_uid_swept_leftover_and_the_retry_uses_a_new_epoch(self):
+        self.start()
+        self.flag("crash_create_sa")                                                                   # the object exists server-side, the caller never learns
+        r = self.run_topo("topo_rotate alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.phase(), "R4")
+        self.assertEqual(self.objs()[0], ["op-20001-e2"])
+        self.unflag("crash_create_sa")
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_rotated(3)
+
+    def test_foreign_object_at_the_next_epoch_name_is_refused_and_untouched(self):
+        self.start()
+        d = os.path.join(self.fake, "sa", "op-20001-e2")
+        os.makedirs(d)
+        open(os.path.join(d, "uid"), "w").write("11111111-2222-3333-4444-555555555555\n")
+        open(os.path.join(d, "labels"), "w").write("ledger=\nop=\nuid=\nepoch=\n")
+        r = self.run_topo("topo_rotate alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(os.path.isdir(d))
+        self.assertNotIn("create token op-20001-e2", self.calls())
+
+    # -- lifetime / readiness -------------------------------------------------------------------------------------------------------------
+    def test_post_readiness_expiry_blocks_publication_and_a_second_rotate_repairs_it(self):
+        self.start()
+        adv = 'eval "orig_$(declare -f backend_ready)"\nbackend_ready() { orig_backend_ready "$@" && echo 3300 > "$FAKE/clock_off"; }\n'
+        r = self.run_topo("topo_rotate alice\n", pre=adv)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("validity insufficient after readiness", r.stderr)
+        self.assertEqual(self.routes(), [])                                                            # nothing published
+        self.assertEqual(self.phase(), "R6")                                                           # committed, publication pending: intent retained
+        self.flag("clock_off", "0")
+        r = self.run_topo(self.add("bob"))                                                             # barrier: committed-but-unpublished blocks an unrelated add
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("rotation/revocation intent", r.stderr)
+        self.assertFalse(os.path.exists(self.sp("ident", "bob")))
+        self.flag("clock_off", "3300")
+        self.assertNotEqual(self.reconcile().returncode, 0)                                            # still insufficient: still not published
+        self.assertEqual(self.routes(), [])
+        self.flag("clock_off", "0")
+        r = self.run_topo("topo_rotate alice\n")                                                       # a committed rotation is superseded by a fresh epoch
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_rotated(3)
+
+    def test_grant_outside_bounds_for_the_new_epoch_is_refused_and_intent_retained(self):
+        self.start()
+        self.flag("grant", "600")
+        r = self.run_topo("topo_rotate alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.phase(), "R4")
+        self.assertEqual(self.rd("ident", "alice", "cred.epoch"), "1")
+        self.unflag("grant")
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_rotated(3)
+
+    def test_wrong_identity_or_no_node_read_on_the_new_epoch_blocks_publication(self):
+        for knob, cmd in (("whoami_override", 'echo system:serviceaccount:hoss-backend:op-99999-e1 > "$FAKE/whoami_override"'),
+                          ("no_node_perm", ': > "$FAKE/no_node_perm"')):
+            with self.subTest(knob):
+                shutil.rmtree(self.fake, True); os.makedirs(self.fake); shutil.rmtree(self.state, True)
+                self.start()
+                # the knob is switched on only when the NEW credential is gated (the old proof's own sanity check must still pass)
+                pre = f'eval "orig_$(declare -f topo_gate)"\ntopo_gate() {{ {cmd}; orig_topo_gate "$@"; }}\n'
+                r = self.run_topo("topo_rotate alice\n", pre=pre)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(self.routes(), [])
+                self.assertEqual(self.rd("ident", "alice", "cred.epoch"), "1")                         # never committed
+                self.assertTrue(os.path.exists(self.rot()))
+
+    # -- the global barrier ---------------------------------------------------------------------------------------------------------------
+    def test_unrelated_add_and_reconcile_are_blocked_while_a_rotation_is_pending(self):
+        self.start("alice")
+        self.flag("old_mode", "forbidden")
+        self.assertNotEqual(self.run_topo("topo_rotate alice\n").returncode, 0)
+        before = self.calls()
+        r = self.run_topo(self.add("bob"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("rotation/revocation intent", r.stderr)
+        self.assertFalse(os.path.exists(self.sp("ident", "bob")))
+        self.assertNotIn("create token op-20002", self.calls()[len(before):])
+        self.assertNotEqual(self.reconcile().returncode, 0)
+        self.assertEqual(self.routes(), [])
+        r = self.run_topo("topo_rotate alice\n")                                                       # a second rotate does not start a second transaction
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.ls(self.state, "pending"), ["alice.rot"])                                # still exactly one transaction
+        self.assertEqual(len(self.privdirs()), 1)
+        self.unflag("old_mode")
+        self.assertEqual(self.reconcile().returncode, 0)
+        self.assertEqual(self.run_topo(self.add("bob")).returncode, 0)                                 # barrier lifted after the verified publication
+
+    def test_one_rotation_at_a_time(self):
+        self.start("alice", "bob")
+        self.flag("old_mode", "forbidden")
+        self.assertNotEqual(self.run_topo("topo_rotate alice\n").returncode, 0)
+        r = self.run_topo("topo_rotate bob\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(self.sp("pending", "bob.rot")))
+
+    def test_corrupt_or_foreign_rotation_state_still_fails_closed_untouched(self):
+        self.start()
+        self.crash("R2")
+        good = open(self.rot()).read()
+        for bad in (good.replace("ledger=", "ledger=0", 1), good.replace("phase=R1", "phase=R9"), good + "phase=R1\n", "x\n", good.replace("name=alice", "name=bob")):
+            with self.subTest(bad[:30]):
+                open(self.rot(), "w").write(bad)
+                r = self.reconcile()
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("rotation", r.stderr)
+                self.assertEqual(open(self.rot()).read(), bad)                                         # never interpreted or rewritten
+                self.assertEqual(self.objs(), (["op-20001-e1"], ["hoss-op-20001-e1"]))
+        open(self.rot(), "w").write(good)
+        os.makedirs(self.sp("pending-private", "0" * 24))
+        self.assertNotEqual(self.reconcile().returncode, 0)                                            # orphan private dir
+        shutil.rmtree(self.sp("pending-private", "0" * 24))
+        self.assertEqual(self.reconcile().returncode, 0)
+
+    def test_rotate_refuses_unknown_identity_and_bad_usage(self):
+        self.start()
+        r = self.run_topo("topo_rotate nobody\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no such identity", r.stderr)
+        env = dict(os.environ, HOSS_TOPO_STATE=self.state, HOSS_K3S=self.k, FAKE=self.fake, BASE_K=self.base, PW_K=self.pw)
+        for args in (["rotate"], ["rotate", "a", "b"]):
+            r = subprocess.run(["bash", TOPO, *args], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 64, args)
+
+    # -- removal supersedes rotation ------------------------------------------------------------------------------------------------------
+    def tombs(self):
+        return [d for d in os.listdir(self.sp("ident")) if d.startswith(".removed-alice.")]
+
+    def test_removal_first_completes_revocation_for_a_pending_rotation(self):
+        self.start("alice", "bob")
+        self.flag("old_mode", "forbidden")
+        self.assertNotEqual(self.run_topo("topo_rotate alice\n").returncode, 0)                        # old objects gone, rejection unproven
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)                                                           # withdrawal done, revocation NOT claimed
+        t = self.tombs()
+        self.assertEqual(len(t), 1)
+        self.assertFalse(os.path.exists(self.sp("ident", t[0], "cleaned")))
+        self.assertTrue(os.path.exists(self.rot()))
+        self.assertEqual(self.privdirs() != [], True)                                                  # proof retained for completion
+        self.assertEqual(self.routes(), [])
+        self.unflag("old_mode")
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(self.sp("ident", t[0], "cleaned")))
+        self.assertFalse(os.path.exists(self.rot()))
+        self.assertEqual(self.privdirs(), [])
+        self.assertEqual(self.objs(), (["op-20002-e1"], ["hoss-op-20002-e1"]))
+        self.assertEqual(self.cred(), ["hjb-cred-20002"])
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertNotIn("create token op-20001-e2", self.calls())                                     # removal never mints
+
+    def test_removal_with_a_committed_but_unpublished_rotation_deletes_every_epoch(self):
+        self.start("alice", "bob")
+        pre = 'eval "orig_$(declare -f topo_publish_bundle)"\ntopo_publish_bundle() { kill -KILL $$; }\n'
+        self.assertEqual(self.run_topo("topo_rotate alice\n", pre=pre).returncode, -9)
+        self.assertEqual(self.phase(), "R6")
+        r = self.run_topo("topo_remove alice\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.objs(), (["op-20002-e1"], ["hoss-op-20002-e1"]))
+        self.assertFalse(os.path.exists(self.rot()))
+        self.assertEqual(self.privdirs(), [])
+        self.assertTrue(os.path.exists(self.sp("ident", self.tombs()[0], "cleaned")))
+
+    def test_removal_after_capture_before_the_phase_record_still_proves_rejection(self):
+        self.start("alice", "bob")
+        self.crash("R1")                                                                               # record still R0, proof already captured
+        self.assertEqual(self.phase(), "R0")
+        r = self.run_topo("topo_remove alice\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.rot()))
+        self.assertEqual(self.privdirs(), [])
+        self.assertEqual(self.objs(), (["op-20002-e1"], ["hoss-op-20002-e1"]))
+        self.assertIn("get nodes", open(os.path.join(self.fake, "uc_calls")).read())
+
+    def test_removal_blocks_when_the_proof_is_missing_without_a_checkpoint(self):
+        self.start("alice", "bob")
+        self.crash("R2")
+        os.unlink(self.sp("pending-private", self.privdirs()[0], "old-epoch.token"))
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("BLOCKED", r.stderr)
+        self.assertFalse(os.path.exists(self.sp("ident", self.tombs()[0], "cleaned")))
+        self.assertTrue(os.path.exists(self.rot()))
+        self.assertEqual(self.routes(), [])
 
 
 if __name__ == "__main__":
