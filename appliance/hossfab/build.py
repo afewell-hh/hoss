@@ -89,6 +89,8 @@ def build(cfg_path, out, repo_root):
     resolved = artifacts.resolve(doc, base)
     ver = doc["versions"]["hoss_appliance"]
     jumpbox = doc["jumpbox"]["mode"] == "container"
+    if jumpbox:   # defence in depth: config.check already rejects it; nothing is staged or written for this mode
+        raise HossfabError(ASSEMBLY, "jumpbox.mode: container is unavailable (no per-identity execution boundary); refusing to build")
     art_path = {**ART_PATH, **(JUMPBOX_ART_PATH if jumpbox else {})}
     out_dir = os.path.join(base, doc["build"]["output_dir"])
     os.makedirs(out_dir, exist_ok=True)

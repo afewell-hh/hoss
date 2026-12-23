@@ -3,6 +3,29 @@
 Status: **implementation + local tests.** Source-level, real-container and real-k3s (Docker) tests pass; the offline
 QEMU/Flatcar install, real reboot and two-VM acceptance runs are pending (lead-run). See "Tests" and "Evidence status" below.
 
+## CONTAINMENT: the shared-operator container mode is UNAVAILABLE
+
+The deployment described below puts every operator in ONE pod and PID namespace. UID separation does not isolate process views
+or resources between operators (open CODE 5027105634 / SECURITY 5026932377), so this mode is fail-closed until a real
+per-identity execution boundary is installed and accepted. This is containment only; it is not completed jumpbox functionality and
+does not establish kernel isolation. Behaviour now:
+
+* `hossfab validate/build`: `jumpbox.mode: container` is rejected (exit 3); `build` also refuses, before staging or writing anything.
+  `payload.trust_bytes/live_ignition` refuse a `jumpbox` parameter, so no such ISO can be assembled.
+* Installer: a trust anchor carrying `params.jumpbox: true` (e.g. a historical ISO) is refused immediately after the trust anchor is read,
+  before media/seed handling and before any disk write. There is no environment override.
+* Host agent (`hoss-jumpbox reconcile|add|remove`): refuses when run as root (the only way to reach the cluster), with no override,
+  so nothing is published through the legacy deployment. Existing identity/home/retirement state is not deleted or migrated;
+  `purge-home` and `list` still work. The unprivileged fixture seam cannot reach k3s.
+* `jumpbox.mode: none` (node-only) is unchanged.
+
+Remaining requirement to re-enable: install the front/per-identity-backend topology (currently uninstalled source: `hoss-topology`,
+front, broker, backend) and pass distinct-operator process-view and topology runtime proof plus full appliance acceptance. The
+opt-in component/topology diagnostics are retained for that. The legacy real-k3s diagnostic (`test_jumpbox_k3s`) drives the root host
+agent and will now observe the refusal when opted in; it is historical until the topology replaces it.
+
+The text below describes the legacy design and is historical while the mode is unavailable.
+
 ## What the operator gets
 
 ```

@@ -288,6 +288,13 @@ list() { for d in "$OPS"/*/; do [ -d "$d" ] && basename "$d"; done || true; }
 cmd=${1:-}; shift || true
 case "$cmd" in
   reconcile|add|remove|purge-home)
+    # CONTAINMENT (#83): the legacy shared-operator container deployment (all operators in one pod/PID namespace) is UNAVAILABLE until a
+    # real per-identity execution boundary is installed and accepted. As root (the only way this can reach the real cluster) the commands
+    # that publish or refresh operator access refuse, with NO override. The unprivileged fixture seam (HOSS_JUMPBOX_TEST_NONROOT, which
+    # cannot reach k3s) and purge-home (state cleanup, publishes nothing) are unaffected. Nothing is deleted or migrated by this refusal.
+    if [ "$cmd" != purge-home ] && [ "$(id -u)" -eq 0 ]; then
+      die "the shared-operator jumpbox deployment is unavailable (no per-identity execution boundary installed); refusing to $cmd. See docs/appliance/JUMPBOX.md"
+    fi
     # One host-wide lock, taken once here (never inside add/remove/reconcile, so no nested-lock deadlock):
     # all state mutation and UID allocation is serialized.
     mkdir -p "$STATE"; chmod 0700 "$STATE"

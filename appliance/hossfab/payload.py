@@ -44,12 +44,18 @@ def installer_bytes():
         return f.read()
 
 
+def _refuse_jumpbox(params):
+    if params.get("jumpbox"):
+        raise ValueError("the shared-operator jumpbox payload is unavailable (no per-identity execution boundary); refusing to assemble it")
+
+
 def trust_bytes(artifacts, params):
     """Trust anchor carried INSIDE the booted initrd (live Ignition), not on the media volume.
 
     Holds only digests/paths/parameters that are build inputs (known before assembly), so there is no
     circular dependency on the ISO, the manifest or the initrd itself. artifacts: [(name, path_in_iso, sha256)].
     """
+    _refuse_jumpbox(params)
     doc = {"schema": "hossfab.hoss.dev/trust/v1",
            "artifacts": [{"name": n, "path_in_iso": p, "sha256": d} for n, p, d in artifacts],
            "params": params}
@@ -59,6 +65,7 @@ def trust_bytes(artifacts, params):
 def live_ignition(trust):
     script = installer_bytes().decode()
     extra = []
+    _refuse_jumpbox(json.loads(trust).get("params", {}))
     if json.loads(trust).get("params", {}).get("jumpbox") is True:
         # Host-side jumpbox assets travel in the booted initrd (same trust path as the installer), never from the media volume.
         for name, dest, mode in JUMPBOX_ASSETS:

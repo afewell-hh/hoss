@@ -217,6 +217,9 @@ def validate(doc, base_dir="."):
     jb = _get(doc, "jumpbox.mode")
     if jb not in JUMPBOX_MODES:
         errors.append(("jumpbox.mode", "must be 'none' or 'container'" if jb is not None else "required: 'none' or 'container'"))
+    if jb == "container":
+        errors.append(("jumpbox.mode", "'container' is unavailable: the shared-operator jumpbox has no per-identity execution boundary yet "
+                       "(docs/appliance/JUMPBOX.md); use 'none'"))
     for path in ("app_pack.mode", "services.gitops.mode", "services.telemetry.mode"):
         val = _get(doc, path)
         if val != "none":

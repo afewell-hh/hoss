@@ -39,6 +39,9 @@ jq -e '.schema=="hossfab.hoss.dev/trust/v1"' "$TRUST" >/dev/null 2>&1 || fail "t
 JUMPBOX=$(jq -r '.params.jumpbox // false' "$TRUST" 2>/dev/null) || fail "trust anchor malformed"
 case "$JUMPBOX" in true|false) ;; *) fail "trust anchor jumpbox flag malformed";; esac
 JBASSETS=${HOSS_JUMPBOX_ASSETS:-/opt/hoss/jumpbox}
+# CONTAINMENT (#83): the shared-operator container deployment is UNAVAILABLE until a per-identity execution boundary is installed and
+# accepted. Refuse before anything is read from the media, mounted, prompted for or written to any disk. No environment override.
+[ "$JUMPBOX" != true ] || fail "this build carries the shared-operator jumpbox, which is unavailable (no per-identity execution boundary); node-only builds are unaffected"
 if [ "$JUMPBOX" = true ]; then
   for f in hoss-jumpbox manifests.yaml audit-policy.yaml; do [ -s "$JBASSETS/$f" ] || fail "jumpbox host asset missing from the booted installer environment: $f"; done
 fi

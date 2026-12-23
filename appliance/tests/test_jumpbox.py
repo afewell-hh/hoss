@@ -42,9 +42,16 @@ class ConfigGate(unittest.TestCase):
         d["artifacts"].append(copy.deepcopy(IMG))
         return d
 
-    def test_container_with_pinned_image_valid(self):
+    def test_container_mode_unavailable_even_with_pinned_image(self):
         code, out, _ = check(self.container())
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, 3, out)
+        self.assertIn("unavailable", out)
+
+    def test_container_build_refused_before_any_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            code, out, err = run_cli("build", "-f", write_cfg(d, self.container()))
+            self.assertNotEqual(code, 0, out + err)
+            self.assertEqual([f for f in os.listdir(d) if f.endswith(".iso")], [])
 
     def test_container_without_image_rejected(self):
         d = self.container(); d["artifacts"].pop()
@@ -77,10 +84,12 @@ class PayloadPlumbing(unittest.TestCase):
         paths = [f["path"] for f in self.ign({"state_min_gib": 40})["storage"]["files"]]
         self.assertEqual(paths, ["/opt/hoss/hoss-install.sh", "/opt/hoss/trust.json"])
 
-    def test_jumpbox_assets_ride_in_live_ignition(self):
-        files = {f["path"] for f in self.ign({"state_min_gib": 40, "jumpbox": True})["storage"]["files"]}
-        for _, dest, _ in payload.JUMPBOX_ASSETS:
-            self.assertIn(dest, files)
+    def test_jumpbox_payload_assembly_refused(self):
+        with self.assertRaises(ValueError):
+            payload.trust_bytes([("k3s-binary", "hoss/artifacts/k3s", "0" * 64)], {"state_min_gib": 40, "jumpbox": True})
+        forged = json.dumps({"params": {"jumpbox": True}}).encode()
+        with self.assertRaises(ValueError):
+            payload.live_ignition(forged)
 
 
 class InstallerJumpbox(TI.StateBinding):
@@ -135,132 +144,56 @@ class InstallerJumpbox(TI.StateBinding):
     def units(self, ign):
         return {u["name"]: u for u in ign["systemd"]["units"]}
 
-    def test_operators_seeded_and_ignition_wired(self):
-        rc, log, guid, ign = self.run_seed(OPSEED)
-        self.assertEqual(rc, 0, log)
-        u = self.units(ign)
-        self.assertIn("ListenStream=2222", u["sshd.socket"]["dropins"][0]["contents"])
-        self.assertIn("ListenStream=\n", u["sshd.socket"]["dropins"][0]["contents"])   # resets 22 first
-        self.assertTrue(u["hoss-jumpbox-reconcile.timer"]["enabled"])
-        self.assertIn("audit-policy-file=/etc/hoss/audit-policy.yaml", u["hoss-k3s.service"]["contents"])
-        self.assertIn("audit-log-path=/var/lib/hoss/audit/audit.log", u["hoss-k3s.service"]["contents"])
-        self.assertIn("/opt/bin/hoss-jumpbox", {f["path"] for f in ign["storage"]["files"]})
-        # operator keys go to the state partition (public keys only), never into the Ignition payload
-        self.assertEqual(open(self.state("jumpbox/operators/alice/authorized_keys")).read(), KEY + "\n")
-        self.assertEqual(open(self.state("jumpbox/operators/alice/uid")).read().strip(), "20001")
-        self.assertEqual(open(self.state("jumpbox/operators/bob/uid")).read().strip(), "20002")
-        self.assertEqual(open(self.state("jumpbox/next-uid")).read().strip(), "20003")
-        self.assertEqual(open(self.state("k3s/agent/images/hoss-jumpbox-image.tar"), "rb").read(), b"jumpbox-image-bytes")
-        self.assertNotIn("alice@laptop", json.dumps(ign))
-        self.assertEqual(oct(os.stat(self.state("jumpbox/operators")).st_mode & 0o777), "0o700")
-
-    def test_home_filesystem_is_separate_preallocated_and_mounted_before_k3s(self):
-        rc, log, guid, ign = self.run_seed(OPSEED)
-        self.assertEqual(rc, 0, log)
-        img = self.state("jumpbox-home", "home.img")
-        st = os.stat(img)
-        self.assertEqual(st.st_size, 2 * 1048576)
-        self.assertGreaterEqual(st.st_blocks * 512, st.st_size, "backing file must be fully allocated, not sparse")
-        self.assertEqual(oct(st.st_mode & 0o777), "0o600")
-        self.assertEqual(oct(os.stat(self.state("jumpbox-home")).st_mode & 0o777), "0o700")
-        self.assertEqual(open(self.state("jumpbox-home", "size-bytes")).read().strip(), str(2 * 1048576))
-        u = self.units(ign)
-        self.assertTrue(u["hoss-jumpbox-home.service"]["enabled"])
-        self.assertIn("Before=hoss-k3s.service", u["hoss-jumpbox-home.service"]["contents"])
-        files = {f["path"] for f in ign["storage"]["files"]}
-        self.assertIn("/opt/bin/hoss-jumpbox-home.sh", files)
-        self.assertIn("/etc/systemd/system/hoss-k3s.service.d/10-jumpbox-home.conf", files)
-        # control records are never on the home filesystem
-        self.assertTrue(os.path.isdir(self.state("jumpbox", "operators")))
-        self.assertFalse(os.path.exists(self.state("jumpbox-home", "operators")))
-
-    def test_each_operator_gets_its_own_fixed_inode_limited_slot(self):
-        rc, log, guid, ign = self.run_seed(OPSEED)
-        self.assertEqual(rc, 0, log)
-        self.assertEqual(open(self.state("jumpbox-home", "limits")).read().split(), ["1", "128", "8"])
-        for sid in ("alice.20001", "bob.20002"):
-            st = os.stat(self.state("jumpbox-home", "slots", sid + ".img"))
-            self.assertEqual(st.st_size, 1048576)
-            self.assertGreaterEqual(st.st_blocks * 512, st.st_size, "slot must be fully allocated")
-            self.assertEqual(oct(st.st_mode & 0o777), "0o600")
-            self.assertEqual(open(self.state("jumpbox-home", "slots", sid + ".size")).read().strip(), "1048576")
-        self.assertEqual(oct(os.stat(self.state("jumpbox-home", "slots")).st_mode & 0o777), "0o700")
-        # slot images are never inside the operator-visible parent mount
-        self.assertFalse(os.path.exists(self.state("jumpbox-home", "mnt")))
-
-    def test_more_operators_than_slots_refused(self):
-        self.max_homes = "1"
-        rc, log, guid, ign = self.run_seed(OPSEED)
-        self.assertNotEqual(rc, 0)
-        self.assertIn("more operators than home slots", log)
-
-    def test_slot_tool_admission_and_mount_checks(self):
-        src = open(os.path.join(ROOT, "installer", "hoss-install.sh")).read()
-        for needle in ("capacity exhausted", "slot backing file is not fully allocated", "slot $id shares the parent filesystem",
-                       "mount-all|ensure NAME UID|purge NAME.UID", "mount -o loop,nosuid,nodev \"$img\" \"$mp\""):
-            self.assertIn(needle, src)
-
-    def test_home_filesystem_creation_failure_fails_closed(self):
-        # an unusable size must refuse the install rather than fall back to storing homes on the shared state filesystem
-        self.home_mib = "not-a-number"
-        rc, log, guid, ign = self.run_seed(OPSEED)
-        self.assertNotEqual(rc, 0)
-        self.assertIn("invalid jumpbox home limits", log)
-        self.assertNotIn("COMPLETE", log)
-
-    def test_ignition_secret_free(self):
-        rc, log, guid, ign = self.run_seed(OPSEED)
-        self.assertEqual(rc, 0, log)
-        blob = json.dumps(ign)
-        self.assertNotIn("PRIVATE KEY", blob)
-        self.assertNotIn("%22token%22", blob)      # no minted token or kubeconfig material is generated at install time
-        self.assertFalse([f for f in ign["storage"]["files"] if f["path"].endswith(("kubeconfig", "k3s.yaml"))])
-
-    def test_jumpbox_build_needs_an_operator(self):
-        rc, log, guid, ign = self.run_seed(TI.SEED)
-        self.assertNotEqual(rc, 0); self.assertIsNone(ign)
-        self.assertIn("at least one operator", log)
-
-    def test_operators_refused_on_node_only_build(self):
-        self.write_trust({n: self.payload[n] for n in TI.PATHS}, jumpbox=False)
-        rc, log, guid, ign = self.run_seed(OPSEED)
-        self.assertNotEqual(rc, 0); self.assertIsNone(ign)
-        self.assertIn("no jumpbox", log)
-
-    def test_reserved_operator_name_refused(self):
-        for bad in ("root", "daemon", "sshd", "nobody"):
-            with self.subTest(bad):
-                rc, log, guid, ign = self.run_seed(OPSEED.replace("name: alice", "name: " + bad))
-                self.assertNotEqual(rc, 0, log)
-                self.assertIsNone(ign, log)
-                self.assertIn("reserved", log)
-
-    def test_bad_operator_input_refused_before_any_write(self):
-        cases = {"name": OPSEED.replace("name: alice", "name: Alice;rm"),
-                 "dup": OPSEED.replace("name: bob", "name: alice"),
-                 "hyphen": OPSEED.replace("name: alice", "name: alice-"),
-                 "key": OPSEED.replace(KEY, 'command=\\"x\\" ' + KEY),
-                 "nokey": OPSEED.replace('    ssh_authorized_keys:\n      - "' + KEY + '"\n', "")}
-        for label, seed in cases.items():
+    # CONTAINMENT: the shared-operator container deployment is unavailable; the installer refuses before ANY disk write.
+    def test_jumpbox_build_refused_before_any_disk_write(self):
+        for label, seed in (("with operators", OPSEED), ("without operators", TI.SEED)):
             with self.subTest(label):
                 rc, log, guid, ign = self.run_seed(seed)
-                self.assertNotEqual(rc, 0, log); self.assertIsNone(ign, log)
+                self.assertNotEqual(rc, 0, log)
+                self.assertIn("unavailable", log)
+                self.assertIsNone(ign, "no Ignition/flatcar-install may happen")
+                self.assertIsNone(guid, "no sgdisk/partition write may happen")
+                self.assertFalse(os.path.exists(self.state("jumpbox")))
+                self.assertNotIn("COMPLETE", log)
 
-    def test_trust_with_three_artifacts_but_jumpbox_flag_refused(self):
-        self.write_trust({n: self.payload[n] for n in TI.PATHS}, jumpbox=True)
-        rc, log, guid, ign = self.run_seed(OPSEED)
-        self.assertNotEqual(rc, 0); self.assertIn("exactly the 4 payload artifacts", log)
+    def test_refusal_precedes_media_and_seed_handling(self):
+        s = open(os.path.join(ROOT, "installer", "hoss-install.sh")).read()
+        refuse = s.index('[ "$JUMPBOX" != true ] || fail')
+        for later in ("blkid -t LABEL=HOSS-ISO", "flatcar-install", "sgdisk", "mkfs.ext4", "read -r"):
+            self.assertLess(refuse, s.index(later), later)
+        self.assertNotRegex(s[refuse - 400:refuse + 400], r"HOSS_(ALLOW|UNSAFE|JUMPBOX_ENABLE)")   # no override
 
-    def test_missing_host_asset_refused(self):
-        os.unlink(os.path.join(self.assets, "hoss-jumpbox"))
-        rc, log, guid, ign = self.run_seed(OPSEED)
-        self.assertNotEqual(rc, 0); self.assertIn("host asset missing", log)
+    def test_node_only_install_still_works(self):
+        self.write_trust({n: self.payload[n] for n in TI.PATHS}, jumpbox=False)
+        rc, log, guid, ign = self.full_run()
+        self.assertEqual(rc, 0, log)
+        self.assertIsNotNone(ign)
+        self.assertNotIn("hoss-jumpbox", json.dumps(ign))
 
-    def test_tampered_jumpbox_image_refused(self):
-        p = self.PATHS4["jumpbox-image"]
-        open(os.path.join(self.media, p), "wb").write(b"evil")
-        rc, log, guid, ign = self.run_seed(OPSEED)
-        self.assertNotEqual(rc, 0); self.assertIn("payload digest mismatch: jumpbox-image", log)
+
+class LegacyHostActivationRefused(unittest.TestCase):
+    """The host agent must not publish operator access through the shared deployment when run as root (the only way to reach the cluster)."""
+
+    AGENT = os.path.join(JB, "host", "hoss-jumpbox")
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root to exercise the production (root) path")
+    def test_root_reconcile_add_remove_refuse_without_touching_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            kc = os.path.join(d, "k3s"); open(kc, "w").write("#!/bin/sh\ntouch %s/kubectl-called\n" % d); os.chmod(kc, 0o755)
+            env = dict(os.environ, HOSS_JUMPBOX_STATE=os.path.join(d, "state"), HOSS_K3S=kc, HOSS_JUMPBOX_TEST_NONROOT="1")
+            for args in (["reconcile"], ["add", "alice", "/nonexistent"], ["remove", "alice"]):
+                r = subprocess.run(["bash", self.AGENT, *args], env=env, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0, args)
+                self.assertIn("unavailable", r.stderr)
+            self.assertFalse(os.path.exists(os.path.join(d, "kubectl-called")))
+            self.assertFalse(os.path.exists(os.path.join(d, "state")))
+
+    def test_source_guard_precedes_lock_and_has_no_override(self):
+        s = open(self.AGENT).read()
+        g = s.index("the shared-operator jumpbox deployment is unavailable")
+        self.assertLess(g, s.index('exec 9>"$STATE/.lock"'))
+        self.assertIn('[ "$(id -u)" -eq 0 ]', s[g - 300:g])
+        self.assertNotRegex(s[g - 600:g + 300], r"HOSS_JUMPBOX_(ENABLE|ALLOW|UNSAFE)")
 
 
 # Only this class's own tests: do not re-run the inherited StateBinding/InstallerTrust suites here.
@@ -312,21 +245,8 @@ class BuildWithJumpbox(unittest.TestCase):
         fx.files["jumpbox-image"] = "jb.tar"
         fx.warm_cache()
         code, out, err = run_cli("build", "-f", fx.cfg(doc))
-        self.assertEqual(code, 0, out + err)
-        raw1, iso = self.oem(fx, "0.1.1-dev")
-        files = {f["path"]: f for f in self.ignition(raw1)["storage"]["files"]}
-        for _, dest, _ in payload.JUMPBOX_ASSETS:
-            self.assertIn(dest, files)
-        from urllib.parse import unquote
-        trust = json.loads(unquote(files["/opt/hoss/trust.json"]["contents"]["source"][len("data:,"):]))
-        self.assertIs(trust["params"]["jumpbox"], True)
-        man = json.load(open(os.path.join(fx.out_dir(), "hoss-appliance-0.1.1-dev.manifest.json")))
-        self.assertEqual([a["name"] for a in man["artifacts"]], ["flatcar-image", "k3s-binary", "k3s-airgap-images", "jumpbox-image"])
-        self.assertIn("hoss/artifacts/hoss-jumpbox-image.tar", [a["path_in_iso"] for a in man["artifacts"]])
-        self.assertEqual(man["scan"]["result"], "clean")
-        got = os.path.join(self.tmp, "jb-out.tar")
-        subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/hoss/artifacts/hoss-jumpbox-image.tar", got], check=True, capture_output=True)
-        self.assertEqual(open(got, "rb").read(), b"fixture jumpbox image tar")
+        self.assertNotEqual(code, 0, out + err)   # containment: container mode is refused; no ISO is produced
+        self.assertFalse(os.path.exists(os.path.join(fx.out_dir(), "hoss-appliance-0.1.1-dev.iso")))
 
 
 class ManifestPosture(unittest.TestCase):
