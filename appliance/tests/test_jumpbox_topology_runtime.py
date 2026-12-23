@@ -1,0 +1,531 @@
+"""#83 topology checkpoint 1: opt-in REAL-Kubernetes fixture for the (UNINSTALLED) front/per-identity-backend topology.
+UNRUN by the implementer (the agent job denies python/docker); the lead runs it as a disposable diagnostic. NOT acceptance.
+
+    cd appliance/tests && HOSS_TOPO_RUNTIME=1 HOSS_TOPO_HHFCTL=/path/to/verified/hhfctl [HOSS_TOPO_EVIDENCE=/path/ev.json] [GITHUB_SHA=<sha>] \
+        timeout --kill-after=20s 1800s python3 -m unittest -f -v test_jumpbox_topology_runtime
+    tools: docker (>=26), bash, jq, flock, ssh, ssh-keygen, the digest-verified static kubectl v1.37.3 on PATH, and the verified hhfctl v0.148.2
+    binary (sha256 HHFCTL_SHA256) at HOSS_TOPO_HHFCTL. When opted in a missing tool, image or cluster FAILS (never skips).
+    Expected result when opted in: 5 runtime tests + 6 Docker-free wiring tests, 0 skipped. The evidence JSON lists every runtime test.
+
+What is real: the PUBLIC `host/hoss-topology` CLI (add / reconcile, its real flock lock and real kubectl calls; no sourcing, no test-only
+mode) driving a REAL pinned rancher/k3s server (one fresh owned container). A thin K3S wrapper only enters that container
+(`docker exec kubectl`). The PRODUCTION Containerfile / Containerfile.front and shipped topology.yaml / backend.yaml.tmpl are used unchanged;
+the two images are built locally, loaded by k3s' airgap import (exact production names localhost/hoss-jumpbox:appliance and
+localhost/hoss-front:appliance) and never pushed. Per-identity credentials are minted with the real API (ServiceAccount + TokenRequest +
+ClusterRoleBinding to the shipped hoss-operator role); cluster-admin stays inside the control container (the k3s container itself) and is
+never mounted into any frontend/backend pod. Two backends get their own size/inode-limited tmpfs at the shipped local-PV paths
+(/var/lib/hoss/jumpbox-home/mnt/<name>.<uid>, `.tmp` inside, mounted before any pod starts, alive until the container is removed).
+The shipped front stays at replicas 0 until the fixture, after backend readiness and the verified whole front-bundle, scales it to 1.
+A real OpenSSH client then goes through the production frontend to each backend.
+
+Honest limits: bootstrap needs registry egress (pinned alpine + rancher/k3s digests, and k3s system images pause/coredns): image provenance
+is recorded; this is NOT offline acceptance. Consumes externally minted credentials: no revocation/refresh, audit attribution, host-agent /
+installer wiring, reboot, Flatcar, 8-identity or resource-capacity claims. Privilege (privileged container, bind of the private fixture
+dir read-only) is confined to the owned k3s container; frontend/backend pods keep the shipped capability/resource/network/private-PID settings.
+Every fixture object carries the unique label hossjb-topo=<run>; cleanup enumerates by that label (a failed enumeration is NOT absence) and
+independently re-verifies absence. Evidence never contains keys, tokens, kubeconfigs or the front bundle (only hashes/IDs/outcomes).
+"""
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+import uuid
+
+from helpers import ROOT
+from test_jumpbox_broker_runtime import BASE, QueryFailed, sh, sha, source_identity
+from test_jumpbox_backend_runtime import K3S_IMAGE, KUBECTL_SHA256
+
+HOST = os.path.join(ROOT, "jumpbox", "host")
+IMG = os.path.join(ROOT, "jumpbox", "image")
+TOPO = os.path.join(HOST, "hoss-topology")
+ON = os.environ.get("HOSS_TOPO_RUNTIME") == "1"
+HHFCTL_SHA256 = "36fb8aa8d9e48349e09013e5fa4f08f253d0de6a8076947fafa1c12172eafc3f"   # verified hhfctl v0.148.2 linux/amd64 binary
+DEADLINE = 1700
+LABEL_KEY = "hossjb-topo"
+BACKEND_IMAGE, FRONT_IMAGE = "localhost/hoss-jumpbox:appliance", "localhost/hoss-front:appliance"
+BACKEND_SRC = ("Containerfile", "sshd_config", "entrypoint.sh", "hoss-session", "sshd_config.backend", "hoss-backend-entry")
+FRONT_SRC = ("Containerfile.front", "sshd_config.front", "hoss_broker.py", "hoss_front_stage.py", "hoss_front_entry.py", "hoss_front_client.py")
+IDENTITIES = (("alice", 20001), ("bob", 20002))
+SLOT_ROOT = "/var/lib/hoss/jumpbox-home/mnt"
+SLOT_MOUNT_OPTS = "size=16m,nr_inodes=2048,mode=0755"
+FRONT_CAPEFF = "00000000000400e1"     # CHOWN SETUID SETGID SYS_CHROOT KILL
+BACKEND_CAPEFF = "00000000000400c1"   # CHOWN SETUID SETGID SYS_CHROOT
+RUNTIME_TESTS = ("test_01_add_two_identities_publish_whole_bundle", "test_02_reconcile_is_idempotent",
+                 "test_03_enable_front_and_route_ssh_to_distinct_backends", "test_04_isolation_configured_and_actual",
+                 "test_99_all_runtime_checks_ran")
+
+
+class _Deadline(Exception):
+    pass
+
+
+def absent(kind, ref, runner=sh):
+    """True = verified absent; False = exists. Any other failure (daemon down, permission) raises: a failed query is NOT absence."""
+    r = runner("docker", kind, "inspect", ref, timeout=60)
+    if r.returncode == 0:
+        return False
+    if b"No such" in (r.stderr or b""):
+        return True
+    raise QueryFailed(f"{kind} inspect {ref}")
+
+
+class Reaper:
+    """Removes ONLY objects carrying this run's unique label, then independently re-enumerates. Enumeration failures are recorded,
+    nothing is deleted by name, and absence is never inferred from a failed query."""
+    KINDS = {"container": (("ps", "-aq"), ("rm", "-f", "-v")), "network": (("network", "ls", "-q"), ("network", "rm")),
+             "volume": (("volume", "ls", "-q"), ("volume", "rm", "-f")), "image": (("images", "-aq"), ("rmi", "-f"))}
+    ORDER = ("container", "network", "volume", "image")
+
+    def __init__(self, run_id, runner=sh):
+        self.filt = f"label={LABEL_KEY}={run_id}"
+        self.runner = runner
+
+    def enum(self, kind):
+        r = self.runner("docker", *self.KINDS[kind][0], "--filter", self.filt, timeout=60)
+        if r.returncode != 0:
+            raise QueryFailed(f"enumerate {kind}")
+        return sorted(set(r.stdout.decode().split()))
+
+    def reap(self):
+        rep = {"removed": {}, "errors": [], "remaining": {}, "verified_absent": False}
+        for kind in self.ORDER:
+            try:
+                ids = self.enum(kind)
+            except QueryFailed:
+                rep["errors"].append(f"enumerate_{kind}")
+                continue
+            for i in ids:
+                r = self.runner("docker", *self.KINDS[kind][1], i, timeout=60)
+                if r.returncode != 0:
+                    rep["errors"].append(f"remove_{kind}")
+            rep["removed"][kind] = len(ids)
+        ok = True
+        for kind in self.ORDER:     # independent second enumeration
+            try:
+                left = self.enum(kind)
+            except QueryFailed:
+                rep["errors"].append(f"verify_{kind}")
+                ok = False
+                continue
+            rep["remaining"][kind] = len(left)
+            ok = ok and not left
+        rep["verified_absent"] = ok and not rep["errors"]
+        return rep
+
+
+def ssh_argv(key, kh, ip, user, cmd):
+    return ["ssh", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={kh}",
+            "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentityAgent=none", "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR", f"{user}@{ip}", cmd]
+
+
+def kv(text):
+    out = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+class TopologyFixtureWiring(unittest.TestCase):
+    """Always runs (no Docker): ownership/absence semantics and that the runtime fixture really drives the public CLI against real tools."""
+
+    class R:
+        def __init__(self, rc=0, out=b"", err=b""):
+            self.returncode, self.stdout, self.stderr = rc, out, err
+
+    def test_absent_distinguishes_missing_from_failed_query(self):
+        self.assertTrue(absent("container", "x", runner=lambda *a, **k: self.R(1, b"", b"Error: No such container: x")))
+        self.assertFalse(absent("container", "x", runner=lambda *a, **k: self.R(0, b"[{}]")))
+        with self.assertRaises(QueryFailed):
+            absent("container", "x", runner=lambda *a, **k: self.R(1, b"", b"Cannot connect to the Docker daemon"))
+
+    def test_reaper_deletes_only_label_enumerated_objects_and_verifies(self):
+        calls, state = [], {"container": ["c1", "c2"], "network": ["n1"], "volume": [], "image": ["i1"]}
+
+        def run(*a, **k):
+            calls.append(a)
+            if "--filter" in a:
+                assert a[a.index("--filter") + 1] == f"label={LABEL_KEY}=RUN"
+                kind = {"ps": "container", "network": "network", "volume": "volume", "images": "image"}[a[1]]
+                return self.R(0, "\n".join(state[kind]).encode())
+            for kind, (_, rm) in Reaper.KINDS.items():
+                if a[1:1 + len(rm)] == rm:
+                    state[kind] = [x for x in state[kind] if x != a[-1]]
+            return self.R(0)
+        rep = Reaper("RUN", runner=run).reap()
+        self.assertTrue(rep["verified_absent"], rep)
+        self.assertEqual(rep["removed"], {"container": 2, "network": 1, "volume": 0, "image": 1})
+        removed = [a[-1] for a in calls if "--filter" not in a]
+        self.assertEqual(sorted(removed), ["c1", "c2", "i1", "n1"])        # nothing deleted by guessed name
+
+    def test_reaper_failed_enumeration_deletes_nothing_and_is_not_absence(self):
+        calls = []
+
+        def run(*a, **k):
+            calls.append(a)
+            return self.R(1, b"", b"daemon unreachable")
+        rep = Reaper("RUN", runner=run).reap()
+        self.assertFalse(rep["verified_absent"])
+        self.assertTrue(rep["errors"])
+        self.assertTrue(all("--filter" in a for a in calls), "no removal may be attempted without a successful enumeration")
+
+    def test_runtime_fixture_uses_public_cli_and_real_tools_only(self):
+        import inspect
+        src = inspect.getsource(TopologyRuntime)
+        self.assertIn('["bash", TOPO', src)
+        self.assertNotIn("HOSS_TOPO" + "_SOURCE_ONLY", src)
+        self.assertNotIn("def kubectl", src)                                # no stand-in kubectl
+        self.assertIn("exec docker exec -i", src)                           # the wrapper only enters the owned cluster container
+        self.assertNotIn("docker.sock", src)
+        self.assertRegex(BASE, r"@sha256:[0-9a-f]{64}$")
+        self.assertRegex(K3S_IMAGE, r"@sha256:[0-9a-f]{64}$")
+        self.assertRegex(HHFCTL_SHA256, r"^[0-9a-f]{64}$")
+        self.assertRegex(KUBECTL_SHA256, r"^[0-9a-f]{64}$")
+
+    def test_shipped_front_is_disabled_and_caps_match_expected_masks(self):
+        import yaml
+        docs = [d for d in yaml.safe_load_all(open(os.path.join(HOST, "topology.yaml")).read().replace("__API_IP__", "10.0.0.5")) if d]
+        dep = [d for d in docs if d["kind"] == "Deployment"][0]
+        self.assertEqual(dep["spec"]["replicas"], 0)
+        caps = dep["spec"]["template"]["spec"]["containers"][0]["securityContext"]["capabilities"]["add"]
+        bits = {"CHOWN": 0, "KILL": 5, "SETGID": 6, "SETUID": 7, "SYS_CHROOT": 18}
+        self.assertEqual("%016x" % sum(1 << bits[c] for c in caps), FRONT_CAPEFF)
+        be = open(os.path.join(HOST, "backend.yaml.tmpl")).read()
+        self.assertIn('add: ["CHOWN", "SETUID", "SETGID", "SYS_CHROOT"]', be)
+        self.assertEqual("%016x" % sum(1 << bits[c] for c in ("CHOWN", "SETUID", "SETGID", "SYS_CHROOT")), BACKEND_CAPEFF)
+        for n, u in IDENTITIES:
+            self.assertIn("@NAME@.@UID@", be)
+
+    def test_runtime_test_list_matches_methods(self):
+        names = sorted(n for n in dir(TopologyRuntime) if n.startswith("test_"))
+        self.assertEqual(names, sorted(RUNTIME_TESTS))
+
+
+@unittest.skipUnless(ON, "set HOSS_TOPO_RUNTIME=1 (needs docker, ssh, ssh-keygen, jq, flock, verified kubectl + hhfctl)")
+class TopologyRuntime(unittest.TestCase):
+    ev = {}
+
+    # ---------------------------------------------------------------- fixture lifecycle
+    def run(self, result=None):
+        before = (len(result.failures) + len(result.errors) + len(result.skipped)) if result is not None else 0
+        out = super().run(result)
+        if result is not None:
+            after = len(result.failures) + len(result.errors) + len(result.skipped)
+            type(self).ev.setdefault("tests", {})[self._testMethodName] = "pass" if after == before else "fail"
+        return out
+
+    @classmethod
+    def setUpClass(cls):
+        for tool in ("docker", "ssh", "ssh-keygen", "jq", "flock", "bash", "kubectl"):
+            if not shutil.which(tool):
+                raise AssertionError(f"HOSS_TOPO_RUNTIME=1 requires {tool} (no skip when opted in)")
+        cls.kubectl_src = shutil.which("kubectl")
+        if sha(cls.kubectl_src) != KUBECTL_SHA256:
+            raise AssertionError("kubectl on PATH does not match the pinned sha256")
+        cls.hhfctl_src = os.environ.get("HOSS_TOPO_HHFCTL", "")
+        if not cls.hhfctl_src or not os.path.isfile(cls.hhfctl_src) or sha(cls.hhfctl_src) != HHFCTL_SHA256:
+            raise AssertionError("HOSS_TOPO_HHFCTL must point to the verified hhfctl binary (sha256 mismatch or missing)")
+        cls.run_id = uuid.uuid4().hex[:10]
+        cls.lbl = f"{LABEL_KEY}={cls.run_id}"
+        cls.k3s, cls.net = f"hossjb-topo-k3s-{cls.run_id}", f"hossjb-topo-net-{cls.run_id}"
+        cls.ev = {"schema": "hoss.topology-runtime-evidence/v1", "installed": False, "run": cls.run_id, "base": BASE, "k3s_image": K3S_IMAGE,
+                  "kubectl_sha256": KUBECTL_SHA256, "hhfctl_sha256": HHFCTL_SHA256, "hashes": {}, "tests": {}, "created_container_ids": [],
+                  "limits": ["bootstrap needs registry egress (pinned images + k3s system images): NOT offline acceptance",
+                             "externally minted credentials: no revocation/refresh/audit/host-agent/installer/reboot/Flatcar/8-identity/capacity claims"]}
+        cls.fx = None
+        cls._old = signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(_Deadline("outer deadline")))
+        signal.alarm(DEADLINE)
+        cls.reaper = Reaper(cls.run_id)
+        try:
+            sha_, chk = source_identity()
+            cls.ev["source"] = {"sha": sha_, "sha_check": chk}
+            for kind, ref in (("image", BACKEND_IMAGE), ("image", FRONT_IMAGE), ("container", cls.k3s), ("network", cls.net)):
+                if not absent(kind, ref):
+                    raise AssertionError(f"collision: {kind} {ref.split(':')[0]} already exists; refusing to touch it")
+            cls.fx = tempfile.mkdtemp(prefix="hossjb-topo-")
+            os.chmod(cls.fx, 0o700)
+            for d in ("state", "tmp", "creds", "keys", "ctx"):
+                os.mkdir(os.path.join(cls.fx, d), 0o700)
+            cls._bootstrap()
+            cls.ev["setup_complete"] = True
+        except BaseException:
+            cls._cleanup()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        signal.alarm(0)
+        cls._cleanup()
+        signal.signal(signal.SIGALRM, cls._old)
+        rep = cls.ev.get("cleanup", {})
+        p = os.environ.get("HOSS_TOPO_EVIDENCE")
+        if p:
+            json.dump(cls.ev, open(p, "w"), indent=1, sort_keys=True)
+            json.dump({"run": cls.run_id, "cleanup": rep}, open(p + ".cleanup.json", "w"), indent=1, sort_keys=True)
+        if not rep.get("verified_absent"):
+            raise AssertionError("cleanup could not be verified: " + json.dumps(rep, sort_keys=True))
+
+    @classmethod
+    def _cleanup(cls):
+        rep = cls.reaper.reap()
+        if cls.fx:
+            shutil.rmtree(cls.fx, ignore_errors=True)
+            rep["private_dir_removed"] = not os.path.exists(cls.fx)
+            rep["verified_absent"] = rep["verified_absent"] and rep["private_dir_removed"]
+        cls.ev["cleanup"] = rep
+
+    # ---------------------------------------------------------------- helpers
+    @classmethod
+    def kc(cls, *a, stdin=None, timeout=60):
+        """Admin kubectl INSIDE the owned k3s container (the control side; cluster-admin never leaves it)."""
+        return sh("docker", "exec", "-i", cls.k3s, "kubectl", *a, input=stdin or b"", timeout=timeout)
+
+    @classmethod
+    def kcj(cls, *a):
+        r = cls.kc(*a, "-o", "json")
+        assert r.returncode == 0, f"kubectl {a[0]} failed"
+        return json.loads(r.stdout)
+
+    @classmethod
+    def until(cls, desc, fn, secs, step=3):
+        end = time.time() + secs
+        while time.time() < end:
+            try:
+                v = fn()
+            except subprocess.TimeoutExpired:
+                v = None
+            if v:
+                return v
+            time.sleep(step)
+        raise AssertionError(f"timeout {secs}s: {desc}")
+
+    @classmethod
+    def docker_run(cls, *a, **kw):
+        r = sh("docker", "run", "-d", "--label", cls.lbl, *a, **kw)
+        assert r.returncode == 0, "docker run failed"
+        cls.ev["created_container_ids"].append(r.stdout.decode().strip()[:12])
+        return r
+
+    @classmethod
+    def _bootstrap(cls):
+        fx = cls.fx
+        for ref in (BASE, K3S_IMAGE):
+            assert sh("docker", "pull", "-q", ref, timeout=300).returncode == 0, f"BLOCKER: cannot pull pinned image {ref.split('@')[0]}"
+        cls.ev["k3s_image_id"] = sh("docker", "image", "inspect", "--format", "{{.Id}}", K3S_IMAGE, check=True).stdout.decode().strip()
+        # --- images from the production Containerfiles (exact production tags, labelled for ownership)
+        bctx, fctx = os.path.join(fx, "ctx", "backend"), os.path.join(fx, "ctx", "front")
+        os.makedirs(os.path.join(bctx, "tools"))
+        os.makedirs(fctx)
+        for f in BACKEND_SRC:
+            shutil.copy(os.path.join(IMG, f), bctx)
+        shutil.copy(cls.kubectl_src, os.path.join(bctx, "tools", "kubectl"))
+        shutil.copy(cls.hhfctl_src, os.path.join(bctx, "tools", "hhfctl"))
+        for f in FRONT_SRC:
+            shutil.copy(os.path.join(IMG, f), os.path.join(fctx, "Dockerfile" if f == "Containerfile.front" else f))
+        h = cls.ev["hashes"]
+        for f in BACKEND_SRC + FRONT_SRC:
+            h[f] = sha(os.path.join(IMG, f))
+        for f in ("hoss-topology", "backend.yaml.tmpl", "topology.yaml"):
+            h[f] = sha(os.path.join(HOST, f))
+        h["test_sha256"] = sha(os.path.abspath(__file__))
+        for tag, ctxd, extra in ((BACKEND_IMAGE, bctx, ["-f", os.path.join(bctx, "Containerfile")]), (FRONT_IMAGE, fctx, [])):
+            r = sh("docker", "build", "-q", "--label", cls.lbl, "--build-arg", f"BASE_IMAGE={BASE}", *extra, "-t", tag, ctxd, timeout=500)
+            assert r.returncode == 0, f"image build failed: {tag}"
+            cls.ev["hashes"]["image_id_" + tag.split("/")[1].split(":")[0]] = sh("docker", "image", "inspect", "--format", "{{.Id}}", tag, check=True).stdout.decode().strip()
+        tars = {}
+        for tag, name in ((BACKEND_IMAGE, "hossjb-backend.tar"), (FRONT_IMAGE, "hossjb-front.tar")):
+            tars[name] = os.path.join(fx, "ctx", name)
+            assert sh("docker", "save", "-o", tars[name], tag, timeout=300).returncode == 0, "docker save failed"
+        # --- one fresh owned cluster (privilege confined to this container; the fixture dir is mounted read-only)
+        r = sh("docker", "network", "create", "--label", cls.lbl, cls.net)
+        assert r.returncode == 0, "network create failed"
+        mounts = ["--mount", f"type=bind,src={fx},dst={fx},readonly"]
+        for name, p in tars.items():
+            mounts += ["--mount", f"type=bind,src={p},dst=/var/lib/rancher/k3s/agent/images/{name},readonly"]
+        cls.docker_run("--name", cls.k3s, "--network", cls.net, "--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run", "--pids-limit", "4096",
+                       "--memory", "3g", *mounts, K3S_IMAGE, "server", "--disable=servicelb", "--disable=traefik", "--disable=metrics-server",
+                       "--disable=local-storage", timeout=120)
+        cls.ip = sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cls.k3s, check=True).stdout.decode().strip()
+        assert cls.ip, "no k3s container IP"
+        cls.until("k3s node Ready", lambda: b" Ready" in cls.kc("get", "nodes", "--no-headers").stdout, 300)
+        cls.until("coredns available", lambda: cls.kc("get", "deployment", "coredns", "-n", "kube-system", "-o", "jsonpath={.status.readyReplicas}").stdout.strip() == b"1", 300)
+        cls.until("production images imported by k3s", lambda: all(
+            n.encode() in sh("docker", "exec", cls.k3s, "crictl", "images").stdout for n in ("localhost/hoss-front", "localhost/hoss-jumpbox")), 180)
+        # --- two own bounded home slots at the shipped local-PV paths (tmpfs inside the owned container, `.tmp` present before any pod)
+        for n, u in IDENTITIES:
+            p = f"{SLOT_ROOT}/{n}.{u}"
+            r = sh("docker", "exec", cls.k3s, "sh", "-ec", f"mkdir -p {p} && mount -t tmpfs -o {SLOT_MOUNT_OPTS} tmpfs {p} && mkdir -p {p}/.tmp", timeout=60)
+            assert r.returncode == 0, f"slot mount failed for {n}"
+        # --- static topology (front replicas 0) with the real API endpoint IP
+        api = cls.until("API endpoint address", lambda: cls.kc("get", "endpointslices", "-n", "default", "-l", "kubernetes.io/service-name=kubernetes",
+                                                              "-o", "jsonpath={.items[0].endpoints[0].addresses[0]}").stdout.decode().strip(), 120)
+        base = open(os.path.join(HOST, "topology.yaml")).read().replace("__API_IP__", api)
+        assert cls.kc("apply", "-f", "-", stdin=base.encode()).returncode == 0, "applying the static topology failed"
+        assert cls.kc("get", "deployment", "hoss-front", "-n", "hoss-front", "-o", "jsonpath={.spec.replicas}").stdout.strip() == b"0", "shipped front is not at replicas 0"
+        # --- per-identity credentials from the real API (RBAC = shipped hoss-operator), operator keypairs, CA
+        ca = sh("docker", "exec", cls.k3s, "cat", "/var/lib/rancher/k3s/server/tls/server-ca.crt", check=True).stdout
+        assert b"BEGIN CERTIFICATE" in ca
+        open(os.path.join(fx, "creds", "ca"), "wb").write(ca)
+        os.chmod(os.path.join(fx, "creds", "ca"), 0o600)
+        for n, u in IDENTITIES:
+            sa = f"hossjb-op-{n}"
+            m = (f"apiVersion: v1\nkind: ServiceAccount\nmetadata: {{name: {sa}, namespace: default}}\n---\napiVersion: rbac.authorization.k8s.io/v1\n"
+                 f"kind: ClusterRoleBinding\nmetadata: {{name: {sa}}}\nroleRef: {{apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: hoss-operator}}\n"
+                 f"subjects: [{{kind: ServiceAccount, name: {sa}, namespace: default}}]\n")
+            assert cls.kc("apply", "-f", "-", stdin=m.encode()).returncode == 0, "minting identity RBAC failed"
+            t = cls.kc("create", "token", sa, "-n", "default", "--duration=2h")
+            assert t.returncode == 0 and t.stdout.strip(), "TokenRequest failed"
+            tp = os.path.join(fx, "creds", f"{n}.token")
+            open(tp, "wb").write(t.stdout.strip() + b"\n")
+            os.chmod(tp, 0o600)
+            kp = os.path.join(fx, "keys", n)
+            sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hossjb-topo", "-f", kp, check=True)
+            shutil.copy(kp + ".pub", os.path.join(fx, "creds", f"{n}.ak"))
+        # --- K3S wrapper: only enters the owned cluster container (files are visible at identical paths via the read-only bind mount)
+        wrap = os.path.join(fx, "k3s-wrap")
+        open(wrap, "w").write(f'#!/bin/sh\n[ "$1" = kubectl ] || exit 64\nshift\nexec docker exec -i {cls.k3s} kubectl "$@"\n')
+        os.chmod(wrap, 0o700)
+        cls.wrap = wrap
+
+    # ---------------------------------------------------------------- public CLI
+    def topo(self, *args, timeout=900):
+        cls = type(self)
+        env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
+        env.update(HOSS_TOPO_STATE=os.path.join(cls.fx, "state"), HOSS_JUMPBOX_ASSETS=HOST, HOSS_K3S=cls.wrap, TMPDIR=os.path.join(cls.fx, "tmp"),
+                   HOSS_TOPO_READY_WAIT="300", HOSS_TOPO_WAIT="120", HOSS_TOPO_LOCK_WAIT="60", HOSS_KC_TIMEOUT="60")
+        r = subprocess.run(["bash", TOPO, *args], env=env, capture_output=True, text=True, timeout=timeout)
+        return r
+
+    def ssh(self, name, cmd, user=None, timeout=60):
+        cls = type(self)
+        argv = ssh_argv(os.path.join(cls.fx, "keys", name), os.path.join(cls.fx, "known_hosts"), cls.ip, user or name, cmd)
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, "", "ssh timed out"
+        return r.returncode, r.stdout, r.stderr
+
+    def pods(self, ns, sel):
+        return {p["metadata"]["name"]: p for p in self.kcj("get", "pods", "-n", ns, "-l", sel)["items"]}
+
+    # ---------------------------------------------------------------- tests (ordered; run with -f)
+    def test_01_add_two_identities_publish_whole_bundle(self):
+        cls = type(self)
+        for n, u in IDENTITIES:
+            c = os.path.join(cls.fx, "creds")
+            r = self.topo("add", n, str(u), f"{c}/{n}.token", f"{c}/ca", f"{c}/{n}.ak")
+            self.assertEqual(r.returncode, 0, f"add {n} failed:\n" + r.stderr[-800:])
+        be = self.pods("hoss-backend", "app=hoss-backend")
+        self.assertEqual(sorted(be), [f"hjb-{n}-{u}" for n, u in IDENTITIES])
+        for name, p in be.items():
+            self.assertEqual(p["status"]["phase"], "Running", name)
+            self.assertTrue(all(c.get("ready") for c in p["status"]["containerStatuses"]), name)
+            self.assertIn("tcpSocket", p["spec"]["containers"][0]["readinessProbe"], name)
+        routes = self.kc("get", "secrets", "-n", "hoss-front", "-l", "hoss.dev/front=true", "-o", "name").stdout.decode().split()
+        self.assertEqual(routes, ["secret/front-bundle"])               # ONE whole-bundle object, nothing per-identity
+        sec = self.kcj("get", "secret", "front-bundle", "-n", "hoss-front")
+        import base64
+        raw = base64.b64decode(sec["data"]["bundle.json"])
+        b = json.loads(raw)
+        self.assertEqual(b["schema"], "hoss.front-bundle/v1")
+        self.assertEqual([(i["name"], i["uid"]) for i in b["identities"]], list(IDENTITIES))
+        self.assertEqual(sorted(b), ["host_key", "identities", "schema"])
+        self.assertEqual(self.kc("get", "deployment", "hoss-front", "-n", "hoss-front", "-o", "jsonpath={.spec.replicas}").stdout.strip(), b"0")
+        type(self).bundle_sha = hashlib.sha256(raw).hexdigest()
+        self.ev["bundle_sha256"] = type(self).bundle_sha
+        self.ev["backend_pods_ready"] = sorted(be)
+
+    def test_02_reconcile_is_idempotent(self):
+        before = {n: p["metadata"]["uid"] for n, p in self.pods("hoss-backend", "app=hoss-backend").items()}
+        rv = self.kcj("get", "secret", "front-bundle", "-n", "hoss-front")["metadata"]["resourceVersion"]
+        r = self.topo("reconcile")
+        self.assertEqual(r.returncode, 0, r.stderr[-800:])
+        after = {n: p["metadata"]["uid"] for n, p in self.pods("hoss-backend", "app=hoss-backend").items()}
+        self.assertEqual(before, after, "unchanged reconcile must not recycle backends")
+        self.assertEqual(self.kcj("get", "secret", "front-bundle", "-n", "hoss-front")["metadata"]["resourceVersion"], rv)
+
+    def test_03_enable_front_and_route_ssh_to_distinct_backends(self):
+        cls = type(self)
+        self.assertEqual(self.kc("scale", "deployment", "hoss-front", "-n", "hoss-front", "--replicas=1").returncode, 0)
+        self.until("front Deployment ready", lambda: self.kc("get", "deployment", "hoss-front", "-n", "hoss-front", "-o",
+                                                              "jsonpath={.status.readyReplicas}").stdout.strip() == b"1", 240)
+        hk = sh("ssh-keygen", "-y", "-f", os.path.join(cls.fx, "state", "front", "hostkey"), check=True).stdout.decode().split()[:2]
+        open(os.path.join(cls.fx, "known_hosts"), "w").write(f"{cls.ip} {hk[0]} {hk[1]}\n")
+        self.until("operator SSH through the front", lambda: self.ssh("alice", "true")[0] == 0, 180, 5)
+        ident = ("echo uid=$(id -u); echo home=$HOME; echo tmpdir=$TMPDIR; echo mode=$(stat -c %a /home/op); echo nproc=$(ulimit -u); "
+                 "echo tmpdev=$([ \"$(stat -c %d /home/op)\" = \"$(stat -c %d /tmp)\" ] && echo same || echo diff); "
+                 "echo rootdev=$([ \"$(stat -c %d /home/op)\" != \"$(stat -c %d /)\" ] && echo own || echo shared); "
+                 "echo dfk=$(df -k /home/op | tail -n 1 | tr -s ' ' | cut -d' ' -f2); echo homes=$(ls /home | tr '\\n' ,); "
+                 "echo cap=$(grep '^CapEff' /proc/1/status | tr -d '\\t ')")
+        api = ("echo ctx=$(kubectl config current-context); echo nodes=$(kubectl --context hoss get nodes --no-headers 2>&1 | awk '{print $2}' | tr '\\n' ,); "
+               "echo who=$(kubectl --context hoss auth whoami -o jsonpath='{.status.userInfo.username}' 2>&1); "
+               "echo createpods=$(kubectl --context hoss auth can-i create pods 2>&1 | head -n 1); "
+               "echo getsecrets=$(kubectl --context hoss auth can-i get secrets 2>&1 | head -n 1)")
+        seen = {}
+        for n, u in IDENTITIES:
+            rc, out, err = self.ssh(n, ident)
+            self.assertEqual(rc, 0, f"{n} identity probe failed: " + err[-300:])
+            a = kv(out)
+            self.assertEqual(a.get("uid"), str(u), n)
+            self.assertEqual((a.get("home"), a.get("tmpdir")), ("/home/op", "/home/op/.tmp"), n)
+            self.assertEqual((a.get("mode"), a.get("tmpdev"), a.get("rootdev"), a.get("homes")), ("700", "same", "own", "op,"), n)
+            self.assertEqual(a.get("dfk"), "16384", n)                  # the bounded 16 MiB slot
+            self.assertEqual(a.get("cap"), "CapEff:" + BACKEND_CAPEFF, n)
+            rc, out, err = self.ssh(n, api)
+            self.assertEqual(rc, 0, f"{n} API probe failed: " + err[-300:])
+            b = kv(out)
+            self.assertEqual(b.get("ctx"), "hoss", n)
+            self.assertTrue(b.get("nodes", "").startswith("Ready"), n)
+            self.assertEqual(b.get("who"), f"system:serviceaccount:default:hossjb-op-{n}", n)
+            self.assertEqual((b.get("createpods"), b.get("getsecrets")), ("no", "no"), n)
+            seen[n] = {"uid": a["uid"], "nproc": a.get("nproc"), "dfk": a.get("dfk"), "who": b["who"]}
+        self.assertNotEqual(seen["alice"]["uid"], seen["bob"]["uid"])
+        self.assertNotEqual(seen["alice"]["who"], seen["bob"]["who"])
+        rc, out, err = self.ssh("alice", "true", user="bob")             # alice's key must not open bob's front account
+        self.assertEqual(rc, 255)
+        self.assertIn("Permission denied", err)
+        self.ev["ssh_identities"] = seen
+
+    def test_04_isolation_configured_and_actual(self):
+        exp_be = {"drop": ["ALL"], "add": ["CHOWN", "SETGID", "SETUID", "SYS_CHROOT"]}
+        out = {}
+        for name, p in self.pods("hoss-backend", "app=hoss-backend").items():
+            s, c = p["spec"], p["spec"]["containers"][0]
+            caps = c["securityContext"]["capabilities"]
+            self.assertEqual({"drop": caps["drop"], "add": sorted(caps["add"])}, exp_be, name)
+            for k in ("hostPID", "hostNetwork", "hostIPC", "shareProcessNamespace", "automountServiceAccountToken"):
+                self.assertIs(s.get(k), False, (name, k))
+            self.assertIs(c["securityContext"]["privileged"], False)
+            self.assertIs(c["securityContext"]["readOnlyRootFilesystem"], True)
+            self.assertEqual(c["resources"]["limits"]["cpu"], "250m")
+            self.assertEqual(c["resources"]["limits"]["memory"], "384Mi")
+            self.assertEqual(sorted(v["name"] for v in s["volumes"]), ["cred", "etc", "home"])
+            self.assertEqual(p["status"]["qosClass"], "Burstable")
+            out[name] = {"caps": exp_be, "limits": c["resources"]["limits"], "requests": c["resources"]["requests"]}
+        fp = list(self.pods("hoss-front", "app=hoss-front").items())
+        self.assertEqual(len(fp), 1)
+        fname, f = fp[0]
+        fc = f["spec"]["containers"][0]
+        self.assertEqual(sorted(fc["securityContext"]["capabilities"]["add"]), ["CHOWN", "KILL", "SETGID", "SETUID", "SYS_CHROOT"])
+        for k in ("hostPID", "shareProcessNamespace"):
+            self.assertIs(f["spec"].get(k), False)
+        self.assertEqual(fc["resources"]["limits"]["memory"], "256Mi")
+        r = self.kc("exec", "-n", "hoss-front", fname, "--", "sh", "-c", "grep '^CapEff' /proc/1/status; tr '\\0' ' ' < /proc/1/cmdline")
+        self.assertEqual(r.returncode, 0)
+        txt = r.stdout.decode()
+        self.assertIn(FRONT_CAPEFF, txt)
+        self.assertIn("hoss_front_entry.py", txt)                       # the broker is PID 1 of the front's private PID namespace
+        out["front"] = {"caps": sorted(fc["securityContext"]["capabilities"]["add"]), "limits": fc["resources"]["limits"], "capeff": FRONT_CAPEFF}
+        self.ev["isolation"] = out
+
+    def test_99_all_runtime_checks_ran(self):
+        t = type(self).ev.get("tests", {})
+        self.assertTrue(type(self).ev.get("setup_complete"))
+        for name in RUNTIME_TESTS[:-1]:
+            self.assertEqual(t.get(name), "pass", name)
