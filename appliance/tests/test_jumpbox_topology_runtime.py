@@ -383,6 +383,22 @@ def wait_session_end(proc, secs, sleep=time.sleep, clock=time.monotonic):
     return proc.poll() is not None, round(clock() - t0, 1)
 
 
+def write_timeout_shim(dirpath, real=None):
+    """Fixture-only PATH shim: `timeout` -> real GNU timeout with --foreground. Plain GNU timeout moves itself (and its child) into a NEW
+    process group, outside the group OwnedRuns owns, so a stop of the owned group would miss it. With --foreground the wrapped command stays
+    in the helper's owned group (timeout/-k still apply to the direct child), so positive group ownership covers it. Production code is
+    untouched; only the fixture's PATH for the helper changes. Returns the shim directory."""
+    real = real or shutil.which("timeout")
+    if not real:
+        raise AssertionError("GNU timeout not found")
+    os.makedirs(dirpath, exist_ok=True)
+    p = os.path.join(dirpath, "timeout")
+    with open(p, "w") as f:
+        f.write(f'#!/bin/sh\nexec "{real}" --foreground "$@"\n')
+    os.chmod(p, 0o700)
+    return dirpath
+
+
 class OwnedRuns:
     """Synchronous, single-owner runner for helper subprocesses THIS fixture starts (own session/process group).
 
@@ -1006,6 +1022,39 @@ class TopologyFixtureWiring(unittest.TestCase):
             observe_removal({"a": type("P", (), {"poll": lambda s: None})()}, boom, 0.2)
         self.assertEqual(runs2.active(), [])
 
+    @unittest.skipUnless(shutil.which("timeout"), "GNU timeout required")
+    def test_timeout_wrapped_helper_command_is_stopped_with_the_owned_group(self):
+        # benign: `timeout` wraps a plain sleep, exactly like hoss-topology's kc(). Through the fixture shim the wrapped command stays in the
+        # owned group, so both the helper-timeout path and the exception path stop it by positive group ownership (no pid scanning).
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            shim = write_timeout_shim(os.path.join(d, "shim"))
+            self.assertIn("--foreground", open(os.path.join(shim, "timeout")).read())
+            env = {"PATH": shim + os.pathsep + os.environ["PATH"]}
+            kid = os.path.join(d, "kid")
+            argv = ["sh", "-c", f"timeout -k 5 300 sh -c 'echo $$ > {kid}; exec sleep 300'"]
+            calls, patch = self._kill_recorder()
+            runs = OwnedRuns()
+            with patch:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    runs.run(argv, env, 2)
+                self.assertTrue(self._wait_file(kid))
+                self.assertTrue(self._gone(int(open(kid).read())), "timeout-wrapped command survived helper shutdown")
+                self.assertEqual(runs.active(), [])
+                self.assertTrue(calls and all(c[2] for c in calls), calls)
+                n = len(calls)
+                self.assertTrue(runs.terminate_all())
+                self.assertEqual(len(calls), n)
+            # exception path (outer deadline)
+            os.unlink(kid)
+            calls2, patch2 = self._kill_recorder()
+            with patch2, self._Alarm(2.0):
+                with self.assertRaises(_Deadline):
+                    OwnedRuns().run(argv, env, 900)
+            self.assertTrue(self._wait_file(kid))
+            self.assertTrue(self._gone(int(open(kid).read())))
+            self.assertTrue(calls2 and all(c[2] for c in calls2), calls2)
+
     def test_normal_completion_and_closed_runner_start_nothing(self):
         import tempfile
         runs = OwnedRuns()
@@ -1513,6 +1562,8 @@ class TopologyRuntime(unittest.TestCase):
     def topo(self, *args, timeout=900, on_started=None, ready_wait="300"):
         cls = type(self)
         env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
+        # hoss-topology's kc() wraps kubectl in GNU timeout, which would leave the owned process group; keep it inside (see write_timeout_shim)
+        env["PATH"] = write_timeout_shim(os.path.join(cls.fx, "shim")) + os.pathsep + env.get("PATH", "")
         env.update(HOSS_TOPO_STATE=os.path.join(cls.fx, "state"), HOSS_JUMPBOX_ASSETS=HOST, HOSS_K3S=cls.wrap, TMPDIR=os.path.join(cls.fx, "tmp"),
                    HOSS_TOPO_READY_WAIT=ready_wait, HOSS_TOPO_WAIT="120", HOSS_TOPO_LOCK_WAIT="60", HOSS_KC_TIMEOUT="60")
         return cls.owned_runs.run(["bash", TOPO, *args], env, timeout, on_started=on_started)
