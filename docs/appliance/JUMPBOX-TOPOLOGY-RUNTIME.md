@@ -43,3 +43,21 @@ credential revocation/refresh/audit, installer/offline/reboot, eight-user capaci
 ## PID-namespace proof (test_05)
 
 The runtime fixture reads each context's OWN `/proc/self/ns/pid` (frontend pod, both backend pods, the owned k3s container; plus a benign SSH `readlink` per operator) and requires all namespaces pairwise distinct and each operator to see its assigned backend's namespace. Evidence key `pid_namespaces` holds only inode ids. No cross-process /proc scanning. Unrun until the lead executes the topology runtime job; not installed isolation.
+
+## Invalid-credential rejection (test_07)
+
+After tests 01-06 the fixture adds ONE fresh identity (`carol`, UID 20003, never the retired 20002) through the public `hoss-topology add`
+with its own bounded tmpfs slot and a fixture-only credential file that is non-empty (the producer's only check) but contains spaces, so the
+real backend entry rejects it (`token malformed`, exit 65) before sshd starts. The helper runs with `HOSS_TOPO_READY_WAIT=90` and a 480 s
+command deadline. Required results (each from an actual, fail-closed query; a failed query is never "absent"/"not ready"): `add` exits
+non-zero with its "not ready" message; the real Pod `hjb-carol-20003` exists, its container and Ready condition are never Ready and every
+visible instance (current + last) terminated with exit 65; no `front-bundle` Secret exists, the front Deployment is at replicas 0 with no
+front Pod; and SSH as carol fails (no admission). Evidence key `invalid_credential` holds only: identity, helper return code, a fixed category,
+seconds, Pod uid, 12-hex container id, booleans, exit codes, restart count and the SSH failure category — no tokens, keys, bundle, stderr or logs.
+
+Honest limits: (1) this proves *entry credential-validation rejection*, not API authentication failure. A well-formed token with a bad
+signature would be accepted at startup: the entry never calls the API and the shipped readiness probe is a TCP check on sshd, so such a
+case would become Ready. Forcing it to fail readiness needs a product change (e.g. an API check in the entry/probe) and is not done here.
+(2) Whole-bundle design: the failed `add` withdraws the bundle for everyone, so alice is also not admitted until a later successful
+`reconcile` (the intended front replica count is persisted for that). (3) Only the two most recent container instances are visible in
+Pod status. Not covered: revocation/refresh/audit, installer/offline/reboot, eight-user capacity. Unrun until the lead executes it.

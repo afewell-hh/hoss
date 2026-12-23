@@ -5,7 +5,7 @@ UNRUN by the implementer (the agent job denies python/docker); the lead runs it 
         timeout --kill-after=20s 1800s python3 -m unittest -f -v test_jumpbox_topology_runtime
     tools: docker (>=26), bash, jq, flock, ssh, ssh-keygen, the digest-verified static kubectl v1.37.3 on PATH, and the verified hhfctl v0.148.2
     binary (sha256 HHFCTL_SHA256) at HOSS_TOPO_HHFCTL. When opted in a missing tool, image or cluster FAILS (never skips).
-    Expected result when opted in: runtime tests 01-06 (+ the 99 summary) plus the Docker-free wiring tests, 0 skipped. The evidence JSON lists every runtime test.
+    Expected result when opted in: runtime tests 01-07 (+ the 99 summary) plus the Docker-free wiring tests, 0 skipped. The evidence JSON lists every runtime test.
     Optional HOSS_TOPO_RUN_ID=<10 lowercase hex> lets CI pre-record ownership (default: random). It is validated before any docker call;
     an invalid value, or pre-existing objects already carrying that label, refuse without deleting anything. Evidence (+ .cleanup.json) is also
     written when setUpClass or cleanup fails (exception class only, whitelisted keys); the original failure is always the one raised.
@@ -62,7 +62,11 @@ BACKEND_CAPEFF = "00000000000400c1"   # CHOWN SETUID SETGID SYS_CHROOT
 RUNTIME_TESTS = ("test_01_add_two_identities_publish_whole_bundle", "test_02_reconcile_is_idempotent",
                  "test_03_enable_front_and_route_ssh_to_distinct_backends", "test_04_isolation_configured_and_actual",
                  "test_05_pid_namespaces_per_identity", "test_06_remove_replaces_all_pods_and_retires_uid",
-                 "test_99_all_runtime_checks_ran")
+                 "test_07_invalid_credential_never_ready_nothing_published", "test_99_all_runtime_checks_ran")
+INVALID_IDENTITY = ("carol", 20003)    # fresh name+uid (never the retired bob/20002); fixture-only, never a real credential
+# Passes the producer's non-empty check but NOT the backend entry's token charset rule (spaces): the entry exits 65 before sshd starts.
+INVALID_TOKEN = b"hossjb invalid fixture credential (not a token)\n"
+ENTRY_VALIDATION_EXIT = 65
 
 
 class _Deadline(Exception):
@@ -73,7 +77,8 @@ RUN_ID_RE = re.compile(r"[0-9a-f]{10}")
 # Only these top-level keys can ever reach the evidence files (hashes/IDs/outcomes; never keys, tokens, kubeconfigs or bundle bytes).
 EVIDENCE_KEYS = frozenset({"schema", "installed", "run", "base", "k3s_image", "k3s_image_id", "kubectl_sha256", "hhfctl_sha256", "hashes",
                            "tests", "created_container_ids", "limits", "source", "setup", "setup_complete", "outcome", "cleanup",
-                           "bundle_sha256", "backend_pods_ready", "ssh_identities", "isolation", "pid_namespaces", "front_ssh_wait", "lifecycle"})
+                           "bundle_sha256", "backend_pods_ready", "ssh_identities", "isolation", "pid_namespaces", "front_ssh_wait", "lifecycle",
+                           "invalid_credential"})
 
 
 def resolve_run_id(env=None):
@@ -572,7 +577,126 @@ def kv(text):
     return out
 
 
+def query_names(rc, out):
+    """Fail-closed list query: a failed query raises (it is NEVER an empty list / absence). out is the raw stdout."""
+    if rc != 0:
+        raise QueryFailed("kubectl list query failed")
+    return (out.decode() if isinstance(out, bytes) else out).split()
+
+
+def judge_withdrawn(replicas, front_pods, bundles):
+    """Each arg is (rc, stdout) of an actual query. Requires: front Deployment replicas == 0, no front pod, no published bundle.
+    Any failed/unparseable query raises QueryFailed; a violated condition raises AssertionError. Returns fixed booleans/counts only."""
+    rrc, rout = replicas
+    if rrc != 0:
+        raise QueryFailed("front replicas query failed")
+    txt = (rout.decode() if isinstance(rout, bytes) else rout).strip()
+    if txt not in ("0",):
+        raise AssertionError("front Deployment is not at replicas 0")
+    if query_names(*front_pods):
+        raise AssertionError("a frontend pod still exists")
+    if query_names(*bundles):
+        raise AssertionError("a front bundle Secret is still published")
+    return {"front_replicas_zero": True, "front_pods": 0, "bundles_published": 0}
+
+
+_CID_RE = re.compile(r"^[a-z0-9]+://([0-9a-f]{12,64})$")
+
+
+def judge_never_ready(pod):
+    """Verdict on the ACTUAL backend Pod object of the invalid identity. Never Ready (container + Ready condition), and the container
+    instances visible in status (current + last) all ended with the entry's credential-validation exit code, i.e. sshd never started.
+    Anything else (Ready, running-unready with no termination, other exit codes, missing status) raises AssertionError so the case
+    cannot pass for the wrong reason. Returns allowlisted facts only (ids/booleans/ints); never logs or raw text."""
+    st = pod.get("status") or {}
+    cs = st.get("containerStatuses")
+    if not isinstance(cs, list) or len(cs) != 1:
+        raise AssertionError("backend Pod has no single container status (never started?)")
+    c = cs[0]
+    if c.get("ready") is not False:
+        raise AssertionError("backend container is (or was reported) Ready")
+    conds = {x.get("type"): x.get("status") for x in st.get("conditions") or []}
+    if conds.get("Ready") != "False":
+        raise AssertionError("backend Pod Ready condition is not False")
+    codes = []
+    for key in ("state", "lastState"):
+        term = ((c.get(key) or {}).get("terminated"))
+        if term is not None:
+            if not isinstance(term.get("exitCode"), int):
+                raise AssertionError("malformed termination state")
+            codes.append(term["exitCode"])
+    if (c.get("state") or {}).get("running") is not None and not codes:
+        raise AssertionError("container is running but not Ready with no termination evidence")
+    if not codes or any(x != ENTRY_VALIDATION_EXIT for x in codes):
+        raise AssertionError("backend did not fail the entry's credential validation (unexpected exit codes)")
+    m = _CID_RE.match(c.get("containerID") or "")
+    rc = c.get("restartCount")
+    return {"pod_uid": str(pod["metadata"]["uid"]), "container_id": m.group(1)[:12] if m else "", "ready": False, "pod_ready": False,
+            "restart_count": rc if isinstance(rc, int) else -1, "exit_codes": sorted(set(codes)),
+            "category": "entry_credential_validation_rejected"}
+
+
 class TopologyFixtureWiring(unittest.TestCase):
+    def test_query_failure_is_never_empty_or_absent(self):
+        self.assertEqual(query_names(0, b""), [])
+        self.assertEqual(query_names(0, b"secret/a\nsecret/b\n"), ["secret/a", "secret/b"])
+        with self.assertRaises(QueryFailed):
+            query_names(1, b"")
+        with self.assertRaises(QueryFailed):
+            judge_withdrawn((1, b""), (0, b""), (0, b""))
+        with self.assertRaises(QueryFailed):
+            judge_withdrawn((0, b"0"), (1, b""), (0, b""))
+        with self.assertRaises(QueryFailed):
+            judge_withdrawn((0, b"0"), (0, b""), (1, b""))
+
+    def test_judge_withdrawn_requires_zero_replicas_no_pods_no_bundle(self):
+        self.assertEqual(judge_withdrawn((0, b"0"), (0, b""), (0, b"")), {"front_replicas_zero": True, "front_pods": 0, "bundles_published": 0})
+        for bad in (((0, b"1"), (0, b""), (0, b"")), ((0, b""), (0, b""), (0, b"")),
+                    ((0, b"0"), (0, b"pod/x"), (0, b"")), ((0, b"0"), (0, b""), (0, b"secret/front-bundle"))):
+            with self.assertRaises(AssertionError):
+                judge_withdrawn(*bad)
+
+    def _pod(self, ready=False, cond="False", state=None, last=None, rc=2, cid="containerd://" + "ab" * 8):
+        c = {"ready": ready, "restartCount": rc, "containerID": cid, "state": state or {"waiting": {"reason": "CrashLoopBackOff"}}}
+        if last is not None:
+            c["lastState"] = last
+        return {"metadata": {"uid": "u-1"}, "status": {"containerStatuses": [c], "conditions": [{"type": "Ready", "status": cond}]}}
+
+    def test_judge_never_ready_accepts_only_entry_validation_rejection(self):
+        t = {"terminated": {"exitCode": 65}}
+        v = judge_never_ready(self._pod(last=t))
+        self.assertEqual((v["ready"], v["pod_ready"], v["exit_codes"], v["container_id"], v["restart_count"]), (False, False, [65], "abababababab", 2))
+        self.assertEqual(sorted(v), ["category", "container_id", "exit_codes", "pod_ready", "pod_uid", "ready", "restart_count"])
+        judge_never_ready(self._pod(state=t))                                   # also valid when only the current state is terminated
+        for label, pod in (("ready", self._pod(ready=True, cond="True", last=t)),
+                           ("cond-true", self._pod(cond="True", last=t)),
+                           ("no-termination", self._pod()),
+                           ("running-unready", self._pod(state={"running": {}})),
+                           ("other-exit", self._pod(last={"terminated": {"exitCode": 1}})),
+                           ("mixed-exit", self._pod(state={"terminated": {"exitCode": 65}}, last={"terminated": {"exitCode": 137}})),
+                           ("malformed-exit", self._pod(last={"terminated": {"exitCode": "65"}})),
+                           ("no-status", {"metadata": {"uid": "u"}, "status": {}}),
+                           ("two-containers", {"metadata": {"uid": "u"}, "status": {"containerStatuses": [{}, {}]}})):
+            with self.subTest(label), self.assertRaises(AssertionError):
+                judge_never_ready(pod)
+
+    def test_invalid_credential_case_wiring_order_and_evidence_hygiene(self):
+        import inspect
+        body = inspect.getsource(TopologyRuntime.test_07_invalid_credential_never_ready_nothing_published)
+        order = [body.index(x) for x in ("_mount_slot(", 'self.topo("add"', "judge_never_ready(", "judge_withdrawn(", 'self.ssh("carol"')]
+        self.assertEqual(order, sorted(order))
+        self.assertIn('self.ev["invalid_credential"]', body)
+        self.assertIn("invalid_credential", EVIDENCE_KEYS)
+        self.assertNotEqual(INVALID_IDENTITY[1], IDENTITIES[1][1])             # never the retired uid
+        self.assertNotIn(INVALID_IDENTITY[0], [n for n, _ in IDENTITIES])
+        for banned in ("docker logs", "logs\"", "capture_output", "r.stderr[", "kubeconfig", "ps -e", "/proc/["):
+            self.assertNotIn(banned, body, banned)
+        self.assertLess(RUNTIME_TESTS.index("test_06_remove_replaces_all_pods_and_retires_uid"),
+                        RUNTIME_TESTS.index("test_07_invalid_credential_never_ready_nothing_published"))
+        # the token must really fail the backend charset rule yet pass the producer's non-empty check
+        self.assertIsNone(re.fullmatch(rb"[A-Za-z0-9._~+/=-]+", INVALID_TOKEN.strip()))
+        self.assertTrue(len(INVALID_TOKEN.strip()) >= 20 and INVALID_TOKEN.strip())
+
     def test_ssh_failure_classifier_is_allowlisted_and_never_echoes_stderr(self):
         secret = "SECRET-TOKEN-ABC"
         cases = ((0, "", "ok"), (124, "", "client_timeout"),
@@ -1300,6 +1424,13 @@ class TopologyRuntime(unittest.TestCase):
         return r
 
     @classmethod
+    def _mount_slot(cls, n, u):
+        """Bounded tmpfs home slot at the shipped local-PV path inside the owned k3s container, `.tmp` present before any pod uses it."""
+        p = f"{SLOT_ROOT}/{n}.{u}"
+        r = sh("docker", "exec", cls.k3s, "sh", "-ec", f"mkdir -p {p} && mount -t tmpfs -o {SLOT_MOUNT_OPTS} tmpfs {p} && mkdir -p {p}/.tmp", timeout=60)
+        assert r.returncode == 0, f"slot mount failed for {n}"
+
+    @classmethod
     def _bootstrap(cls):
         fx = cls.fx
         for ref in (BASE, K3S_IMAGE):
@@ -1346,9 +1477,7 @@ class TopologyRuntime(unittest.TestCase):
             n.encode() in sh("docker", "exec", cls.k3s, "crictl", "images").stdout for n in ("localhost/hoss-front", "localhost/hoss-jumpbox")), 180)
         # --- two own bounded home slots at the shipped local-PV paths (tmpfs inside the owned container, `.tmp` present before any pod)
         for n, u in IDENTITIES:
-            p = f"{SLOT_ROOT}/{n}.{u}"
-            r = sh("docker", "exec", cls.k3s, "sh", "-ec", f"mkdir -p {p} && mount -t tmpfs -o {SLOT_MOUNT_OPTS} tmpfs {p} && mkdir -p {p}/.tmp", timeout=60)
-            assert r.returncode == 0, f"slot mount failed for {n}"
+            cls._mount_slot(n, u)
         # --- static topology (front replicas 0) with the real API endpoint IP
         api = cls.until("API endpoint address", lambda: cls.kc("get", "endpointslices", "-n", "default", "-l", "kubernetes.io/service-name=kubernetes",
                                                               "-o", "jsonpath={.items[0].endpoints[0].addresses[0]}").stdout.decode().strip(), 120)
@@ -1381,11 +1510,11 @@ class TopologyRuntime(unittest.TestCase):
         cls.wrap = wrap
 
     # ---------------------------------------------------------------- public CLI
-    def topo(self, *args, timeout=900, on_started=None):
+    def topo(self, *args, timeout=900, on_started=None, ready_wait="300"):
         cls = type(self)
         env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
         env.update(HOSS_TOPO_STATE=os.path.join(cls.fx, "state"), HOSS_JUMPBOX_ASSETS=HOST, HOSS_K3S=cls.wrap, TMPDIR=os.path.join(cls.fx, "tmp"),
-                   HOSS_TOPO_READY_WAIT="300", HOSS_TOPO_WAIT="120", HOSS_TOPO_LOCK_WAIT="60", HOSS_KC_TIMEOUT="60")
+                   HOSS_TOPO_READY_WAIT=ready_wait, HOSS_TOPO_WAIT="120", HOSS_TOPO_LOCK_WAIT="60", HOSS_KC_TIMEOUT="60")
         return cls.owned_runs.run(["bash", TOPO, *args], env, timeout, on_started=on_started)
 
     def ssh(self, name, cmd, user=None, timeout=60):
@@ -1616,6 +1745,50 @@ class TopologyRuntime(unittest.TestCase):
         self.assertEqual(sorted(self.pods("hoss-backend", "app=hoss-backend")), kept)
         lc["retired_uid_refused"] = True
         self.ev["lifecycle"] = lc
+
+    def test_07_invalid_credential_never_ready_nothing_published(self):
+        """ONE controlled negative case through the public CLI. Prerequisites: tests 01-06. Fresh identity carol/20003 with its own bounded
+        slot and a fixture-only credential file that passes the producer's checks (non-empty) but is rejected by the real backend entry
+        (token charset), so the real Pod is created and never becomes Ready. Expected: `add` fails (non-zero, bounded), nothing is published
+        (no bundle, front at replicas 0, no front pod) and the identity cannot log in. Honest limit: a syntactically valid but unauthorised
+        token would NOT fail readiness (the shipped readiness probe is a TCP check on sshd and the entry never calls the API at startup), so
+        this proves entry-validation rejection, not API authentication failure."""
+        cls = type(self)
+        n, u = INVALID_IDENTITY
+        c = os.path.join(cls.fx, "creds")
+        cls._mount_slot(n, u)
+        kp = os.path.join(cls.fx, "keys", n)
+        sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hossjb-topo", "-f", kp, check=True)
+        shutil.copy(kp + ".pub", os.path.join(c, f"{n}.ak"))
+        tp = os.path.join(c, f"{n}.token")
+        with open(tp, "wb") as f:
+            f.write(INVALID_TOKEN)
+        os.chmod(tp, 0o600)
+        t0 = time.monotonic()
+        r = self.topo("add", n, str(u), tp, f"{c}/ca", f"{c}/{n}.ak", timeout=480, ready_wait="90")
+        secs = round(time.monotonic() - t0, 1)
+        self.assertNotEqual(r.returncode, 0, "add unexpectedly succeeded with an invalid credential")
+        self.assertIn("not ready", r.stderr)                         # fixed helper message only; never recorded
+        self.assertLess(secs, 470)
+        # actual cluster state (each query fails closed): the Pod exists, was never Ready, died in the entry's credential validation
+        pod = self.kcj("get", "pod", f"hjb-{n}-{u}", "-n", "hoss-backend")
+        verdict = judge_never_ready(pod)
+        # nothing published; front withdrawn
+        wd = judge_withdrawn(self._q("get", "deployment", "hoss-front", "-n", "hoss-front", "-o", "jsonpath={.spec.replicas}"),
+                             self._q("get", "pods", "-n", "hoss-front", "-l", "app=hoss-front", "-o", "name"),
+                             self._q("get", "secrets", "-n", "hoss-front", "-l", "hoss.dev/front=true", "-o", "name"))
+        # no SSH admission for the failed identity (and no frontend to admit anyone)
+        rc, _out, err = self.ssh("carol", "true")
+        cat = classify_ssh_failure(rc, err)
+        self.assertNotEqual(rc, 0, "failed identity gained SSH admission")
+        self.assertNotIn(cat, ("ok", "host_key_mismatch"))
+        self.ev["invalid_credential"] = {"identity": f"{n}/{u}", "helper_returncode": r.returncode, "helper_category": "nonzero_backend_not_ready_nothing_published",
+                                         "helper_seconds": secs, "ready_wait_seconds": 90, "pod": verdict, "withdrawn": wd,
+                                         "ssh_category": cat, "ssh_admitted": False}
+
+    def _q(self, *a):
+        r = self.kc(*a)
+        return r.returncode, r.stdout
 
     def test_99_all_runtime_checks_ran(self):
         t = type(self).ev.get("tests", {})
