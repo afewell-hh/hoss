@@ -1,0 +1,32 @@
+# Grafana: admin credential from Secret grafana-admin (install-time), datasource uids per contract T2.
+testFramework: {enabled: false}
+admin:
+  existingSecret: grafana-admin
+  userKey: admin-user
+  passwordKey: admin-password
+persistence:
+  enabled: true
+  size: 1Gi
+  storageClassName: local-path
+# The installer sets GF_SERVER_ROOT_URL after the manifests are applied, which changes the pod template and triggers a second
+# rollout. With the chart's default RollingUpdate the new pod starts while the old one still holds the SQLite database on the
+# single ReadWriteOnce PVC, so both pods stay Running but never Ready. Recreate stops the old pod before starting the new one.
+deploymentStrategy: {type: Recreate}
+service:
+  type: ClusterIP  # no NodePort (plaintext login): reached through the TLS + credential-protected kube-apiserver
+  port: 3000
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+      - {name: Prometheus, type: prometheus, uid: prometheus, access: proxy, isDefault: true,
+         url: "http://prometheus-server.monitoring.svc.cluster.local"}
+      - {name: Loki, type: loki, uid: loki, access: proxy,
+         url: "http://loki.monitoring.svc.cluster.local:3100"}
+initChownData:
+  image:
+    registry: docker.io
+    repository: library/busybox
+    tag: "1.37.0"
+grafana.ini:
+  security: {cookie_secure: true, cookie_samesite: lax}   # login cookie is Secure (only ever served through the TLS front)

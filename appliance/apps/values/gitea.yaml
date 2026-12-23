@@ -1,0 +1,33 @@
+# Gitea (single node, SQLite, in-memory cache/session/queue). No credentials here: the admin account comes from
+# Secret gitea-admin, created at install time by hoss-apps-install.sh (never from the ISO, Git or CI).
+# Contract source: docs/appliance/labapp-consumer-contract.md C4/C5/D3 (SQLite, local-path PVC); no course names.
+postgresql-ha: {enabled: false}
+postgresql: {enabled: false}
+valkey-cluster: {enabled: false}
+valkey: {enabled: false}
+test: {enabled: false}
+checkDeprecation: false
+strategy: {type: Recreate}   # single SQLite volume; the installer patches ROOT_URL after apply (second rollout)
+gitea:
+  admin:
+    existingSecret: gitea-admin
+    passwordMode: initialOnlyNoReset
+  config:
+    database: {DB_TYPE: sqlite3}
+    session: {PROVIDER: memory, COOKIE_SECURE: true}   # login session cookie is Secure (only ever served through the TLS front)
+    cache: {ADAPTER: memory}
+    queue: {TYPE: level}
+    server: {ROOT_URL: "https://gitea-http.gitea.svc.cluster.local:3000/"}
+    service: {DISABLE_REGISTRATION: true}
+    metrics: {ENABLED: false}
+persistence:
+  enabled: true
+  size: 10Gi
+  storageClass: local-path
+  annotations: {}
+service:
+  http:
+    type: ClusterIP   # no NodePort (plaintext login): reached through the TLS + credential-protected kube-apiserver
+    port: 3000
+  ssh:
+    type: ClusterIP

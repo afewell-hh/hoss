@@ -2,7 +2,7 @@
 PY ?= python3
 EXAMPLE := examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml
 
-.PHONY: test test-scan-disk test-extract-quota test-qemu-harness test-config test-build validate-example lint-installer
+.PHONY: test test-scan-disk test-extract-quota test-qemu-harness test-config test-build test-apps validate-example lint-installer
 test: test-config test-scan-disk test-extract-quota test-extract-quota test-qemu-harness test-installer test-build lint-installer validate-example
 
 test-config:
@@ -19,6 +19,10 @@ test-installer:
 
 test-build:
 	cd tests && $(PY) -m unittest test_build
+
+# Linux with Helm, jq, curl and GNU timeout; CI additionally rejects skipped tests.
+test-apps:
+	cd apps && $(PY) -m unittest discover -s tests -p 'test_*.py'
 
 lint-installer:
 	bash -n installer/hoss-install.sh

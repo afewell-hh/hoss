@@ -5,13 +5,27 @@ on:
     paths:
       - 'appliance/**'
       - '.github/workflows/appliance-ci.yml'
+      - '.github/scripts/front-smoke.py'
+      - '.github/scripts/import-app-images.py'
   push:
     branches: [main]
     paths:
       - 'appliance/**'
       - '.github/workflows/appliance-ci.yml'
+      - '.github/scripts/front-smoke.py'
+      - '.github/scripts/import-app-images.py'
   workflow_dispatch:
     inputs:
+      apps_runtime:
+        description: Exercise all five real services, data and container restart using a fresh pinned k3s test cluster
+        required: false
+        default: false
+        type: boolean
+      real_apps_bundle:
+        description: Build and replay the complete pinned application bundle with real OCI images
+        required: false
+        default: false
+        type: boolean
       real_flatcar_preflight:
         description: Verify and scan the pinned real Flatcar disk image and complete base ISO
         required: false
@@ -26,6 +40,196 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  application-tests:
+    name: application packaging tests
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.apps_runtime && 70 || 15 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Linux application test tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml jq curl coreutils shellcheck
+          python3 --version
+          python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
+          timeout --version | head -n 1
+      - name: Install verified Helm v4.3.3
+        run: |
+          set -Eeuo pipefail
+          helm_tmp=$(mktemp -d "$RUNNER_TEMP/hoss-helm.XXXXXX")
+          trap 'rm -rf -- "$helm_tmp"' EXIT
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 120 \
+            https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz -o "$helm_tmp/helm.tgz"
+          printf '%s  %s\n' 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656 "$helm_tmp/helm.tgz" | sha256sum --check --strict
+          tar -xzf "$helm_tmp/helm.tgz" -C "$helm_tmp" linux-amd64/helm
+          mkdir -p "$RUNNER_TEMP/hoss-test-bin"
+          install -m 0755 "$helm_tmp/linux-amd64/helm" "$RUNNER_TEMP/hoss-test-bin/helm"
+          printf '%s\n' "$RUNNER_TEMP/hoss-test-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/hoss-test-bin/helm" version --short
+      - name: Run application regressions and real pinned chart rendering without skips
+        working-directory: appliance/apps
+        env:
+          HOSSAPPS_CACHE: ${{ runner.temp }}/hoss-apps-test-cache
+        run: |
+          set -Eeuo pipefail
+          git rev-parse HEAD
+          python3 - <<'PY'
+          import sys, unittest
+          suite = unittest.defaultTestLoader.discover("tests", pattern="test_*.py")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.skipped:
+              print("ERROR: Linux application acceptance tests must not skip:", result.skipped, file=sys.stderr)
+          sys.exit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)
+          PY
+          shellcheck -S warning scripts/*.sh
+      - name: Validate generated TLS front with the actual pinned Caddy image
+        working-directory: appliance/apps
+        env:
+          HOSS_FRONT_PROOF: ${{ runner.temp }}/hoss-front-validation
+        run: |
+          set -Eeuo pipefail
+          trap 'sudo rm -rf -- "$HOSS_FRONT_PROOF"' EXIT
+          python3 - <<'PY'
+          import os, pathlib, shutil, sys
+          sys.path.insert(0, "tests")
+          from test_node_scripts import FrontTests
+          from hossapps import inventory
+          fixture = FrontTests()
+          fixture.setUp()
+          try:
+              fixture.cfg(bind_address="127.0.0.1")
+              result = fixture.b.run()
+              assert result.returncode == 0, "front fixture installation failed"
+              root = pathlib.Path(os.environ["HOSS_FRONT_PROOF"])
+              root.mkdir(mode=0o700)
+              for name in ("config", "tls"):
+                  (root / name).mkdir(mode=0o750)
+              secrets = pathlib.Path(fixture.sec)
+              for source, target in (
+                  ("monitoring.hoss-front-config.Caddyfile", "config/Caddyfile"),
+                  ("monitoring.hoss-front-tls.tls.crt", "tls/tls.crt"),
+                  ("monitoring.hoss-front-tls.tls.key", "tls/tls.key"),
+              ):
+                  shutil.copyfile(secrets / source, root / target)
+                  (root / target).chmod(0o440)
+              image = next(i for i in inventory.load()["images"] if i["name"] == "caddy")
+              (root / "image").write_text(image["ref"] + "@" + image["digest"])
+          finally:
+              fixture.doCleanups()
+          PY
+          # Match non-root uid/fsGroup and read-only Secret volumes. Test the narrow file-capability exception
+          # while retaining no-new-privileges; a successful result must also be reflected in the pod manifest.
+          sudo chgrp -R 65532 "$HOSS_FRONT_PROOF/config" "$HOSS_FRONT_PROOF/tls"
+          front_image=$(cat "$HOSS_FRONT_PROOF/image")
+          docker pull --platform linux/amd64 "$front_image"
+          docker run --rm --network none --read-only --user 65532:65532 --cap-drop ALL --cap-add NET_BIND_SERVICE \
+            --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev \
+            -e XDG_DATA_HOME=/tmp/xdg-data -e XDG_CONFIG_HOME=/tmp/xdg-config \
+            --mount "type=bind,src=$HOSS_FRONT_PROOF/config,dst=/etc/hoss-front,readonly" \
+            --mount "type=bind,src=$HOSS_FRONT_PROOF/tls,dst=/etc/hoss-front-tls,readonly" \
+            "$front_image" caddy validate --config /etc/hoss-front/Caddyfile --adapter caddyfile
+      - name: Exercise real pinned front TLS, authentication and local backend routing
+        run: timeout --kill-after=10s 180s python3 .github/scripts/front-smoke.py
+      - name: Build the complete application bundle and replay it without fetching
+        if: github.event_name == 'workflow_dispatch' && (inputs.real_apps_bundle || inputs.apps_runtime)
+        working-directory: appliance/apps
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get install -y --no-install-recommends skopeo
+          skopeo --version
+          bundle_cache="$RUNNER_TEMP/hoss-apps-test-cache"
+          bundle_out="$RUNNER_TEMP/hoss-apps-real"
+          replay_out="$RUNNER_TEMP/hoss-apps-replay"
+          python3 -m hossapps --cache "$bundle_cache" bundle "$bundle_out"
+          python3 -m hossapps --cache "$bundle_cache" --offline bundle "$replay_out"
+          python3 - "$bundle_out" "$replay_out" "$RUNNER_TEMP" <<'PY'
+          import hashlib, json, pathlib, subprocess, sys
+          online, offline, temp = map(pathlib.Path, sys.argv[1:])
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+          entries = {}
+          for directory in ("charts", "images", "manifests"):
+              original = sorted(p.relative_to(online) for p in (online / directory).rglob("*") if p.is_file())
+              replayed = sorted(p.relative_to(offline) for p in (offline / directory).rglob("*") if p.is_file())
+              assert original == replayed, "offline replay changed bundle file inventory"
+              for relative in original:
+                  a, b = digest(online / relative), digest(offline / relative)
+                  assert a == b, "offline replay changed a pinned bundle artifact"
+                  entries[str(relative)] = a
+          assert (online / "inventory.json").read_bytes() == (offline / "inventory.json").read_bytes()
+          inventory = json.loads((online / "inventory.json").read_text())
+          assert len(inventory["services"]) == 5
+          assert all(i.get("archive") and i.get("platform_manifest_digest") for i in inventory["images"].values())
+          result = {"source_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                    "services": len(inventory["services"]), "real_images": len(inventory["images"]),
+                    "offline_replay_same_artifacts": True, "artifacts": entries,
+                    "runtime_acceptance": "pending", "published": False}
+          (temp / "hoss-apps-build-manifest.json").write_text(json.dumps(result, indent=2) + "\n")
+          print(json.dumps({k: v for k, v in result.items() if k != "artifacts"}, sort_keys=True))
+          PY
+          tar -C "$bundle_out" -cf "$RUNNER_TEMP/hoss-apps-bundle.tar" .
+          sha256sum "$RUNNER_TEMP/hoss-apps-bundle.tar" | tee "$RUNNER_TEMP/hoss-apps-bundle.sha256"
+      - name: Import all real archives into pinned k3s containerd
+        if: github.event_name == 'workflow_dispatch' && (inputs.real_apps_bundle || inputs.apps_runtime)
+        run: |
+          set -Eeuo pipefail
+          timeout -k 15 600 python3 .github/scripts/import-app-images.py "$RUNNER_TEMP/hoss-apps-real" | tee "$RUNNER_TEMP/hoss-apps-import-report.jsonl"
+      - name: Clean up application import test containers
+        if: always() && github.event_name == 'workflow_dispatch' && (inputs.real_apps_bundle || inputs.apps_runtime)
+        run: |
+          set -Eeuo pipefail
+          for container in $(docker ps -a --format '{{.Names}}'); do
+            case "$container" in hossapps-import-*) docker rm -f -v "$container";; esac
+          done
+          remaining=$(docker ps -a --format '{{.Names}}' | awk '/^hossapps-import-/ {print}')
+          test -z "$remaining"
+      - name: Exercise five real services and data across a local container restart
+        if: github.event_name == 'workflow_dispatch' && inputs.apps_runtime
+        run: |
+          set -Eeuo pipefail
+          tools_dir="$RUNNER_TEMP/hoss-apps-runtime-bin"
+          mkdir -p "$tools_dir" "$RUNNER_TEMP/hoss-apps-runtime"
+          curl -fsSL --retry 3 -o "$tools_dir/kubectl" https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl
+          echo '9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c  '"$tools_dir/kubectl" | sha256sum -c -
+          chmod 0755 "$tools_dir/kubectl"
+          export PATH="$tools_dir:$PATH"
+          kubectl version --client
+          sudo -n env GITHUB_SHA="$GITHUB_SHA" PATH="$PATH" PYTHONPATH="$GITHUB_WORKSPACE/appliance/apps" TMPDIR="$RUNNER_TEMP/hoss-apps-runtime" \
+            timeout -k 30 3420 python3 -m hossapps.runtime "$RUNNER_TEMP/hoss-apps-real" \
+            --outer-timeout 3300 --evidence "$RUNNER_TEMP/hoss-apps-runtime.json"
+      - name: Clean up real application runtime resources
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.apps_runtime
+        run: |
+          set -Eeuo pipefail
+          for container in $(docker ps -a --format '{{.Names}}'); do
+            case "$container" in hossapps-rt-*) docker rm -f -v "$container";; esac
+          done
+          remaining=$(docker ps -a --format '{{.Names}}' | awk '/^hossapps-rt-/ {print}')
+          test -z "$remaining"
+          sudo rm -rf -- "$RUNNER_TEMP/hoss-apps-runtime"
+      - name: Retain sanitized module-runtime evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.apps_runtime
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-apps-runtime-${{ github.sha }}
+          path: ${{ runner.temp }}/hoss-apps-runtime.json
+          if-no-files-found: warn
+          retention-days: 3
+      - name: Retain unpublished application test input and provenance
+        if: github.event_name == 'workflow_dispatch' && (inputs.real_apps_bundle || inputs.apps_runtime)
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-apps-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/hoss-apps-bundle.tar
+            ${{ runner.temp }}/hoss-apps-bundle.sha256
+            ${{ runner.temp }}/hoss-apps-build-manifest.json
+            ${{ runner.temp }}/hoss-apps-import-report.jsonl
+          if-no-files-found: error
+          retention-days: 3
   appliance-tests:
     name: appliance tests
     # The repository's pinned actionlint predates the ubuntu-24.04 label.
