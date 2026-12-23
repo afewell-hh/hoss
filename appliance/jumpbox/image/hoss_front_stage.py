@@ -30,6 +30,7 @@ BUNDLE_DIR = "/run/hoss/bundle"
 BUNDLE_FILE = BUNDLE_DIR + "/bundle.json"
 BOUNDARY = "/run/hoss"
 FRONT_ROOT = "/run/hoss/front"
+RUN_PARENT = "/run"
 BASE_DIR = "/usr/share/hoss"
 MAX_BUNDLE = 262144
 MAX_IDENTITIES = 8
@@ -203,12 +204,20 @@ def _keycheck(path, env):
         raise StageError("private key is not a usable unencrypted ed25519 key")
 
 
-def stage(spec, root=FRONT_ROOT, base_dir=BASE_DIR, boundary=BOUNDARY, owner_uid=0, transport_gid=19001, ops_gid=OPS_GID):
+def stage(spec, root=FRONT_ROOT, base_dir=BASE_DIR, boundary=BOUNDARY, owner_uid=0, transport_gid=19001, ops_gid=OPS_GID,
+          parent=None):
     """Wipe and re-create the staged tree from a validated `spec`. Fixture arguments exist only for unprivileged unit tests; the
     production entry passes none. Layout (all root-owned; relay material root:<transport_gid> 0640):
       root/{broker 0711, etc, keys, relay, sshd 0700}; etc/{passwd,group,shadow}; keys/<name>; relay/<uid>.{conf,key,kh}; sshd/<hostkey>"""
     env = {"PATH": "/usr/bin:/bin", "LANG": "C"}
     try:
+        # sshd StrictModes rejects authorized_keys under ANY group/other-writable ancestor up to "/". In the pod /run is an emptyDir,
+        # which kubelet creates 0777, so the parent of the boundary must be made 0755 (we are root-owned-capable: owner chmod needs no
+        # FOWNER). Production only (default boundary); fixtures pass their own boundary and never touch a real directory.
+        if parent is None and boundary == BOUNDARY:
+            parent = RUN_PARENT
+        if parent is not None and os.path.isdir(parent) and not os.path.islink(parent):
+            os.chmod(parent, 0o755)
         if not os.path.isdir(boundary):
             os.mkdir(boundary, 0o755)
             os.chown(boundary, owner_uid, 0 if owner_uid == 0 else os.getgid())

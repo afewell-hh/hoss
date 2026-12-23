@@ -82,6 +82,23 @@ class Stage(unittest.TestCase):
         with self.assertRaises(S.StageError, msg=label):
             self.stage(b)
 
+    def test_world_writable_run_parent_is_tightened_for_sshd_strictmodes(self):
+        # In the pod /run is an emptyDir (kubelet creates it 0777); sshd StrictModes refuses authorized_keys beneath any
+        # group/other-writable ancestor, which presents as "Permission denied (publickey)".
+        parent = tempfile.mkdtemp(prefix="hossjb-runparent-")
+        self.addCleanup(shutil.rmtree, parent, True)
+        os.chmod(parent, 0o777)
+        self.put(self.bundle())
+        S.stage_from_bundle(self.bdir, root=self.root, base_dir=self.base, boundary=self.boundary, owner_uid=os.getuid(),
+                            transport_gid=os.getgid(), ops_gid=20000, parent=parent)
+        self.assertEqual(os.stat(parent).st_mode & 0o777, 0o755)
+
+    def test_default_fixture_stage_never_touches_a_real_run_dir(self):
+        before = os.stat("/run").st_mode if os.path.isdir("/run") else None
+        self.stage(self.bundle())
+        self.assertEqual(os.stat("/run").st_mode if before is not None else None, before)
+        self.assertEqual(S.RUN_PARENT, "/run")
+
     # --- schema / limits ---------------------------------------------------------------------------------------------------------
     def test_valid_two_identities_staged_with_modes(self):
         self.stage(self.bundle(self.ident(), self.ident("bob", 20002, relay_key=self.r2, authorized_keys=[self.pub2], backend_user="op2")))
