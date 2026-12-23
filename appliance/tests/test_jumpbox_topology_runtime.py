@@ -659,8 +659,9 @@ def judge_never_ready(pod):
 
 def rotation_sample(state, name, to_epoch):
     """One NON-SECRET observation of the production rotation's durable state. Existence checks only for the private proof (its content is
-    never opened); the nonsecret checkpoint and cred.state are key=value files. Read order matters for the judge: epoch, proof, checkpoint,
-    and the record last-but-checkpoint so that 'proof absent' always implies the checkpoint already existed at the checkpoint read."""
+    never opened); the nonsecret checkpoint and cred.state are key=value files. Read order matters for the judge: checkpoint, proof, epoch
+    (cred.state), proof again, rotation record, private directory, checkpoint again, so that 'proof absent' at the first proof read
+    implies the checkpoint was already read before it."""
     ident = os.path.join(state, "ident", name)
 
     def pdirs():
@@ -882,9 +883,20 @@ class TopologyFixtureWiring(unittest.TestCase):
         self.assertNotIn("read()", inspect.getsource(_proof_exists))
         for banned in ('"relay"', '"hostkey"', '"token"', "old-epoch.token"):
             self.assertNotIn(banned, src)
-        order = [src.index(x) for x in ("ck = _read_ckpt(d0)", "proof = _proof_exists(d0)", "cred.state", "proof_after = _proof_exists(",
-                                       ".rot", "private_dir = bool(d1)", "ck_after = _read_ckpt(d1)")]
+        # Order of EXECUTABLE top-level statements (AST), so docstrings/comments can never satisfy or confuse the check.
+        import ast
+        import textwrap
+        fn = ast.parse(textwrap.dedent(src)).body[0]
+        stmts = [ast.unparse(s) for s in fn.body[1:] if not isinstance(s, (ast.FunctionDef, ast.Return))]   # [0] is the docstring
+        marks = ("ck = _read_ckpt(d0)", "proof = _proof_exists(d0)", "cred.state", "proof_after = _proof_exists(",
+                 ".rot", "private_dir = bool(d1)", "ck_after = _read_ckpt(d1)")
+        order = []
+        for m in marks:
+            hits = [i for i, t in enumerate(stmts) if m in t]
+            self.assertEqual(len(hits), 1, (m, hits))
+            order.append(hits[0])
         self.assertEqual(order, sorted(order))
+        self.assertEqual(len(set(order)), len(order), order)
 
     def test_watcher_thread_inherits_blocked_interrupt_signals_and_caller_mask_is_restored(self):
         import threading
