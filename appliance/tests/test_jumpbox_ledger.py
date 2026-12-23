@@ -6,6 +6,7 @@ Fixture-level only: not k3s, not Flatcar, not installed. The fake models Secret 
 selector matching for get/list/delete (foreign, unlabelled and other-identity Secrets are retained; absent => no output, existing but
 unlabelled => "/"); real server behaviour is for the lead's own-cluster diagnostic. Written unrun by the agent (no interpreter permission)."""
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -1712,6 +1713,109 @@ class Rotation(unittest.TestCase):
         self.assertFalse(os.path.exists(self.sp("ident", self.tombs()[0], "cleaned")))
         self.assertTrue(os.path.exists(self.rot()))
         self.assertEqual(self.routes(), [])
+
+    # -- CODE 5034427853 / 5034427862 / 5034427874 (written unrun by the agent; fixture-level, not real-API evidence) ---------------------------
+    def test_two_expired_identities_are_repaired_sequentially_despite_a_committed_unpublished_rotation(self):
+        self.start("alice", "bob")
+        adv = 'eval "orig_$(declare -f backend_ready)"\nbackend_ready() { orig_backend_ready "$@" && echo 3300 > "$FAKE/clock_off"; }\n'
+        r = self.run_topo("topo_rotate alice\n", pre=adv)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.phase(), "R6")                                                            # alice committed, publication blocked
+        self.flag("clock_off", "0")
+        cs = self.sp("ident", "bob", "cred.state")                                                      # bob's delivered credential is expired too
+        open(cs, "w").write(re.sub(r"server_expiry_wall=\d+", "server_expiry_wall=1", open(cs).read()))
+        self.assertNotEqual(self.reconcile().returncode, 0)                                             # bob blocks the whole bundle
+        self.assertEqual(self.routes(), [])
+        r = self.run_topo(self.add("carol"))                                                            # admission stays fail-closed
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(self.sp("ident", "carol")))
+        r = self.run_topo("topo_rotate bob\n")                                                          # explicit repair is not deadlocked by alice's R6
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.rd("ident", "alice", "cred.epoch"), "2")
+        self.assertEqual(self.rd("ident", "bob", "cred.epoch"), "2")
+        self.assertFalse(os.path.exists(self.rot("alice")) or os.path.exists(self.rot("bob")))
+        self.assertEqual(self.privdirs(), [])
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_a_non_committed_rotation_of_another_identity_still_blocks_a_new_rotation(self):
+        self.start("alice", "bob")
+        self.flag("old_mode", "forbidden")
+        self.assertNotEqual(self.run_topo("topo_rotate alice\n").returncode, 0)
+        r = self.run_topo("topo_rotate bob\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.ls(self.state, "pending"), ["alice.rot"])
+
+    def test_removal_terminal_state_is_durable_before_evidence_disposal(self):
+        self.start("alice", "bob")
+        self.crash("R2")
+        pre = 'eval "orig_$(declare -f rot_put)"\nrot_put() { orig_rot_put "$@"; [ "$R_phase" = R7 ] && kill -KILL $$; }\n'
+        r = self.run_topo("topo_remove alice\n", pre=pre)                                               # killed right after R7 is durable
+        self.assertEqual(r.returncode, -9, r.stderr)
+        self.assertEqual(self.phase(), "R7")
+        self.assertTrue(self.privdirs() != [])                                                          # evidence not yet disposed
+        # the exact boundary: evidence directory gone, record still present
+        shutil.rmtree(self.sp("pending-private", self.privdirs()[0]))
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("BLOCKED", r.stderr)
+        self.assertTrue(os.path.exists(self.sp("ident", self.tombs()[0], "cleaned")))
+        self.assertFalse(os.path.exists(self.rot()))
+        self.assertEqual(self.objs(), (["op-20002-e1"], ["hoss-op-20002-e1"]))
+
+    def test_removal_without_terminal_state_and_without_evidence_still_blocks(self):
+        self.start("alice", "bob")
+        self.crash("R2")
+        shutil.rmtree(self.sp("pending-private", self.privdirs()[0]))                                   # evidence lost, no R7 recorded
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("BLOCKED", r.stderr)
+        self.assertFalse(os.path.exists(self.sp("ident", self.tombs()[0], "cleaned")))
+
+    KILL_AFTER_TCRB = 'eval "orig_$(declare -f rot_put)"\nrot_put() { orig_rot_put "$@"; [ "$R_phase" = R4 ] && [ "$R_tcrb" != - ] && kill -KILL $$; }\n'
+
+    def interrupted_r4(self):
+        self.start("alice", "bob")
+        r = self.run_topo("topo_rotate alice\n", pre=self.KILL_AFTER_TCRB)
+        self.assertEqual(r.returncode, -9, r.stderr)
+        self.assertEqual(self.phase(), "R4")
+        self.assertTrue(os.path.isdir(os.path.join(self.fake, "sa", "op-20001-e2")))
+        self.assertTrue(os.path.isdir(os.path.join(self.fake, "crb", "hoss-op-20001-e2")))
+
+    def test_interrupted_r4_cleanup_honors_receipts_then_completes(self):
+        self.interrupted_r4()
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        raw = open(os.path.join(self.fake, "raw_deletes")).read()
+        self.assertIn("serviceaccounts/op-20001-e2", raw)
+        self.assertIn("clusterrolebindings/hoss-op-20001-e2", raw)
+        self.assert_rotated(3)                                                                          # epoch 2 is never reused
+
+    def test_interrupted_r4_cleanup_refuses_a_replaced_receipted_serviceaccount(self):
+        self.interrupted_r4()
+        open(os.path.join(self.fake, "sa", "op-20001-e2", "uid"), "w").write("99999999-2222-3333-4444-555555555555\n")
+        r = self.reconcile()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("different UID", r.stderr)
+        self.assertTrue(os.path.isdir(os.path.join(self.fake, "sa", "op-20001-e2")))                   # replacement preserved
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.phase(), "R4")
+
+    def test_interrupted_r4_cleanup_refuses_a_replaced_receipted_binding(self):
+        self.interrupted_r4()
+        open(os.path.join(self.fake, "crb", "hoss-op-20001-e2", "uid"), "w").write("99999999-2222-3333-4444-555555555555\n")
+        r = self.reconcile()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("different UID", r.stderr)
+        self.assertTrue(os.path.isdir(os.path.join(self.fake, "crb", "hoss-op-20001-e2")))
+        self.assertEqual(self.routes(), [])
+
+    def test_removal_with_interrupted_r4_refuses_a_replaced_receipted_object(self):
+        self.interrupted_r4()
+        open(os.path.join(self.fake, "sa", "op-20001-e2", "uid"), "w").write("99999999-2222-3333-4444-555555555555\n")
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(os.path.isdir(os.path.join(self.fake, "sa", "op-20001-e2")))
+        self.assertFalse(os.path.exists(self.sp("ident", self.tombs()[0], "cleaned")))
 
 
 if __name__ == "__main__":

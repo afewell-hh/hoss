@@ -159,7 +159,10 @@ topo_finish_pending() {
     kc delete service "hjb-$n-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
     kc delete pvc "hjb-home-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
     kc delete pv "hjb-home-$uid" --ignore-not-found >/dev/null || ok=1
-    if [ -f "$d/sa.uid" ]; then   # production identity: UID-aware deletion of every epoch's SA/binding (foreign/other-UID objects refuse)
+    if [ -f "$d/sa.uid" ] && [ -e "$TOPO_STATE/pending/$n.rot" ]; then   # interrupted rotation: honor its target-epoch UID receipts BEFORE any label sweep
+      { topo_rot_load "$n" && { [ "$R_dir" != "$d" ] || topo_rot_del_target; }; } || { tlog "rotation target-epoch receipts not honored for $n"; ok=1; }
+    fi
+    if [ "$ok" -eq 0 ] && [ -f "$d/sa.uid" ]; then   # production identity: UID-aware deletion of every epoch's SA/binding (foreign/other-UID objects refuse)
       { [ ! -L "$d/sa.uid" ] && [ -f "$d/crb.uid" ] && [ ! -L "$d/crb.uid" ] && [ -f "$d/ledger" ] \
         && topo_delete_epoch_objs "$(cat "$d/ledger")" "$uid" "$(cat "$d/sa.uid")" "$(cat "$d/crb.uid")" "$(cat "$d/cred.epoch" 2>/dev/null || echo 1)"; } || ok=1
     fi
@@ -989,7 +992,7 @@ topo_rot_load() {   # name
   [ "$R_nm" = "$n" ] && [ "$R_led" = "$(topo_ledger_id)" ] && valid_ident "$n" "$R_uid" || return 1
   [[ $R_op =~ ^[0-9a-f]{24}$ ]] && [[ $R_rop =~ ^[0-9a-f]{24}$ ]] && [[ $R_gen =~ ^[0-9a-f]{24}$ ]] || return 1
   [[ $R_from =~ ^[1-9][0-9]{0,5}$ ]] && [[ $R_to =~ ^[1-9][0-9]{0,5}$ ]] && [ "$R_to" -gt "$R_from" ] || return 1
-  [[ $R_phase =~ ^R(0|1|2|3|4|6)$ ]] && [[ $R_started =~ ^[01]$ ]] || return 1
+  [[ $R_phase =~ ^R(0|1|2|3|4|6|7)$ ]] && [[ $R_started =~ ^[01]$ ]] || return 1
   [[ $R_fsa =~ ^[0-9a-f-]{8,64}$ ]] && [[ $R_fcrb =~ ^[0-9a-f-]{8,64}$ ]] && [[ $R_tsa =~ ^([0-9a-f-]{8,64}|-)$ ]] && [[ $R_tcrb =~ ^([0-9a-f-]{8,64}|-)$ ]] || return 1
   d=$(topo_rot_ident_dir "$n" "$R_op") || return 1
   [ ! -e "$d/cleaned" ] && [ -f "$d/uid" ] && [ "$(cat "$d/uid")" = "$R_uid" ] && [ -f "$d/gen" ] && [ "$(cat "$d/gen")" = "$R_gen" ] \
@@ -1147,6 +1150,13 @@ topo_rot_derive() {   # identdir
   printf '%s\n' "$s" | durable_write "$d/sa.uid" && printf '%s\n' "$c" | durable_write "$d/crb.uid" && printf '%s\n' "$e" | durable_write "$d/cred.epoch"
 }
 
+# Delete the recorded target-epoch objects (R_tcrb/R_tsa receipts) by UID precondition, binding first. '-' = no receipt yet (the caller's
+# label sweep covers unreceipted leftovers). A live object with a different UID makes this fail: it is not ours and is left untouched.
+topo_rot_del_target() {
+  [ "$R_tcrb" = - ] || topo_del_by_uid clusterrolebinding "hoss-op-$R_uid-e$R_to" - "$R_tcrb" || return 1
+  [ "$R_tsa" = - ] || topo_del_by_uid serviceaccount "op-$R_uid-e$R_to" "$NSB" "$R_tsa" || return 1
+}
+
 # R4: mint epoch E+1. FORBIDDEN before the rejection checkpoint exists and the proof is gone.
 topo_rot_issue() {
   local d=$R_dir uid=$R_uid cur sa crb out issued exp
@@ -1155,6 +1165,7 @@ topo_rot_issue() {
   if [ "$cur" = "$R_to" ]; then topo_rot_derive "$d" || return 1; return 0; fi   # already committed (crash after the commit)
   [ "$cur" = "$R_from" ] || { tlog "credential epoch $cur matches neither rotation endpoint; refusing"; return 1; }
   if [ "$R_started" = 1 ]; then   # a previous attempt may have left epoch objects: delete by UID, then NEVER reuse that epoch number
+    topo_rot_del_target || return 1   # every durable UID receipt first (precondition delete; a replaced object refuses and is preserved)
     topo_sweep_sel "hoss.dev/ledger=$R_led,hoss.dev/uid=$uid,hoss.dev/epoch=$R_to" || return 1
     R_to=$((R_to + 1)); R_started=0; R_tsa=-; R_tcrb=-
     rot_put || return 1
@@ -1238,12 +1249,36 @@ topo_rot_finish_removed() {   # name tombstone
   [ "$R_dir" = "$d" ] || return 0   # bound to a re-added identity of the same name: not this tombstone's
   p=$(rot_proof)
   rot_scratch || return 1
-  if [ "$R_phase" = R6 ]; then :
+  if [ "$R_phase" = R6 ] || [ "$R_phase" = R7 ]; then :   # R7 = terminal removal state already durable: evidence disposal may be redone
   elif [ "$R_phase" = R0 ] && [ ! -e "$p" ] && ! topo_rot_ckpt_ok; then :   # nothing was captured or mutated yet
   else topo_rot_confirm || rc=1; fi
   rot_scratch_end
   [ "$rc" -eq 0 ] || return 1
+  # Persist the terminal state in the record BEFORE any evidence (proof/checkpoint directory) is deleted: an interruption between the
+  # directory deletion and the record deletion then recovers as R7 instead of blocking forever on evidence that was legitimately disposed.
+  if [ "$R_phase" != R7 ]; then R_phase=R7; rot_put || { tlog "cannot persist terminal removal state; evidence kept"; return 1; }; fi
   { rm -rf "$(rot_pdir "$R_rop")" && rm -f "$(rot_file "$n")" && sync; } || { tlog "cannot dispose the rotation record of removed identity $n"; return 1; }
+}
+
+# 0 = nothing blocks a new explicit rotation of $1. Another identity's rotation that is COMMITTED (R6, current epoch == target) is complete as
+# far as revocation goes and only awaits whole-bundle publication; it must not deadlock the explicit repair of a different expired identity
+# (that publication may itself be blocked by the very identity being repaired). Any other record, or any private dir not owned by such a
+# committed record, still blocks (one in-flight revocation at a time). This admits no new identity: add/reconcile keep their barriers.
+topo_rot_other_blocking() {   # name
+  local f m d cur
+  local -A ok=()
+  for f in "$TOPO_STATE"/pending/*.rot; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    m=$(basename "$f"); m=${m%.rot}
+    [ "$m" != "$1" ] || continue
+    topo_rot_load "$m" && [ "$R_phase" = R6 ] && cur=$(topo_rot_cur_epoch "$R_dir") && [ "$cur" = "$R_to" ] || return 1
+    ok[$R_rop]=1
+  done
+  for d in "$TOPO_STATE"/pending-private/*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    [ -n "${ok[$(basename "$d")]:-}" ] || return 1
+  done
+  return 0
 }
 
 # explicit root-admin rotation of ONE identity (batch/scheduled rotation is deferred: a single rotation may be pending)
@@ -1258,7 +1293,7 @@ topo_rotate() {   # name
     topo_rot_load "$n" && [ "$R_phase" = R6 ] || { tlog "a rotation of $n is already pending: run reconcile"; return 1; }
     { rm -rf "$(rot_pdir "$R_rop")" && rm -f "$f" && sync; } || return 1
   fi
-  ! topo_rot_present || { tlog "another rotation/revocation intent is pending: one rotation at a time; run reconcile"; return 1; }
+  topo_rot_other_blocking "$n" || { tlog "another rotation/revocation intent is pending: one rotation at a time; run reconcile"; return 1; }
   [ ! -e "$TOPO_STATE/pending/$n.add" ] || { tlog "a pending add exists for $n"; return 1; }
   for k in uid op gen ledger sa.uid crb.uid cred.state cred.epoch relay.pub hostkey authorized_keys; do
     { [ -f "$d/$k" ] && [ ! -L "$d/$k" ]; } || { tlog "identity $n has no production credential state ($k); rotation unsupported"; return 1; }
