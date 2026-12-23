@@ -324,7 +324,7 @@ class MainEntry(unittest.TestCase):
         main = s[s.index("def main("):]
         self.assertNotIn("os.environ", main)
         self.assertNotIn("socket.AF_INET", s)
-        for f in ("Containerfile", "sshd_config", "entrypoint.sh", "build-image.sh"):
+        for f in ("Containerfile", "sshd_config", "entrypoint.sh"):   # build-image.sh now packages the front image (separate Containerfile.front)
             self.assertNotIn("hoss_broker", open(os.path.join(JB, "image", f)).read(), f)
         self.assertNotIn("hoss_broker", open(os.path.join(JB, "host", "manifests.yaml")).read())
 
@@ -800,7 +800,7 @@ class FrontImagePlumbing(unittest.TestCase):
         self.assertIn("COPY sshd_config.front /etc/hoss/sshd_config.front", cf)
         self.assertIn("ln -s /run/hoss/front/etc/passwd /etc/passwd", cf)      # accounts are staged by control, never baked in
         # the operator image is untouched by the frontend
-        for f in ("Containerfile", "entrypoint.sh", "sshd_config", "build-image.sh"):
+        for f in ("Containerfile", "entrypoint.sh", "sshd_config"):   # the operator Containerfile itself never ships front code
             self.assertNotIn("hoss_front", self.rd(f), f)
 
     def test_resize_forwarding_wiring_is_fixed_target_only(self):

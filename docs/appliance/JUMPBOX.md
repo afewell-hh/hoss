@@ -66,6 +66,14 @@ appliance/jumpbox/image/build-image.sh PINS_FILE out/hoss-jumpbox-image.tar
 `kubectl` and `hhfctl` must be static linux/amd64 binaries (or the base image must provide their libc). `PINS_FILE` holds `BASE_IMAGE=name@sha256:...`, and file + sha256 for `kubectl` and the Hedgehog CLI (`hhfctl`). The script
 refuses unpinned or mismatching inputs. The tar's own sha256 is the pin in `hossfab.yaml`. Distro packages (openssh, git, jq)
 come from the base distro's repo at image-build time and are NOT individually pinned: the tar digest is the pin.
+**The artifact is ONE docker archive holding TWO images**, each built from its own production Containerfile with the same
+digest-pinned `BASE_IMAGE`: `localhost/hoss-jumpbox:appliance` (`Containerfile`, backend/legacy pod; needs the pinned kubectl/hhfctl)
+and `localhost/hoss-front:appliance` (`Containerfile.front`, frontend broker + auth sshd; no external tools, needs
+`sshd_config.front`, `hoss_broker.py`, `hoss_front_stage.py`, `hoss_front_entry.py`, `hoss_front_client.py`). Both builds must succeed
+before `docker save` writes both tags together to a temp file that is renamed into place, so a partial archive never appears at the output
+path. Tool bytes are verified before any build. Contexts contain only repository sources and the two tools: no keys, tokens or admin config.
+Limits: this is packaging only. It does not change container-mode containment, installer, systemd or manifests; frontend replicas stay 0;
+the unit tests use a shimmed `docker` and are not build or runtime proof; a built archive is not installed/offline/reboot acceptance.
 **This repository does not publish an image and contains no pins; the lead supplies them.**
 
 ## Seed: operators (public keys only)
