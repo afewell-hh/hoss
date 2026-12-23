@@ -378,7 +378,63 @@ def wait_session_end(proc, secs, sleep=time.sleep, clock=time.monotonic):
     return proc.poll() is not None, round(clock() - t0, 1)
 
 
-def observe_removal(procs, remove_fn, secs, total=960, clock=time.monotonic, sleep=time.sleep):
+class OwnedRuns:
+    """Registry of subprocesses THIS fixture started (own session/process group). terminate_all() only ever signals those exact groups
+    (never a pid/name lookup), escalates TERM -> KILL within a bounded grace, and reaps them, so a worker blocked in run() returns."""
+
+    def __init__(self):
+        import threading
+        self.lock, self.procs = threading.Lock(), []
+
+    def run(self, argv, env, timeout):
+        p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=True)
+        with self.lock:
+            self.procs.append(p)
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._stop(p, 5)
+            raise
+        finally:
+            with self.lock:
+                if p in self.procs and p.poll() is not None:
+                    self.procs.remove(p)
+        return subprocess.CompletedProcess(argv, p.returncode, out, err)
+
+    @staticmethod
+    def _stop(p, grace):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if p.poll() is not None:
+                break
+            try:
+                os.killpg(p.pid, sig)       # the group this fixture created via start_new_session
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                p.wait(grace if sig == signal.SIGTERM else 5)
+            except subprocess.TimeoutExpired:
+                pass
+        try:
+            os.killpg(p.pid, signal.SIGKILL)   # leftover group members after the leader exited
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def terminate_all(self, grace=5):
+        with self.lock:
+            ps = list(self.procs)
+        for p in ps:
+            self._stop(p, grace)
+        with self.lock:
+            self.procs = [p for p in self.procs if p.poll() is None]
+            return not self.procs
+
+    def active(self):
+        with self.lock:
+            return [p.pid for p in self.procs if p.poll() is None]
+
+
+def observe_removal(procs, remove_fn, secs, total=960, clock=time.monotonic, sleep=time.sleep, on_abort=None):
     """Runs remove_fn() in a worker while polling the sessions. Every session must be ACTIVE immediately before removal (else AssertionError).
 
     Always waits for remove_fn to COMPLETE (sessions ending early never short-circuits it): returns (remove_fn result, removal_start,
@@ -401,20 +457,35 @@ def observe_removal(procs, remove_fn, secs, total=960, clock=time.monotonic, sle
     th = threading.Thread(target=work, daemon=True)
     th.start()
     done_at = None
-    while True:
-        for n, p in procs.items():
-            if n not in ended:
-                rc = p.poll()
-                if rc is not None:
-                    ended[n] = (clock(), rc)
-        if not th.is_alive() and done_at is None:
-            done_at = clock()
-        if done_at is not None and (len(ended) == len(procs) or clock() - done_at >= secs):
-            break
-        if done_at is None and clock() - t_start >= total:
-            th.join(5)
-            raise TimeoutError(f"removal not finished within {total}s" + (" (worker still running: cannot be cancelled)" if th.is_alive() else ""))
-        sleep(0.2)
+
+    def abort():
+        # on_abort terminates the OWNED removal subprocess so the worker returns; then the worker is joined (bounded) BEFORE the caller can
+        # run fixture cleanup. Never raises over the original exception.
+        if on_abort is not None:
+            try:
+                on_abort()
+            except Exception:
+                pass
+        th.join(30)
+    try:
+        while True:
+            for n, p in procs.items():
+                if n not in ended:
+                    rc = p.poll()
+                    if rc is not None:
+                        ended[n] = (clock(), rc)
+            if not th.is_alive() and done_at is None:
+                done_at = clock()
+            if done_at is not None and (len(ended) == len(procs) or clock() - done_at >= secs):
+                break
+            if done_at is None and clock() - t_start >= total:
+                abort()
+                raise TimeoutError(f"removal not finished within {total}s" + (" (worker still running: cannot be cancelled)" if th.is_alive() else ""))
+            sleep(0.2)
+    except BaseException:       # includes the outer-deadline _Deadline / KeyboardInterrupt raised by signal handlers in this thread
+        if th.is_alive():
+            abort()
+        raise
     th.join(5)
     if "e" in box:
         raise box["e"]
@@ -648,6 +719,57 @@ class TopologyFixtureWiring(unittest.TestCase):
         # survivors (never end) are absent after secs; natural expiry rc 0 recorded but judged later
         r, t, ended = observe_removal({"a": P(), "b": P(E(0))}, lambda: "ok", 0.3)
         self.assertEqual((r, set(ended)), ("ok", set()))
+
+    def test_outer_deadline_interrupt_terminates_owned_removal_before_cleanup(self):
+        # Docker-free: a REAL owned subprocess (benign sleep, own session) runs as the removal; the outer deadline (an exception raised in the
+        # main thread, exactly what the SIGALRM handler does) interrupts observe_removal. When the exception reaches the caller (where
+        # tearDownClass/_cleanup would begin) the owned subprocess must be dead+reaped and the worker finished.
+        import threading
+        runs = OwnedRuns()
+        pids, workers_before = [], threading.active_count()
+
+        class P:
+            def poll(self): return None
+        calls = {"n": 0}
+
+        def fake_sleep(_s):
+            calls["n"] += 1
+            if calls["n"] >= 3:
+                end = time.monotonic() + 5       # the subprocess must really be running before the deadline fires
+                while time.monotonic() < end and not (os.path.exists(os.path.join(self.tmpd, "pid")) and runs.active()):
+                    time.sleep(0.02)
+                raise _Deadline("outer deadline")      # interrupts the polling loop while the removal worker is mid-subprocess
+            time.sleep(0.05)
+
+        def remove():
+            argv = ["sh", "-c", "echo $$ > %s; exec sleep 300" % os.path.join(self.tmpd, "pid")]
+            return runs.run(argv, {"PATH": os.environ["PATH"]}, 900)
+        import tempfile
+        with tempfile.TemporaryDirectory() as self.tmpd:
+            t0 = time.monotonic()
+            with self.assertRaises(_Deadline):
+                observe_removal({"a": P()}, remove, 1, sleep=fake_sleep, on_abort=runs.terminate_all)
+            self.assertLess(time.monotonic() - t0, 30)
+            # state at the moment cleanup would begin:
+            self.assertEqual(runs.active(), [])
+            self.assertEqual(threading.active_count(), workers_before, "removal worker still alive when cleanup would begin")
+            pid = int(open(os.path.join(self.tmpd, "pid")).read())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)                         # reaped: no zombie, no live process
+
+    def test_abort_path_without_interrupt_still_normal(self):
+        # retained: normal completion, error propagation and natural expiry are unchanged by the abort handling
+        runs = OwnedRuns()
+
+        class P:
+            def poll(self): return None
+        r = runs.run(["sh", "-c", "echo ok"], {"PATH": os.environ["PATH"]}, 30)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "ok"))
+        out, t, ended = observe_removal({"a": P()}, lambda: "fine", 0.2, on_abort=runs.terminate_all)
+        self.assertEqual((out, ended), ("fine", {}))
+        with self.assertRaises(RuntimeError):
+            observe_removal({"a": P()}, lambda: (_ for _ in ()).throw(RuntimeError("x")), 0.2, on_abort=runs.terminate_all)
+        self.assertEqual(runs.active(), [])
 
     def test_marker_readback_output_parses_as_two_tokens(self):
         import inspect
@@ -953,6 +1075,7 @@ class TopologyRuntime(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.run_id = cls.reaper = cls.fx = None
+        cls.owned_runs = OwnedRuns()   # helper subprocesses (e.g. removal) this fixture started; terminated+reaped before any cleanup
         cls.session_procs = []      # benign SSH sessions started by the lifecycle test; always killed in cleanup
         cls.owned = False           # becomes True only after every collision/ownership preflight passed (nothing created before)
         cls.ev = {"schema": "hoss.topology-runtime-evidence/v1", "installed": False, "run": None, "base": BASE, "k3s_image": K3S_IMAGE,
@@ -1010,6 +1133,9 @@ class TopologyRuntime(unittest.TestCase):
 
     @classmethod
     def _cleanup(cls):
+        runs = getattr(cls, "owned_runs", None)
+        if runs is not None and not runs.terminate_all():      # owned helper subprocesses must be gone before state/cluster is deleted
+            raise AssertionError("owned helper subprocess still running at cleanup start")
         kill_sessions(getattr(cls, "session_procs", []))
         return cleanup_report(cls.owned, cls.reaper, cls.fx)
 
@@ -1132,8 +1258,7 @@ class TopologyRuntime(unittest.TestCase):
         env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
         env.update(HOSS_TOPO_STATE=os.path.join(cls.fx, "state"), HOSS_JUMPBOX_ASSETS=HOST, HOSS_K3S=cls.wrap, TMPDIR=os.path.join(cls.fx, "tmp"),
                    HOSS_TOPO_READY_WAIT="300", HOSS_TOPO_WAIT="120", HOSS_TOPO_LOCK_WAIT="60", HOSS_KC_TIMEOUT="60")
-        r = subprocess.run(["bash", TOPO, *args], env=env, capture_output=True, text=True, timeout=timeout)
-        return r
+        return cls.owned_runs.run(["bash", TOPO, *args], env, timeout)
 
     def ssh(self, name, cmd, user=None, timeout=60):
         cls = type(self)
@@ -1316,7 +1441,8 @@ class TopologyRuntime(unittest.TestCase):
             # observing the sessions, each verified ACTIVE immediately before removal. A session counts as ended by removal only if it ended
             # after removal began, with a failure status, clearly before its natural expiry (front recycle drops every session).
             t0 = time.monotonic()
-            r, t_rm, ended = observe_removal(sess, lambda: self.topo("remove", bob[0]), 120)
+            r, t_rm, ended = observe_removal(sess, lambda: self.topo("remove", bob[0]), 120,
+                                          on_abort=cls.owned_runs.terminate_all)
             lc["remove_seconds"] = round(time.monotonic() - t0, 1)
             self.assertEqual(r.returncode, 0, "remove failed:\n" + r.stderr[-800:])
             for n, key in (("bob", "removed"), ("alice", "kept")):
