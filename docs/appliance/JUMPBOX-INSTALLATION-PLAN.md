@@ -104,6 +104,16 @@ Single entry: `/opt/bin/hoss-topology` (root, host; replaces `/opt/bin/hoss-jump
 
 There is **no separate `seed` or `refresh` command that takes the lock on its own** (the previous revision's `seed` and `refresh` are internal phases of `reconcile`).
 
+### 3.0 Global admission/publication guard (every entry, every invocation)
+
+Every code path that can admit an identity or publish the bundle (`add`, seed processing, `reconcile`, `apply_all`, and any call from a separate later invocation) first runs one guard, under the one lock, **before** its own work:
+1. finish pending removals (§3 `remove`);
+2. resolve every `pending/*.add` (§3.1; a removal tombstone wins);
+3. **any `pending/*.rot` or unresolved `pending-private/*` operation => the guard fails closed: nothing is admitted or published**, including a new `add` of another identity, until rotation recovery completes (R-phases through R3c checkpoint and §4.5 validation of the credential **actually delivered for every identity whose credential state is not proven current**, not only the ones issued in this run). No old, unchecked credential can reappear through an unrelated add/reconcile.
+Slice 1A implements the guard hook with steps 1-2 and, for step 3, refuses (exit non-zero, message) when it finds any rotation intent; the rotation producer itself is a later slice and no dummy rotation exists.
+
+**Publication retry cap:** `K` is the per-call API timeout (`HOSS_KC_TIMEOUT`, 60 s); the publication/verification step is retried at most `PUBLISH_CAP = 3` times within one pass, after which the pass fails with the dirty intent retained for the next reconcile.
+
 ### 3.1 `add`: pending-add record and recovery
 
 Phases, each durable before the next begins (record `pending/<name>.add` is rewritten by atomic rename at each phase change):
@@ -124,6 +134,8 @@ Phases, each durable before the next begins (record `pending/<name>.add` is rewr
 * **No matching committed identity exists**, and the recorded phase is **< A6**: **roll back by default** — delete every owned resource named in the record (SA, binding, Secret, Service, PVC/PV, route), **verify absent**, write `aborted/<uid>` (UID stays reserved), then delete the record and its staging. The home slot is retained (never reused: the UID is burned). If a delete fails the record stays and the command reports the exact resource; nothing is published meanwhile. An admin may instead re-run `add` only after the rollback finished (the name is free again; it will receive a new UID).
 * **A matching committed identity exists, regardless of phase acknowledgement**, or phase **>= A6** with a validated commit: **complete forward** (A7, A8) idempotently by generation.
 Recovery first inspects `ident/<name>`: an exact UID/gen/operation match is a committed identity and completes forward **even if the pending phase still says A5** (crash after rename before phase acknowledgement). A conflicting identity is a hard refusal; it is never deleted as rollback. Only when no matching commit exists may precommit rollback run. Staging and intent are never discarded while effects are unverified. A burned counter alone is not recovery.
+
+**Removal wins over every pending add (including A6-committed with incomplete publication).** If `remove NAME` (or its tombstone) matches a `pending/<name>.add` (same name/UID/operation), removal durably *absorbs* the intent first: the pending record is moved into the tombstone (`.removed-*/absorbed-add`, preserving ownership markers, reserved UID and `seed_src`/seed history) by atomic rename before the record is discarded. Recovery then never completes that add forward; the tombstone's owned-resource list is the union of the add intent and the identity. A later explicit admin `add` is a new UID/gen/operation.
 
 Each intent also carries a stable operation identifier and ledger/installation identity. Before create, an existing resource is accepted only if its ownership markers match that intent; otherwise refuse. Persist server-returned object UIDs and use UID-aware deletion/preconditions. A crash before saving the returned UID recovers by exact operation/ledger ownership markers, never by a predictable name alone. Existing unknown home slots are not adopted or purged.
 
@@ -172,6 +184,7 @@ Same-SA re-mint leaves earlier tokens valid until their own expiry and contradic
 | R1 | withdraw: delete bundle Secret, scale front to 0, **verify gone** (existing `topo_teardown_all` front part). | stays R1; old bundle may still be live until verified => reported "front not yet withdrawn" |
 | R2 | delete **all** backend pods (the old sessions/processes end with the pods) and **verify gone**. | stays R2 |
 | R3 | revoke old epoch: delete `hoss-op-<uid>-e<E>` binding then SA `op-<uid>-e<E>`, verify absent; then **verify the old credential is rejected** by presenting the old token (copied durably from the old `hjb-cred-<uid>` into a 0600 proof file under a 0700 operation-private directory **before** deleting/replacing the Secret) through a fresh minimal kubeconfig using `user.tokenFile` and requiring an explicit authentication rejection (HTTP401, or a successful TokenReview with `authenticated:false` and no review error). HTTP403 alone is not proof the credential is revoked; network/query errors are not rejection. | **no mint, no republish.** Stays R3; the report states exactly: "SSH withdrawal must be verified; old credential rejection is unconfirmed; recorded expiry is `server_expiry_wall`" with the phase. Missing proof is `blocked`: do not mint or publish a replacement, and do not treat unavailable verification as success. Keep the private proof file across restart until rejection is confirmed, then unlink it durably; it is never metadata, evidence or a Pod mount. |
+| R3c | **revocation checkpoint (before the proof is unlinked):** after rejection is confirmed, durably write nonsecret `pending-private/<operation>/revoked.ckpt` = `{ledger_id, operation, name, uid, from_epoch, verified_at}` (atomic rename + barriers; **no credential**), and only then unlink `old-epoch.token` durably. Recovery rule: proof present => re-verify or accept checkpoint; **proof absent AND a checkpoint matching exactly ledger/operation/UID/epoch => accepted (revocation already verified)**; proof absent without such a checkpoint, or a checkpoint that does not match => `blocked`, never success. Same ordering for `remove` (§4.7). | stays R3c; the proof is NOT unlinked until the checkpoint is durable |
 | R4 | create SA/binding `e<E+1>`; mint + capture expiry; enforce TTL bounds (§4.3). | stays R4 |
 | R5 | **API identity validation gate** (§4.5) on the new credential. | stays R5; nothing published |
 | R6 | write the new `hjb-cred-<uid>` Secret contents, update `cred.epoch` + `cred.state` (durable). | stays R6 |
@@ -199,7 +212,7 @@ The new layout ships its own `audit-policy.yaml` revision with rule 1 as `userGr
 
 ### 4.7 Revocation: what is and is not guaranteed (`remove`)
 
-Order: (1) tombstone and durable root-private old-token proof capture before any credential Secret deletion; (2) bundle deleted, front scaled to 0 and **verified** gone; (3) all backend pods deleted and **verified** gone; (4) identity Secret/Service/PVC/PV deleted; (5) every epoch's SA and binding deleted and verified absent, then the captured old token is required to be rejected (as R3; unavailable proof blocks completion, and is never a success fallback; Kubernetes validates the SA UID of a bound token, so deleting the SA is expected to invalidate it — **to be demonstrated by the §8 check, not assumed**); (6) `cleaned`. Failure at any step: non-zero, tombstone pending, retried first by every later `reconcile`. "Revoked" is claimed only after (6); if (5) fails the statement is "SSH access removed; API token valid until `server_expiry_wall`".
+Order: (1) tombstone and durable root-private old-token proof capture before any credential Secret deletion; (2) bundle deleted, front scaled to 0 and **verified** gone; (3) all backend pods deleted and **verified** gone; (4) identity Secret/Service/PVC/PV deleted; (5) every epoch's SA and binding deleted and verified absent, then the captured old token is required to be rejected (as R3; unavailable proof blocks completion, and is never a success fallback; Kubernetes validates the SA UID of a bound token, so deleting the SA is expected to invalidate it — **to be demonstrated by the §8 check, not assumed**); (5b) as R3c: durably write the nonsecret revocation checkpoint (ledger/operation/UID/epoch) **before** unlinking the proof token; a recovery that finds no proof accepts only a matching checkpoint; (6) `cleaned`. Failure at any step: non-zero, tombstone pending, retried first by every later `reconcile`. "Revoked" is claimed only after (6); if (5) fails the statement is "SSH access removed; API token valid until `server_expiry_wall`".
 
 ### 4.8 Failure / recovery matrix
 
@@ -277,6 +290,11 @@ Every new head: standalone `@codex review` for CODE and SECURITY, finding dispos
 * Audit: the validation `get nodes` appears with the expected username (§4.6).
 * These are authn/authz behaviour checks on our own fixtures, not disclosure tests. No cryptanalytic reproduction, token forging/disclosure attempt, or probing of other users' processes.
 
+## 8a. Slice 1A implementation status (hoss-topology, still UNINSTALLED)
+
+Implemented in `appliance/jumpbox/host/hoss-topology` (tests: `appliance/tests/test_jumpbox_ledger.py`, wired by the lead): versioned ledger + installation id (`ledger.version`/`ledger.id`, fresh state only; unversioned/legacy/unknown state refused), reserved-UID set over active/pending/aborted/removed with `max(valid counter, highest reservation+1)` and set-based counter repair, pending-add journal A0/A5/A6 written before the first cluster side effect, ownership labels `hoss.dev/ledger`+`hoss.dev/op` on the credential Secret, provenance check before touching an existing Secret, recovery (removal wins/absorb, committed match completes forward after a *successful* barrier, conflict refused, precommit rollback by label selector -> `aborted/<uid>` -> dispose), retirement of committed intents only after verified publication, global guard hook that fails closed on any rotation intent.
+**Proven by fixture only / not proven:** deletion uses `kubectl delete -l <ledger+op>` (no UID-precondition flag exists; server object UIDs are not yet persisted); fake kubectl approximates selector semantics. **Compatibility seam:** `add NAME UID|auto TOKEN CA AK` still takes caller token/CA files; numeric UID is a test seam, `auto` uses the allocator. **Deferred:** TokenRequest/SA epoch producer, rotation + checkpoints (§4.4 R3c), seed producer, API credential gate, global pass watchdog, payload/config/installer activation, public `add NAME AK`.
+
 ## 9. Rollback
 
 This documentation checkpoint: revert the commit. No runtime behaviour, build output or installer change exists to roll back.
@@ -291,4 +309,7 @@ This documentation checkpoint: revert the commit. No runtime behaviour, build ou
 | CODE 5030245422 (audit namespace) | §4.2 names, §4.6 policy + benign event check |
 | CODE 5030245434 (production readiness gate) | §4.5, A4/R5, blocked state, nothing published on failure |
 | CODE 5030245449 (authoritative expiry) | §4.3 response-based capture, nonsecret `cred.state`, short/long grant rules, margins; pinned API fields/CLI JSON references verified by lead; actual target invocation still unrun |
+| CODE 5030511078 (checkpoint before proof unlink) | §4.4 R3c, §4.7 (5b): nonsecret revocation checkpoint durable before unlink; matching checkpoint accepted, absent proof without it blocks; removal and rotation |
+| CODE 5030511089 (global guard) | §3.0: guard on every entry/invocation, rotation intent fail-closed, delivered-credential validation of every non-proven identity; `K`/`PUBLISH_CAP` defined |
+| SECURITY 5030543005 (removal vs A6 pending add) | §3.1 "Removal wins": absorb intent into tombstone before discard, never complete forward, re-add is new UID/gen/operation |
 | Lead decision (replace hot-copy refresh) | §4.4 credential epoch rotation, R0-R7, epoch-qualified names, honest API-unavailable limit, §3 command table (no standalone refresh), architecture doc corrected |
