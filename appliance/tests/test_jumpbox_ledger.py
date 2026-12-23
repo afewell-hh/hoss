@@ -438,6 +438,113 @@ class Ledger(unittest.TestCase):
             self.assertIn("rotation", r.stderr)
         self.assertEqual(self.cred_secrets(), ["hjb-cred-20001"])
 
+    # -- removal first: withdrawal precedes unrelated add recovery / rotation admission gates ------------------------------------------
+    def tombs(self, name):
+        return [d for d in os.listdir(self.sp("ident")) if d.startswith(f".removed-{name}.")]
+
+    def test_removal_withdraws_route_even_when_unrelated_add_recovery_fails(self):
+        self.assertEqual(self.run_topo(self.add("alice")).returncode, 0)
+        self.assertEqual((self.routes(), self.pods()), (["front-bundle"], ["hjb-alice-20001"]))
+        self.flag("ack_fail_cred")                                                           # bob: precommit pending add with a live owned Secret
+        self.assertNotEqual(self.run_topo(self.add("bob")).returncode, 0)
+        self.assertTrue(os.path.exists(self.sp("pending", "bob.add")))
+        self.flag("fail_get_secrets")                                                        # bob's rollback can no longer be verified
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((self.routes(), self.pods()), ([], []))                             # alice's route/backend withdrawn FIRST
+        t = self.tombs("alice")
+        self.assertEqual(len(t), 1)
+        self.assertTrue(os.path.exists(self.sp("ident", t[0], "cleaned")))
+        self.assertTrue(os.path.exists(self.sp("pending", "bob.add")))                       # unverified intent retained, not discarded
+        self.assertFalse(os.path.exists(self.sp("aborted", "20002")))
+        for _ in range(2):                                                                   # repeated reconcile: still no republish
+            self.assertNotEqual(self.reconcile().returncode, 0)
+            self.assertEqual((self.routes(), self.pods()), ([], []))
+        self.unflag("fail_get_secrets")
+        self.assertEqual(self.reconcile().returncode, 0)
+        self.assertTrue(os.path.exists(self.sp("aborted", "20002")))
+        self.assertEqual((self.routes(), self.pods()), ([], []))
+
+    def test_removal_withdraws_route_with_rotation_intent_and_keeps_the_intent(self):
+        self.assertEqual(self.run_topo(self.add("alice") + self.add("bob")).returncode, 0)
+        open(self.sp("pending", "alice.rot"), "w").write("x\n")
+        os.makedirs(self.sp("pending-private", "opx"))
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((self.routes(), self.pods()), ([], []))                             # SSH route withdrawn, nothing republished
+        t = self.tombs("alice")
+        self.assertEqual(len(t), 1)
+        self.assertFalse(os.path.exists(self.sp("ident", t[0], "cleaned")))                  # honest: revocation/cleanup NOT complete
+        self.assertEqual(self.cred_secrets(), ["hjb-cred-20001", "hjb-cred-20002"])          # owned objects kept until recovery exists
+        self.assertTrue(os.path.exists(self.sp("pending", "alice.rot")) and os.path.isdir(self.sp("pending-private", "opx")))
+        for _ in range(2):
+            r = self.reconcile()
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual((self.routes(), self.pods()), ([], []))
+            self.assertTrue(os.path.exists(self.sp("pending", "alice.rot")))
+
+    def test_ledger_invalid_still_refuses_removal_before_any_mutation(self):
+        self.two_identities()
+        open(self.sp("ident", "bob", "uid"), "w").write("20001\n")
+        self.assert_refused_everywhere("dup-before-removal")
+
+    # -- allocator skips inadmissible reserved numeric ids ---------------------------------------------------------------------------
+    def test_auto_allocation_skips_reserved_65534_and_never_wraps(self):
+        self.assertEqual(self.run_topo(self.add("alice", 65533)).returncode, 0)
+        self.assertEqual(self.rd("next-uid"), "65535")
+        self.assertEqual(self.run_topo("topo_next_uid\n").stdout.strip(), "65535")
+        open(self.sp("next-uid"), "w").write("65534\n")
+        self.assertEqual(self.run_topo("topo_next_uid\n").stdout.strip(), "65535")
+        self.assertEqual(self.run_topo(self.add("bob") + self.add("carol")).returncode, 0)
+        self.assertEqual((self.rd("ident", "bob", "uid"), self.rd("ident", "carol", "uid")), ("65535", "65536"))
+        r = self.run_topo(self.add("dave", 65534))                                           # explicit reserved id stays refused
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("invalid identity", r.stderr)
+        open(self.sp("next-uid"), "w").write("4000000000\n")                                 # beyond the admissible range: exhausted
+        r = self.run_topo("topo_next_uid\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("exhausted", r.stderr)
+
+    # -- interrupted atomic-write temporaries ----------------------------------------------------------------------------------------
+    def test_interrupted_aborted_marker_write_recovers(self):
+        self.assertNotEqual(self.run_topo(self.add("alice"), pre="secret_apply() { return 1; }\n").returncode, 0)
+        crash = ('eval "orig_$(declare -f durable_write)"\n'
+                 'durable_write() { case "$1" in */aborted/*) cat > "$1.tmp.4242"; return 1;; esac; orig_durable_write "$@"; }\n')
+        self.assertNotEqual(self.reconcile(pre=crash).returncode, 0)
+        self.assertTrue(os.path.exists(self.sp("aborted", "20001.tmp.4242")))
+        self.assertTrue(os.path.exists(self.sp("pending", "alice.add")))                    # intent never dropped on an uncertain write
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.sp("aborted", "20001.tmp.4242")))
+        self.assertTrue(os.path.exists(self.sp("aborted", "20001")))
+        self.assertFalse(os.path.exists(self.sp("pending", "alice.add")))
+        self.assertEqual(self.run_topo(self.add("bob")).returncode, 0)
+        self.assertEqual(self.rd("ident", "bob", "uid"), "20002")
+
+    def test_only_known_generated_temporaries_are_removed(self):
+        self.assertEqual(self.run_topo(self.add("alice")).returncode, 0)
+        led = self.rd("ledger.id")
+        good = [self.sp("aborted", "20050.tmp.1"), self.sp("pending", "carol.add.tmp.77"), self.sp("next-uid.tmp.9")]
+        for p in good:
+            open(p, "w").write("partial\n")
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([os.path.exists(p) for p in good], [False, False, False])
+        self.assertEqual(self.rd("next-uid"), "20002")
+        for bad in ("20051.tmp.abc", "unknown", "20052.tmp"):                               # unknown names are never purged: they are refused
+            p = self.sp("aborted", bad)
+            open(p, "w").write(f"ledger={led}\n")
+            r = self.reconcile()
+            self.assertNotEqual(r.returncode, 0, bad)
+            self.assertTrue(os.path.exists(p), bad)
+            os.unlink(p)
+        link = self.sp("aborted", "20053.tmp.5")
+        os.symlink("/nonexistent", link)
+        self.assertNotEqual(self.reconcile().returncode, 0)                                  # a symlinked temp is refused, not followed/removed
+        self.assertTrue(os.path.islink(link))
+        os.unlink(link)
+        self.assertEqual(self.reconcile().returncode, 0)
+
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("ssh-keygen") and shutil.which("flock") and shutil.which("timeout"),
                      "bash, ssh-keygen, flock and timeout required")

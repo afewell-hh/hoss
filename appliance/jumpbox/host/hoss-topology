@@ -139,6 +139,11 @@ topo_finish_pending() {
   [ "${#pend[@]}" -gt 0 ] || return 0
   topo_teardown_all || { tlog "pending removal teardown incomplete: nothing published"; return 1; }
   TORN=1   # front bundle withdrawn, front + all backends verified gone: the caller must not repeat the teardown
+  if topo_rot_present; then
+    # SSH withdrawal is verified; revocation completion needs the (deferred) rotation recovery. Keep tombstone pending, touch no intent.
+    tlog "removal withdrawn (route and backends verified gone); object cleanup and token revocation NOT completed: rotation/revocation intent pending"
+    return 1
+  fi
   for d in "${pend[@]}"; do
     b=$(basename "$d"); b=${b#.removed-}; n=${b%%.*}
     uid=$(cat "$d/uid") && valid_ident "$n" "$uid" || { tlog "pending removal state unreadable"; left=1; continue; }
@@ -282,8 +287,7 @@ topo_apply_all() {   # global guard first; committed pending adds are retired on
 topo_apply_core() {
   local d n fail=0 t sum cur chg=0 df=$FRONT_DIR/dirty
   local -a names=()
-  TORN=0
-  topo_finish_pending || return 1
+  topo_finish_pending || return 1   # normally a no-op: the guard already finished withdrawals (TORN is set by it)
   mkdir -p "$FRONT_DIR" && chmod 0700 "$FRONT_DIR" || return 1
   rm -rf "$TOPO_STATE"/.tmp-* "$FRONT_DIR"/.tmp-* "$FRONT_DIR"/.new-* 2>/dev/null  # stale scratch from an interrupted run (the lock is held)
   for d in "$TOPO_STATE"/ident/*/; do [ -d "$d" ] || continue; names+=("$(basename "$d")"); done
@@ -446,6 +450,8 @@ topo_next_uid() {
   fi
   nx=$((m + 1)); [ "$c" -le "$nx" ] || nx=$c
   [ "$nx" -ge 20001 ] || nx=20001
+  [ "$nx" -ne 65534 ] || nx=65535   # reserved (nobody): valid_ident refuses it, so never offer it; the counter then advances past it
+  [ "$nx" -le 3999999999 ] || { tlog "uid space exhausted; refusing (never wraps or reuses)"; return 1; }
   printf '%s\n' "$nx"
 }
 
@@ -572,12 +578,49 @@ topo_retire_adds() {
   done
 }
 
-# Global admission/publication guard: every entry (add, reconcile, apply_all, remove) runs it first. Slice 1A: ledger validation,
-# pending-add recovery, rotation intents fail closed (rotation itself is a later slice; no dummy implementation).
-topo_guard() {
+# Interrupted durable_write leftovers (controller-owned `<dest>.tmp.<pid>`, created and renamed under the held lock): removed BEFORE the
+# full-ledger scan so they are never mistaken for authoritative reservations. Scope is exactly the known generated names; the
+# authoritative destination and any pending intent are untouched, and anything else (unknown names, non-regular files) is NOT purged and
+# stays subject to validation (refused).
+topo_clean_atomic_tmp() {
+  local f b
+  local ab_re='^[1-9][0-9]{4,9}\.tmp\.[0-9]+$' pe_re='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?\.add\.tmp\.[0-9]+$' nu_re='^next-uid\.tmp\.[0-9]+$'
+  for f in "$TOPO_STATE"/aborted/*.tmp.* "$TOPO_STATE"/pending/*.add.tmp.* "$TOPO_STATE"/next-uid.tmp.*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    b=$(basename "$f")
+    case "$f" in
+      "$TOPO_STATE"/aborted/*) [[ $b =~ $ab_re ]] || continue;;
+      "$TOPO_STATE"/pending/*) [[ $b =~ $pe_re ]] || continue;;
+      *) [[ $b =~ $nu_re ]] || continue;;
+    esac
+    { [ -f "$f" ] && [ ! -L "$f" ]; } || { tlog "atomic-write temporary $b is not a regular file; refusing"; return 1; }
+    rm -f "$f" || { tlog "cannot remove interrupted atomic-write temporary $b"; return 1; }
+  done
+  sync
+}
+
+# Pure ledger/provenance gate: no cluster call, no recovery, no mutation beyond controller-owned temp cleanup. Required before ANY
+# destructive step including a removal tombstone.
+topo_guard_ledger() {
   topo_ledger_init || return 1
+  topo_clean_atomic_tmp || return 1
   topo_ledger_validate || { tlog "ledger validation failed: nothing admitted, published or mutated"; return 1; }
-  if ls "$TOPO_STATE"/pending/*.rot >/dev/null 2>&1 || ls -d "$TOPO_STATE"/pending-private/* >/dev/null 2>&1; then
+}
+
+topo_rot_present() { ls "$TOPO_STATE"/pending/*.rot >/dev/null 2>&1 || ls -d "$TOPO_STATE"/pending-private/* >/dev/null 2>&1; }
+
+# Global guard, in this order: (1) valid ledger; (2) finish/verify pending-removal WITHDRAWAL (route, front, all backends) so an unrelated
+# failing add recovery or rotation intent can never strand a removed identity's live route; (3) admission gates (rotation intent, pending
+# add recovery). Any failure => nothing admitted or published.
+topo_guard() {
+  TORN=0
+  topo_guard_ledger || return 1
+  topo_finish_pending || { tlog "pending removal not fully finished: nothing admitted or published"; return 1; }
+  topo_guard_admit
+}
+
+topo_guard_admit() {
+  if topo_rot_present; then
     tlog "rotation/revocation intent present: nothing admitted or published (rotation recovery is not implemented in this slice)"; return 1
   fi
   topo_recover_adds || return 1
@@ -604,7 +647,7 @@ topo_add() {   # name uid|auto token ca authorized_keys
   topo_finish_pending || return 1
   cnt=$(find "$TOPO_STATE/ident" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l) || return 1
   [ "$cnt" -lt "$MAX_IDENTITIES" ] || { tlog "capacity: $MAX_IDENTITIES identities"; return 1; }
-  if [ "$uid" = auto ]; then uid=$(topo_next_uid) || return 1; fi
+  if [ "$uid" = auto ]; then uid=$(topo_next_uid) || return 1; fi   # allocator never yields an inadmissible id
   valid_ident "$n" "$uid" || { tlog "invalid identity"; return 1; }
   topo_uid_reserved "$uid"; case $? in 0) ;; 1) tlog "uid $uid is already reserved by an active, pending, aborted or retired identity; refusing"; return 1;; *) return 1;; esac
   out=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o name) || { tlog "cannot query pods for uid $uid; refusing"; return 1; }
@@ -638,7 +681,7 @@ topo_add() {   # name uid|auto token ca authorized_keys
 topo_remove() {   # name
   local n=$1 gone
   [[ $n =~ $NAME_RE ]] || { tlog "no such identity"; return 1; }
-  topo_guard || return 1   # full ledger validation BEFORE any destructive local mutation (the tombstone rename below)
+  topo_guard_ledger || return 1   # ledger validation ONLY before the tombstone: unrelated add recovery / rotation gates must not block removal
   [ -d "$TOPO_STATE/ident/$n" ] || { tlog "no such identity"; return 1; }
   ident_field "$n" uid >/dev/null || return 1
   # 1. withdraw from desired state (rename, no new space). The un-cleaned .removed dir IS the durable recovery intent: it keeps the
