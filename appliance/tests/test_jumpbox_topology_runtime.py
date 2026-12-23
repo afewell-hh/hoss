@@ -87,6 +87,25 @@ def resolve_run_id(env=None):
     return v
 
 
+HOST_NS_FLAGS = ("hostPID", "hostNetwork", "hostIPC")
+
+
+def pod_flag(spec, key):
+    """API objects omit default-false booleans: omitted -> False; anything non-boolean is rejected (never coerced)."""
+    v = spec.get(key, False)
+    if not isinstance(v, bool):
+        raise AssertionError(f"{key} must be a boolean")
+    return v
+
+
+def require_source_match(ev, ident):
+    """Record the source identity truthfully, then refuse a MISMATCH before any resource is built or mutated."""
+    sha_, chk = ident
+    ev["source"] = {"sha": sha_, "sha_check": chk}
+    if chk == "MISMATCH":
+        raise AssertionError("source identity mismatch (GITHUB_SHA != checkout HEAD); refusing to build or mutate anything")
+
+
 def preflight_label_clear(reaper):
     """Refuse (touching nothing) when ANY object already carries this run label: we cannot tell ours from foreign. A failed
     enumeration also refuses (QueryFailed propagates)."""
@@ -232,6 +251,28 @@ def kv(text):
 
 
 class TopologyFixtureWiring(unittest.TestCase):
+    def test_pod_flag_normalizes_omitted_false_and_rejects_true(self):
+        for k in HOST_NS_FLAGS:
+            self.assertIs(pod_flag({}, k), False)
+            self.assertIs(pod_flag({k: False}, k), False)
+            self.assertIs(pod_flag({k: True}, k), True)       # the caller's assertIs(..., False) then fails
+            with self.assertRaises(AssertionError):
+                pod_flag({k: "false"}, k)
+        with self.assertRaises(AssertionError):
+            self.assertIs(pod_flag({"hostPID": True}, "hostPID"), False)
+
+    def test_source_mismatch_refused_before_any_mutation(self):
+        import inspect
+        ev = {}
+        with self.assertRaises(AssertionError):
+            require_source_match(ev, ("a" * 40, "MISMATCH"))
+        self.assertEqual(ev["source"], {"sha": "a" * 40, "sha_check": "MISMATCH"})   # truthful evidence kept
+        for ok in ("matched", "unverified_single_source", "unavailable"):
+            require_source_match({}, ("b", ok))
+        body = inspect.getsource(TopologyRuntime.setUpClass)
+        self.assertLess(body.index("require_source_match("), body.index("preflight_label_clear("))
+        self.assertLess(body.index("require_source_match("), body.index("cls._bootstrap()"))
+
     """Always runs (no Docker): ownership/absence semantics and that the runtime fixture really drives the public CLI against real tools."""
 
     class R:
@@ -508,8 +549,7 @@ class TopologyRuntime(unittest.TestCase):
             cls.hhfctl_src = os.environ.get("HOSS_TOPO_HHFCTL", "")
             if not cls.hhfctl_src or not os.path.isfile(cls.hhfctl_src) or sha(cls.hhfctl_src) != HHFCTL_SHA256:
                 raise AssertionError("HOSS_TOPO_HHFCTL must point to the verified hhfctl binary (sha256 mismatch or missing)")
-            sha_, chk = source_identity()
-            cls.ev["source"] = {"sha": sha_, "sha_check": chk}
+            require_source_match(cls.ev, source_identity())
             preflight_label_clear(cls.reaper)
             for kind, ref in (("image", BACKEND_IMAGE), ("image", FRONT_IMAGE), ("container", cls.k3s), ("network", cls.net)):
                 if not absent(kind, ref):
@@ -763,7 +803,9 @@ class TopologyRuntime(unittest.TestCase):
             s, c = p["spec"], p["spec"]["containers"][0]
             caps = c["securityContext"]["capabilities"]
             self.assertEqual({"drop": caps["drop"], "add": sorted(caps["add"])}, exp_be, name)
-            for k in ("hostPID", "hostNetwork", "hostIPC", "shareProcessNamespace", "automountServiceAccountToken"):
+            for k in HOST_NS_FLAGS:
+                self.assertIs(pod_flag(s, k), False, (name, k))
+            for k in ("shareProcessNamespace", "automountServiceAccountToken"):
                 self.assertIs(s.get(k), False, (name, k))
             self.assertIs(c["securityContext"]["privileged"], False)
             self.assertIs(c["securityContext"]["readOnlyRootFilesystem"], True)
@@ -777,8 +819,9 @@ class TopologyRuntime(unittest.TestCase):
         fname, f = fp[0]
         fc = f["spec"]["containers"][0]
         self.assertEqual(sorted(fc["securityContext"]["capabilities"]["add"]), ["CHOWN", "KILL", "SETGID", "SETUID", "SYS_CHROOT"])
-        for k in ("hostPID", "shareProcessNamespace"):
-            self.assertIs(f["spec"].get(k), False)
+        for k in HOST_NS_FLAGS:
+            self.assertIs(pod_flag(f["spec"], k), False, k)
+        self.assertIs(f["spec"].get("shareProcessNamespace"), False)
         self.assertEqual(fc["resources"]["limits"]["memory"], "256Mi")
         r = self.kc("exec", "-n", "hoss-front", fname, "--", "sh", "-c", "grep '^CapEff' /proc/1/status; tr '\\0' ' ' < /proc/1/cmdline")
         self.assertEqual(r.returncode, 0)
