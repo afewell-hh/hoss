@@ -2046,6 +2046,12 @@ AK2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIotherotherotherother bob@x\n"
 AK3 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIthirdthirdthirdthird carol@x\n"
 SEED_KILL_CONSUME = 'topo_seed_consume() { kill -KILL $$; }\n'
 SEED_KILL_RETIRE = 'eval "orig_$(declare -f topo_seed_retire)"\ntopo_seed_retire() { kill -KILL $$; }\n'
+# Counts ACTUAL front withdrawals (topo_teardown_all) and ACTUAL bundle publications (topo_publish_bundle) separately; "seedpass" logs the
+# number of cleaned tombstones at the moment the seed pass starts.
+SEED_EV = ('eval "orig_$(declare -f topo_teardown_all)"\ntopo_teardown_all() { echo wd >> "$FAKE/ev"; orig_topo_teardown_all "$@"; }\n'
+           'eval "orig_$(declare -f topo_publish_bundle)"\ntopo_publish_bundle() { echo pub >> "$FAKE/ev"; orig_topo_publish_bundle "$@"; }\n'
+           'eval "orig_$(declare -f topo_seed_pass)"\n'
+           'topo_seed_pass() { echo "seedpass cleaned=$(ls "$TOPO_STATE"/ident/.removed-*/cleaned 2>/dev/null | wc -l)" >> "$FAKE/ev"; orig_topo_seed_pass; }\n')
 
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("ssh-keygen") and shutil.which("jq"), "bash, ssh-keygen and jq required")
@@ -2126,6 +2132,15 @@ class SeedOnboarding(unittest.TestCase):
     def pend_files(self):
         return self.ls(self.state, "pending")
 
+    def ev(self):
+        p = os.path.join(self.fake, "ev")
+        return open(p).read().split("\n") if os.path.exists(p) else []
+
+    def ev_clear(self):
+        p = os.path.join(self.fake, "ev")
+        if os.path.exists(p):
+            os.unlink(p)
+
     # -- success, journal, repeat ----------------------------------------------------------------------------------------------------
     def test_seed_onboards_consumes_and_repeat_is_a_noop(self):
         self.seed("alice")
@@ -2163,13 +2178,19 @@ class SeedOnboarding(unittest.TestCase):
 
     def test_two_seeds_one_coherent_publication(self):
         self.seed("alice"); self.seed("bob", AK2)
-        r = self.rec()
+        r = self.run_topo("topo_reconcile\n", pre=SEED_EV)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.idents(), ["alice", "bob"])
         self.assertEqual({self.rd("ident", n, "uid") for n in ("alice", "bob")}, {"20001", "20002"})
         self.assertEqual(self.ls(self.state, "seed.consumed"), ["alice", "bob"])
         self.assertEqual(self.recycles(), 1)                                                  # not once per seed
         self.assertEqual(self.seeds(), [])
+        ev = self.ev()
+        self.assertEqual((ev.count("pub"), ev.count("wd")), (1, 1), ev)                       # one publication AND one withdrawal for both seeds
+        os.unlink(os.path.join(self.fake, "ev"))
+        self.assertEqual(self.run_topo("topo_reconcile\n", pre=SEED_EV).returncode, 0)
+        ev = self.ev()
+        self.assertEqual((ev.count("pub"), ev.count("wd")), (0, 0), ev)                       # unchanged retry: neither effect
 
     # -- refusals before effects -----------------------------------------------------------------------------------------------------
     def assert_no_effects(self):
@@ -2531,6 +2552,191 @@ class SeedOnboarding(unittest.TestCase):
         os.makedirs(self.sp("seed", "carol"))
         self.assertNotEqual(self.rec().returncode, 0)
         self.assertEqual(self.seeds(), ["carol"])
+
+    # -- (1) recovery of a genuinely pending removal, in separate locked reconciles ------------------------------------------------------
+    def test_pending_removal_recovery_across_separate_reconciles(self):
+        self.seed("alice")
+        self.assertEqual(self.rec().returncode, 0)
+        self.assertEqual(self.run_topo(f'topo_add_prod carol {self.stage_valid_ak(AK3)}\n').returncode, 0)    # survivor
+        # interrupted AFTER the tombstone is recorded (real SIGKILL at the removal's publication step)
+        r = self.run_topo("topo_remove alice\n", pre="topo_apply_all() { kill -KILL $$; }\n")
+        self.assertEqual(r.returncode, -9, r.stderr)
+        tomb = [d for d in self.ls(self.state, "ident") if d.startswith(".removed-alice.")]
+        self.assertEqual(len(tomb), 1)
+        self.assertFalse(os.path.exists(self.sp("ident", tomb[0], "cleaned")))
+        self.assertEqual(self.idents(), ["carol"])
+        self.seed("bob", AK2)
+        mints = self.calls().count("create token")
+        # separate locked reconcile with an injected identity-object cleanup failure: still pending, nothing admitted, nothing published
+        fail = ('eval "orig_$(declare -f kc)"\n'
+                'kc() { case "$*" in *"delete secret hjb-cred-"*) return 1;; esac; orig_kc "$@"; }\n')
+        self.ev_clear()
+        r = self.run_topo("topo_locked topo_reconcile\n", pre=SEED_EV + fail)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(self.sp("ident", tomb[0], "cleaned")))
+        self.assertEqual(self.idents(), ["carol"])                                              # no new admission
+        self.assertEqual(self.seeds(), ["bob"])
+        self.assertFalse(os.path.exists(self.sp("seed.consumed", "bob")))
+        self.assertEqual(self.pend_files(), [])
+        self.assertEqual(self.calls().count("create token"), mints)
+        self.assertNotIn("pub", self.ev())                                                       # no bundle publication
+        self.assertNotIn("seedpass", " ".join(self.ev()))                                        # the seed pass was never reached
+        # fresh successful retry: cleanup BEFORE onboarding, exactly one withdrawal, one coherent publication
+        self.ev_clear()
+        r = self.run_topo("topo_locked topo_reconcile\n", pre=SEED_EV)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(self.sp("ident", tomb[0], "cleaned")))
+        ev = self.ev()
+        self.assertIn("seedpass cleaned=1", ev)
+        self.assertEqual((ev.count("wd"), ev.count("pub")), (1, 1), ev)
+        self.assertLess(ev.index("wd"), ev.index("seedpass cleaned=1"))
+        self.assertEqual(self.idents(), ["bob", "carol"])
+        self.assertEqual(self.ls(self.fake, "secrets", "hoss-front"), ["front-bundle"])
+        self.assertEqual(self.seeds(), [])
+        # unchanged retry: neither effect
+        self.ev_clear()
+        self.assertEqual(self.run_topo("topo_locked topo_reconcile\n", pre=SEED_EV).returncode, 0)
+        ev = self.ev()
+        self.assertEqual((ev.count("wd"), ev.count("pub")), (0, 0), ev)
+
+    # -- (2) final barrier after the marker rename, enumeration errors, interrupted empty entries -------------------------------------
+    SYNC_SHIM = ('sync() { if [ -e "$TOPO_STATE/seed.consumed/alice" ]; then s=absent; [ -d "$TOPO_STATE/seed/alice" ] && s=present; '
+                 'if [ -e "$FAKE/syncfail" ]; then echo "fail $s" >> "$FAKE/synclog"; return 1; fi; echo "ok $s" >> "$FAKE/synclog"; fi; command sync; }\n')
+
+    def test_final_sync_failure_after_marker_rename_keeps_seed_until_a_durable_barrier(self):
+        self.seed("alice")
+        self.flag("syncfail")
+        r = self.run_topo("topo_reconcile\n", pre=self.SYNC_SHIM + SEED_EV)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(os.path.exists(self.sp("seed.consumed", "alice")))                      # renamed...
+        self.assertEqual(self.seeds(), ["alice"])                                               # ...but the seed survives the failed barrier
+        self.assertEqual(self.idents(), ["alice"])
+        self.assertEqual(self.pend_files(), ["alice.add"])
+        self.assertNotIn("pub", self.ev())                                                       # no publication
+        self.assertEqual(self.ls(self.fake, "secrets", "hoss-front"), [])
+        self.assertNotIn("ok", open(os.path.join(self.fake, "synclog")).read())
+        uid, mints = self.rd("ident", "alice", "uid"), self.calls().count("create token")
+        self.unflag("syncfail")
+        os.unlink(os.path.join(self.fake, "synclog"))
+        self.ev_clear()
+        r = self.run_topo("topo_reconcile\n", pre=self.SYNC_SHIM + SEED_EV)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = open(os.path.join(self.fake, "synclog")).read().split("\n")
+        self.assertLess(log.index("ok present"), log.index("ok absent"))                        # a successful barrier preceded the deletion
+        self.assertEqual(self.seeds(), [])
+        self.assertEqual(self.rd("ident", "alice", "uid"), uid)                                 # same identity
+        self.assertEqual(self.calls().count("create token"), mints)                             # no second add
+        self.assertEqual(self.ev().count("pub"), 1)                                             # publication recovered
+        self.assertEqual(self.ls(self.fake, "secrets", "hoss-front"), ["front-bundle"])
+        self.assertEqual(self.pend_files(), [])
+
+    def test_enumeration_errors_fail_the_pass(self):
+        self.seed("alice")
+        for label, pat in (("directory", '"$TOPO_STATE/seed"'), ("entry", '"$TOPO_STATE/seed/alice"')):
+            with self.subTest(label):
+                pre = 'find() { if [ "$1" = ' + pat + ' ]; then return 1; fi; command find "$@"; }\n'
+                r = self.run_topo("topo_reconcile\n", pre=pre)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(self.seeds(), ["alice"])
+                self.assert_no_effects()
+
+    def test_interrupted_empty_entries_count_against_the_limit_and_input_is_untouched_on_refusal(self):
+        self.seed("alice")
+        self.assertEqual(self.rec().returncode, 0)
+        os.makedirs(self.sp("seed", "alice"))                    # marker-bound interrupted entry
+        self.seed("bob", AK2); self.seed("carol", AK3)
+        r = self.run_topo("topo_reconcile\n", HOSS_TOPO_MAX_IDENTITIES="2")
+        self.assertNotEqual(r.returncode, 0)                     # 2 staged + 1 empty > 2
+        self.assertEqual(self.seeds(), ["alice", "bob", "carol"])
+        self.assertEqual(self.ls(self.sp("seed", "alice")), [])  # the empty entry was not retired
+        self.assertEqual(self.idents(), ["alice"])
+        self.assertEqual(self.ls(self.state, "seed.consumed"), ["alice"])
+        self.assertEqual(self.pend_files(), [])
+
+    def test_empty_entry_retirement_is_deferred_until_history_and_capacity_pass(self):
+        self.seed("alice")
+        self.assertEqual(self.rec().returncode, 0)
+        os.makedirs(self.sp("seed", "alice"))
+        self.assertEqual(self.run_topo(f'topo_add_prod dave {self.stage_valid_ak(AK3)}\n').returncode, 0)
+        self.seed("dave", AK2)
+        os.unlink(self.sp("ident", "dave", "gen"))               # corrupt history of ANOTHER staged seed
+        r = self.rec()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(os.path.isdir(self.sp("seed", "alice")))  # not retired before the checks passed
+        self.assertEqual(self.seeds(), ["alice", "dave"])
+
+    # -- (3) committed-history consistency ----------------------------------------------------------------------------------------------
+    def test_inconsistent_pending_journal_refuses_without_consuming_or_publishing(self):
+        import hashlib
+        self.seed("alice")
+        r = self.run_topo("topo_reconcile\n", pre=SEED_KILL_CONSUME)
+        self.assertEqual(r.returncode, -9, r.stderr)
+        pf = self.sp("pending", "alice.add")
+        bad = hashlib.sha256(b"something else").hexdigest()
+        txt = open(pf).read()
+        good = [l for l in txt.split("\n") if l.startswith("keysha=")][0]
+        open(pf, "w").write(txt.replace(good, "keysha=" + bad))
+        before = open(pf).read()
+        self.ev_clear()
+        r = self.run_topo("topo_reconcile\n", pre=SEED_EV)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("disagrees", r.stderr)
+        self.assertEqual(self.seeds(), ["alice"])
+        self.assertFalse(os.path.exists(self.sp("seed.consumed", "alice")))
+        self.assertEqual(open(pf).read(), before)                                               # recovery state preserved
+        self.assertNotIn("pub", self.ev())
+        self.assertEqual(self.ls(self.fake, "secrets", "hoss-front"), [])
+        # restoring the consistent journal lets the same seed finish with the same identity
+        open(pf, "w").write(txt)
+        self.assertEqual(self.rec().returncode, 0)
+        self.assertEqual(self.marker("alice")["source"], "commit")
+
+    def test_inconsistent_absorbed_journal_refuses_without_consuming(self):
+        import hashlib
+        self.seed("alice")
+        self.assertEqual(self.run_topo("topo_reconcile\n", pre=SEED_KILL_CONSUME).returncode, -9)
+        self.assertEqual(self.run_topo("topo_remove alice\n").returncode, 0)                    # absorbs the pending add into the tombstone
+        tomb = [d for d in self.ls(self.state, "ident") if d.startswith(".removed-alice.")][0]
+        af = self.sp("ident", tomb, "absorbed-add")
+        txt = open(af).read()
+        good = [l for l in txt.split("\n") if l.startswith("keysha=")][0]
+        open(af, "w").write(txt.replace(good, "keysha=" + hashlib.sha256(b"x").hexdigest()))
+        r = self.rec()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.seeds(), ["alice"])
+        self.assertFalse(os.path.exists(self.sp("seed.consumed", "alice")))
+        self.assertTrue(os.path.exists(af))
+        self.assertEqual(self.idents(), [])
+
+    def test_interrupted_a6_marker_uses_original_committed_digest_with_restaged_other_key(self):
+        import hashlib
+        self.seed("alice")
+        self.assertEqual(self.run_topo("topo_reconcile\n", pre=SEED_KILL_CONSUME).returncode, -9)
+        self.seed("alice", AK2)                                  # a DIFFERENT key is staged before the recovery pass
+        self.assertEqual(self.rec().returncode, 0)
+        self.assertEqual(self.marker("alice")["key_sha256"], hashlib.sha256(TT.AK.encode()).hexdigest())
+        self.assertEqual(self.marker("alice")["source"], "commit")
+        self.assertIn(TT.AK.strip(), open(self.sp("ident", "alice", "authorized_keys")).read())
+        self.assertEqual(self.seeds(), [])
+
+    def test_tombstone_reconstruction_uses_original_digest_and_suppression_survives_readd(self):
+        import hashlib
+        self.seed("alice")
+        self.assertEqual(self.run_topo("topo_reconcile\n", pre=SEED_KILL_CONSUME).returncode, -9)
+        self.assertEqual(self.run_topo("topo_remove alice\n").returncode, 0)                    # tombstone with the absorbed journal
+        self.seed("alice", AK2)
+        self.assertEqual(self.rec().returncode, 0)
+        m = self.marker("alice")
+        self.assertEqual((m["source"], m["key_sha256"]), ("tombstone", hashlib.sha256(TT.AK.encode()).hexdigest()))
+        self.assertEqual((self.idents(), self.seeds()), ([], []))
+        # permanent suppression survives an explicit administrative re-add: a later stale seed never replays
+        self.assertEqual(self.run_topo(f'topo_add_prod alice {self.stage_valid_ak(AK3)}\n').returncode, 0)
+        self.seed("alice", AK2)
+        mints = self.calls().count("create token")
+        self.assertEqual(self.rec().returncode, 0)
+        self.assertEqual(self.seeds(), [])
+        self.assertEqual(self.calls().count("create token"), mints)
+        self.assertEqual(self.marker("alice")["source"], "tombstone")
 
 
 if __name__ == "__main__":

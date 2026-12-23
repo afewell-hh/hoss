@@ -1522,22 +1522,26 @@ SEED_NAMES=()
 SEED_EMPTY=()
 topo_seed_scan() {
   SEED_NAMES=(); SEED_EMPTY=()
-  local d b f
+  local d b f ents cont
   [ -e "$SEED_DIR" ] || [ -L "$SEED_DIR" ] || return 0
   { [ -d "$SEED_DIR" ] && [ ! -L "$SEED_DIR" ]; } || { tlog "seed state is not a plain directory; refusing"; return 1; }
-  for d in "$SEED_DIR"/* "$SEED_DIR"/.[!.]*; do
-    [ -e "$d" ] || [ -L "$d" ] || continue
-    b=$(basename "$d")
+  # enumeration errors FAIL the pass (never read as "empty"); pipefail is on, so a failing find is not masked by the sort
+  ents=$(find "$SEED_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort) || { tlog "cannot enumerate the seed directory; refusing"; return 1; }
+  while IFS= read -r b; do
+    [ -n "$b" ] || continue
+    d=$SEED_DIR/$b
     { [ -d "$d" ] && [ ! -L "$d" ] && [[ $b =~ $NAME_RE ]] && ! [[ $b =~ $RESERVED_RE ]]; } || { tlog "unknown or malformed seed entry '$b'; refusing"; return 1; }
     f=$d/authorized_keys
+    cont=$(find "$d" -mindepth 1 -maxdepth 1 -printf 'x') || { tlog "cannot enumerate seed entry '$b'; refusing"; return 1; }
     # interrupted retirement: authorized_keys already deleted, directory not yet. Accepted ONLY when a consumption marker of that exact name
     # exists (validated by the pass before anything is deleted); an empty entry without a marker stays a strict refusal.
-    if [ -z "$(find "$d" -mindepth 1 -maxdepth 1 2>/dev/null)" ] && [ -f "$SEEDC/$b" ] && [ ! -L "$SEEDC/$b" ]; then SEED_EMPTY+=("$b"); continue; fi
-    { [ -f "$f" ] && [ ! -L "$f" ] && [ "$(find "$d" -mindepth 1 -maxdepth 1 | wc -l)" = 1 ]; } || { tlog "seed entry '$b' must hold exactly one regular authorized_keys file; refusing"; return 1; }
+    if [ -z "$cont" ] && [ -f "$SEEDC/$b" ] && [ ! -L "$SEEDC/$b" ]; then SEED_EMPTY+=("$b"); continue; fi
+    { [ -f "$f" ] && [ ! -L "$f" ] && [ "$cont" = x ]; } || { tlog "seed entry '$b' must hold exactly one regular authorized_keys file; refusing"; return 1; }
     topo_norm_keys "$f" >/dev/null || { tlog "seed entry '$b': authorized_keys must hold 1..16 unique plain ssh-ed25519/ssh-rsa keys (no options); refusing"; return 1; }
     SEED_NAMES+=("$b")
-  done
-  [ "${#SEED_NAMES[@]}" -le "$MAX_IDENTITIES" ] || { tlog "more than $MAX_IDENTITIES seed entries; refusing"; return 1; }
+  done <<<"$ents"
+  # interrupted (empty) entries occupy staging slots too: they count against the limit exactly like staged ones
+  [ $(( ${#SEED_NAMES[@]} + ${#SEED_EMPTY[@]} )) -le "$MAX_IDENTITIES" ] || { tlog "more than $MAX_IDENTITIES seed entries; refusing"; return 1; }
 }
 
 topo_seed_markers_validate() {
@@ -1558,7 +1562,7 @@ topo_seed_markers_validate() {
 
 # committed/removal history of a name -> H_uid H_gen H_op H_src. 0 found, 1 none, 2 unreadable/corrupt (refuse)
 topo_seed_hist() {   # name
-  local n=$1 d x f pf
+  local n=$1 d x f pf jf js
   H_uid=; H_gen=; H_op=; H_src=; H_ksha=
   d=$TOPO_STATE/ident/$n
   if [ -e "$d" ] || [ -L "$d" ]; then
@@ -1580,6 +1584,21 @@ topo_seed_hist() {   # name
   H_uid=$(cat "$d/uid") && H_gen=$(cat "$d/gen") && H_op=$(cat "$d/op") || return 2
   { [[ $H_uid =~ ^[1-9][0-9]{4,9}$ ]] && [[ $H_gen =~ ^[0-9a-f]{24}$ ]] && [[ $H_op =~ ^[0-9a-f]{24}$ ]]; } || return 2
   pf=$TOPO_STATE/pending/$n.add
+  # committed-history consistency: the journal of THIS operation (still pending, or absorbed into the tombstone by a removal) recorded the
+  # normalized key digest at A0; it must equal the digest recomputed from the committed keys, else the history is inconsistent (refuse)
+  jf=
+  if [ -e "$pf" ] || [ -L "$pf" ]; then
+    { [ -f "$pf" ] && [ ! -L "$pf" ]; } || return 2
+    [ "$(pend_get "$pf" op 2>/dev/null)" != "$H_op" ] || jf=$pf
+  fi
+  if [ -z "$jf" ] && { [ -e "$d/absorbed-add" ] || [ -L "$d/absorbed-add" ]; }; then
+    { [ -f "$d/absorbed-add" ] && [ ! -L "$d/absorbed-add" ]; } || return 2
+    [ "$(pend_get "$d/absorbed-add" op 2>/dev/null)" != "$H_op" ] || jf=$d/absorbed-add
+  fi
+  if [ -n "$jf" ]; then
+    js=$(pend_get "$jf" keysha 2>/dev/null) && [[ $js =~ ^[0-9a-f]{64}$ ]] && [ "$js" = "$H_ksha" ] \
+      || { tlog "seed $n: journaled key digest disagrees with the committed keys; refusing"; return 2; }
+  fi
   if [ "$H_src" = history ] && [ -f "$pf" ] && [ "$(pend_get "$pf" seed_src 2>/dev/null)" = "$n" ] && [ "$(pend_get "$pf" op 2>/dev/null)" = "$H_op" ]; then H_src=commit; fi
   return 0
 }
@@ -1609,15 +1628,16 @@ topo_seed_pass() {
   topo_seed_scan || return 1
   [ "${#SEED_NAMES[@]}" -gt 0 ] || [ "${#SEED_EMPTY[@]}" -gt 0 ] || return 0
   topo_seed_markers_validate || return 1
-  for n in "${SEED_EMPTY[@]}"; do topo_seed_retire "$n" || return 1; done   # proven interrupted retirement (validated marker): finish it
-  # classification and capacity are read-only: every refusal below happens before any marker, cluster call or UID reservation
+  # classification, history consistency and capacity are read-only: every refusal below happens before any marker, any deletion (including
+  # retirement of interrupted empty entries), cluster call or UID reservation
   for n in "${SEED_NAMES[@]}"; do
     if [ -e "$SEEDC/$n" ]; then marked+=("$n"); continue; fi
     topo_seed_hist "$n"; rc=$?
-    case $rc in 0) hist+=("$n");; 1) todo+=("$n");; *) tlog "seed $n: history unreadable/corrupt; refusing"; return 1;; esac
+    case $rc in 0) hist+=("$n");; 1) todo+=("$n");; *) tlog "seed $n: history unreadable/corrupt/inconsistent; refusing"; return 1;; esac
   done
   cnt=$(find "$TOPO_STATE/ident" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l) || return 1
   [ $((cnt + ${#todo[@]})) -le "$MAX_IDENTITIES" ] || { tlog "seed capacity: $cnt identities + ${#todo[@]} new seeds exceed $MAX_IDENTITIES; nothing onboarded"; return 1; }
+  for n in "${SEED_EMPTY[@]}"; do topo_seed_retire "$n" || return 1; done   # proven interrupted retirement (validated marker): finish it
   for n in "${marked[@]}"; do topo_seed_retire "$n" || return 1; done
   for n in "${hist[@]}"; do topo_seed_consume "$n" || return 1; done
   [ "${#todo[@]}" -gt 0 ] || return 0
