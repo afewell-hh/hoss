@@ -573,6 +573,13 @@ jobs:
         run: |
           set -Eeuo pipefail
           make -C appliance test PY=python3
+      - name: Verify root-invoked host fixtures and legacy activation refusal
+        working-directory: appliance/tests
+        timeout-minutes: 5
+        run: |
+          set -Eeuo pipefail
+          sudo -n /usr/bin/python3 -m unittest -v \
+            test_jumpbox_host test_jumpbox.LegacyHostActivationRefused
       - name: Prove real byte and inode exhaustion without root
         env:
           PYTHONPATH: ${{ github.workspace }}/appliance
