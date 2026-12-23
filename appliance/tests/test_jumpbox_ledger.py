@@ -2132,6 +2132,9 @@ class SeedOnboarding(unittest.TestCase):
     def pend_files(self):
         return self.ls(self.state, "pending")
 
+    def privdirs(self):
+        return self.ls(self.state, "pending-private")
+
     def ev(self):
         p = os.path.join(self.fake, "ev")
         return open(p).read().split("\n") if os.path.exists(p) else []
@@ -2548,6 +2551,108 @@ class SeedOnboarding(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.seeds(), [])
 
+    def test_whitespace_and_newline_entry_names_are_counted_and_refused_before_any_effect(self):
+        # benign own-temp-directory names; each is mixed with a VALID seed that must NOT be admitted while the malformed entry exists
+        for bad in ("\n", " ", "a\nb", "bob\n", "\t", "x y"):
+            with self.subTest(repr(bad)):
+                self.seed("alice")
+                os.makedirs(self.sp("seed", bad))
+                open(self.sp("seed", bad, "authorized_keys"), "w").write(TT.AK)
+                before = self.seeds()
+                r = self.rec()
+                self.assertNotEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.seeds(), before)                                          # all input preserved, nothing filtered/sanitized
+                self.assertTrue(os.path.exists(self.sp("seed", "alice", "authorized_keys")))
+                self.assert_no_effects()                                                        # no marker, UID, journal or cluster mutation
+                shutil.rmtree(self.sp("seed", bad))                                             # leave only the valid seed for the next case
+
+    # -- explicit credential repair of a committed-but-unpublished seed add (controlled fixture expiry; TTL/authenticity gates untouched) ----
+    def expire(self, name):
+        cs = self.sp("ident", name, "cred.state")
+        orig = open(cs).read()
+        mod = re.sub(r"server_expiry_wall=\d+", "server_expiry_wall=1", orig)
+        self.assertNotEqual(mod, orig)
+        open(cs + ".tmp", "w").write(mod)
+        os.replace(cs + ".tmp", cs)
+
+    def _crash_after_commit(self, phase=None):
+        self.seed("alice")
+        self.assertEqual(self.run_topo("topo_reconcile\n", pre=SEED_KILL_CONSUME).returncode, -9)    # A6 committed, not consumed/published
+        self.assertEqual(self.pend_files(), ["alice.add"])
+        if phase:   # lost phase acknowledgement: the rename commit is visible, the journal still says an earlier phase
+            pf = self.sp("pending", "alice.add")
+            open(pf, "w").write(re.sub(r"(?m)^phase=A6$", "phase=" + phase, open(pf).read()))
+        return {k: self.rd("ident", "alice", k) for k in ("uid", "gen", "op", "authorized_keys")}
+
+    def _repair_flow(self, phase):
+        ident = self._crash_after_commit(phase)
+        self.expire("alice")
+        self.ev_clear()
+        r = self.run_topo("topo_reconcile\n", pre=SEED_EV)
+        self.assertNotEqual(r.returncode, 0)                                                    # expired: never republished
+        self.assertIn("expired", r.stderr)
+        self.assertNotIn("pub", self.ev())
+        self.assertEqual(self.ls(self.fake, "secrets", "hoss-front"), [])
+        self.assertEqual(self.pend_files(), ["alice.add"])
+        # failed repair proof/API: the add journal AND the rotation intent are retained, nothing is published, identity unchanged
+        mints = self.calls().count("create token")
+        r = self.run_topo("topo_rotate alice\n", pre=SEED_EV + "topo_rot_capture() { return 1; }\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.pend_files(), ["alice.add", "alice.rot"])
+        self.assertNotIn("pub", self.ev())
+        self.assertEqual(self.idents(), ["alice"])
+        self.assertEqual({k: self.rd("ident", "alice", k) for k in ident}, ident)
+        # successful continuation: same logical identity, correct next epoch, journal retired only by the verified publication
+        self.ev_clear()
+        r = self.run_topo("topo_locked topo_reconcile\n", pre=SEED_EV)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual({k: self.rd("ident", "alice", k) for k in ident}, ident)
+        self.assertEqual(self.rd("ident", "alice", "cred.epoch"), "2")
+        self.assertEqual(self.idents(), ["alice"])
+        self.assertEqual((self.pend_files(), self.privdirs(), self.seeds()), ([], [], []))
+        self.assertEqual(self.ev().count("pub"), 1)
+        self.assertEqual(self.ls(self.fake, "secrets", "hoss-front"), ["front-bundle"])
+        m = self.marker("alice")
+        self.assertEqual((m["uid"], m["gen"], m["op"], m["source"]), (ident["uid"], ident["gen"], ident["op"], "commit"))
+        self.assertEqual(self.calls().count("create token"), mints + 1)                           # exactly one rotation mint, no re-add
+
+    def test_committed_unpublished_seed_add_with_expired_credential_is_repairable(self):
+        self._repair_flow(None)
+
+    def test_repair_after_rename_before_phase_acknowledgement(self):
+        self._repair_flow("A5")
+
+    def test_explicit_rotate_after_commit_then_rotate_command_is_accepted(self):
+        self._crash_after_commit()
+        self.expire("alice")
+        r = self.run_topo("topo_rotate alice\n")                                                  # the explicit command itself, end to end
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.rd("ident", "alice", "cred.epoch"), "2")
+        self.assertEqual(self.pend_files(), [])
+
+    def test_conflicting_or_foreign_add_journal_is_never_repairable(self):
+        self._crash_after_commit()
+        pf = self.sp("pending", "alice.add")
+        good = open(pf).read()
+        for label, field in (("gen", "gen"), ("op", "op"), ("uid", "uid")):
+            with self.subTest(label):
+                cur = [l for l in good.split("\n") if l.startswith(field + "=")][0]
+                other = {"gen": "gen=" + "a" * 24, "op": "op=" + "b" * 24, "uid": "uid=29999"}[label]
+                open(pf, "w").write(good.replace(cur, other))
+                r = self.run_topo("topo_rotate alice\n")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertFalse(os.path.exists(self.sp("pending", "alice.rot")))
+                self.assertEqual(open(pf).read(), good.replace(cur, other))                       # never rewritten or retired
+        open(pf, "w").write(good)
+
+    def test_blank_entry_cannot_hide_a_capacity_overflow(self):
+        self.seed("alice"); self.seed("bob", AK2)
+        os.makedirs(self.sp("seed", "\n"))
+        r = self.run_topo("topo_reconcile\n", HOSS_TOPO_MAX_IDENTITIES="2")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.seeds(), ["\n", "alice", "bob"])
+        self.assert_no_effects()
+
     def test_empty_seed_entry_without_marker_stays_refused(self):
         os.makedirs(self.sp("seed", "carol"))
         self.assertNotEqual(self.rec().returncode, 0)
@@ -2593,7 +2698,15 @@ class SeedOnboarding(unittest.TestCase):
         self.assertEqual(self.idents(), ["carol"])                                              # no new admission
         self.assertEqual(self.seeds(), ["bob"])
         self.assertFalse(os.path.exists(self.sp("seed.consumed", "bob")))
-        self.assertEqual(self.pend_files(), [])
+        # topo_rm_prove durably created the removal/revocation journal BEFORE any deletion; after the faulted cleanup it MUST survive,
+        # bound to the tombstoned identity (ledger, name, uid, gen, op). No onboarding journal (.add) exists for bob.
+        self.assertEqual(self.pend_files(), ["alice.rot"])
+        self.assertFalse(os.path.exists(self.sp("pending", "bob.add")))
+        rj = {l.split("=", 1)[0]: l.rstrip("\n").split("=", 1)[1] for l in open(self.sp("pending", "alice.rot")) if "=" in l}
+        self.assertEqual((rj["name"], rj["uid"], rj["gen"], rj["op"]),
+                         ("alice", uid, self.rd("ident", tomb[0], "gen"), self.rd("ident", tomb[0], "op")))
+        self.assertEqual(rj["ledger"], self.rd("ident", tomb[0], "ledger"))
+        self.assertEqual(self.privdirs(), [rj["rop"]])                                          # its private evidence dir is retained too
         self.assertEqual(self.calls().count("create token"), mints)
         self.assertNotIn("pub", self.ev())                                                       # no bundle publication
         self.assertNotIn("seedpass", " ".join(self.ev()))                                        # the seed pass was never reached
@@ -2609,6 +2722,7 @@ class SeedOnboarding(unittest.TestCase):
         self.assertEqual(self.idents(), ["bob", "carol"])
         self.assertEqual(self.ls(self.fake, "secrets", "hoss-front"), ["front-bundle"])
         self.assertEqual(self.seeds(), [])
+        self.assertEqual((self.pend_files(), self.privdirs()), ([], []))                         # journal disposed only after verified cleanup
         # unchanged retry: neither effect
         self.ev_clear()
         self.assertEqual(self.run_topo("topo_locked topo_reconcile\n", pre=SEED_EV).returncode, 0)

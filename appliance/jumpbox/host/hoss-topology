@@ -1409,6 +1409,18 @@ topo_rot_other_blocking() {   # name
   return 0
 }
 
+# 0 only when pending/<name>.add is a regular, single-record journal at phase A6 of THIS ledger whose name/op/uid/gen exactly match the
+# committed identity directory, and no removal tombstone claims that operation. Pure read; never mutates.
+topo_rotate_add_committed() {   # name identdir
+  local n=$1 d=$2 f=$TOPO_STATE/pending/$1.add
+  { [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$d/op" ] && [ -f "$d/uid" ] && [ -f "$d/gen" ] && [ -f "$d/ledger" ]; } || return 1
+  [ "$(pend_get "$f" name 2>/dev/null)" = "$n" ] && [ "$(pend_get "$f" phase 2>/dev/null)" = A6 ] \
+    && [ "$(pend_get "$f" ledger 2>/dev/null)" = "$(topo_ledger_id)" ] && [ "$(pend_get "$f" ledger 2>/dev/null)" = "$(cat "$d/ledger")" ] \
+    && [ "$(pend_get "$f" op 2>/dev/null)" = "$(cat "$d/op")" ] && [ "$(pend_get "$f" uid 2>/dev/null)" = "$(cat "$d/uid")" ] \
+    && [ "$(pend_get "$f" gen 2>/dev/null)" = "$(cat "$d/gen")" ] || return 1
+  ! topo_tombstone_for_op "$n" "$(cat "$d/op")" >/dev/null || return 1
+}
+
 # explicit root-admin rotation of ONE identity (batch/scheduled rotation is deferred: a single rotation may be pending)
 topo_rotate() {   # name
   local n=$1 d f k cur
@@ -1422,7 +1434,12 @@ topo_rotate() {   # name
     { rm -rf "$(rot_pdir "$R_rop")" && sync && rm -f "$f" && sync; } || return 1
   fi
   topo_rot_other_blocking "$n" || { tlog "another rotation/revocation intent is pending: one rotation at a time; run reconcile"; return 1; }
-  [ ! -e "$TOPO_STATE/pending/$n.add" ] || { tlog "a pending add exists for $n"; return 1; }
+  # A pending add blocks rotation UNLESS it is the journal of the actual, durably committed (A6) identity of this very name: then its
+  # credential may need explicit repair (e.g. it expired before publication). The journal is left untouched (retired only by a verified
+  # publication); anything incomplete, conflicting or uncommitted is never repairable here (the guard above already refused conflicts).
+  if [ -e "$TOPO_STATE/pending/$n.add" ] || [ -L "$TOPO_STATE/pending/$n.add" ]; then
+    topo_rotate_add_committed "$n" "$d" || { tlog "a pending add exists for $n that is not a validated committed identity; not repairable"; return 1; }
+  fi
   for k in uid op gen ledger sa.uid crb.uid cred.state cred.epoch relay.pub hostkey authorized_keys; do
     { [ -f "$d/$k" ] && [ ! -L "$d/$k" ]; } || { tlog "identity $n has no production credential state ($k); rotation unsupported"; return 1; }
   done
@@ -1522,13 +1539,19 @@ SEED_NAMES=()
 SEED_EMPTY=()
 topo_seed_scan() {
   SEED_NAMES=(); SEED_EMPTY=()
-  local d b f ents cont
+  local d b f cont lst
+  local -a ents=()
   [ -e "$SEED_DIR" ] || [ -L "$SEED_DIR" ] || return 0
   { [ -d "$SEED_DIR" ] && [ ! -L "$SEED_DIR" ]; } || { tlog "seed state is not a plain directory; refusing"; return 1; }
-  # enumeration errors FAIL the pass (never read as "empty"); pipefail is on, so a failing find is not masked by the sort
-  ents=$(find "$SEED_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort) || { tlog "cannot enumerate the seed directory; refusing"; return 1; }
-  while IFS= read -r b; do
-    [ -n "$b" ] || continue
+  # Enumerate with NUL-terminated records so every actual entry name (including whitespace/newline-only names) keeps its boundaries and is
+  # validated below; nothing is filtered or sanitized. The list goes through a root-private file so that the status of find AND sort AND
+  # mapfile is checked (pipefail is on): an enumeration error FAILS the pass, never reads as "empty".
+  lst=$(mktemp "$TOPO_STATE/.tmp-seedscan-XXXXXX") || { tlog "cannot create the seed enumeration scratch; refusing"; return 1; }
+  if ! { find "$SEED_DIR" -mindepth 1 -maxdepth 1 -printf '%f\0' | LC_ALL=C sort -z > "$lst"; } || ! mapfile -d '' -t ents < "$lst"; then
+    rm -f "$lst"; tlog "cannot enumerate the seed directory; refusing"; return 1
+  fi
+  rm -f "$lst"
+  for b in "${ents[@]}"; do
     d=$SEED_DIR/$b
     { [ -d "$d" ] && [ ! -L "$d" ] && [[ $b =~ $NAME_RE ]] && ! [[ $b =~ $RESERVED_RE ]]; } || { tlog "unknown or malformed seed entry '$b'; refusing"; return 1; }
     f=$d/authorized_keys
@@ -1539,7 +1562,7 @@ topo_seed_scan() {
     { [ -f "$f" ] && [ ! -L "$f" ] && [ "$cont" = x ]; } || { tlog "seed entry '$b' must hold exactly one regular authorized_keys file; refusing"; return 1; }
     topo_norm_keys "$f" >/dev/null || { tlog "seed entry '$b': authorized_keys must hold 1..16 unique plain ssh-ed25519/ssh-rsa keys (no options); refusing"; return 1; }
     SEED_NAMES+=("$b")
-  done <<<"$ents"
+  done
   # interrupted (empty) entries occupy staging slots too: they count against the limit exactly like staged ones
   [ $(( ${#SEED_NAMES[@]} + ${#SEED_EMPTY[@]} )) -le "$MAX_IDENTITIES" ] || { tlog "more than $MAX_IDENTITIES seed entries; refusing"; return 1; }
 }
