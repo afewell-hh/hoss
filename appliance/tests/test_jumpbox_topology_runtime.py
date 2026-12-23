@@ -806,29 +806,114 @@ def judge_seed_delivery(obs):
     return {k: True for k in keys}
 
 
-def judge_seed_noop(before, after):
-    """Unchanged reconcile: measured server object / Pod identities and state facts are identical and non-empty. Exit status is not an input."""
-    need = ("front_pods", "backend_pods", "bundle_sha256", "ident", "next_uid", "sa_uid", "crb_uid", "marker_text")
+def judge_ssh_denial(rc, err, front_ok):
+    """Strict judge for 'this key must be refused': ONLY an explicit SSH authentication denial (rc 255, category auth_denied) from a front that
+    was independently observed healthy (front_ok is exactly True, e.g. an unrelated login just succeeded through the same pinned host key).
+    Timeouts, refused/closed connections, host-key mismatches and unknown errors are INCONCLUSIVE and raise. Returns a fixed label only."""
+    if front_ok is not True:
+        raise AssertionError("front health not established: a refusal would be inconclusive")
+    if rc != 255 or classify_ssh_failure(rc, err if isinstance(err, str) else "") != "auth_denied":
+        raise AssertionError("inconclusive: not an explicit SSH authentication denial")
+    return "auth_denied"
+
+
+def seed_pod_ready(pods, expected_name):
+    """ONE observed snapshot ({name: pod object}): exactly the expected seeded Pod, non-empty container statuses all ready, and a real Ready
+    condition. Absent/empty statuses are never ready."""
+    if not isinstance(pods, dict) or sorted(pods) != [expected_name]:
+        return False
+    st = pods[expected_name].get("status") or {}
+    cs = st.get("containerStatuses") or []
+    if not cs or not all(c.get("ready") is True for c in cs):
+        return False
+    return any(c.get("type") == "Ready" and c.get("status") == "True" for c in st.get("conditions") or [])
+
+
+def seed_owned_ok(sa, crb, sec, st, marker, uid, sa_name):
+    """Owned-object evidence of the seeded identity against the installation ledger/op of the committed state AND the permanent marker:
+    SA/CRB/credential Secret all carry the exact ledger/op/uid labels (SA+CRB also the epoch), CRB role is the intended operator role and its
+    only subject is the owned SA. Pure; returns a bool."""
+    try:
+        want = {"hoss.dev/ledger": st["ledger"], "hoss.dev/op": st["op"], "hoss.dev/uid": str(uid)}
+        if not all(want.values()) or marker["ledger"] != st["ledger"] or marker["op"] != st["op"]:
+            return False
+        for o in (sa, crb):
+            lab = o["metadata"]["labels"]
+            if any(lab.get(k) != v for k, v in want.items()) or lab.get("hoss.dev/epoch") != "1":
+                return False
+        slab = sec["metadata"]["labels"]
+        if any(slab.get(k) != want[k] for k in ("hoss.dev/ledger", "hoss.dev/op")):
+            return False
+        return crb["roleRef"]["name"] == "hoss-operator" and \
+            [(s["kind"], s["name"], s["namespace"]) for s in crb["subjects"]] == [("ServiceAccount", sa_name, "hoss-backend")]
+    except (KeyError, TypeError):
+        return False
+
+
+_HEXRE64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _need_pods(p):
+    if not isinstance(p, dict) or not p:
+        raise AssertionError("no-op snapshot has no observed Pods (ambiguous)")
+    for v in p.values():
+        if not isinstance(v, dict) or not v.get("uid") or not v.get("containers") or not all(isinstance(c, str) and c for c in v["containers"]):
+            raise AssertionError("no-op snapshot Pod lacks a uid or container identity")
+
+
+def judge_seed_noop(before, after, expect):
+    """Unchanged reconcile: measured server object / Pod identities and state facts are identical AND concrete (non-empty, well-formed) on both
+    sides, and contain the expected seeded facts. expect = {sa_uid, crb_uid, backend_names}. Exit status is not an input."""
+    need = ("front_pods", "backend_pods", "bundle_sha256", "bundle_rv", "ident", "next_uid", "sa_uid", "crb_uid", "marker_text")
+    if not isinstance(expect, dict) or not expect.get("sa_uid") or not expect.get("crb_uid") or not expect.get("backend_names"):
+        raise AssertionError("expected seeded facts missing")
     for snap in (before, after):
         if not isinstance(snap, dict) or sorted(snap) != sorted(need):
             raise AssertionError("no-op snapshot incomplete")
-        if not snap["front_pods"] or not snap["backend_pods"] or not snap["bundle_sha256"]:
-            raise AssertionError("no-op snapshot has no observed Pods/bundle (ambiguous)")
+        _need_pods(snap["front_pods"])
+        _need_pods(snap["backend_pods"])
+        if len(snap["front_pods"]) != 1 or sorted(snap["backend_pods"]) != sorted(expect["backend_names"]):
+            raise AssertionError("no-op snapshot Pod inventory is not the expected front/backend set")
+        if not isinstance(snap["bundle_sha256"], str) or not _HEXRE64.fullmatch(snap["bundle_sha256"]):
+            raise AssertionError("no-op snapshot bundle digest missing")
+        if not isinstance(snap["bundle_rv"], str) or not snap["bundle_rv"].isdigit():
+            raise AssertionError("no-op snapshot bundle resourceVersion missing")
+        idn = snap["ident"]
+        if not isinstance(idn, dict) or any(not isinstance(idn.get(f), str) or not idn[f] for f in ("uid", "gen", "op", "ledger", "authorized_keys")):
+            raise AssertionError("no-op snapshot identity state missing/empty")
+        for f in ("next_uid", "marker_text"):
+            if not isinstance(snap[f], str) or not snap[f]:
+                raise AssertionError(f"no-op snapshot {f} missing")
+        for f, want in (("sa_uid", expect["sa_uid"]), ("crb_uid", expect["crb_uid"])):
+            if not isinstance(snap[f], list) or want not in snap[f] or not all(isinstance(x, str) and x for x in snap[f]):
+                raise AssertionError(f"no-op snapshot lacks the seeded {f}")
     for k in need:
         if before[k] != after[k]:
             raise AssertionError(f"unchanged reconcile altered {k}")
     return {"pod_identities_unchanged": True, "bundle_unchanged": True, "identity_state_unchanged": True, "server_uids_unchanged": True}
 
 
-def judge_seed_replay(before, after, name):
-    """Replay of a consumed seed: nothing may be created. before/after are snapshots of observed facts. Raises on any resurrection."""
+def judge_seed_replay(before, after, name, unrelated="alice"):
+    """Replay of a consumed seed: nothing may be created. before/after are snapshots of observed facts (unknown/None is never accepted; a
+    legitimately empty inventory is an empty list). Requires the removed identity's retirement tombstone and an intact unrelated identity."""
     need = ("marker_text", "next_uid", "ident_dirs", "owned_sa", "owned_crb", "cred_secrets", "bundle_names", "pending", "seed_entry_present")
+    lists = ("ident_dirs", "owned_sa", "owned_crb", "cred_secrets", "bundle_names", "pending")
     for snap in (before, after):
         if not isinstance(snap, dict) or sorted(snap) != sorted(need):
             raise AssertionError("replay snapshot incomplete")
-        if not snap["marker_text"]:
+        if not isinstance(snap["marker_text"], str) or not snap["marker_text"]:
             raise AssertionError("consumption marker absent")
-    if after["seed_entry_present"]:
+        if not isinstance(snap["next_uid"], str) or not snap["next_uid"].isdigit():
+            raise AssertionError("next UID unknown")
+        if type(snap["seed_entry_present"]) is not bool:
+            raise AssertionError("seed entry presence unknown")
+        if any(not isinstance(snap[k], list) for k in lists):
+            raise AssertionError("replay inventory unknown")
+        if not any(d.startswith(f".removed-{name}.") for d in snap["ident_dirs"]):
+            raise AssertionError("removed identity's retirement tombstone not observed")
+        if unrelated not in snap["ident_dirs"] or unrelated not in snap["bundle_names"]:
+            raise AssertionError("unrelated identity not intact")
+    if before["seed_entry_present"] or after["seed_entry_present"]:
         raise AssertionError("replayed seed entry was not retired")
     for k in ("marker_text", "next_uid", "ident_dirs", "owned_sa", "owned_crb", "cred_secrets", "bundle_names", "pending"):
         if before[k] != after[k]:
@@ -1771,23 +1856,94 @@ class TopologyFixtureWiring(unittest.TestCase):
 
     def seed_snap(self, **o):
         s = {"front_pods": {"f": {"uid": "u1", "containers": ["aaaaaaaaaaaa"]}}, "backend_pods": {"b": {"uid": "u2", "containers": ["bbbbbbbbbbbb"]}},
-             "bundle_sha256": "s" * 64, "ident": {"uid": "20004", "gen": "g", "op": "o"}, "next_uid": "20005", "sa_uid": ["x"], "crb_uid": ["y"],
-             "marker_text": "m"}
+             "bundle_sha256": "a" * 64, "bundle_rv": "100",
+             "ident": {"uid": "20004", "gen": "g", "op": "o", "ledger": "L", "authorized_keys": "ssh-ed25519 AAAA k\n"}, "next_uid": "20005",
+             "sa_uid": ["x"], "crb_uid": ["y"], "marker_text": "m"}
         s.update(o)
         return s
 
+    NOOP_EXPECT = {"sa_uid": "x", "crb_uid": "y", "backend_names": ["b"]}
+
     def test_seed_noop_judge_requires_measured_identical_nonempty_observations(self):
-        self.assertTrue(judge_seed_noop(self.seed_snap(), self.seed_snap())["pod_identities_unchanged"])
+        E = self.NOOP_EXPECT
+        self.assertTrue(judge_seed_noop(self.seed_snap(), self.seed_snap(), E)["pod_identities_unchanged"])
         for k, v in (("front_pods", {"f": {"uid": "u9", "containers": ["aaaaaaaaaaaa"]}}), ("backend_pods", {"b": {"uid": "u2", "containers": ["cccccccccccc"]}}),
-                     ("bundle_sha256", "t" * 64), ("ident", {"uid": "20004", "gen": "g2", "op": "o"}), ("next_uid", "20006"), ("sa_uid", ["z"]),
-                     ("crb_uid", []), ("marker_text", "n")):
+                     ("bundle_sha256", "b" * 64), ("bundle_rv", "101"),
+                     ("ident", {"uid": "20004", "gen": "g2", "op": "o", "ledger": "L", "authorized_keys": "k"}), ("next_uid", "20006"),
+                     ("sa_uid", ["z", "x"]), ("crb_uid", ["y", "w"]), ("marker_text", "n")):
             with self.assertRaises(AssertionError, msg=k):
-                judge_seed_noop(self.seed_snap(), self.seed_snap(**{k: v}))
-        for k in ("front_pods", "backend_pods", "bundle_sha256"):     # empty observations are ambiguous, never a "no-op"
-            with self.assertRaises(AssertionError, msg=k):
-                judge_seed_noop(self.seed_snap(**{k: {} if k.endswith("pods") else ""}), self.seed_snap(**{k: {} if k.endswith("pods") else ""}))
+                judge_seed_noop(self.seed_snap(), self.seed_snap(**{k: v}), E)
+        # republishing identical bytes still bumps resourceVersion: not a no-op
         with self.assertRaises(AssertionError):
-            judge_seed_noop({k: v for k, v in self.seed_snap().items() if k != "ident"}, self.seed_snap())
+            judge_seed_noop(self.seed_snap(), self.seed_snap(bundle_rv="101"), E)
+        for k in ("front_pods", "backend_pods", "bundle_sha256", "bundle_rv"):     # empty observations are ambiguous, never a "no-op"
+            e = {} if k.endswith("pods") else ""
+            with self.assertRaises(AssertionError, msg=k):
+                judge_seed_noop(self.seed_snap(**{k: e}), self.seed_snap(**{k: e}), E)
+        with self.assertRaises(AssertionError):
+            judge_seed_noop({k: v for k, v in self.seed_snap().items() if k != "ident"}, self.seed_snap(), E)
+
+    def test_seed_noop_judge_rejects_equal_but_invalid_snapshots(self):
+        E = self.NOOP_EXPECT
+        for k, v in (("sa_uid", []), ("crb_uid", []), ("sa_uid", None), ("marker_text", ""), ("marker_text", None), ("next_uid", None), ("next_uid", ""),
+                     ("ident", None), ("ident", {"uid": "20004", "gen": "g", "op": "o"}),
+                     ("ident", {"uid": "", "gen": "g", "op": "o", "ledger": "L", "authorized_keys": "k"}),
+                     ("bundle_sha256", None), ("bundle_rv", None), ("bundle_rv", "x"),
+                     ("front_pods", {"f": {"uid": "u1", "containers": []}}), ("backend_pods", {"b": {"uid": "", "containers": ["bbbbbbbbbbbb"]}}),
+                     ("front_pods", {"f": {"uid": "u1", "containers": ["a"]}, "g": {"uid": "u3", "containers": ["c"]}}),
+                     ("backend_pods", {"b": {"uid": "u2", "containers": ["bbbbbbbbbbbb"]}, "extra": {"uid": "u5", "containers": ["e"]}})):
+            with self.subTest(k=k, v=str(v)[:30]):
+                with self.assertRaises(AssertionError):
+                    judge_seed_noop(self.seed_snap(**{k: v}), self.seed_snap(**{k: v}), E)
+        for bad in (None, {}, {"sa_uid": "x", "crb_uid": "y"}, {"sa_uid": "q", "crb_uid": "y", "backend_names": ["b"]},
+                    {"sa_uid": "x", "crb_uid": "q", "backend_names": ["b"]}, {"sa_uid": "x", "crb_uid": "y", "backend_names": ["other"]}):
+            with self.assertRaises(AssertionError):
+                judge_seed_noop(self.seed_snap(), self.seed_snap(), bad)
+
+    def test_ssh_denial_judge_accepts_only_explicit_auth_denial_from_healthy_front(self):
+        self.assertEqual(judge_ssh_denial(255, "erin@1.2.3.4: Permission denied (publickey).", True), "auth_denied")
+        for rc, err in ((124, "ssh timed out"), (255, "ssh: connect to host x port 22: Connection refused"), (255, "Connection timed out"),
+                        (255, "Connection closed by 1.2.3.4"), (255, "No route to host"), (255, "Host key verification failed."),
+                        (255, "kex_exchange_identification: read: Connection reset"), (1, "Permission denied"), (255, "something odd"), (255, None),
+                        (0, ""), (255, "")):
+            with self.assertRaises(AssertionError, msg=str((rc, err))):
+                judge_ssh_denial(rc, err, True)
+        for fo in (False, None, 1, "yes"):                     # no healthy-front evidence: even a real denial is inconclusive
+            with self.assertRaises(AssertionError):
+                judge_ssh_denial(255, "Permission denied (publickey).", fo)
+
+    def test_seed_pod_ready_requires_single_snapshot_with_real_ready(self):
+        def pod(**st):
+            return {"status": st}
+        ok = pod(containerStatuses=[{"ready": True}], conditions=[{"type": "Ready", "status": "True"}])
+        self.assertTrue(seed_pod_ready({"hjb-erin-20004": ok}, "hjb-erin-20004"))
+        for label, pods in (("absent_statuses", {"hjb-erin-20004": pod(conditions=[{"type": "Ready", "status": "True"}])}),
+                            ("empty_statuses", {"hjb-erin-20004": pod(containerStatuses=[], conditions=[{"type": "Ready", "status": "True"}])}),
+                            ("not_ready_ctr", {"hjb-erin-20004": pod(containerStatuses=[{"ready": True}, {"ready": False}], conditions=[{"type": "Ready", "status": "True"}])}),
+                            ("no_condition", {"hjb-erin-20004": pod(containerStatuses=[{"ready": True}])}),
+                            ("cond_false", {"hjb-erin-20004": pod(containerStatuses=[{"ready": True}], conditions=[{"type": "Ready", "status": "False"}])}),
+                            ("no_pod", {}), ("other_pod", {"hjb-alice-20001": ok}), ("extra_pod", {"hjb-erin-20004": ok, "hjb-alice-20001": ok}),
+                            ("not_dict", None)):
+            self.assertFalse(seed_pod_ready(pods, "hjb-erin-20004"), label)
+
+    def test_seed_owned_ok_binds_labels_role_and_subject(self):
+        st = {"ledger": "L" * 8, "op": "b" * 24}
+        mk = {"ledger": "L" * 8, "op": "b" * 24}
+        lab = {"hoss.dev/ledger": "L" * 8, "hoss.dev/op": "b" * 24, "hoss.dev/uid": "20004", "hoss.dev/epoch": "1"}
+        sa = {"metadata": {"labels": dict(lab)}}
+        crb = {"metadata": {"labels": dict(lab)}, "roleRef": {"name": "hoss-operator"},
+               "subjects": [{"kind": "ServiceAccount", "name": "op-20004-e1", "namespace": "hoss-backend"}]}
+        sec = {"metadata": {"labels": {k: lab[k] for k in ("hoss.dev/ledger", "hoss.dev/op")}}}
+        self.assertTrue(seed_owned_ok(sa, crb, sec, st, mk, 20004, "op-20004-e1"))
+        bad = [(dict(sa, metadata={"labels": dict(lab, **{"hoss.dev/uid": "1"})}), crb, sec, st, mk),
+               (sa, dict(crb, roleRef={"name": "cluster-admin"}), sec, st, mk),
+               (sa, dict(crb, subjects=[]), sec, st, mk),
+               (sa, crb, {"metadata": {"labels": {}}}, st, mk),
+               (sa, crb, sec, st, dict(mk, ledger="M" * 8)), (sa, crb, sec, st, dict(mk, op="c" * 24)),
+               (sa, crb, sec, {"ledger": "", "op": ""}, mk), (None, crb, sec, st, mk),
+               (dict(sa, metadata={"labels": dict(lab, **{"hoss.dev/epoch": "2"})}), crb, sec, st, mk)]
+        for i, a in enumerate(bad):
+            self.assertFalse(seed_owned_ok(*a, 20004, "op-20004-e1"), i)
 
     def replay_snap(self, **o):
         s = {"marker_text": "m", "next_uid": "20005", "ident_dirs": ["alice", ".removed-erin.1"], "owned_sa": ["serviceaccount/a"],
@@ -1795,6 +1951,20 @@ class TopologyFixtureWiring(unittest.TestCase):
              "seed_entry_present": False}
         s.update(o)
         return s
+
+    def test_seed_replay_judge_rejects_unknown_and_equal_but_invalid(self):
+        for k, v in (("next_uid", None), ("next_uid", ""), ("next_uid", "x"), ("seed_entry_present", None), ("seed_entry_present", 0),
+                     ("ident_dirs", None), ("owned_sa", None), ("owned_crb", None), ("cred_secrets", None), ("bundle_names", None), ("pending", None),
+                     ("ident_dirs", ["alice"]), ("ident_dirs", [".removed-erin.1"]), ("bundle_names", []), ("bundle_names", ["bob"]),
+                     ("marker_text", None), ("marker_text", ""), ("seed_entry_present", True)):
+            with self.subTest(k=k, v=str(v)):
+                with self.assertRaises(AssertionError):
+                    judge_seed_replay(self.replay_snap(**{k: v}), self.replay_snap(**{k: v}), "erin")
+        with self.assertRaises(AssertionError):      # before-snapshot unknown while after is fine
+            judge_seed_replay(self.replay_snap(next_uid=None), self.replay_snap(), "erin")
+        # legitimately empty inventories are accepted
+        e = dict(owned_sa=[], owned_crb=[], cred_secrets=[])
+        self.assertTrue(judge_seed_replay(self.replay_snap(**e), self.replay_snap(**e), "erin")["no_new_uid"])
 
     def test_seed_replay_judge_rejects_every_resurrection_and_ambiguity(self):
         b = self.replay_snap()
@@ -1832,7 +2002,13 @@ class TopologyFixtureWiring(unittest.TestCase):
         self.assertEqual((RUNTIME_TESTS[i - 1], RUNTIME_TESTS[i + 1]), ("test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete",
                                                                        "test_07_invalid_credential_never_ready_nothing_published"))
         self.assertIn("NOT installed/offline acceptance", body)
-        self.assertIn("no independent post-removal API authentication probe", body.lower())
+        self.assertIn("no independent post-removal api authentication probe", body.lower())
+        # strict denial judging and single-snapshot readiness are what the case actually uses (no weak inline `rc != 0` refusal proof)
+        for need in ("judge_ssh_denial(", "seed_pod_ready(", "seed_owned_ok("):
+            self.assertIn(need, body, need)
+        self.assertNotIn("rc != 0 and classify_ssh_failure", body)
+        self.assertNotIn("assertNotEqual(norm_key_digest(keys_text)", body)
+        self.assertIn('marker["key_sha256"], norm_key_digest(keys_text)', body)
         # the stale producer wording is corrected (production bound receipt exists; no independent authentication probe)
         pb = inspect.getsource(TopologyRuntime.test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete)
         self.assertNotIn("no plain-removal revocation proof", pb)
@@ -2656,7 +2832,8 @@ class TopologyRuntime(unittest.TestCase):
         names, bsha = self._bundle()
         snap = {"front_pods": summarize_pods(self.pods("hoss-front", "app=hoss-front")),
                 "backend_pods": summarize_pods(self.pods("hoss-backend", "app=hoss-backend")),
-                "bundle_sha256": bsha, "next_uid": self._fileval(os.path.join(state, "next-uid")),
+                "bundle_sha256": bsha, "bundle_rv": self.kcj("get", "secret", "front-bundle", "-n", "hoss-front")["metadata"]["resourceVersion"],
+                "next_uid":self._fileval(os.path.join(state, "next-uid")),
                 "marker_text": self._fileval(os.path.join(state, "seed.consumed", n))}
         ident = os.path.join(state, "ident", n)
         snap["ident"] = {f: self._fileval(os.path.join(ident, f)) for f in ("uid", "gen", "op", "ledger", "authorized_keys")} if os.path.isdir(ident) else None
@@ -2714,7 +2891,7 @@ class TopologyRuntime(unittest.TestCase):
         mk = os.path.join(state, "seed.consumed", n)
         marker = kv(open(mk).read()) if os.path.isfile(mk) else None
         seed["marker"] = judge_seed_marker(marker, st, n, uid, open(os.path.join(ident, "authorized_keys")).read(), ("commit",))
-        self.assertNotEqual(norm_key_digest(keys_text), "")
+        self.assertEqual(marker["key_sha256"], norm_key_digest(keys_text))             # the STAGED public keys, bound to the permanent marker
         journal = None
         for jp in (os.path.join(state, "pending", f"{n}.add"), os.path.join(ident, "absorbed-add")):
             if os.path.isfile(jp):
@@ -2726,13 +2903,11 @@ class TopologyRuntime(unittest.TestCase):
         crb = self.kcj("get", "clusterrolebinding", crb_name)
         obs["sa_uid_receipt_matches_live"] = sa["metadata"]["uid"] == self._fileval(os.path.join(ident, "sa.uid"))
         obs["crb_uid_receipt_matches_live"] = crb["metadata"]["uid"] == self._fileval(os.path.join(ident, "crb.uid"))
-        want = {"hoss.dev/ledger": st["ledger"], "hoss.dev/op": st["op"], "hoss.dev/uid": str(uid), "hoss.dev/epoch": "1"}
-        obs["owned_labels_exact"] = all(o["metadata"]["labels"].get(k) == v for o in (sa, crb) for k, v in want.items()) and \
-            [(s["kind"], s["name"], s["namespace"]) for s in crb["subjects"]] == [("ServiceAccount", sa_name, "hoss-backend")]
         sec = self.kcj("get", "secret", f"hjb-cred-{uid}", "-n", "hoss-backend")
+        obs["owned_labels_exact"] = seed_owned_ok(sa, crb, sec, st, marker, uid, sa_name)
         obs["credential_secret_present"] = sorted(sec["data"]) == ["authorized_keys", "ca.crt", "hostkey", "relay.pub", "token"]   # key names only
-        self.until("seed backend Pod ready", lambda: all(c.get("ready") for p in self.pods("hoss-backend", f"hoss.dev/uid={uid}").values()
-                                                         for c in p["status"].get("containerStatuses", [])) and self.pods("hoss-backend", f"hoss.dev/uid={uid}"), 240)
+        pod_name = f"hjb-{n}-{uid}"
+        self.until("seed backend Pod ready", lambda: seed_pod_ready(self.pods("hoss-backend", f"hoss.dev/uid={uid}"), pod_name), 240)
         obs["backend_pod_ready"] = True
         names, _bs = self._bundle()
         obs["front_bundle_names_identity"] = sorted(names) == sorted(["alice", n])
@@ -2757,7 +2932,9 @@ class TopologyRuntime(unittest.TestCase):
         r = self.topo("reconcile", timeout=900)
         self.assertEqual(r.returncode, 0, "unchanged reconcile failed:\n" + r.stderr[-800:])
         after, _n2 = self._seed_snapshot(n)
-        seed["unchanged_reconcile"] = judge_seed_noop(before, after)
+        seed["unchanged_reconcile"] = judge_seed_noop(before, after, {
+            "sa_uid": sa["metadata"]["uid"], "crb_uid": crb["metadata"]["uid"],
+            "backend_names": [f"hjb-alice-{alice_uid}", pod_name]})
         self.assertEqual({f: self._fileval(os.path.join(ident, f)) for f in ("uid", "gen", "op")}, {f: st[f] for f in ("uid", "gen", "op")})
         # 4. plain removal through the real helper
         r = self.topo("remove", n, timeout=900)
@@ -2798,9 +2975,10 @@ class TopologyRuntime(unittest.TestCase):
         rc, out, err = self.ssh("alice", "echo uid=$(id -u); echo m=$(cat /home/op/seed.alice.marker)")
         self.assertEqual((rc, kv(out).get("uid"), kv(out).get("m")), (0, alice_uid, "seed-case-marker"), err[-200:])
         self.assertEqual((self._fileval(os.path.join(alice_dir, "uid")), self._fileval(os.path.join(alice_dir, "gen"))), (alice_uid, alice_gen))
+        front_ok = ok                              # the unrelated login just succeeded through the same pinned healthy front
         rc, _o, err = self.ssh(n, "true")
-        seed["removed_key_refused"] = rc != 0 and classify_ssh_failure(rc, err) not in ("ok", "host_key_mismatch")
-        self.assertTrue(seed["removed_key_refused"], "removed seed identity can still log in")
+        seed["removed_key_refused"] = judge_ssh_denial(rc, err, front_ok) == "auth_denied"   # explicit denial only; fixed label, no raw error
+        self.assertTrue(seed["removed_key_refused"])
         seed["removal_unrelated_identity_preserved"] = True
         # 5. replay: re-stage the consumed seed with a DIFFERENT valid key; nothing may be created
         def replay_snapshot():
@@ -2826,13 +3004,12 @@ class TopologyRuntime(unittest.TestCase):
         self.assertEqual(r.returncode, 0, "replay reconcile failed:\n" + r.stderr[-800:])
         ra = replay_snapshot()
         seed["replay"] = judge_seed_replay(rb, ra, n)
-        for who in (n, n + "-replay"):                                               # neither the old nor the replayed key admits the name
-            rc, _o, err = self.ssh(who, "true", user=n)
-            self.assertNotEqual(rc, 0, "a consumed seed's key was admitted")
-            self.assertNotIn(classify_ssh_failure(rc, err), ("ok", "host_key_mismatch"))
-        seed["replay"]["old_and_replayed_keys_refused"] = True
         ok, attempts, _rc, cat = poll_ssh(lambda: self.ssh("alice", "true"), 180, 5)
         self.assertTrue(ok, f"unrelated operator service broken by the replay (attempts={attempts}, last_category={cat})")
+        for who in (n, n + "-replay"):                                               # neither the old nor the replayed key admits the name
+            rc, _o, err = self.ssh(who, "true", user=n)
+            self.assertEqual(judge_ssh_denial(rc, err, ok), "auth_denied")
+        seed["replay"]["old_and_replayed_keys_refused"] = True
         self.assertEqual(summarize_pods(self.pods("hoss-backend", "app=hoss-backend")).keys(), alice_pods.keys())
         seed["replay"]["unrelated_operator_service_intact"] = True
         # replay negative controls: the judge must reject every resurrection shape
@@ -2842,8 +3019,12 @@ class TopologyRuntime(unittest.TestCase):
                            ("pending", {"pending": ["x.add"]})):
             with self.assertRaises(AssertionError, msg=label):
                 judge_seed_replay(rb, dict(ra, **mut), n)
-        with self.assertRaises(AssertionError):
-            judge_seed_replay(rb, dict(ra, marker_text=None), n)
+        for k, v in (("marker_text", None), ("next_uid", None), ("seed_entry_present", None), ("owned_sa", None)):
+            with self.assertRaises(AssertionError, msg=k):
+                judge_seed_replay(dict(rb, **{k: v}), dict(ra, **{k: v}), n)
+        for rc_, err_ in ((124, ""), (255, "Connection refused"), (255, "Connection timed out")):      # inconclusive outcomes never prove denial
+            with self.assertRaises(AssertionError):
+                judge_ssh_denial(rc_, err_, True)
         seed["scope"] = ("component only, disposable fixture cluster: seed onboarding via public reconcile, unchanged-reconcile no-op measured by Pod/container/"
                          "server-object identities, plain remove judged by the production bound removal receipt, replay of the consumed seed. The home slot "
                          "is mounted by the fixture (installed home provisioning unproven). No independent post-removal API authentication probe; no "
