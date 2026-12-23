@@ -472,20 +472,39 @@ jobs:
           test -z "$remaining"
   jumpbox-image:
     name: unpublished jumpbox image
+    needs: appliance-tests
     if: github.event_name == 'workflow_dispatch' && inputs.build_jumpbox_image
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout exact source ref
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Record image build ownership before creating resources
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, uuid
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          assert source == os.environ['GITHUB_SHA'], 'source mismatch before build'
+          tags = ['localhost/hoss-jumpbox:appliance', 'localhost/hoss-front:appliance']
+          result = subprocess.run(['docker', 'image', 'ls', '--format', '{{json .}}'], capture_output=True, text=True, timeout=30)
+          assert result.returncode == 0, 'image ownership query failed'
+          present = {d['Repository'] + ':' + d['Tag'] for d in map(json.loads, result.stdout.splitlines())}
+          assert not set(tags) & present, 'image tag collision; refusing build or cleanup'
+          for name in ('hoss-jumpbox-output', 'hoss-jumpbox-inputs'):
+              assert not (root / name).exists(), 'private build path collision'
+          with (root / 'hoss-jumpbox-build-owned.json').open('x') as record:
+              json.dump({'source_sha': source, 'run': uuid.uuid4().hex[:10], 'tags': tags}, record)
+          for name in ('hoss-jumpbox-output', 'hoss-jumpbox-inputs'):
+              (root / name).mkdir(mode=0o700)
+          PY
       - name: Build from verified base and static tool inputs
         env:
           JUMPBOX_OUT: ${{ runner.temp }}/hoss-jumpbox-output
         run: |
           set -Eeuo pipefail
-          input_dir=$(mktemp -d "$RUNNER_TEMP/hoss-jumpbox-inputs.XXXXXX")
+          input_dir="$RUNNER_TEMP/hoss-jumpbox-inputs"
           trap 'rm -rf -- "$input_dir"' EXIT
-          mkdir -p "$JUMPBOX_OUT"
           curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
             https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl -o "$input_dir/kubectl"
           curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
@@ -510,24 +529,118 @@ jobs:
             "$base_image" "$input_dir/kubectl" 9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c \
             "$input_dir/hhfctl" 36fb8aa8d9e48349e09013e5fa4f08f253d0de6a8076947fafa1c12172eafc3f > "$input_dir/pins"
           bash appliance/jumpbox/image/build-image.sh "$input_dir/pins" "$JUMPBOX_OUT/hoss-jumpbox-image.tar"
-          docker run --rm --network none --entrypoint /bin/sh localhost/hoss-jumpbox:appliance \
-            -ec 'kubectl version --client; hhfctl --version'
-          python3 - "$JUMPBOX_OUT" "$base_image" <<'PY'
-          import hashlib, json, pathlib, subprocess, sys
+          python3 - "$JUMPBOX_OUT" "$base_image" "$input_dir" <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys, tarfile
           root = pathlib.Path(sys.argv[1])
+          owned = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'hoss-jumpbox-build-owned.json').read_text())
+          tags = owned['tags']
+          def call(*args):
+              return subprocess.check_output(args, text=True, timeout=120)
+          def identities():
+              return {tag: call('docker', 'image', 'inspect', '--format', '{{.Id}}', tag).strip() for tag in tags}
+          built = identities()
+          with tarfile.open(root / 'hoss-jumpbox-image.tar') as archive:
+              member = archive.getmember('manifest.json')
+              assert member.isfile() and member.size <= 1048576, 'invalid archive manifest'
+              with archive.extractfile(member) as stream:
+                  manifest = json.load(stream)
+              assert len(manifest) == 2, 'archive must contain exactly two images'
+              archived = {}
+              for entry in manifest:
+                  assert len(entry['RepoTags']) == 1, 'unexpected archive tags'
+                  tag = entry['RepoTags'][0]
+                  assert tag in tags and tag not in archived, 'unexpected or duplicate image'
+                  config = archive.getmember(entry['Config'])
+                  assert config.isfile() and config.size <= 4194304, 'invalid image config'
+                  with archive.extractfile(config) as stream:
+                      archived[tag] = 'sha256:' + hashlib.file_digest(stream, 'sha256').hexdigest()
+          assert archived == built, 'archive image identities differ from built images'
+          # Remove only tags proven absent before this build, then prove the actual archive reloads both images without a pull.
+          call('docker', 'image', 'rm', *tags)
+          call('docker', 'load', '--input', str(root / 'hoss-jumpbox-image.tar'))
+          assert identities() == built, 'reloaded image identities differ'
+          label = 'hoss-jb-build=' + owned['run']
+          print(call('docker', 'run', '--rm', '--label', label, '--network', 'none', '--entrypoint', '/bin/sh', tags[0],
+                     '-ec', 'kubectl version --client; hhfctl --version'))
+          front_paths = {
+              'sshd_config.front': '/etc/hoss/sshd_config.front',
+              'hoss_broker.py': '/opt/hoss/hoss_broker.py',
+              'hoss_front_stage.py': '/opt/hoss/hoss_front_stage.py',
+              'hoss_front_entry.py': '/opt/hoss/hoss_front_entry.py',
+              'hoss_front_client.py': '/usr/local/bin/hoss-front'}
+          program = ('import hashlib,json,pathlib; paths=' + repr(front_paths) +
+                     '; print(json.dumps({n:hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest() for n,p in paths.items()}))')
+          actual = json.loads(call('docker', 'run', '--rm', '--label', label, '--network', 'none', '--entrypoint',
+                                   '/usr/bin/python3', tags[1], '-I', '-c', program))
+          image_source = pathlib.Path('appliance/jumpbox/image')
+          expected = {name: hashlib.sha256((image_source / name).read_bytes()).hexdigest() for name in front_paths}
+          assert actual == expected, 'frontend archive content differs from exact source'
+          names = ['build-image.sh', 'Containerfile', 'sshd_config', 'entrypoint.sh', 'hoss-session', 'sshd_config.backend',
+                   'hoss-backend-entry', 'Containerfile.front', *front_paths]
+          source_hashes = {name: hashlib.sha256((image_source / name).read_bytes()).hexdigest() for name in names}
           with (root / "hoss-jumpbox-image.tar").open("rb") as f:
               digest = hashlib.file_digest(f, "sha256").hexdigest()
           metadata = {
               "source_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
               "base_image": sys.argv[2], "kubectl_version": "v1.37.3", "hhfctl_version": "v0.148.2",
-              "image_id": subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", "localhost/hoss-jumpbox:appliance"], text=True).strip(),
+              "tool_hashes": {name: hashlib.sha256((pathlib.Path(sys.argv[3]) / name).read_bytes()).hexdigest()
+                              for name in ('kubectl', 'hhfctl')},
+              "images": built, "archive_images": archived, "archive_reload_verified": True,
+              "source_hashes": source_hashes, "frontend_source_verified": True,
               "artifact_sha256": digest, "artifact_bytes": (root / "hoss-jumpbox-image.tar").stat().st_size,
               "published": False, "runtime_acceptance": "pending",
           }
+          assert metadata['source_sha'] == owned['source_sha'] == os.environ['GITHUB_SHA']
           (root / "build-manifest.json").write_text(json.dumps(metadata, indent=2) + "\n")
           print(json.dumps(metadata, sort_keys=True))
           PY
+      - name: Remove owned build resources and verify absence
+        if: always()
+        timeout-minutes: 5
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, shutil, subprocess, sys
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          out = root / 'hoss-jumpbox-output'
+          report = {'verified_absent': False, 'errors': [], 'remaining': {}}
+          context = root / 'hoss-jumpbox-build-owned.json'
+          if not context.is_file():
+              print('ownership not initialized; no resources or private paths deleted')
+              sys.exit(1)
+          out.mkdir(mode=0o700, exist_ok=True)
+          def query(*args):
+              r = subprocess.run(args, capture_output=True, text=True, timeout=60)
+              if r.returncode:
+                  raise RuntimeError('owned resource query failed')
+              return r.stdout
+          try:
+              owned = json.loads(context.read_text())
+              assert owned['source_sha'] == os.environ['GITHUB_SHA']
+              assert re.fullmatch('[0-9a-f]{10}', owned['run'])
+              assert owned['tags'] == ['localhost/hoss-jumpbox:appliance', 'localhost/hoss-front:appliance']
+              filt = 'label=hoss-jb-build=' + owned['run']
+              containers = query('docker', 'ps', '-aq', '--filter', filt).split()
+              if containers:
+                  query('docker', 'rm', '-f', *containers)
+              present = {d['Repository'] + ':' + d['Tag'] for d in map(json.loads, query('docker', 'image', 'ls', '--format', '{{json .}}').splitlines())}
+              tags = [tag for tag in owned['tags'] if tag in present]
+              if tags:
+                  query('docker', 'image', 'rm', *tags)
+              report['remaining']['container'] = len(query('docker', 'ps', '-aq', '--filter', filt).split())
+              present = {d['Repository'] + ':' + d['Tag'] for d in map(json.loads, query('docker', 'image', 'ls', '--format', '{{json .}}').splitlines())}
+              report['remaining']['image_tags'] = len(set(owned['tags']) & present)
+              shutil.rmtree(root / 'hoss-jumpbox-inputs', ignore_errors=True)
+              report['private_inputs_removed'] = not (root / 'hoss-jumpbox-inputs').exists()
+              report['source_sha'] = owned['source_sha']
+              report['verified_absent'] = not any(report['remaining'].values()) and report['private_inputs_removed']
+          except (OSError, ValueError, KeyError, AssertionError, RuntimeError, subprocess.TimeoutExpired):
+              report['errors'].append('owned_build_cleanup_failed')
+          (out / 'build-cleanup.json').write_text(json.dumps(report, indent=2) + '\n')
+          print(json.dumps(report, sort_keys=True))
+          sys.exit(0 if report['verified_absent'] and not report['errors'] else 1)
+          PY
       - name: Retain private test input and source manifest
+        if: always()
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: hoss-jumpbox-${{ github.sha }}
