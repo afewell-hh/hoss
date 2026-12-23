@@ -1565,7 +1565,8 @@ class TopologyRuntime(unittest.TestCase):
         # hoss-topology's kc() wraps kubectl in GNU timeout, which would leave the owned process group; keep it inside (see write_timeout_shim)
         env["PATH"] = write_timeout_shim(os.path.join(cls.fx, "shim")) + os.pathsep + env.get("PATH", "")
         env.update(HOSS_TOPO_STATE=os.path.join(cls.fx, "state"), HOSS_JUMPBOX_ASSETS=HOST, HOSS_K3S=cls.wrap, TMPDIR=os.path.join(cls.fx, "tmp"),
-                   HOSS_TOPO_READY_WAIT=ready_wait, HOSS_TOPO_WAIT="120", HOSS_TOPO_LOCK_WAIT="60", HOSS_KC_TIMEOUT="60")
+                   HOSS_TOPO_READY_WAIT=ready_wait, HOSS_TOPO_WAIT="120", HOSS_TOPO_LOCK_WAIT="60", HOSS_KC_TIMEOUT="60",
+                   HOSS_TOPO_FIXTURE_SEAM="1")   # this opt-in runtime fixture still supplies caller token/CA/UID (fixture-only seam)
         return cls.owned_runs.run(["bash", TOPO, *args], env, timeout, on_started=on_started)
 
     def ssh(self, name, cmd, user=None, timeout=60):

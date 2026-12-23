@@ -563,7 +563,7 @@ class ConcurrentAllocation(unittest.TestCase):
         for n in ("token", "ca", "ak"):
             open(os.path.join(t, n), "w").write(TT.AK if n == "ak" else n + "\n")
         env = dict(os.environ, FAKE=fake, HOSS_TOPO_STATE=state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_K3S=k3s, HOSS_TOPO_WAIT="2",
-                   HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_LOCK_WAIT="90")
+                   HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_LOCK_WAIT="90", HOSS_TOPO_FIXTURE_SEAM="1")
         ps = [subprocess.Popen(["bash", TOPO, "add", n, "auto", f"{t}/token", f"{t}/ca", f"{t}/ak"], env=env, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True) for n in ("alice", "bob", "carol")]
         try:
@@ -579,6 +579,460 @@ class ConcurrentAllocation(unittest.TestCase):
         self.assertEqual(uids, ["20001", "20002", "20003"])
         self.assertEqual(open(os.path.join(state, "next-uid")).read().strip(), "20004")
         self.assertEqual(os.listdir(os.path.join(state, "pending")), [])
+
+
+# Wrapper kubectl for the slice-1B producer: models ServiceAccount/ClusterRoleBinding objects (server UID, ownership labels, create-only
+# semantics, selector get/delete), TokenRequest responses (grant/malformation knobs), API readiness/nodes/CA; everything else is delegated to
+# the ledger fake. Token value carries the marker SECRETTOKENVALUE so tests can prove it never reaches argv/env/logs.
+PWRAP = r'''#!/bin/bash
+[ "$1" = kubectl ] && shift
+S=$FAKE; echo "$*" >> "$S/calls"; env >> "$S/env.log"
+dirof() { case "$1" in serviceaccount) echo "$S/sa";; clusterrolebinding) echo "$S/crb";; esac; }
+key() { case "$1" in serviceaccount) echo sa;; clusterrolebinding) echo crb;; esac; }
+parse() { name=""; ns=""; sel=""; out=""
+  while [ $# -gt 0 ]; do case "$1" in -n) ns=$2; shift;; -l) sel=$2; shift;; -o) out=$2; shift;; -*) ;; *) [ -n "$name" ] || name=$1;; esac; shift; done; }
+match() { local pair k v got; for pair in ${sel//,/ }; do k=${pair%%=*}; v=${pair#*=}; k=${k#hoss.dev/}
+    got=$(sed -n "s/^$k=//p" "$1/labels" 2>/dev/null); [ "$got" = "$v" ] || return 1; done; return 0; }
+case "$1 $2" in
+  "get --raw") [ -e "$S/fail_ready" ] && exit 1; exit 0;;
+  "get nodes") [ -e "$S/no_node" ] || echo "node1   Ready   control-plane   1d   v1.37"; exit 0;;
+  "get configmap") [ -e "$S/no_ca" ] || printf -- '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n'; exit 0;;
+  "create -f")
+    f=$3; kind=$(sed -n 's/^kind: //p' "$f" | head -n1); k=$(key "$kind"); [ -n "$k" ] || exit 1
+    name=$(awk '/^  name:/{print $2; exit}' "$f"); d=$(dirof "$kind")/$name
+    [ -e "$S/fail_create_$k" ] && exit 1
+    [ -d "$d" ] && { echo "AlreadyExists" >&2; exit 1; }
+    mkdir -p "$d"; cat /proc/sys/kernel/random/uuid > "$d/uid"
+    { for l in ledger op uid epoch; do v=$(sed -n "s#^    hoss.dev/$l: \"\(.*\)\"#\1#p" "$f"); echo "$l=$v"; done; } > "$d/labels"
+    [ -e "$S/crash_create_$k" ] && exit 1    # object exists server-side but the caller never learns the outcome
+    exit 0;;
+  "create token")
+    [ -e "$S/fail_token" ] && exit 1
+    [ -d "$S/sa/$3" ] || { echo "serviceaccounts \"$3\" not found" >&2; exit 1; }
+    mode=$(cat "$S/resp_mode" 2>/dev/null || echo ok); grant=$(cat "$S/grant" 2>/dev/null || echo 3600)
+    tok="eyJhbGciOiJSUzI1NiJ9.SECRETTOKENVALUE0123456789.$3"; mkdir -p "$S/tokens"; echo "$tok" > "$S/tokens/$3"
+    exp=$(date -u -d "@$(( $(date +%s) + grant ))" +%Y-%m-%dT%H:%M:%SZ)
+    case "$mode" in
+      ok) printf '{"kind":"TokenRequest","status":{"token":"%s","expirationTimestamp":"%s"}}\n' "$tok" "$exp";;
+      notjson) echo "this is not json";;
+      notoken) printf '{"status":{"expirationTimestamp":"%s"}}\n' "$exp";;
+      badexp) printf '{"status":{"token":"%s","expirationTimestamp":"tomorrow"}}\n' "$tok";;
+      shorttoken) printf '{"status":{"token":"abc","expirationTimestamp":"%s"}}\n' "$exp";;
+    esac; exit 0;;
+  get\ serviceaccount|get\ clusterrolebinding)
+    kind=$2; k=$(key "$kind"); base=$(dirof "$kind"); shift 2; parse "$@"
+    if [ -n "$sel" ]; then
+      for d in "$base"/*; do [ -d "$d" ] && match "$d" && echo "$kind/$(basename "$d")"; done; exit 0
+    fi
+    d=$base/$name; [ -d "$d" ] || exit 0
+    case "$out" in
+      *metadata.uid*) [ -e "$S/fail_uid_receipt_$k" ] && exit 1; cat "$d/uid";;
+      *ledger*) echo "$(sed -n 's/^ledger=//p' "$d/labels" 2>/dev/null)/$(sed -n 's/^op=//p' "$d/labels" 2>/dev/null)";;
+      name) echo "$kind/$name";;
+    esac; exit 0;;
+  delete\ serviceaccount|delete\ clusterrolebinding)
+    kind=$2; k=$(key "$kind"); base=$(dirof "$kind"); shift 2; parse "$@"
+    [ -e "$S/fail_delete_$k" ] && exit 1
+    if [ -n "$sel" ]; then for d in "$base"/*; do [ -d "$d" ] && match "$d" && rm -rf "$d"; done; exit 0; fi
+    rm -rf "$base/$name"; exit 0;;
+esac
+exec "$BASE_K" "$@"
+'''
+PRE = r'''
+topo_now() { echo $(( $(date +%s) + $(cat "$FAKE/clock_off" 2>/dev/null || echo 0) )); }
+uc() { local tf tok f sa=""
+  tf=$(awk '/tokenFile:/{print $2}' "$UKC"); tok=$(cat "$tf") || return 1; echo "uc $*" >> "$FAKE/uc_calls"
+  for f in "$FAKE"/tokens/*; do [ -e "$f" ] && [ "$(cat "$f")" = "$tok" ] && sa=$(basename "$f"); done
+  [ -n "$sa" ] || { echo Unauthorized >&2; return 1; }
+  case "$1 $2" in
+    "auth whoami") if [ -e "$FAKE/whoami_override" ]; then cat "$FAKE/whoami_override"; else echo "system:serviceaccount:hoss-backend:$sa"; fi;;
+    "get nodes") [ -e "$FAKE/no_node_perm" ] && { echo Forbidden >&2; return 1; }
+                 [ -d "$FAKE/crb/hoss-$sa" ] || { echo Forbidden >&2; return 1; }; echo "node1   Ready   control-plane   1d   v1";;
+  esac; }
+'''
+TOKEN_MARK = "SECRETTOKENVALUE"
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("ssh-keygen") and shutil.which("jq"), "bash, ssh-keygen and jq required")
+class Producer(unittest.TestCase):
+    """#83 slice 1B: production `add NAME AUTHORIZED_KEYS` (topo_add_prod) against the wrapper fake above. Component evidence only: not a real
+    API server, not k3s, not installed. Crash points are real SIGKILLs of the controller shell at one boundary."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-prod-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.fake, self.state = os.path.join(self.t, "fake"), os.path.join(self.t, "state")
+        os.makedirs(self.fake)
+        self.base = os.path.join(self.t, "kubectl.base")
+        open(self.base, "w").write(FAKE)
+        self.k = os.path.join(self.t, "kubectl")
+        open(self.k, "w").write(PWRAP)
+        for p in (self.base, self.k):
+            os.chmod(p, 0o755)
+        open(os.path.join(self.t, "ak"), "w").write(TT.AK)
+
+    def run_topo(self, body, pre="", **env):
+        e = dict(os.environ, FAKE=self.fake, BASE_K=self.base, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_TOPO_SOURCE_ONLY="1",
+                 HOSS_TOPO_WAIT="2", HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_VALIDATE_WAIT="2", HOSS_TOPO_API_SERVER="https://example.invalid:6443")
+        e.update(env)
+        script = f'kc() {{ "{self.k}" "$@"; }}\nsource "{TOPO}"\n{PRE}{pre}{body}'
+        return subprocess.run(["bash", "-c", script], env=e, capture_output=True, text=True, timeout=180)
+
+    def add(self, n):
+        return f'topo_add_prod {n} {self.t}/ak\n'
+
+    def flag(self, name, content=""):
+        open(os.path.join(self.fake, name), "w").write(content)
+
+    def unflag(self, name):
+        os.unlink(os.path.join(self.fake, name))
+
+    def sp(self, *p):
+        return os.path.join(self.state, *p)
+
+    def rd(self, *p):
+        return open(self.sp(*p)).read().strip()
+
+    def ls(self, *p):
+        d = os.path.join(*p)
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def objs(self):
+        return self.ls(self.fake, "sa"), self.ls(self.fake, "crb")
+
+    def cred(self):
+        return self.ls(self.fake, "secrets", "hoss-backend")
+
+    def routes(self):
+        return self.ls(self.fake, "secrets", "hoss-front")
+
+    def calls(self):
+        p = os.path.join(self.fake, "calls")
+        return open(p).read() if os.path.exists(p) else ""
+
+    def assert_nothing_published(self):
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.cred(), [])
+        self.assertEqual(self.objs(), ([], []))
+        self.assertEqual([d for d in self.ls(self.state, "ident") if not d.startswith(".removed")], [])
+        self.assertEqual(self.ls(self.state, "pending"), [])
+        self.assertEqual([d for d in self.ls(self.state) if d.startswith(".tmp-")], [])
+
+    # -- success ---------------------------------------------------------------------------------------------------------------------
+    def test_successful_epoch1_identity(self):
+        r = self.run_topo(self.add("alice"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.rd("ident", "alice", "uid"), "20001")            # allocator-chosen, never caller-supplied
+        self.assertEqual(self.rd("ident", "alice", "cred.epoch"), "1")
+        self.assertEqual(self.objs(), (["op-20001-e1"], ["hoss-op-20001-e1"]))
+        for kind, nm, f in (("sa", "op-20001-e1", "sa.uid"), ("crb", "hoss-op-20001-e1", "crb.uid")):   # recorded server UIDs == live UIDs
+            self.assertEqual(self.rd("ident", "alice", f), open(os.path.join(self.fake, kind, nm, "uid")).read().strip())
+            labels = open(os.path.join(self.fake, kind, nm, "labels")).read()
+            self.assertIn("ledger=" + self.rd("ledger.id"), labels)
+            self.assertIn("op=" + self.rd("ident", "alice", "op"), labels)
+            self.assertIn("epoch=1", labels)
+        st = dict(l.split("=") for l in open(self.sp("ident", "alice", "cred.state")).read().split())
+        granted = int(st["server_expiry_wall"]) - int(st["issued_wall"])
+        self.assertEqual(granted, int(st["granted_seconds"]))
+        self.assertTrue(1860 <= granted <= 3720, granted)
+        self.assertEqual(self.cred(), ["hjb-cred-20001"])
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertEqual(self.ls(self.state, "pending"), [])
+        c = self.calls()
+        # ordering: create SA/binding -> mint -> (own-identity gate via uc) -> Secret; the gate ran with the real delivered credential
+        self.assertLess(c.index("create -f"), c.index("create token"))
+        self.assertLess(c.index("create token"), c.index("create secret generic hjb-cred-20001"))
+        uc = open(os.path.join(self.fake, "uc_calls")).read()
+        self.assertIn("auth whoami", uc)
+        self.assertIn("get nodes", uc)
+
+    def test_no_caller_supplied_token_ca_or_uid_in_production_entry(self):
+        s = open(TOPO).read()
+        body = s[s.index("topo_add_prod_run() {"):s.index("topo_add() {   #")]
+        self.assertNotIn("$tok", body)
+        self.assertNotIn("--from-file=token=\"$tok\"", body)
+        cli = s[s.index("\ncase \"${1:-}\" in"):]
+        self.assertIn("HOSS_TOPO_FIXTURE_SEAM", cli)
+        self.assertLess(cli.index("topo_add_prod"), cli.index("HOSS_TOPO_FIXTURE_SEAM"))
+
+    def test_cli_refuses_seam_arguments_without_the_fixture_switch(self):
+        env = dict(os.environ, HOSS_TOPO_STATE=self.state, HOSS_K3S=self.k, FAKE=self.fake, BASE_K=self.base)
+        env.pop("HOSS_TOPO_FIXTURE_SEAM", None)
+        r = subprocess.run(["bash", TOPO, "add", "alice", "20001", f"{self.t}/ak", f"{self.t}/ak", f"{self.t}/ak"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 64)
+        self.assertIn("FIXTURE-ONLY", r.stderr)
+        self.assertFalse(os.path.exists(self.state))
+        for args in (["add"], ["add", "alice"] + ["x"] * 2, ["add", "a", "b", "c", "d", "e", "f"]):
+            r = subprocess.run(["bash", TOPO, *args], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 64, args)
+
+    def test_ttl_constants_are_derived_not_assumed(self):
+        r = self.run_topo('echo "$TTL_REQUEST $TTL_MIN $SKEW"\n')
+        self.assertEqual(r.stdout.split(), ["3600", "1860", "120"])
+
+    # -- gate failures -----------------------------------------------------------------------------------------------------------------
+    def test_wrong_own_service_account_blocks_publication(self):
+        self.flag("whoami_override", "system:serviceaccount:hoss-backend:op-99999-e1\n")
+        r = self.run_topo(self.add("alice"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("wrong identity", r.stderr)
+        self.assert_nothing_published()
+        self.assertTrue(os.path.exists(self.sp("aborted", "20001")))            # uid stays reserved
+
+    def test_missing_node_permission_blocks_publication(self):
+        self.flag("no_node_perm")
+        r = self.run_topo(self.add("alice"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("validation failed", r.stderr)
+        self.assert_nothing_published()
+
+    def test_missing_binding_blocks_publication(self):
+        # a valid-looking token whose binding vanished: the node read is Forbidden
+        r = self.run_topo(self.add("alice"), pre='eval "orig_$(declare -f topo_mint)"\ntopo_mint() { orig_topo_mint "$@" && rm -rf "$FAKE/crb"; }\n')
+        self.assertNotEqual(r.returncode, 0)
+        self.assert_nothing_published()
+
+    def test_api_not_ready_or_no_ready_node_blocks_publication(self):
+        for flag in ("fail_ready", "no_node"):
+            with self.subTest(flag):
+                self.flag(flag)
+                self.assertNotEqual(self.run_topo(self.add("alice")).returncode, 0)
+                self.assert_nothing_published()
+                self.unflag(flag)
+                shutil.rmtree(self.state)
+
+    def test_malformed_token_responses_are_refused(self):
+        for mode in ("notjson", "notoken", "badexp", "shorttoken"):
+            with self.subTest(mode):
+                self.flag("resp_mode", mode)
+                r = self.run_topo(self.add("alice"))
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("malformed", r.stderr)
+                self.assert_nothing_published()
+                shutil.rmtree(self.state)
+                shutil.rmtree(os.path.join(self.fake, "sa"), True)
+                shutil.rmtree(os.path.join(self.fake, "crb"), True)
+
+    def test_overlong_short_and_expired_grants_are_rejected_and_revoked(self):
+        for grant in ("3800", "900", "-60"):
+            with self.subTest(grant):
+                self.flag("grant", grant)
+                r = self.run_topo(self.add("alice"))
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("rejected", r.stderr)
+                self.assert_nothing_published()
+                shutil.rmtree(self.state)
+        self.unflag("grant")
+        self.assertEqual(self.run_topo(self.add("alice")).returncode, 0)
+
+    def test_expiry_recheck_immediately_before_admission(self):
+        # the gate passes, then the clock moves so the remaining validity falls below the minimum: nothing may be admitted/published
+        pre = 'eval "orig_$(declare -f topo_secret_provenance)"\n' \
+              'eval "orig_$(declare -f secret_apply)"\nsecret_apply() { orig_secret_apply "$@" && echo 3300 > "$FAKE/clock_off"; }\n'
+        r = self.run_topo(self.add("alice"), pre=pre)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("insufficient", r.stderr)
+        self.assert_nothing_published()
+        self.assertFalse(os.path.exists(self.sp("ident", "alice")))
+
+    def test_expired_credential_blocks_later_publication_fail_safe(self):
+        self.assertEqual(self.run_topo(self.add("alice")).returncode, 0)
+        self.flag("clock_off", "4000")
+        r = self.run_topo("topo_apply_all\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("expired", r.stderr)
+        self.assertIn("not implemented", r.stderr)
+
+    # -- secrecy -----------------------------------------------------------------------------------------------------------------------
+    def test_token_never_in_argv_env_logs_or_state(self):
+        r = self.run_topo(self.add("alice"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(TOKEN_MARK, r.stdout + r.stderr)
+        self.assertNotIn(TOKEN_MARK, self.calls())                                               # recorded argv of every kubectl call
+        self.assertNotIn(TOKEN_MARK, open(os.path.join(self.fake, "env.log")).read())              # recorded environment of every kubectl call
+        self.assertNotIn(TOKEN_MARK, open(os.path.join(self.fake, "uc_calls")).read())
+        for root, _, files in os.walk(self.state):
+            for f in files:
+                self.assertNotIn(TOKEN_MARK.encode(), open(os.path.join(root, f), "rb").read(), os.path.join(root, f))
+        self.assertEqual([d for d in self.ls(self.state) if d.startswith(".tmp-")], [])        # root-private scratch is gone
+
+    def test_scratch_credential_files_are_private(self):
+        pre = 'eval "orig_$(declare -f topo_gate)"\ntopo_gate() { stat -c %a "$SCR/token" "$SCR/user.kubeconfig" "$SCR" > "$FAKE/modes"; orig_topo_gate "$@"; }\n' \
+              'eval "orig_$(declare -f topo_mint)"\ntopo_mint() { orig_topo_mint "$@"; }\n'
+        self.assertEqual(self.run_topo(self.add("alice"), pre=pre).returncode, 0)
+        # the kubeconfig is written inside gate; the token before it. Files 0600, scratch dir 0700.
+        modes = open(os.path.join(self.fake, "modes")).read().split()
+        self.assertEqual(modes[0], "600")
+        self.assertEqual(modes[-1], "700")
+
+    # -- foreign objects ---------------------------------------------------------------------------------------------------------------
+    def foreign(self, kind, name, labels="ledger=\nop=\nuid=\nepoch=\n"):
+        d = os.path.join(self.fake, kind, name)
+        os.makedirs(d)
+        open(os.path.join(d, "uid"), "w").write("11111111-2222-3333-4444-555555555555\n")
+        open(os.path.join(d, "labels"), "w").write(labels)
+        return d
+
+    def test_foreign_serviceaccount_or_binding_is_refused_and_untouched(self):
+        for kind, nm in (("sa", "op-20001-e1"), ("crb", "hoss-op-20001-e1")):
+            for labels in ("ledger=\nop=\nuid=\nepoch=\n", "ledger=" + "a" * 32 + "\nop=" + "b" * 24 + "\nuid=20001\nepoch=1\n"):
+                with self.subTest(kind=kind, labels=labels[:12]):
+                    shutil.rmtree(self.fake, True); os.makedirs(self.fake)
+                    shutil.rmtree(self.state, True)
+                    d = self.foreign(kind, nm, labels)
+                    r = self.run_topo(self.add("alice"))
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertTrue(os.path.isdir(d))                                              # not deleted, not adopted
+                    self.assertEqual(open(os.path.join(d, "labels")).read(), labels)
+                    self.assertNotIn("create token", self.calls())
+                    self.assertEqual(self.cred(), [])
+                    self.assertEqual(self.ls(self.state, "pending"), [])
+
+    def test_foreign_secret_is_refused(self):
+        os.makedirs(os.path.join(self.fake, "secrets", "hoss-backend"))
+        open(os.path.join(self.fake, "secrets", "hoss-backend", "hjb-cred-20001"), "w").write("x")
+        r = self.run_topo(self.add("alice"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.objs(), ([], []))
+        self.assertNotIn("create token", self.calls())
+
+    # -- crash boundaries ------------------------------------------------------------------------------------------------------------
+    def crash_then_reconcile(self, pre, expect_forward=False):
+        r = self.run_topo(self.add("alice"), pre=pre)
+        self.assertEqual(r.returncode, -9, r.stderr)                                              # a real SIGKILL at that boundary
+        r2 = self.run_topo("topo_apply_all\n")
+        return r2
+
+    def kill_before_phase(self, phase):
+        return f'eval "orig_$(declare -f pend_write)"\npend_write() {{ [ "$7" = {phase} ] && kill -KILL $$; orig_pend_write "$@"; }}\n'
+
+    def test_crash_before_each_precommit_phase_rolls_back_verified(self):
+        for phase in ("A3", "A4", "A5"):
+            with self.subTest(phase):
+                shutil.rmtree(self.fake, True); os.makedirs(self.fake)
+                shutil.rmtree(self.state, True)
+                r2 = self.crash_then_reconcile(self.kill_before_phase(phase))
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                self.assert_nothing_published()
+                self.assertTrue(os.path.exists(self.sp("aborted", "20001")))
+
+    def test_crash_after_mint_before_gate_leaves_only_scratch_which_recovery_removes(self):
+        pre = 'eval "orig_$(declare -f topo_mint)"\ntopo_mint() { orig_topo_mint "$@"; kill -KILL $$; }\n'
+        r = self.run_topo(self.add("alice"), pre=pre)
+        self.assertEqual(r.returncode, -9)
+        self.assertTrue([d for d in self.ls(self.state) if d.startswith(".tmp-")])               # token only in root-private scratch
+        r2 = self.run_topo("topo_apply_all\n")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assert_nothing_published()
+
+    def test_crash_after_api_create_before_uid_receipt_recovers_by_ownership(self):
+        for flag, label in (("crash_create_sa", "unknown create outcome"), ("fail_uid_receipt_sa", "uid receipt failed")):
+            with self.subTest(label):
+                shutil.rmtree(self.fake, True); os.makedirs(self.fake)
+                shutil.rmtree(self.state, True)
+                self.flag(flag)
+                r = self.run_topo(self.add("alice"))
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(self.objs()[0], ["op-20001-e1"])                                   # server object exists, UID never recorded
+                self.assertEqual(len(self.ls(self.state, "pending")), 1)
+                self.assertNotIn("sa_uid", open(self.sp("pending", "alice.add")).read())
+                self.unflag(flag)
+                r2 = self.run_topo("topo_apply_all\n")
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                self.assert_nothing_published()
+
+    def test_crash_before_binding_uid_receipt_recovers_both_objects(self):
+        self.flag("fail_uid_receipt_crb")
+        self.assertNotEqual(self.run_topo(self.add("alice")).returncode, 0)
+        self.unflag("fail_uid_receipt_crb")
+        self.assertEqual(self.run_topo("topo_apply_all\n").returncode, 0)
+        self.assert_nothing_published()
+
+    def test_recorded_uid_mismatch_refuses_rollback_deletion(self):
+        # intent retained after a failed rollback (delete fails), then the SA is replaced by a different object: it is never deleted
+        self.flag("crash_create_crb")
+        self.assertNotEqual(self.run_topo(self.add("alice")).returncode, 0)
+        open(os.path.join(self.fake, "sa", "op-20001-e1", "uid"), "w").write("99999999-2222-3333-4444-555555555555\n")
+        self.unflag("crash_create_crb")
+        r = self.run_topo("topo_apply_all\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("different UID", r.stderr)
+        self.assertTrue(os.path.isdir(os.path.join(self.fake, "sa", "op-20001-e1")))
+        self.assertEqual(self.routes(), [])
+
+    def test_commit_crash_before_ack_completes_forward(self):
+        r2 = self.crash_then_reconcile(self.kill_before_phase("A6"))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertTrue(os.path.isdir(self.sp("ident", "alice")))
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertEqual(self.ls(self.state, "pending"), [])
+        self.assertEqual(self.objs(), (["op-20001-e1"], ["hoss-op-20001-e1"]))
+
+    def test_failed_rollback_delete_keeps_intent_and_publishes_nothing(self):
+        self.flag("wrong_dummy") if False else None
+        self.flag("whoami_override", "system:serviceaccount:hoss-backend:op-1-e1\n")
+        self.flag("fail_delete_sa")
+        r = self.run_topo(self.add("alice"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.ls(self.state, "pending")), 1)                                   # intent retained: rollback unverified
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.cred(), [])
+        self.unflag("fail_delete_sa")
+        self.assertEqual(self.run_topo("topo_apply_all\n").returncode, 0)
+        self.assert_nothing_published()
+
+    # -- removal -----------------------------------------------------------------------------------------------------------------------
+    def test_removal_supersedes_committed_pending_add_and_deletes_epoch_objects_by_uid(self):
+        self.assertNotEqual(self.crash_then_reconcile(self.kill_before_phase("A6")).returncode, 99)
+        self.assertEqual(self.run_topo("topo_remove alice\n").returncode, 0)
+        self.assertEqual(self.ls(self.state, "pending"), [])
+        self.assertEqual(self.objs(), ([], []))
+        self.assertEqual(self.cred(), [])
+        self.assertEqual(self.routes(), [])
+        tomb = [d for d in self.ls(self.state, "ident") if d.startswith(".removed-alice")]
+        self.assertEqual(len(tomb), 1)
+        self.assertTrue(os.path.exists(self.sp("ident", tomb[0], "cleaned")))
+
+    def test_removal_of_committed_identity_deletes_sa_and_binding(self):
+        self.assertEqual(self.run_topo(self.add("alice") + self.add("bob")).returncode, 0)
+        self.assertEqual(self.objs(), (["op-20001-e1", "op-20002-e1"], ["hoss-op-20001-e1", "hoss-op-20002-e1"]))
+        self.assertEqual(self.run_topo("topo_remove alice\n").returncode, 0)
+        self.assertEqual(self.objs(), (["op-20002-e1"], ["hoss-op-20002-e1"]))                     # only alice's objects, bob untouched
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_removal_refuses_to_delete_an_object_with_another_uid(self):
+        self.assertEqual(self.run_topo(self.add("alice")).returncode, 0)
+        open(os.path.join(self.fake, "crb", "hoss-op-20001-e1", "uid"), "w").write("99999999-2222-3333-4444-555555555555\n")
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(os.path.isdir(os.path.join(self.fake, "crb", "hoss-op-20001-e1")))        # not ours any more: retained
+        self.assertEqual(self.routes(), [])                                                       # SSH withdrawal still done first
+        tomb = [d for d in self.ls(self.state, "ident") if d.startswith(".removed-alice")][0]
+        self.assertFalse(os.path.exists(self.sp("ident", tomb, "cleaned")))
+
+    # -- global guard across separate invocations ----------------------------------------------------------------------------------------
+    def test_rotation_intent_blocks_a_later_separate_add_and_reconcile(self):
+        self.assertEqual(self.run_topo(self.add("alice")).returncode, 0)
+        open(self.sp("pending", "alice.rot"), "w").close()
+        before = self.calls()
+        r = self.run_topo(self.add("bob"))                                                         # separate invocation
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("rotation/revocation intent", r.stderr)
+        self.assertEqual(self.calls(), before)                                                     # no mint, no object create, nothing published
+        self.assertFalse(os.path.exists(self.sp("ident", "bob")))
+        self.assertNotEqual(self.run_topo("topo_apply_all\n").returncode, 0)
+        os.makedirs(self.sp("pending-private", "op1"))
+        os.unlink(self.sp("pending", "alice.rot"))
+        self.assertNotEqual(self.run_topo(self.add("bob")).returncode, 0)
+
+    def test_removal_still_withdraws_with_rotation_intent_and_keeps_objects_pending(self):
+        self.assertEqual(self.run_topo(self.add("alice")).returncode, 0)
+        open(self.sp("pending", "alice.rot"), "w").close()
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.objs(), (["op-20001-e1"], ["hoss-op-20001-e1"]))                     # no revocation claimed or attempted
+        self.assertTrue(os.path.exists(self.sp("pending", "alice.rot")))
 
 
 if __name__ == "__main__":

@@ -744,7 +744,7 @@ class StateLock(unittest.TestCase):
 
     def env(self, **kw):
         e = dict(os.environ, FAKE=self.fake, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_K3S=self.k3s,
-                 HOSS_TOPO_WAIT="2", HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_LOCK_WAIT="60")
+                 HOSS_TOPO_WAIT="2", HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_LOCK_WAIT="60", HOSS_TOPO_FIXTURE_SEAM="1")
         e.update(kw)
         return e
 

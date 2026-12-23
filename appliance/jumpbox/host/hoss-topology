@@ -1,7 +1,8 @@
 #!/bin/bash
 # UNINSTALLED (#83 topology slice 1): host-side orchestration for the front/per-identity-backend architecture.
 # Not called by hoss-jumpbox, the installer or any unit. Sourceable for tests with HOSS_TOPO_SOURCE_ONLY=1 (kc may be predefined).
-#   hoss-topology add NAME UID TOKEN_FILE CA_FILE AUTHORIZED_KEYS_FILE   generate per-generation keys, stage, start backend, publish route LAST
+#   hoss-topology add NAME AUTHORIZED_KEYS_FILE   PRODUCTION (slice 1B): auto UID, epoch-1 SA/binding, TokenRequest, identity gate, then as below
+#   hoss-topology add NAME UID TOKEN_FILE CA_FILE AUTHORIZED_KEYS_FILE   FIXTURE SEAM ONLY (needs HOSS_TOPO_FIXTURE_SEAM=1): generate per-generation keys, stage, start backend, publish route LAST
 #   hoss-topology remove NAME                                             withdraw, recycle front + ALL backends, verify gone, re-apply the rest
 #   hoss-topology reconcile                                               idempotent re-apply of desired state (no teardown when unchanged)
 # State (root-only, outside every operator-writable path): $TOPO_STATE/ident/<name>/{uid,gen,authorized_keys,relay,relay.pub,hostkey,hostkey.pub}
@@ -152,6 +153,10 @@ topo_finish_pending() {
     kc delete service "hjb-$n-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
     kc delete pvc "hjb-home-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
     kc delete pv "hjb-home-$uid" --ignore-not-found >/dev/null || ok=1
+    if [ -f "$d/sa.uid" ]; then   # production identity: UID-aware deletion of every epoch's SA/binding (foreign/other-UID objects refuse)
+      { [ ! -L "$d/sa.uid" ] && [ -f "$d/crb.uid" ] && [ ! -L "$d/crb.uid" ] && [ -f "$d/ledger" ] \
+        && topo_delete_epoch_objs "$(cat "$d/ledger")" "$uid" "$(cat "$d/sa.uid")" "$(cat "$d/crb.uid")"; } || ok=1
+    fi
     if [ "$ok" -eq 0 ] && : > "$d/cleaned" && sync; then :; else tlog "identity object cleanup failed for $n"; left=1; fi
   done
   [ "$left" -eq 0 ]
@@ -292,6 +297,16 @@ topo_apply_core() {
   rm -rf "$TOPO_STATE"/.tmp-* "$FRONT_DIR"/.tmp-* "$FRONT_DIR"/.new-* 2>/dev/null  # stale scratch from an interrupted run (the lock is held)
   for d in "$TOPO_STATE"/ident/*/; do [ -d "$d" ] || continue; names+=("$(basename "$d")"); done
   [ "${#names[@]}" -le "$MAX_IDENTITIES" ] || { tlog "more than $MAX_IDENTITIES identities"; return 1; }
+  # Fail safe on credential expiry (no refresh exists in this slice): an identity whose recorded server expiry has passed (or whose
+  # cred.state is unreadable) is never (re)published as Ready. Seam identities carry no cred.state and are not affected.
+  local cs ex now
+  for n in "${names[@]}"; do
+    cs=$TOPO_STATE/ident/$n/cred.state
+    [ -e "$cs" ] || [ -L "$cs" ] || continue
+    { [ -f "$cs" ] && [ ! -L "$cs" ] && ex=$(pend_get "$cs" server_expiry_wall) && [[ $ex =~ ^[0-9]+$ ]] && now=$(topo_now) && [[ $now =~ ^[0-9]+$ ]]; } \
+      || { tlog "credential state of $n unreadable; nothing published"; return 1; }
+    [ "$ex" -gt "$now" ] || { tlog "credential of $n expired at epoch $ex and rotation is not implemented; nothing published"; return 1; }
+  done
   cur=$(topo_published) || { tlog "cannot read the published front bundle; nothing changed"; return 1; }
   if [ "${#names[@]}" -eq 0 ]; then   # zero identities: no admission and no (invalid, empty) bundle
     if [ -n "$cur" ] || [ -e "$df" ]; then
@@ -486,8 +501,19 @@ topo_counter_advance() {   # uid
 }
 
 # pending record: key=value, rewritten atomically. fields: ledger op name uid gen keysha phase
+#   Producer extras (mode epoch sa crb sa_uid crb_uid) are nonsecret key=value lines: carried over from the existing record on every phase
+#   rewrite, or set from $PEND_EXTRA (newline separated) when the record is first written.
 pend_write() {   # name ledger op uid gen keysha phase
-  printf 'ledger=%s\nop=%s\nname=%s\nuid=%s\ngen=%s\nkeysha=%s\nphase=%s\n' "$2" "$3" "$1" "$4" "$5" "$6" "$7" | durable_write "$TOPO_STATE/pending/$1.add"
+  local f=$TOPO_STATE/pending/$1.add ex=${PEND_EXTRA:-}
+  if [ -z "$ex" ] && [ -f "$f" ]; then ex=$(grep -E '^(mode|epoch|sa|crb|sa_uid|crb_uid)=' "$f" || true); fi
+  { printf 'ledger=%s\nop=%s\nname=%s\nuid=%s\ngen=%s\nkeysha=%s\nphase=%s\n' "$2" "$3" "$1" "$4" "$5" "$6" "$7"
+    [ -z "$ex" ] || printf '%s\n' "$ex"; } | durable_write "$f"
+}
+# durable single-key update of a pending record (adds or replaces key)
+pend_extra() {   # name key value
+  local f=$TOPO_STATE/pending/$1.add
+  [[ $2 =~ ^(sa_uid|crb_uid)$ ]] && [[ $3 =~ ^[0-9a-f-]{8,64}$ ]] || return 1
+  { grep -v "^$2=" "$f" || true; printf '%s=%s\n' "$2" "$3"; } | durable_write "$f"
 }
 
 # exact ownership labels on every cluster object the add creates before commit
@@ -505,11 +531,12 @@ topo_secret_provenance() {   # uid ledger op : 0 absent-or-ours, 1 foreign/unkno
 
 # Delete ONLY objects bearing this exact ledger+operation labels (selector delete; kubectl has no UID precondition flag), then verify
 # none remain. Any API error => not verified (keep intent).
-topo_cleanup_owned() {   # ledger op uid
+topo_cleanup_owned() {   # ledger op uid [mode [sa_uid crb_uid]]
   local sel out; sel=$(own_selector "$1" "$2")
   kc delete secret -n "$NSB" -l "$sel" --ignore-not-found >/dev/null || { tlog "cannot delete owned Secret (outcome unknown)"; return 1; }
   out=$(kc get secrets -n "$NSB" -l "$sel" -o name) || { tlog "cannot verify owned Secret absent"; return 1; }
   [ -z "$out" ] || { tlog "owned Secret still present"; return 1; }
+  if [ "${4:-}" = prod ]; then topo_cleanup_prod_objs "$1" "$2" "$3" "${5:-}" "${6:-}" || return 1; fi
   out=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$3" -o name) || { tlog "cannot verify no pod for uid $3"; return 1; }
   [ -z "$out" ] || { tlog "unexpected pod for uncommitted uid $3; refusing to abandon it"; return 1; }
 }
@@ -555,7 +582,8 @@ topo_recover_adds() {
       tlog "identity $n conflicts with pending add (different operation/uid); refusing (never rolled back)"; return 1
     fi
     # precommit: no committed match
-    topo_cleanup_owned "$led" "$op" "$uid" || { tlog "rollback of $n unverified; intent retained, nothing published"; return 1; }
+    topo_cleanup_owned "$led" "$op" "$uid" "$(pend_get "$f" mode 2>/dev/null || true)" "$(pend_get "$f" sa_uid 2>/dev/null || true)" \
+      "$(pend_get "$f" crb_uid 2>/dev/null || true)" || { tlog "rollback of $n unverified; intent retained, nothing published"; return 1; }
     { printf 'ledger=%s\nop=%s\nname=%s\n' "$led" "$op" "$n" | durable_write "$TOPO_STATE/aborted/$uid"; } || { tlog "cannot persist aborted reservation"; return 1; }
     for t in "$TOPO_STATE"/ident/.new-*; do
       [ -d "$t" ] && [ -f "$t/op" ] && [ "$(cat "$t/op")" = "$op" ] && rm -rf "$t"
@@ -603,6 +631,8 @@ topo_clean_atomic_tmp() {
 # destructive step including a removal tombstone.
 topo_guard_ledger() {
   topo_ledger_init || return 1
+  local sp   # root-private credential scratch of an interrupted run (the lock is held); this run's own scratch is kept
+  for sp in "$TOPO_STATE"/.tmp-*; do [ -e "$sp" ] || continue; [ "$sp" = "${SCR:-}" ] || rm -rf "$sp"; done
   topo_clean_atomic_tmp || return 1
   topo_ledger_validate || { tlog "ledger validation failed: nothing admitted, published or mutated"; return 1; }
 }
@@ -635,7 +665,214 @@ topo_guard_admit() {
   return 0
 }
 
-topo_add() {   # name uid|auto token ca authorized_keys
+# ---------------------------------------------------------------------------------------------------------------------------------
+# #83 slice 1B: trusted initial credential producer (plan §3.1 A3-A5, §4.2, §4.3, §4.5). `add NAME AUTHORIZED_KEYS` is the ONLY production
+# entry; it allocates the UID itself, creates the epoch-1 ServiceAccount + ClusterRoleBinding with exact ownership labels, captures the
+# TokenRequest response in root-private scratch, enforces the ACTUAL server expiry bounds, runs the API identity/admission gate with the
+# credential that will really be delivered, and only then writes the Secret and commits. NOT here (later slices): rotation, token-rejection
+# proof/R3c checkpoints, seed, systemd/installer activation, watchdog, audit policy. Credentials expire after the granted lifetime and
+# nothing refreshes them: an expired credential blocks publication (fail safe); "revoked" is never claimed.
+# ---------------------------------------------------------------------------------------------------------------------------------
+TTL_REQUEST=${HOSS_TOPO_TTL_REQUEST:-3600}      # lead default: keep the one-hour request
+SKEW=120; CADENCE=600; WORKBUDGET=1020           # reconcile cadence (10 min timer) and derived whole-operation work budget (plan §6.1)
+TTL_MIN=$((CADENCE + WORKBUDGET + 2 * SKEW))     # a grant that cannot cover cadence + bounded work + clock margin is refused
+VALIDATE_WAIT=${HOSS_TOPO_VALIDATE_WAIT:-60}
+API_SERVER=${HOSS_TOPO_API_SERVER:-https://127.0.0.1:6443}
+topo_now() { date +%s; }
+# operator-identity client: a minimal root-private kubeconfig ($UKC) only; the admin KUBECONFIG is stripped from the environment.
+declare -F uc >/dev/null || uc() { env -u KUBECONFIG timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl --kubeconfig "$UKC" "$@" 9>&-; }
+
+# 0 = absent or exactly ours (ledger+op labels), 1 = foreign / unknown outcome. kind name ns|- ledger op
+topo_obj_prov() {
+  local lab; local -a nsa=()
+  [ "$3" = - ] || nsa=(-n "$3")
+  if ! lab=$(kc get "$1" "$2" ${nsa[@]+"${nsa[@]}"} --ignore-not-found -o 'jsonpath={.metadata.labels.hoss\.dev/ledger}/{.metadata.labels.hoss\.dev/op}'); then
+    tlog "cannot query $1 $2 (outcome unknown); refusing"; return 1
+  fi
+  [ -z "$lab" ] || [ "$lab" = "$4/$5" ] || { tlog "$1 $2 exists with other ownership; refusing to touch it"; return 1; }
+}
+
+# UID-aware named deletion: refuses (return 1) when the live object's UID differs from the recorded one; verifies absence.
+topo_del_by_uid() {   # kind name ns|- expected_uid
+  local cur; local -a nsa=()
+  [ "$3" = - ] || nsa=(-n "$3")
+  cur=$(kc get "$1" "$2" ${nsa[@]+"${nsa[@]}"} --ignore-not-found -o 'jsonpath={.metadata.uid}') || { tlog "cannot query $1 $2"; return 1; }
+  [ -n "$cur" ] || return 0
+  [ "$cur" = "$4" ] || { tlog "$1 $2 has a different UID than recorded; not ours, refusing to delete"; return 1; }
+  kc delete "$1" "$2" ${nsa[@]+"${nsa[@]}"} --ignore-not-found >/dev/null || { tlog "cannot delete $1 $2"; return 1; }
+  cur=$(kc get "$1" "$2" ${nsa[@]+"${nsa[@]}"} --ignore-not-found -o 'jsonpath={.metadata.uid}') || { tlog "cannot verify $1 $2 absent"; return 1; }
+  [ -z "$cur" ] || { tlog "$1 $2 still present"; return 1; }
+}
+
+# selector sweep of this ledger's SA/bindings (covers a crash after the API create but before the UID was recorded) + verify none remain
+topo_sweep_sel() {   # selector
+  local out
+  kc delete clusterrolebinding -l "$1" --ignore-not-found >/dev/null || { tlog "cannot delete owned bindings (outcome unknown)"; return 1; }
+  kc delete serviceaccount -n "$NSB" -l "$1" --ignore-not-found >/dev/null || { tlog "cannot delete owned ServiceAccounts (outcome unknown)"; return 1; }
+  out=$(kc get clusterrolebinding -l "$1" -o name) || { tlog "cannot verify owned bindings absent"; return 1; }
+  [ -z "$out" ] || { tlog "owned bindings still present"; return 1; }
+  out=$(kc get serviceaccount -n "$NSB" -l "$1" -o name) || { tlog "cannot verify owned ServiceAccounts absent"; return 1; }
+  [ -z "$out" ] || { tlog "owned ServiceAccounts still present"; return 1; }
+}
+
+topo_cleanup_prod_objs() {   # ledger op uid [sa_uid [crb_uid]]  (precommit rollback)
+  [ -z "${4:-}" ] || topo_del_by_uid serviceaccount "op-$3-e1" "$NSB" "$4" || return 1
+  [ -z "${5:-}" ] || topo_del_by_uid clusterrolebinding "hoss-op-$3-e1" - "$5" || return 1
+  topo_sweep_sel "$(own_selector "$1" "$2")"
+}
+
+# removal: every epoch of THIS ledger's identity (labels ledger+uid), the recorded epoch-1 objects first by recorded UID
+topo_delete_epoch_objs() {   # ledger uid sa_uid crb_uid
+  topo_del_by_uid serviceaccount "op-$2-e1" "$NSB" "$3" || return 1
+  topo_del_by_uid clusterrolebinding "hoss-op-$2-e1" - "$4" || return 1
+  topo_sweep_sel "hoss.dev/ledger=$1,hoss.dev/uid=$2"
+}
+
+topo_prod_labels() {   # led op uid
+  printf '    hoss.dev/ledger: "%s"\n    hoss.dev/op: "%s"\n    hoss.dev/uid: "%s"\n    hoss.dev/epoch: "1"\n' "$1" "$2" "$3"
+}
+
+# Server grant bounds. $1 = expiry epoch, $2 = issued epoch. Returns 0 ok.
+topo_grant_ok() {
+  local granted=$(($1 - $2))
+  [ "$granted" -le $((TTL_REQUEST + SKEW)) ] || { tlog "granted lifetime ${granted}s exceeds the maximum $((TTL_REQUEST + SKEW))s; rejected"; return 1; }
+  [ "$granted" -ge "$TTL_MIN" ] || { tlog "granted lifetime ${granted}s is below the minimum ${TTL_MIN}s; rejected"; return 1; }
+}
+# remaining server-issued validity, rechecked immediately before admission
+topo_remaining_ok() {   # expiry issued
+  local now; now=$(topo_now) && [[ $now =~ ^[0-9]+$ ]] || return 1
+  [ "$now" -ge $((${2} - SKEW)) ] || { tlog "clock regressed since the grant; refusing admission"; return 1; }
+  [ $(($1 - now)) -ge "$TTL_MIN" ] || { tlog "remaining credential validity $(($1 - now))s is below the minimum ${TTL_MIN}s; refusing admission"; return 1; }
+}
+
+# Capture the TokenRequest response into root-private scratch ($SCR/resp.json), validate its shape, extract token (0600 file) and expiry.
+# The token never enters argv/env/logs. Sets MINT_EXP (expiry epoch) and MINT_ISSUED.
+topo_mint() {   # uid
+  local ets
+  kc create token "op-$1-e1" -n "$NSB" --duration="${TTL_REQUEST}s" -o json > "$SCR/resp.json" || { tlog "TokenRequest failed"; return 1; }
+  chmod 0600 "$SCR/resp.json" || return 1
+  jq -e '(.status | type == "object") and (.status.token | type == "string" and length >= 20 and length <= 8192 and test("\\A[A-Za-z0-9._~+/=-]+\\z"))
+         and (.status.expirationTimestamp | type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z\\z"))' \
+    "$SCR/resp.json" >/dev/null 2>&1 || { tlog "TokenRequest response malformed (missing/invalid token or expirationTimestamp)"; return 1; }
+  MINT_ISSUED=$(topo_now) && [[ $MINT_ISSUED =~ ^[0-9]+$ ]] || return 1
+  { jq -j '.status.token' "$SCR/resp.json" > "$SCR/token" && chmod 0600 "$SCR/token" && [ -s "$SCR/token" ]; } || { tlog "cannot extract token"; return 1; }
+  ets=$(jq -r '.status.expirationTimestamp' "$SCR/resp.json") && MINT_EXP=$(date -u -d "$ets" +%s 2>/dev/null) && [[ $MINT_EXP =~ ^[0-9]+$ ]] \
+    || { tlog "unparseable expirationTimestamp"; return 1; }
+  rm -f "$SCR/resp.json"
+}
+
+# §4.5 gate, for the credential that will actually be delivered ($SCR/token + $SCR/ca.crt). Bounded retry only for propagation.
+topo_gate() {   # uid
+  local uid=$1 want="system:serviceaccount:$NSB:op-$1-e1" i who ok=0
+  UKC=$SCR/user.kubeconfig
+  printf 'apiVersion: v1\nkind: Config\nclusters:\n- name: hoss\n  cluster:\n    server: %s\n    certificate-authority: %s\nusers:\n- name: op\n  user:\n    tokenFile: %s\ncontexts:\n- name: hoss\n  context:\n    cluster: hoss\n    user: op\ncurrent-context: hoss\n' \
+    "$API_SERVER" "$SCR/ca.crt" "$SCR/token" > "$UKC" && chmod 0600 "$UKC" || return 1
+  kc get --raw /readyz >/dev/null || { tlog "API not ready; nothing published"; return 1; }
+  kc get nodes --no-headers 2>/dev/null | grep -Eq '[[:space:]]Ready([,[:space:]]|$)' || { tlog "no Ready node; nothing published"; return 1; }
+  for ((i = 0; i < VALIDATE_WAIT || i == 0; i++)); do
+    who=$(uc auth whoami -o 'jsonpath={.status.userInfo.username}' 2>/dev/null) || who=
+    if [ -n "$who" ] && [ "$who" != "$want" ]; then tlog "credential authenticates as the wrong identity; refusing"; return 1; fi
+    if [ "$who" = "$want" ] && uc get nodes --no-headers 2>/dev/null | grep -Eq '[[:space:]]Ready([,[:space:]]|$)'; then ok=1; break; fi
+    [ "$i" -ge $((VALIDATE_WAIT - 1)) ] || sleep 1
+  done
+  [ "$ok" = 1 ] || { tlog "own-identity or node-read validation failed within ${VALIDATE_WAIT}s; nothing published"; return 1; }
+}
+
+topo_add_prod() {   # name authorized_keys   (production entry; the caller supplies NO token, CA or UID)
+  local rc
+  mkdir -p "$TOPO_STATE" && chmod 0700 "$TOPO_STATE" || return 1
+  SCR=$(mktemp -d "$TOPO_STATE/.tmp-XXXXXX") || return 1
+  topo_add_prod_run "$@"; rc=$?
+  rm -rf "$SCR"
+  return $rc
+}
+
+# failure after the intent exists: try the verified precommit rollback now; if it cannot be verified the intent stays for the next invocation
+topo_prod_fail() {
+  tlog "$1"
+  topo_recover_adds >/dev/null 2>&1 || tlog "rollback not verified; intent retained for the next invocation (nothing published)"
+  return 1
+}
+
+topo_add_prod_run() {
+  local n=$1 ak=$2 uid t gen cnt out led op ksha sa crb sauid crbuid issued exp
+  [[ $n =~ $NAME_RE ]] && ! [[ $n =~ $RESERVED_RE ]] || { tlog "invalid identity"; return 1; }
+  [ -s "$ak" ] || { tlog "missing authorized_keys input"; return 1; }
+  topo_norm_keys "$ak" >/dev/null || { tlog "authorized_keys must hold 1..16 unique plain ssh-ed25519/ssh-rsa keys (no options); refusing"; return 1; }
+  [[ $TTL_REQUEST =~ ^[0-9]+$ ]] && [[ $VALIDATE_WAIT =~ ^[0-9]+$ ]] && [ "$TTL_REQUEST" -ge "$TTL_MIN" ] || { tlog "TTL constants invalid; refusing"; return 1; }
+  topo_guard || return 1
+  [ ! -e "$TOPO_STATE/ident/$n" ] || { tlog "identity $n exists"; return 1; }
+  [ ! -e "$TOPO_STATE/pending/$n.add" ] || { tlog "a pending add exists for $n"; return 1; }
+  cnt=$(find "$TOPO_STATE/ident" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l) || return 1
+  [ "$cnt" -lt "$MAX_IDENTITIES" ] || { tlog "capacity: $MAX_IDENTITIES identities"; return 1; }
+  uid=$(topo_next_uid) || return 1
+  valid_ident "$n" "$uid" || { tlog "invalid identity"; return 1; }
+  topo_uid_reserved "$uid"; case $? in 0) ;; 1) tlog "uid $uid is already reserved; refusing"; return 1;; *) return 1;; esac
+  out=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o name) || { tlog "cannot query pods for uid $uid; refusing"; return 1; }
+  [ -z "$out" ] || { tlog "uid $uid still has a pod"; return 1; }
+  led=$(topo_ledger_id) && op=$(rand_hex 12) && gen=$(rand_hex 12) && [ "${#op}" -eq 24 ] && [ "${#gen}" -eq 24 ] || return 1
+  ksha=$(topo_norm_keys "$ak" | sha256sum | cut -c1-64) || return 1
+  sa="op-$uid-e1"; crb="hoss-op-$uid-e1"
+  topo_secret_provenance "$uid" "$led" "$op" || return 1
+  topo_obj_prov serviceaccount "$sa" "$NSB" "$led" "$op" && topo_obj_prov clusterrolebinding "$crb" - "$led" "$op" || return 1
+  # reject pre-existing objects outright: only absent is acceptable for a NEW operation (an object with our labels cannot pre-exist it)
+  [ -z "$(kc get serviceaccount "$sa" -n "$NSB" --ignore-not-found -o name)" ] && [ -z "$(kc get clusterrolebinding "$crb" --ignore-not-found -o name)" ] \
+    || { tlog "ServiceAccount/binding for uid $uid already exist; refusing"; return 1; }
+  # A0: durable intent (reserves the uid; names the owned objects) BEFORE the first side effect
+  PEND_EXTRA=$(printf 'mode=prod\nepoch=1\nsa=%s\ncrb=%s' "$sa" "$crb") pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A0 \
+    || { tlog "cannot persist add intent; nothing created"; return 1; }
+  topo_counter_advance "$uid" || { tlog "cannot advance uid counter; intent retained"; return 1; }
+  t=$(mktemp -d "$TOPO_STATE/ident/.new-XXXXXX") || return 1
+  { ssh-keygen -q -t ed25519 -N '' -C "hoss-relay-$uid" -f "$t/relay" && ssh-keygen -q -t ed25519 -N '' -C "hoss-backend-$uid" -f "$t/hostkey" \
+    && topo_norm_keys "$ak" > "$t/authorized_keys" && printf '%s\n' "$uid" > "$t/uid" && printf '%s\n' "$gen" > "$t/gen" \
+    && printf '%s\n' "$op" > "$t/op" && printf '%s\n' "$led" > "$t/ledger" && printf '1\n' > "$t/cred.epoch"; } >/dev/null \
+    || { tlog "staging failed; intent retained for recovery"; return 1; }
+  # A3: exact-labelled SA + binding, created (never applied over an existing object); the server UIDs are recorded after the create
+  { printf 'apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: %s\n  namespace: %s\n  labels:\n' "$sa" "$NSB"; topo_prod_labels "$led" "$op" "$uid"
+    printf 'automountServiceAccountToken: false\n'; } > "$SCR/sa.yaml" || return 1
+  { printf 'apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: %s\n  labels:\n' "$crb"; topo_prod_labels "$led" "$op" "$uid"
+    printf 'roleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: hoss-operator\nsubjects:\n- kind: ServiceAccount\n  name: %s\n  namespace: %s\n' "$sa" "$NSB"; } > "$SCR/crb.yaml" || return 1
+  kc create -f "$SCR/sa.yaml" >/dev/null || { tlog "ServiceAccount create outcome unknown/failed; intent retained for recovery"; return 1; }
+  sauid=$(kc get serviceaccount "$sa" -n "$NSB" -o 'jsonpath={.metadata.uid}') && [ -n "$sauid" ] && pend_extra "$n" sa_uid "$sauid" \
+    || { tlog "cannot record the ServiceAccount UID; intent retained (recovered by ownership labels)"; return 1; }
+  kc create -f "$SCR/crb.yaml" >/dev/null || { tlog "binding create outcome unknown/failed; intent retained for recovery"; return 1; }
+  crbuid=$(kc get clusterrolebinding "$crb" -o 'jsonpath={.metadata.uid}') && [ -n "$crbuid" ] && pend_extra "$n" crb_uid "$crbuid" \
+    || { tlog "cannot record the binding UID; intent retained (recovered by ownership labels)"; return 1; }
+  topo_obj_prov serviceaccount "$sa" "$NSB" "$led" "$op" && topo_obj_prov clusterrolebinding "$crb" - "$led" "$op" || return 1
+  printf '%s\n' "$sauid" > "$t/sa.uid" && printf '%s\n' "$crbuid" > "$t/crb.uid" || return 1
+  pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A3 || return 1
+  # A4: CA, TokenRequest capture, server-grant bounds, API identity/admission gate on the credential to be delivered
+  local ca i=0
+  while :; do
+    ca=$(kc get configmap kube-root-ca.crt -n "$NSB" -o 'jsonpath={.data.ca\.crt}' 2>/dev/null) || ca=
+    [ -n "$ca" ] && break
+    i=$((i + 1)); [ "$i" -lt "$VALIDATE_WAIT" ] || break; sleep 1
+  done
+  { [ -n "$ca" ] && [ "${#ca}" -le 16384 ] && grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$ca" && ! grep -q 'PRIVATE KEY' <<<"$ca"; } \
+    || { topo_prod_fail "cluster CA unavailable or malformed; nothing published"; return 1; }
+  printf '%s\n' "$ca" > "$SCR/ca.crt" || return 1
+  topo_mint "$uid" || { topo_prod_fail "credential mint failed; nothing published"; return 1; }
+  issued=$MINT_ISSUED; exp=$MINT_EXP
+  topo_grant_ok "$exp" "$issued" || { topo_prod_fail "grant outside the allowed bounds"; return 1; }
+  topo_gate "$uid" || { topo_prod_fail "API identity gate failed"; return 1; }
+  topo_remaining_ok "$exp" "$issued" || { topo_prod_fail "credential validity insufficient before admission"; return 1; }
+  printf 'issued_wall=%s\nserver_expiry_wall=%s\ngranted_seconds=%s\n' "$issued" "$exp" "$((exp - issued))" > "$t/cred.state" || return 1
+  pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A4 || return 1
+  # A5: Secret from the gated scratch files (paths only on argv), exact ownership labels
+  secret_apply "$NSB" "hjb-cred-$uid" "hoss.dev/uid=$uid $(own_labels "$led" "$op")" --from-file=token="$SCR/token" --from-file=ca.crt="$SCR/ca.crt" \
+    --from-file=relay.pub="$t/relay.pub" --from-file=hostkey="$t/hostkey" --from-file=authorized_keys="$t/authorized_keys" \
+    || { topo_prod_fail "credential Secret create outcome unknown/failed"; return 1; }
+  pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A5 || return 1
+  # immediately before admission (the commit): the actual remaining validity is checked again
+  topo_remaining_ok "$exp" "$issued" || { topo_prod_fail "credential validity insufficient at the commit point"; return 1; }
+  { sync && mv -T -n "$t" "$TOPO_STATE/ident/$n" && [ ! -e "$t" ]; } || { tlog "commit rename failed; intent retained for recovery"; return 1; }
+  sync || { tlog "post-commit barrier failed; intent retained, not admitted"; return 1; }
+  pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A6 || { tlog "phase ack failed; recovery will see the committed identity"; return 1; }
+  rm -rf "$SCR/token" "$SCR/user.kubeconfig"
+  topo_apply_all
+}
+
+topo_add() {   # name uid|auto token ca authorized_keys   -- FIXTURE SEAM ONLY (CLI requires HOSS_TOPO_FIXTURE_SEAM=1)
   local n=$1 uid=$2 tok=$3 ca=$4 ak=$5 t gen cnt out led op ksha
   [[ $n =~ $NAME_RE ]] && ! [[ $n =~ $RESERVED_RE ]] || { tlog "invalid identity"; return 1; }
   [ -s "$tok" ] && [ -s "$ca" ] && [ -s "$ak" ] || { tlog "missing token/ca/authorized_keys input"; return 1; }
@@ -719,7 +956,11 @@ topo_locked() {   # cmd args...
 
 if [ "${HOSS_TOPO_SOURCE_ONLY:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 case "${1:-}" in
-  add) shift; [ $# -eq 5 ] || { tlog "usage: add NAME UID|auto TOKEN CA AK"; exit 64; }; topo_locked topo_add "$@";;
+  add) shift
+    if [ $# -eq 2 ]; then topo_locked topo_add_prod "$@"
+    elif [ $# -eq 5 ] && [ "${HOSS_TOPO_FIXTURE_SEAM:-}" = 1 ]; then topo_locked topo_add "$@"
+    elif [ $# -eq 5 ]; then tlog "caller-supplied token/CA/UID is a FIXTURE-ONLY seam (HOSS_TOPO_FIXTURE_SEAM=1); production usage: add NAME AUTHORIZED_KEYS"; exit 64
+    else tlog "usage: add NAME AUTHORIZED_KEYS"; exit 64; fi;;
   remove) shift; [ $# -eq 1 ] || { tlog "usage: remove NAME"; exit 64; }; topo_locked topo_remove "$1";;
   reconcile) topo_locked topo_apply_all;;
   *) tlog "usage: add|remove|reconcile"; exit 64;;
