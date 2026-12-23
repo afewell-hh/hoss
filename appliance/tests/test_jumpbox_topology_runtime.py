@@ -5,7 +5,10 @@ UNRUN by the implementer (the agent job denies python/docker); the lead runs it 
         timeout --kill-after=20s 1800s python3 -m unittest -f -v test_jumpbox_topology_runtime
     tools: docker (>=26), bash, jq, flock, ssh, ssh-keygen, the digest-verified static kubectl v1.37.3 on PATH, and the verified hhfctl v0.148.2
     binary (sha256 HHFCTL_SHA256) at HOSS_TOPO_HHFCTL. When opted in a missing tool, image or cluster FAILS (never skips).
-    Expected result when opted in: 5 runtime tests + 6 Docker-free wiring tests, 0 skipped. The evidence JSON lists every runtime test.
+    Expected result when opted in: 5 runtime tests + 17 Docker-free wiring tests, 0 skipped. The evidence JSON lists every runtime test.
+    Optional HOSS_TOPO_RUN_ID=<10 lowercase hex> lets CI pre-record ownership (default: random). It is validated before any docker call;
+    an invalid value, or pre-existing objects already carrying that label, refuse without deleting anything. Evidence (+ .cleanup.json) is also
+    written when setUpClass or cleanup fails (exception class only, whitelisted keys); the original failure is always the one raised.
 
 What is real: the PUBLIC `host/hoss-topology` CLI (add / reconcile, its real flock lock and real kubectl calls; no sourcing, no test-only
 mode) driving a REAL pinned rancher/k3s server (one fresh owned container). A thin K3S wrapper only enters that container
@@ -28,6 +31,7 @@ independently re-verifies absence. Evidence never contains keys, tokens, kubecon
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -62,6 +66,95 @@ RUNTIME_TESTS = ("test_01_add_two_identities_publish_whole_bundle", "test_02_rec
 
 class _Deadline(Exception):
     pass
+
+
+RUN_ID_RE = re.compile(r"[0-9a-f]{10}")
+# Only these top-level keys can ever reach the evidence files (hashes/IDs/outcomes; never keys, tokens, kubeconfigs or bundle bytes).
+EVIDENCE_KEYS = frozenset({"schema", "installed", "run", "base", "k3s_image", "k3s_image_id", "kubectl_sha256", "hhfctl_sha256", "hashes",
+                           "tests", "created_container_ids", "limits", "source", "setup", "setup_complete", "outcome", "cleanup",
+                           "bundle_sha256", "backend_pods_ready", "ssh_identities", "isolation"})
+
+
+def resolve_run_id(env=None):
+    """HOSS_TOPO_RUN_ID (CI pre-records ownership) must be exactly 10 lowercase hex chars; unset => fresh random id. Raises BEFORE
+    anything is created or deleted; an invalid value is never normalised or truncated."""
+    env = os.environ if env is None else env
+    v = env.get("HOSS_TOPO_RUN_ID")
+    if v is None:
+        return uuid.uuid4().hex[:10]
+    if not RUN_ID_RE.fullmatch(v):
+        raise ValueError("HOSS_TOPO_RUN_ID must be exactly 10 lowercase hex characters")
+    return v
+
+
+def preflight_label_clear(reaper):
+    """Refuse (touching nothing) when ANY object already carries this run label: we cannot tell ours from foreign. A failed
+    enumeration also refuses (QueryFailed propagates)."""
+    for kind in reaper.ORDER:
+        if reaper.enum(kind):
+            raise AssertionError(f"collision: {kind} objects already carry this run label; refusing to touch them")
+
+
+def sanitized(ev):
+    return {k: ev[k] for k in sorted(EVIDENCE_KEYS) if k in ev}
+
+
+def write_evidence(path, ev, run_id, cleanup):
+    if not path:
+        return
+    with open(path, "w") as f:
+        json.dump(sanitized(ev), f, indent=1, sort_keys=True)
+    with open(path + ".cleanup.json", "w") as f:
+        json.dump({"run": run_id, "cleanup": cleanup}, f, indent=1, sort_keys=True)
+
+
+def cleanup_report(owned, reaper, fx):
+    """Remove only what this run owns. Not owned (invalid/colliding id, nothing created) => nothing is deleted and absence is NOT claimed."""
+    if not owned or reaper is None:
+        return {"skipped": True, "nothing_owned": True, "removed": {}, "errors": [], "remaining": {}, "verified_absent": False}
+    rep = reaper.reap()
+    if fx:
+        shutil.rmtree(fx, ignore_errors=True)
+        rep["private_dir_removed"] = not os.path.exists(fx)
+        rep["verified_absent"] = rep["verified_absent"] and rep["private_dir_removed"]
+    return rep
+
+
+def finish(state, cleanup, write):
+    """Cleanup then evidence, each failure recorded and neither raised (callers decide). Returns the cleanup report."""
+    try:
+        rep = cleanup()
+    except Exception as e:      # never fabricate absence; never mask an earlier error
+        rep = {"errors": ["cleanup_exception:" + type(e).__name__], "verified_absent": False}
+    state.ev["cleanup"] = rep
+    t = state.ev.get("tests", {})
+    if (state.ev.get("setup") or {}).get("outcome") == "failed":
+        state.ev["outcome"] = "setup_failed"
+    else:
+        state.ev["outcome"] = "passed" if t and all(v == "pass" for v in t.values()) else "failed"
+    try:
+        write()
+        rep["evidence_written"] = True
+    except Exception:
+        rep["evidence_written"] = False
+    return rep
+
+
+def setup_with_evidence(state, boot, cleanup, write, restore):
+    """Run boot(). On ANY failure: record a sanitized outcome (exception class only), stop timers/handlers, clean up, write the evidence
+    and re-raise the ORIGINAL error (tearDownClass never runs after a failed setUpClass)."""
+    try:
+        boot()
+    except BaseException as e:
+        state.ev["setup"] = {"outcome": "failed", "error_type": type(e).__name__}
+        try:
+            restore()
+        except Exception:
+            pass
+        finish(state, cleanup, write)
+        raise
+    state.ev["setup"] = {"outcome": "ok"}
+    state.ev["setup_complete"] = True
 
 
 def absent(kind, ref, runner=sh):
@@ -206,6 +299,160 @@ class TopologyFixtureWiring(unittest.TestCase):
         names = sorted(n for n in dir(TopologyRuntime) if n.startswith("test_"))
         self.assertEqual(names, sorted(RUNTIME_TESTS))
 
+    # ---- run id ownership (Docker-free)
+    def test_run_id_default_is_valid_hex_and_external_valid_is_used_verbatim(self):
+        self.assertRegex(resolve_run_id({}), r"^[0-9a-f]{10}$")
+        self.assertNotEqual(resolve_run_id({}), resolve_run_id({}))
+        self.assertEqual(resolve_run_id({"HOSS_TOPO_RUN_ID": "0123456789"}), "0123456789")
+        self.assertEqual(resolve_run_id({"HOSS_TOPO_RUN_ID": "abcdef0123"}), "abcdef0123")
+
+    def test_invalid_external_run_ids_are_refused_not_normalised(self):
+        for bad in ("", "ABCDEF0123", "abcdef012", "abcdef01234", "abcdef012g", "abcdef0123\n", " abcdef0123", "../abcdef01", "abc def012", "label=x,y"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    resolve_run_id({"HOSS_TOPO_RUN_ID": bad})
+
+    class FakeState:
+        def __init__(self):
+            self.ev = {"schema": "s", "run": None, "tests": {}, "hashes": {}, "token": "SECRET-TOKEN-VALUE", "kubeconfig": "SECRET-KC"}
+
+    def lifecycle(self, boot, cleanup, write=None, restore=None):
+        st, calls = self.FakeState(), []
+        w = write or (lambda: calls.append("write"))
+        r = restore or (lambda: calls.append("restore"))
+        err = None
+        try:
+            setup_with_evidence(st, boot, lambda: (calls.append("cleanup"), cleanup())[1], w, r)
+        except BaseException as e:
+            err = e
+        return st, calls, err
+
+    def test_invalid_run_id_refuses_before_any_docker_call_or_deletion(self):
+        docker = []
+
+        def boot():
+            resolve_run_id({"HOSS_TOPO_RUN_ID": "NOT-VALID"})
+            docker.append("would-touch-docker")      # unreachable
+        st, calls, err = self.lifecycle(boot, lambda: cleanup_report(False, None, None))
+        self.assertIsInstance(err, ValueError)
+        self.assertEqual(docker, [])
+        rep = st.ev["cleanup"]
+        self.assertTrue(rep["skipped"] and rep["nothing_owned"])
+        self.assertFalse(rep["verified_absent"])           # absence is never claimed for something we never owned
+        self.assertEqual(rep["removed"], {})
+        self.assertEqual(calls, ["restore", "cleanup", "write"])
+        self.assertEqual(st.ev["outcome"], "setup_failed")
+
+    def test_preexisting_label_objects_refuse_and_nothing_is_deleted(self):
+        seen = []
+
+        def run(*a, **k):
+            seen.append(a)
+            if "--filter" in a and a[1] == "ps":
+                return self.R(0, b"foreign1\n")
+            return self.R(0, b"")
+        reaper = Reaper("abcdef0123", runner=run)
+        owned = {"v": False}
+
+        def boot():
+            preflight_label_clear(reaper)
+            owned["v"] = True
+        st, calls, err = self.lifecycle(boot, lambda: cleanup_report(owned["v"], reaper, None))
+        self.assertIsInstance(err, AssertionError)
+        self.assertIn("collision", str(err))
+        self.assertTrue(all("--filter" in a for a in seen), "enumeration only; no removal")
+        self.assertTrue(st.ev["cleanup"]["skipped"])
+        # a failed enumeration also refuses, deletes nothing
+        seen.clear()
+        bad = Reaper("abcdef0123", runner=lambda *a, **k: (seen.append(a), self.R(1, b"", b"daemon down"))[1])
+        with self.assertRaises(QueryFailed):
+            preflight_label_clear(bad)
+        self.assertTrue(all("--filter" in a for a in seen))
+
+    # ---- setup/cleanup failure evidence (Docker-free)
+    def test_setup_failure_records_sanitized_evidence_preserves_error_and_restores(self):
+        import tempfile as tf
+        with tf.TemporaryDirectory() as d:
+            p = os.path.join(d, "ev.json")
+            st = self.FakeState()
+            st.run_id = "abcdef0123"
+            calls = []
+
+            def boot():
+                raise RuntimeError("detail with SECRET-TOKEN-VALUE inside")
+            rep0 = {"removed": {"container": 1}, "errors": [], "remaining": {}, "verified_absent": True}
+            with self.assertRaises(RuntimeError) as cm:
+                setup_with_evidence(st, boot, lambda: rep0, lambda: write_evidence(p, st.ev, st.run_id, st.ev["cleanup"]),
+                                    lambda: calls.append("restore"))
+            self.assertIn("detail", str(cm.exception))                 # the ORIGINAL error is what propagates
+            self.assertEqual(calls, ["restore"])
+            ev, cl = json.load(open(p)), json.load(open(p + ".cleanup.json"))
+            self.assertEqual(ev["setup"], {"outcome": "failed", "error_type": "RuntimeError"})
+            self.assertEqual(ev["outcome"], "setup_failed")
+            self.assertEqual(cl["run"], "abcdef0123")
+            self.assertTrue(cl["cleanup"]["verified_absent"])
+            self.assertEqual(cl["cleanup"]["removed"], {"container": 1})
+            blob = open(p).read() + open(p + ".cleanup.json").read()
+            for leak in ("SECRET-TOKEN-VALUE", "SECRET-KC", "detail with"):
+                self.assertNotIn(leak, blob)
+            self.assertNotIn("setup_complete", ev)
+
+    def test_cleanup_failure_never_masks_setup_error_and_is_not_absence(self):
+        def boom():
+            raise OSError("cleanup exploded")
+        st, calls, err = self.lifecycle(lambda: (_ for _ in ()).throw(KeyError("orig")), boom)
+        self.assertIsInstance(err, KeyError)                          # original, not the OSError
+        rep = st.ev["cleanup"]
+        self.assertFalse(rep["verified_absent"])
+        self.assertEqual(rep["errors"], ["cleanup_exception:OSError"])
+        self.assertIn("write", calls)                                 # evidence still written
+
+    def test_evidence_write_failure_neither_masks_error_nor_skips_cleanup(self):
+        def bad_write():
+            raise OSError("disk full")
+        st, calls, err = self.lifecycle(lambda: (_ for _ in ()).throw(ValueError("orig")), lambda: {"verified_absent": True, "errors": []}, write=bad_write)
+        self.assertIsInstance(err, ValueError)
+        self.assertIn("cleanup", calls)
+        self.assertFalse(st.ev["cleanup"]["evidence_written"])
+        self.assertTrue(st.ev["cleanup"]["verified_absent"])
+
+    def test_restore_failure_does_not_mask_original_error(self):
+        def bad_restore():
+            raise RuntimeError("restore")
+        st, calls, err = self.lifecycle(lambda: (_ for _ in ()).throw(ValueError("orig")), lambda: {"verified_absent": True, "errors": []}, restore=bad_restore)
+        self.assertIsInstance(err, ValueError)
+        self.assertEqual(calls, ["cleanup", "write"])
+
+    def test_successful_setup_marks_complete_and_teardown_failure_is_unverified(self):
+        st, calls, err = self.lifecycle(lambda: None, lambda: {})
+        self.assertIsNone(err)
+        self.assertEqual((st.ev["setup"], st.ev["setup_complete"]), ({"outcome": "ok"}, True))
+        self.assertEqual(calls, [])                                   # nothing cleaned or written on success until teardown
+        st.ev["tests"] = {"a": "pass", "b": "fail"}
+        rep = finish(st, lambda: (_ for _ in ()).throw(RuntimeError("x")), lambda: None)
+        self.assertFalse(rep["verified_absent"])
+        self.assertEqual(st.ev["outcome"], "failed")
+        st.ev["tests"] = {"a": "pass"}
+        finish(st, lambda: {"verified_absent": True, "errors": []}, lambda: None)
+        self.assertEqual(st.ev["outcome"], "passed")
+
+    def test_evidence_is_whitelisted_and_every_fixture_key_is_covered(self):
+        s = sanitized({"schema": "x", "token": "t", "kubeconfig": "k", "bundle": "b", "run": "r"})
+        self.assertEqual(sorted(s), ["run", "schema"])
+        src = open(os.path.abspath(__file__)).read()
+        used = set(re.findall(r'\bev\["(\w+)"\]\s*=', src))
+        self.assertTrue(used)
+        self.assertEqual(used - EVIDENCE_KEYS, set())
+        for banned in ("token", "kubeconfig", "key", "bundle", "bundle_json"):
+            self.assertNotIn(banned, EVIDENCE_KEYS)
+
+    def test_setup_validates_run_id_and_preflights_before_any_creation(self):
+        import inspect
+        src = inspect.getsource(TopologyRuntime.setUpClass)
+        order = [src.index(x) for x in ("resolve_run_id()", "preflight_label_clear(", "cls.owned = True", "tempfile.mkdtemp", "cls._bootstrap()")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("setup_with_evidence(", src)
+
 
 @unittest.skipUnless(ON, "set HOSS_TOPO_RUNTIME=1 (needs docker, ssh, ssh-keygen, jq, flock, verified kubectl + hhfctl)")
 class TopologyRuntime(unittest.TestCase):
@@ -222,63 +469,65 @@ class TopologyRuntime(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        for tool in ("docker", "ssh", "ssh-keygen", "jq", "flock", "bash", "kubectl"):
-            if not shutil.which(tool):
-                raise AssertionError(f"HOSS_TOPO_RUNTIME=1 requires {tool} (no skip when opted in)")
-        cls.kubectl_src = shutil.which("kubectl")
-        if sha(cls.kubectl_src) != KUBECTL_SHA256:
-            raise AssertionError("kubectl on PATH does not match the pinned sha256")
-        cls.hhfctl_src = os.environ.get("HOSS_TOPO_HHFCTL", "")
-        if not cls.hhfctl_src or not os.path.isfile(cls.hhfctl_src) or sha(cls.hhfctl_src) != HHFCTL_SHA256:
-            raise AssertionError("HOSS_TOPO_HHFCTL must point to the verified hhfctl binary (sha256 mismatch or missing)")
-        cls.run_id = uuid.uuid4().hex[:10]
-        cls.lbl = f"{LABEL_KEY}={cls.run_id}"
-        cls.k3s, cls.net = f"hossjb-topo-k3s-{cls.run_id}", f"hossjb-topo-net-{cls.run_id}"
-        cls.ev = {"schema": "hoss.topology-runtime-evidence/v1", "installed": False, "run": cls.run_id, "base": BASE, "k3s_image": K3S_IMAGE,
+        cls.run_id = cls.reaper = cls.fx = None
+        cls.owned = False           # becomes True only after every collision/ownership preflight passed (nothing created before)
+        cls.ev = {"schema": "hoss.topology-runtime-evidence/v1", "installed": False, "run": None, "base": BASE, "k3s_image": K3S_IMAGE,
                   "kubectl_sha256": KUBECTL_SHA256, "hhfctl_sha256": HHFCTL_SHA256, "hashes": {}, "tests": {}, "created_container_ids": [],
                   "limits": ["bootstrap needs registry egress (pinned images + k3s system images): NOT offline acceptance",
                              "externally minted credentials: no revocation/refresh/audit/host-agent/installer/reboot/Flatcar/8-identity/capacity claims"]}
-        cls.fx = None
         cls._old = signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(_Deadline("outer deadline")))
         signal.alarm(DEADLINE)
-        cls.reaper = Reaper(cls.run_id)
-        try:
+
+        def boot():
+            cls.run_id = resolve_run_id()            # validated before any docker call / mutation
+            cls.ev["run"] = cls.run_id
+            cls.lbl = f"{LABEL_KEY}={cls.run_id}"
+            cls.k3s, cls.net = f"hossjb-topo-k3s-{cls.run_id}", f"hossjb-topo-net-{cls.run_id}"
+            cls.reaper = Reaper(cls.run_id)
+            for tool in ("docker", "ssh", "ssh-keygen", "jq", "flock", "bash", "kubectl"):
+                if not shutil.which(tool):
+                    raise AssertionError(f"HOSS_TOPO_RUNTIME=1 requires {tool} (no skip when opted in)")
+            cls.kubectl_src = shutil.which("kubectl")
+            if sha(cls.kubectl_src) != KUBECTL_SHA256:
+                raise AssertionError("kubectl on PATH does not match the pinned sha256")
+            cls.hhfctl_src = os.environ.get("HOSS_TOPO_HHFCTL", "")
+            if not cls.hhfctl_src or not os.path.isfile(cls.hhfctl_src) or sha(cls.hhfctl_src) != HHFCTL_SHA256:
+                raise AssertionError("HOSS_TOPO_HHFCTL must point to the verified hhfctl binary (sha256 mismatch or missing)")
             sha_, chk = source_identity()
             cls.ev["source"] = {"sha": sha_, "sha_check": chk}
+            preflight_label_clear(cls.reaper)
             for kind, ref in (("image", BACKEND_IMAGE), ("image", FRONT_IMAGE), ("container", cls.k3s), ("network", cls.net)):
                 if not absent(kind, ref):
                     raise AssertionError(f"collision: {kind} {ref.split(':')[0]} already exists; refusing to touch it")
+            cls.owned = True
             cls.fx = tempfile.mkdtemp(prefix="hossjb-topo-")
             os.chmod(cls.fx, 0o700)
             for d in ("state", "tmp", "creds", "keys", "ctx"):
                 os.mkdir(os.path.join(cls.fx, d), 0o700)
             cls._bootstrap()
-            cls.ev["setup_complete"] = True
-        except BaseException:
-            cls._cleanup()
-            raise
+
+        setup_with_evidence(cls, boot, cls._cleanup, cls._write, cls._restore)
+
+    @classmethod
+    def _restore(cls):
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, cls._old)
+
+    @classmethod
+    def _write(cls):
+        write_evidence(os.environ.get("HOSS_TOPO_EVIDENCE"), cls.ev, cls.run_id, cls.ev.get("cleanup", {}))
 
     @classmethod
     def tearDownClass(cls):
-        signal.alarm(0)
-        cls._cleanup()
+        signal.alarm(0)             # cleanup must not be interrupted by the outer deadline
+        rep = finish(cls, cls._cleanup, cls._write)
         signal.signal(signal.SIGALRM, cls._old)
-        rep = cls.ev.get("cleanup", {})
-        p = os.environ.get("HOSS_TOPO_EVIDENCE")
-        if p:
-            json.dump(cls.ev, open(p, "w"), indent=1, sort_keys=True)
-            json.dump({"run": cls.run_id, "cleanup": rep}, open(p + ".cleanup.json", "w"), indent=1, sort_keys=True)
         if not rep.get("verified_absent"):
             raise AssertionError("cleanup could not be verified: " + json.dumps(rep, sort_keys=True))
 
     @classmethod
     def _cleanup(cls):
-        rep = cls.reaper.reap()
-        if cls.fx:
-            shutil.rmtree(cls.fx, ignore_errors=True)
-            rep["private_dir_removed"] = not os.path.exists(cls.fx)
-            rep["verified_absent"] = rep["verified_absent"] and rep["private_dir_removed"]
-        cls.ev["cleanup"] = rep
+        return cleanup_report(cls.owned, cls.reaper, cls.fx)
 
     # ---------------------------------------------------------------- helpers
     @classmethod

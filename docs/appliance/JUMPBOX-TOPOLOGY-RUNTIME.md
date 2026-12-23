@@ -12,7 +12,7 @@ HOSS_TOPO_RUNTIME=1 HOSS_TOPO_HHFCTL=/path/to/verified/hhfctl [HOSS_TOPO_EVIDENC
 
 Tools: docker >= 26, bash, jq, flock, ssh, ssh-keygen, kubectl v1.37.3 on PATH (sha256 pinned in `test_jumpbox_backend_runtime.KUBECTL_SHA256`),
 hhfctl v0.148.2 binary (sha256 `36fb8aa8…afc3f`, checked). Opted in, a missing tool/image/cluster FAILS.
-Expected: 5 runtime tests + 6 Docker-free wiring tests, 0 skipped (`evidence.tests` lists each runtime test). CI should assert that count.
+Expected: 5 runtime tests + 17 Docker-free wiring tests, 0 skipped (`evidence.tests` lists each runtime test). CI should assert that count.
 
 Covered: two identities added through the real CLI; real kubelet readiness (shipped TCP probes); one whole `front-bundle`; reconcile is a
 no-op when unchanged; shipped front at replicas 0 until the fixture scales it to 1; real SSH through the front to each backend (distinct uid,
@@ -24,4 +24,7 @@ Privilege is confined to the owned k3s container; pods keep the shipped caps/res
 
 Ownership: every object carries `hossjb-topo=<run>`; cleanup enumerates by that label only, re-verifies absence independently, and a failed
 query is never absence. `evidence.json` (+ `.cleanup.json`) holds hashes, IDs and outcomes only — no keys, tokens, kubeconfigs or bundle.
+`HOSS_TOPO_RUN_ID` (optional, exactly 10 lowercase hex) lets CI pre-record the ownership label; it is validated before any docker call, and an
+invalid id or pre-existing objects with that label refuse without deleting anything. Evidence is written on setup failure and on cleanup
+failure too (error class only, whitelisted keys); the original error is never masked and absence is never claimed for unowned/unverified state.
 Rollback: delete the test file and this doc.
