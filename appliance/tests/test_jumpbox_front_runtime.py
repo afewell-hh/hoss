@@ -78,18 +78,21 @@ class PackageEvidenceError(Exception):
 
 def parse_apk_installed(data):
     """Strictly parse an apk `installed` database (bytes). Returns {name: {"version", "arch"}} for allowlisted packages ONLY; every other
-    record is ignored and never emitted. Raises PackageEvidenceError on oversize/non-ASCII/control bytes, a malformed or duplicated
-    allowlisted record (ambiguous), or a missing required package."""
+    record is ignored and never emitted. Descriptive fields may be valid UTF-8; the P/V/A fields of allowlisted records must be strictly
+    ASCII (enforced by the anchored ASCII patterns). Raises PackageEvidenceError on oversize/invalid UTF-8/control characters, a
+    malformed or duplicated allowlisted record (ambiguous), or a missing required package."""
     if len(data) > PKG_DB_CAP:
         raise PackageEvidenceError("package database oversized")
     if not data.strip():
         raise PackageEvidenceError("package database empty")
     try:
-        text = data.decode("ascii")
+        text = data.decode("utf-8")                        # strict: malformed/overlong/surrogate sequences are rejected
     except UnicodeDecodeError:
-        raise PackageEvidenceError("package database not ASCII")
+        raise PackageEvidenceError("package database not valid UTF-8")
     text = text.replace("\r\n", "\n")                      # exact CRLF pairs only; any other CR survives and is rejected below
-    if any((ord(c) < 32 and c not in "\n\t") or ord(c) == 127 for c in text):
+    # Descriptive metadata (e.g. accented D:/m: text) may be valid UTF-8, but controls are never accepted anywhere: C0 (except LF/TAB),
+    # DEL, C1 (U+0080-U+009F, incl. NEL) and the Unicode line/paragraph separators.
+    if any((ord(c) < 32 and c not in "\n\t") or 127 <= ord(c) <= 159 or c in "\u2028\u2029" for c in text):
         raise PackageEvidenceError("package database contains control bytes")
     out = {}
     for rec in text.split("\n\n"):

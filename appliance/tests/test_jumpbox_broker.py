@@ -1009,7 +1009,6 @@ class FrontHarnessBookkeeping(unittest.TestCase):
         self.assertIn("malformed", self.expect_err(db=self.apkdb() + b"\nP:openssh-keygen\nV:1\nV:2\nA:x86_64\n"))
         self.assertIn("oversized", self.expect_err(db=b"x" * (self.F.PKG_DB_CAP + 1)))
         self.assertIn("empty", self.expect_err(db=b"  \n"))
-        self.assertIn("ASCII", self.expect_err(db=self.apkdb() + "\nP:x\nV:é\n".encode()))
         self.assertIn("control", self.expect_err(db=self.apkdb() + b"\nP:x\x00\n"))
         self.assertIn("timed out", self.expect_err(exc=subprocess.TimeoutExpired("docker", 20)))
         self.assertIn("failed", self.expect_err(exc=OSError("SECRET path")))
@@ -1029,6 +1028,35 @@ class FrontHarnessBookkeeping(unittest.TestCase):
             self.assertIn("control", msg, label)
             self.assertNotIn("3.12", msg, label)                              # sanitized: no record content echoed
             self.assertNotIn("P:x", msg, label)
+
+    def test_package_evidence_accepts_utf8_descriptive_metadata_on_any_record(self):
+        desc = "D:Serveur léger – façade für Übung\nm:José Müller <jose@example.org>\n".encode()
+        db = (b"C:Q1xx\nP:busybox\nV:1.37.0-r9\nA:x86_64\n" + desc + b"\n"
+              + b"C:Q1yy\nP:python3\nV:3.12.11-r0\nA:x86_64\n" + desc + b"\n"
+              + b"P:openssh-server\nV:10.0_p1-r9\nA:x86_64\n" + desc + b"\n"
+              + b"P:openssh-client-default\nV:10.0_p1-r9\nA:x86_64\nD:caf\xc3\xa9\n\n"
+              + "P:unrelated-é\nV:1\nA:x86_64\n\n".encode())
+        ev = self.cap(db)
+        self.assertEqual(sorted(ev["packages"]), ["openssh-client-default", "openssh-server", "python3"])
+        self.assertEqual(ev["packages"]["python3"], {"version": "3.12.11-r0", "arch": "x86_64"})
+        self.assertNotIn("é", repr(ev))
+        self.assertNotIn("Müller", repr(ev))
+        self.cap(db.replace(b"\n", b"\r\n"))                                  # accented text with exact CRLF
+
+    def test_package_evidence_rejects_bad_encoding_nonascii_selected_fields_and_separators(self):
+        msg = self.expect_err(db=self.apkdb() + b"\nP:x\nD:caf\xc3\n")
+        self.assertIn("UTF-8", msg)
+        for label, extra in (("lone continuation", b"\xa9"), ("overlong", b"\xc0\xaf"), ("surrogate", b"\xed\xa0\x80"), ("latin1", b"\xe9")):
+            self.assertIn("UTF-8", self.expect_err(db=self.apkdb() + b"\nP:x\nD:" + extra + b"\n"), label)
+        for label, ch in (("C1 0x80", "\u0080"), ("NEL", "\u0085"), ("C1 0x9f", "\u009f"), ("LS", " "), ("PS", " ")):
+            msg = self.expect_err(db=self.apkdb() + ("\nP:x\nD:a" + ch + "b\n").encode())
+            self.assertIn("control", msg, label)
+            self.assertNotIn("P:x", msg, label)
+        # selected package fields stay strictly ASCII
+        self.assertIn("malformed", self.expect_err(db=self.apkdb(python3=("3.12é-r0", "x86_64"))))
+        self.assertIn("malformed", self.expect_err(db=self.apkdb(python3=("3.12-r0", "x86_６４"))))
+        self.assertIn("missing", self.expect_err(db=self.apkdb(python3=(None, None)).replace(b"P:busybox", "P:pythön3".encode())))
+        self.assertIn("malformed", self.expect_err(db=self.apkdb(python3=("３.12-r0", "x86_64"))))     # fullwidth digit
 
     def test_package_evidence_exact_image_binding(self):
         self.assertIn("recorded front image", self.expect_err(image="sha256:" + "d" * 64))
