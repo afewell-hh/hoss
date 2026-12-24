@@ -28,29 +28,33 @@ import socket
 import sys
 import time
 import unittest
+from unittest import mock
 
 LINUX = sys.platform.startswith("linux") and hasattr(os, "pidfd_open")
 PR_SET_CHILD_SUBREAPER = 36
 PR_GET_CHILD_SUBREAPER = 37
 WORKER_STATUS = 7
 SUP_LIFETIME = 30
-GUARD_LIFETIME = 45
 WORKER_LIFETIME = 10
 GRAND_LIFETIME = 20
 STEP = 10.0          # deadline for each normal handshake step (monotonic seconds)
 DRAIN = 10.0         # deadline for the guard to drain its own tree to ECHILD
 FINAL = 10.0         # bounded final reap after a missed drain deadline (children also have independent alarm lifetimes)
+DRAIN_WAIT = DRAIN + FINAL + STEP   # how long the test waits for the guard's drain message: both drain phases plus a handshake step
+GUARD_LIFETIME = SUP_LIFETIME + DRAIN + FINAL + 20   # supervisor lifetime + both drain phases + margin: the guard outlives its own drain
 EXPECTED_ACK = {"ack": True, "grand_exit": 0, "echild": True}
 
 
 def evidence_ok(e):
-    """Strict success evidence: exact valid ack, integer supervisor wait status of a normal zero exit, guard reaped, guard drained to ECHILD."""
-    if not isinstance(e, dict) or set(e) != {"ack", "sup_status", "reaped", "drain"}:
+    """Strict success evidence: exact valid ack, integer supervisor wait status of a normal zero exit, the guard's own successful wait
+    status (normal zero exit), guard drained to ECHILD."""
+    if not isinstance(e, dict) or set(e) != {"ack", "sup_status", "guard_status", "reaped", "drain"}:
         return False
-    a, st = e["ack"], e["sup_status"]
+    a, st, gst = e["ack"], e["sup_status"], e["guard_status"]
     return (isinstance(a, dict) and set(a) == {"ack", "grand_exit", "echild"} and a["ack"] is True
             and type(a["grand_exit"]) is int and a["grand_exit"] == 0 and a["echild"] is True
             and type(st) is int and os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0
+            and type(gst) is int and os.WIFEXITED(gst) and os.WEXITSTATUS(gst) == 0     # guard's own actual normal zero wait status
             and e["reaped"] is True and e["drain"] == "echild")
 
 
@@ -242,7 +246,8 @@ def _drain(deadline=DRAIN, final=FINAL):
             time.sleep(0.02)
     if phase(deadline):
         return "echild", n, "echild"
-    return "timeout", n, ("echild" if phase(final) else "timeout")
+    fin = "echild" if phase(final) else "timeout"                     # run the final phase FIRST so n includes what it reaped
+    return "timeout", n, fin
 
 
 def _drain_probe(wfd):
@@ -360,7 +365,8 @@ class Conn:
         self.token = table.reserve()                                  # reserve BEFORE any process exists
         if self.token is None:
             raise RuntimeError("slot busy")
-        self.pid, self.reaped, self.status = None, False, None
+        self.pid, self.reaped, self.status = None, False, None       # reaped = bookkeeping (never wait on this pid again); status = PROOF
+        self.guard_waited = False                                     # True only after a waitpid on the guard actually returned a status
         self.sock = self.gsock = None
         self.g, self.ack, self.released = {}, None, False
         try:
@@ -431,18 +437,19 @@ class Conn:
             os.close(pfd)
         if not ready:
             return False
+        self.reaped = True                                            # bookkeeping first: never wait on this pid twice (it may be recycled)
         try:
-            _, self.status = os.waitpid(self.pid, 0)
+            _, st = os.waitpid(self.pid, 0)
         except ChildProcessError:
-            pass
-        self.reaped = True
+            return True                                               # no wait status: stays unproven, completion evidence will fail
+        self.status, self.guard_waited = st, True
         return True
 
     def finish(self):
         """Collect the supervisor's wait status and the guard's drain result, then reap the guard."""
         self.sup_status()
-        d = self.guard_get("drain")
-        if d not in ("echild", "timeout"):                            # a missing drain report is a failure; a reported timeout stays a timeout
+        d = self.guard_get("drain", DRAIN_WAIT)
+        if "drain" not in self.g or d not in ("echild", "timeout"):   # a LOCAL read timeout/eof is no drain report; a REPORTED timeout stays one
             raise AssertionError(f"guard reported no drain result: {d!r}")
         if not self.reap():
             raise AssertionError("guard did not exit")
@@ -452,7 +459,8 @@ class Conn:
         """Free the slot iff `token` is this live connection's reservation AND SlotTable accepts the full success evidence."""
         if self.released or token is not self.token:
             raise ValueError("stale or foreign completion token")
-        ev = {"ack": self.ack, "sup_status": self.g.get("sup_status"), "reaped": self.reaped, "drain": self.g.get("drain")}
+        ev = {"ack": self.ack, "sup_status": self.g.get("sup_status"), "guard_status": self.status if self.guard_waited else None,
+              "reaped": self.guard_waited, "drain": self.g.get("drain")}
         if not self.table.complete(self.token, ev):
             return False
         self.released = True
@@ -466,17 +474,17 @@ class Conn:
                     put(self.gsock.fileno(), {"cmd": "abort"})
                 except OSError:
                     pass
-                self.guard_get("drain", STEP)
+                self.guard_get("drain", DRAIN_WAIT)
             if not self.reap(STEP):
                 try:
                     os.kill(self.pid, signal.SIGKILL)                 # last resort: the helper this test created
                 except ProcessLookupError:
                     pass
+                self.reaped = True
                 try:
-                    os.waitpid(self.pid, 0)
+                    os.waitpid(self.pid, 0)                           # cleanup bookkeeping only: never recorded as completion proof
                 except ChildProcessError:
                     pass
-                self.reaped = True
         for name in ("sock", "gsock"):
             s = getattr(self, name)
             if s is not None:
@@ -485,7 +493,7 @@ class Conn:
 
 
 def good_evidence():
-    return {"ack": dict(EXPECTED_ACK), "sup_status": 0, "reaped": True, "drain": "echild"}
+    return {"ack": dict(EXPECTED_ACK), "sup_status": 0, "guard_status": 0, "reaped": True, "drain": "echild"}
 
 
 class SlotLogic(unittest.TestCase):
@@ -502,7 +510,9 @@ class SlotLogic(unittest.TestCase):
                dict(good_evidence(), ack={"ack": True, "grand_exit": 1, "echild": False}),
                dict(good_evidence(), ack={"ack": True, "grand_exit": 0, "echild": True, "x": 1}),
                dict(good_evidence(), ack={"ack": 1, "grand_exit": 0, "echild": True}),
-               dict(good_evidence(), extra=1)]
+               dict(good_evidence(), extra=1), dict(good_evidence(), guard_status=None), dict(good_evidence(), guard_status=9),
+               dict(good_evidence(), guard_status=1 << 8), dict(good_evidence(), guard_status=True), dict(good_evidence(), guard_status="eof"),
+               {k: v for k, v in good_evidence().items() if k != "guard_status"}]
         for i, ev in enumerate(bad):
             with self.subTest(i=i):
                 t = SlotTable()
@@ -679,6 +689,67 @@ class SubreaperLifetime(unittest.TestCase):
         self.assertEqual(c.sup_exit, 3)
         self._finish_held(table, c, 0)
 
+    # ---- guard wait proof: bookkeeping is not proof; no retry of a possibly recycled pid -------------------------------------------
+    def _until_guard_exit(self):
+        table = SlotTable()
+        c = self.conn(table)
+        self.handshake(c)
+        c.send({"cmd": "release"})
+        self.assertEqual(c.recv(STEP), EXPECTED_ACK)
+        c.sup_status()
+        self.assertEqual(c.guard_get("drain", DRAIN_WAIT), "echild")
+        return table, c
+
+    def test_guard_wait_failure_or_abnormal_guard_status_never_releases(self):
+        cases = {"echild": ChildProcessError(errno.ECHILD, "no child"), "signal9": 9, "exit1": 1 << 8}
+        for label, fault in cases.items():
+            with self.subTest(label):
+                table, c = self._until_guard_exit()
+                real = os.waitpid
+                if isinstance(fault, int):
+                    kw = dict(side_effect=lambda pid, fl, st=fault: (pid, st))
+                else:
+                    kw = dict(side_effect=fault)
+                with mock.patch.object(os, "waitpid", **kw) as wp:
+                    self.assertTrue(c.reap())
+                    self.assertTrue(c.reaped)                         # bookkeeping only
+                    self.assertTrue(c.reap())                         # must NOT wait again on a pid that may be recycled
+                    self.assertEqual(wp.call_count, 1)
+                if label == "echild":
+                    self.assertFalse(c.guard_waited)
+                self.assertFalse(c.complete(c.token), label)
+                self.held(table, c)
+                real(c.pid, 0)                                        # this test really owns the zombie guard: collect it exactly once
+                c.cleanup()
+                self.assertFalse(c.complete(c.token), label)
+                self.held(table, c)
+
+    def test_successful_guard_wait_releases_control(self):
+        table, c = self._until_guard_exit()
+        self.assertTrue(c.reap())
+        self.assertTrue(c.guard_waited)
+        self.assertEqual(c.status, 0)
+        self.assertTrue(c.complete(c.token))
+        self.assertIsNone(table.token)
+
+    def test_finish_requires_an_actual_drain_message(self):
+        table = SlotTable()
+        c = self.conn(table, "primitive")
+        with mock.patch.object(c, "sup_status", return_value=0), mock.patch.object(c, "guard_get", return_value="timeout"):
+            with self.assertRaises(AssertionError):                   # a local read timeout is not a reported drain timeout
+                c.finish()
+        self.assertNotIn("drain", c.g)
+        self.assertFalse(c.complete(c.token))
+        self.held(table, c)
+        # a REPORTED drain timeout is accepted by finish but stays a failure for completion
+        table2 = SlotTable()
+        c2 = self.conn(table2, "primitive")
+        c2.g["drain"] = "timeout"
+        with mock.patch.object(c2, "sup_status", return_value=0), mock.patch.object(c2, "guard_get", return_value="timeout"):
+            c2.finish()
+        self.assertFalse(c2.complete(c2.token))
+        self.held(table2, c2)
+
     def test_foreign_and_stale_tokens_are_rejected(self):
         table = SlotTable()
         c = self.conn(table, "primitive")
@@ -724,7 +795,7 @@ class SubreaperLifetime(unittest.TestCase):
         self.assertEqual(m["res"], "timeout")                         # the missed initial deadline is preserved, not upgraded
         self.assertEqual(m["final"], "echild")                        # bounded final reap reached ECHILD
         self.assertIs(m["terminal_echild"], True)                     # confirmed by an independent nonblocking wait
-        self.assertEqual(m["n"], 1)
+        self.assertEqual(m["n"], 1)                                   # the child reaped by the FINAL phase is counted
         self.assertGreaterEqual(m["elapsed"], 0.2)
         self.assertLess(m["elapsed"], 8.0)
         self.assertTrue(os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, st)
