@@ -9,7 +9,10 @@ only after waitpid() confirmed that the child it spawned exited. Rules:
   a message carrying any extra field is rejected.
 * The backend is selected only by the broker's own route table (loaded once from control-owned files); the caller supplies at most the
   original command (one bounded string) and tty flag, plus exactly three descriptors (stdin, stdout, stderr).
-* Local IPC only: one SOCK_STREAM Unix socket under a checked fixed control root; one message (<= MAX_MSG bytes) carrying exactly NFDS
+* Local IPC only: one SOCK_STREAM Unix socket under a checked fixed control root; one request (<= MAX_REQUEST bytes: the worst-case
+  json.dumps encoding of the 2048-character command domain, 12 bytes per supplementary character, plus envelope; replies stay <= MAX_MSG).
+  The request may arrive in any number of fragments (nonblocking, one recvmsg per readiness event, all under the ORIGINAL pending
+  deadline); the descriptors are sent once, with the first fragment, and held (<= NFDS per pending connection) until it completes. Exactly NFDS
   SCM_RIGHTS descriptors; no TCP. Pending (not yet read) connections are bounded and time out.
 * Admission: <= MAX_PER_PEER live transports per uid, <= MAX_IDENTITIES distinct uids with live transports. A client "release" is never
   honoured; client EOF cancels its transport (SIGTERM to the owned process group, bounded escalation to SIGKILL) and the slot is freed
@@ -35,8 +38,11 @@ import sys
 import time
 import weakref
 
-MAX_MSG = 4096
+MAX_MSG = 4096          # REPLY bound only (broker replies, ReplyReader); requests use MAX_REQUEST
 MAX_CMD = 2048
+# Request bound: json.dumps (ensure_ascii) of MAX_CMD supplementary characters is 12 bytes each (surrogate pair \uXXXX\uXXXX);
+# envelope '{"v": 1, "cmd": "", "tty": false}' is 33 bytes -> 24609 worst case; 31 bytes of slack for other whitespace.
+MAX_REQUEST = MAX_CMD * 12 + 64
 NFDS = 3
 MAX_PER_PEER = 4
 MAX_IDENTITIES = 8
@@ -174,7 +180,7 @@ class Admission:
 
 def validate_message(data):
     """(cmd, tty, None) or (None, None, reason). Exact schema {"v":1,"cmd":null|str,"tty":bool}; bounded; nothing else accepted."""
-    if len(data) > MAX_MSG:
+    if len(data) > MAX_REQUEST:
         return None, None, "too_large"
     try:
         m = json.loads(data.decode("utf-8"))
@@ -190,31 +196,79 @@ def validate_message(data):
     return c, m["tty"], None
 
 
-def recv_request(conn):
-    """One bounded recvmsg: (data, fds, reason). Descriptors are always returned (or already closed) so the caller can close them."""
+_LITERALS = ("true", "false", "null")
+
+
+def classify_request(buf):
+    """'incomplete' (more bytes could still make a valid request), or 'final' (complete or definitively malformed: validate_message decides).
+    Bounded and conservative: only a parse that ran out of input counts as incomplete; anything else is rejected immediately."""
     try:
-        data, anc, flags, _ = conn.recvmsg(MAX_MSG + 1, socket.CMSG_SPACE((NFDS + 1) * 4), socket.MSG_CMSG_CLOEXEC)
-    except OSError:
-        return b"", [], "io"
-    fds = []
-    for lvl, typ, d in anc:
-        if lvl == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
-            a = array.array("i")
-            a.frombytes(d[:len(d) - (len(d) % a.itemsize)])
-            fds.extend(a)
-    if flags & socket.MSG_CTRUNC:       # more descriptors than allowed: the kernel closed the excess, close the rest
-        _close_all(fds)
-        return data, [], "too_many_fds"
-    if flags & socket.MSG_TRUNC or len(data) > MAX_MSG:
-        _close_all(fds)
-        return data, [], "too_large"
-    if not data:
-        _close_all(fds)
-        return data, [], "empty"
-    if len(fds) != NFDS:
-        _close_all(fds)
-        return data, [], "bad_fd_count"
-    return data, fds, None
+        text = buf.decode("utf-8")
+    except UnicodeDecodeError as e:
+        return "incomplete" if (e.reason == "unexpected end of data" and e.end == len(buf)) else "final"
+    try:
+        json.loads(text)
+        return "final"
+    except json.JSONDecodeError as e:
+        m, p, tail = e.msg, e.pos, text[e.pos:]
+        if m.startswith("Unterminated"):
+            return "incomplete"
+        if m.startswith("Expecting") and (p >= len(text) or (m.startswith("Expecting value") and (tail == "-" or any(w.startswith(tail) for w in _LITERALS)))):
+            return "incomplete"
+        if m.startswith("Invalid \\uXXXX escape") and p >= len(text) - 12:
+            return "incomplete"
+        return "final"
+    except (ValueError, RecursionError):
+        return "final"
+
+
+class PendingRequest:
+    """Incremental receive state of ONE not-yet-admitted connection. feed() performs exactly one nonblocking recvmsg per readiness event.
+    SCM_RIGHTS descriptors (<= NFDS, accumulated here) travel with the first fragment; this object owns them until take() hands them over.
+    Costs: <= MAX_REQUEST+1 buffered bytes and <= NFDS descriptors per pending connection, i.e. <= MAX_PENDING of each in total."""
+
+    def __init__(self):
+        self.buf, self.fds = b"", []
+
+    def take(self):
+        fds, self.fds = self.fds, []
+        return fds
+
+    def feed(self, conn):
+        """None = need more bytes; "" = request complete (validate_message decides); other string = rejection reason."""
+        try:
+            data, anc, flags, _ = conn.recvmsg(MAX_REQUEST + 1 - len(self.buf), socket.CMSG_SPACE((NFDS + 1) * 4), socket.MSG_CMSG_CLOEXEC)
+        except (BlockingIOError, InterruptedError):
+            return None
+        except OSError:
+            return "io"
+        for lvl, typ, d in anc:
+            if lvl == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+                a = array.array("i")
+                a.frombytes(d[:len(d) - (len(d) % a.itemsize)])
+                self.fds.extend(a)
+        if flags & socket.MSG_CTRUNC or len(self.fds) > NFDS:
+            return "too_many_fds"
+        if flags & socket.MSG_TRUNC:
+            return "too_large"
+        self.buf += data
+        if len(self.buf) > MAX_REQUEST:
+            return "too_large"
+        if not data:                                  # EOF
+            return "empty" if not self.buf else self._final()
+        if classify_request(self.buf) == "incomplete":
+            return None
+        return self._final()
+
+    def _final(self):
+        return "bad_fd_count" if len(self.fds) != NFDS else ""
+
+
+def send_request(sock, data, fds):
+    """Send one request: descriptors go out exactly ONCE (with the first byte); a short write continues with plain send of the rest."""
+    n = sock.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", list(fds)))])
+    if n < len(data):
+        sock.sendall(memoryview(data)[n:])
 
 
 class _Child:
@@ -232,7 +286,7 @@ class Broker:
         self.argv_for, self.allowed, self.getpeer, self.min_uid, self.grace = argv_for, allowed, getpeer, min_uid, grace
         self.confine, self.reap_orphans = confine, reap_orphans
         self.adm = Admission(per_peer, identities)
-        self.children, self.pending = {}, {}
+        self.children, self.pending, self._pst = {}, {}, {}   # pending: conn -> ORIGINAL deadline; _pst: conn -> PendingRequest
         self.sel = selectors.DefaultSelector()
         self._stop = False
         self.aux = None                 # optional supervised trusted child (the frontend authentication sshd)
@@ -289,33 +343,46 @@ class Broker:
             conn.close()
             return
         conn.setblocking(False)
-        self.pending[conn] = time.monotonic() + PENDING_TIMEOUT
+        self.pending[conn] = time.monotonic() + PENDING_TIMEOUT      # fixed here; fragments never extend it
+        self._pst[conn] = PendingRequest()
         self.sel.register(conn, selectors.EVENT_READ, ("pending", None))
 
     def _expire_pending(self):
         now = time.monotonic()
         for conn, dl in list(self.pending.items()):
             if now >= dl:
-                self._drop_pending(conn)
-                conn.close()
+                fds = self._drop_pending(conn)
+                self._reject(conn, "timeout", fds)
 
     def _drop_pending(self, conn):
+        """Forget a pending connection; returns the descriptors it still owned (caller closes or hands them on)."""
         self.pending.pop(conn, None)
+        st = self._pst.pop(conn, None)
         try:
             self.sel.unregister(conn)
         except (KeyError, ValueError):
             pass
+        return st.take() if st else []
 
     def _request(self, conn):
-        self._drop_pending(conn)
+        st = self._pst.get(conn)
+        if st is None:
+            self._drop_pending(conn)
+            conn.close()
+            return
+        verdict = st.feed(conn)
+        if verdict is None:
+            return                                   # fragment consumed; keep waiting under the original deadline
+        fds = self._drop_pending(conn)
+        if verdict:
+            return self._reject(conn, verdict, fds)
         try:
             uid = self.getpeer(conn)
         except OSError:
+            _close_all(fds)
             conn.close()
             return
-        data, fds, reason = recv_request(conn)
-        if reason:
-            return self._reject(conn, reason, fds)
+        data = st.buf
         cmd, tty, reason = validate_message(data)
         if reason:
             return self._reject(conn, reason, fds)
@@ -502,7 +569,7 @@ class Broker:
             pass
         self.listener.close()
         for conn in list(self.pending):
-            self._drop_pending(conn)
+            _close_all(self._drop_pending(conn))
             conn.close()
         for rec in list(self.children.values()):
             self.cancel(rec)
@@ -570,7 +637,7 @@ def request(sock_path, cmd, tty, fds, raw=None, timeout=10.0):
     s.settimeout(timeout)
     s.connect(sock_path)
     data = raw if raw is not None else json.dumps({"v": 1, "cmd": cmd, "tty": tty}).encode()
-    s.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+    send_request(s, data, fds)
     return s, read_reply(s, timeout)
 
 

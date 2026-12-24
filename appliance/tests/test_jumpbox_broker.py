@@ -63,7 +63,7 @@ class Schema(unittest.TestCase):
                     {"v": 1, "cmd": 5, "tty": False}, {"v": 1, "cmd": None, "tty": 1}, {"v": 1, "cmd": "a\0b", "tty": False},
                     {"v": 1, "cmd": "x" * (B.MAX_CMD + 1), "tty": False}, [], "x", None):
             self.assertIsNotNone(ok(bad)[2], bad)
-        self.assertEqual(B.validate_message(b"x" * (B.MAX_MSG + 1))[2], "too_large")
+        self.assertEqual(B.validate_message(b"x" * (B.MAX_REQUEST + 1))[2], "too_large")
         self.assertEqual(B.validate_message(b"{not json")[2], "bad_message")
         self.assertEqual(B.validate_message(b"[" * 100000)[2] in ("bad_message", "too_large"), True)
 
@@ -159,7 +159,7 @@ class Live(unittest.TestCase):
         self.start()
         for raw in (json.dumps({"v": 1, "cmd": None, "tty": False, "uid": 0}).encode(),
                     json.dumps({"v": 1, "cmd": None, "tty": False, "pid": 1, "target": "evil"}).encode(),
-                    b"{broken", b"x" * (B.MAX_MSG + 50)):
+                    b"{broken", b"x" * (B.MAX_REQUEST + 1)):
             child, mine = self.fds3()
             try:
                 s, rep = B.request(self.sock, None, False, child, raw=raw)
@@ -554,6 +554,229 @@ class FrontClient(unittest.TestCase):
         for bad in ("getuid", "geteuid", "argv[1", "environ[\"", "getpass"):
             self.assertNotIn(bad, s)
         self.assertEqual(C.SOCK_PATH, B.SOCK_PATH)
+
+
+SUPP = "\U0001F600"      # supplementary: json.dumps (ensure_ascii) escapes it as a 12-byte surrogate pair
+TEXTS = {"ascii": "a" * 2048, "escaped": '"\\' * 1024, "control": "\x01" * 2048, "cjk": "中" * 2048, "supplementary": SUPP * 2048}
+
+
+class RequestBound(unittest.TestCase):
+    """The request-only bound (MAX_REQUEST) covers the whole existing 2048-character command domain; replies keep their 4096 bound.
+    Real client serialization -> real broker over a real Unix socket with real descriptors; benign children only."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-rb-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.sock = os.path.join(self.t, "b.sock")
+        self.seen, self.stop, self.socks = [], False, []
+        self.addCleanup(lambda: [s.close() for s in self.socks])
+
+    def broker(self, **kw):
+        def argv_for(uid, cmd, tty):
+            self.seen.append((cmd, tty))
+            return ["sh", "-c", "exit 0"]
+        b = B.Broker(self.sock, argv_for, lambda u: True, min_uid=0, grace=1, **kw)
+        def loop():
+            while not self.stop:
+                b.poll(0.05)
+        th = threading.Thread(target=loop)
+        th.start()
+
+        def done():
+            self.stop = True
+            th.join(10)
+            b.shutdown(5)
+        self.addCleanup(done)
+        return b
+
+    def pipes(self):
+        ps = [os.pipe(), os.pipe(), os.pipe()]
+        child, mine = [ps[0][0], ps[1][1], ps[2][1]], [ps[0][1], ps[1][0], ps[2][0]]
+        self.addCleanup(lambda: [self._close(fd) for fd in child + mine])
+        return child
+
+    @staticmethod
+    def _close(fd):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def raw(self, first, rest=(), fds=None, gap=0.0, eof=False):
+        """Connect, send `first` WITH descriptors (once), then each of `rest` as plain fragments."""
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(self.sock)
+        self.socks.append(s)
+        import array
+        fds = self.pipes() if fds is None else fds
+        s.sendmsg([first], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+        for frag in rest:
+            time.sleep(gap)
+            s.send(frag)
+        if eof:
+            s.shutdown(socket.SHUT_WR)
+        return s
+
+    def nfds(self):
+        return len(os.listdir("/proc/self/fd"))
+
+    # --- bound arithmetic ---------------------------------------------------------------------------------------------------
+    def test_bound_covers_worst_case_and_replies_are_unchanged(self):
+        worst = json.dumps({"v": 1, "cmd": SUPP * B.MAX_CMD, "tty": False}).encode()
+        self.assertEqual(len(worst), 24609)
+        self.assertGreater(len(worst), B.MAX_MSG)
+        self.assertLessEqual(len(worst), B.MAX_REQUEST)
+        self.assertEqual(B.MAX_REQUEST, C.MAX_REQUEST)
+        for k, v in TEXTS.items():
+            for tty in (False, True):
+                self.assertLessEqual(len(json.dumps({"v": 1, "cmd": v, "tty": tty}).encode()), B.MAX_REQUEST, k)
+        self.assertEqual((B.MAX_MSG, C.MAX_REPLY, B.MAX_CMD, C.MAX_CMD), (4096, 4096, 2048, 2048))
+        a, b = socket.socketpair()
+        self.addCleanup(a.close); self.addCleanup(b.close)
+        self.assertEqual((B.ReplyReader(b).limit, C.LineReader(b).limit), (4096, 4096))
+        a.sendall(b"x" * 4096)
+        self.assertRaises(ValueError, B.read_reply, b, 5)                # replies: still bounded at 4096
+        self.assertEqual(B.validate_message(b"x" * (B.MAX_REQUEST + 1))[2], "too_large")
+
+    def test_classifier_every_proper_prefix_is_incomplete_and_full_message_is_final(self):
+        for cmd in (None, "id", "a\"b\\c\x01", "中" * 20, SUPP * 25, "tru"):
+            for tty in (False, True):
+                for ascii_only in (True, False):
+                    msg = json.dumps({"v": 1, "cmd": cmd, "tty": tty}, ensure_ascii=ascii_only).encode()
+                    for i in range(1, len(msg)):
+                        self.assertEqual(B.classify_request(msg[:i]), "incomplete", (cmd, tty, ascii_only, i, msg[:i]))
+                    self.assertEqual(B.classify_request(msg), "final")
+                    self.assertEqual(B.validate_message(msg), (cmd, tty, None))
+        for bad in (b"{broken", b"x" * 50, b'{"v": 1, "cmd": null, "tty": false} x', b'{"v": 1, "cmd": nul!'):
+            self.assertEqual(B.classify_request(bad), "final", bad)
+
+    # --- real client serialization -> real broker round trip -----------------------------------------------------------------
+    def test_real_client_round_trip_preserves_every_text_and_tty_flag(self):
+        self.broker()
+        saved = {n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)}
+        self.addCleanup(lambda: [signal.signal(n, h) for n, h in saved.items()])
+        cases = [(k, v) for k, v in TEXTS.items()] + [("null", None)]
+        for label, cmd in cases:
+            for tty in (False, True):
+                with self.subTest(label=label, tty=tty):
+                    ri, wi = os.pipe(); ro, wo = os.pipe(); re_, we = os.pipe()
+                    os.close(wi)
+                    rc = C.run(sock_path=self.sock, cmd=cmd, tty=tty, fds=(ri, wo, we), connect_timeout=5, reply_timeout=10)
+                    for fd in (ri, wo, we, ro, re_):
+                        os.close(fd)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(self.seen[-1], (cmd, tty))          # byte-exact, including escapes and supplementary characters
+        self.assertEqual(len(self.seen), len(cases) * 2)
+
+    def test_over_limit_command_is_still_rejected_by_client_and_broker(self):
+        self.broker()
+        self.assertEqual(C.run(sock_path=self.sock, cmd="a" * 2049, tty=False), 64)
+        self.assertEqual(C.run(sock_path=self.sock, cmd="a\0b", tty=False), 64)
+        for cmd in ("a" * 2049, SUPP * 2049, "x\0y"):                    # bypass the client: the broker's own validation
+            raw = json.dumps({"v": 1, "cmd": cmd, "tty": False}).encode()
+            s = self.raw(raw)
+            self.assertEqual(B.read_reply(s, 10), {"error": "bad_cmd"})
+        head = b'{"v": 1, "cmd": "'                                       # still an unterminated string: only the size bound can stop it
+        s = self.raw(head + b"a" * (B.MAX_REQUEST + 1 - len(head)))
+        self.assertEqual(B.read_reply(s, 10), {"error": "too_large"})
+        self.assertEqual(self.seen, [])
+
+    # --- fragments / short writes / EOF / timeout / descriptor cleanup ------------------------------------------------------------
+    def test_split_valid_request_first_read_shorter_than_the_json_prefix(self):
+        self.broker()
+        msg = json.dumps({"v": 1, "cmd": SUPP * 300, "tty": True}).encode()
+        cuts = [3, 4, 5, 30, 31, 32, 33, 34, 700, 701, 2000]
+        frags, prev = [], 3
+        for c in cuts[1:] + [len(msg)]:
+            frags.append(msg[prev:c]); prev = c
+        s = self.raw(msg[:3], frags, gap=0.02)                            # first fragment (with the descriptors) is 3 bytes
+        self.assertEqual(B.read_reply(s, 10), {"ok": True})
+        self.assertEqual(B.read_reply(s, 10), {"exit": 0})
+        self.assertEqual(self.seen, [(SUPP * 300, True)])
+
+    def test_short_write_sends_descriptors_once_and_the_rest_without_them(self):
+        data = json.dumps({"v": 1, "cmd": SUPP * 2048, "tty": False}).encode()
+        sock = mock.Mock()
+        sock.sendmsg.return_value = 10                                    # kernel accepted only 10 bytes
+        B.send_request(sock, data, [7, 8, 9])
+        self.assertEqual(sock.sendmsg.call_count, 1)
+        self.assertEqual(len(sock.sendmsg.call_args[0][1]), 1)            # exactly one SCM_RIGHTS item, sent once
+        (rest,), _ = sock.sendall.call_args
+        self.assertEqual(bytes(rest), data[10:])
+        sock.reset_mock(); sock.sendmsg.return_value = len(data)
+        B.send_request(sock, data, [7, 8, 9])
+        sock.sendall.assert_not_called()
+
+    def test_real_socketpair_stream_of_the_maximum_request_with_one_descriptor_set(self):
+        data = json.dumps({"v": 1, "cmd": SUPP * 2048, "tty": False}).encode()
+        a, b = socket.socketpair()
+        self.addCleanup(a.close); self.addCleanup(b.close)
+        b.settimeout(5)
+        t = threading.Thread(target=lambda: B.send_request(a, data, self.pipes()))
+        t.start()
+        st, verdict = B.PendingRequest(), None
+        while verdict is None:
+            verdict = st.feed(b)
+        t.join(10)
+        self.assertEqual(verdict, "")
+        self.assertEqual(st.buf, data)
+        fds = st.take()
+        self.assertEqual(len(fds), 3)
+        B._close_all(fds)
+
+    def test_eof_mid_request_is_rejected_and_descriptors_are_closed(self):
+        self.broker()
+        child = self.pipes()
+        before = self.nfds()
+        s = self.raw(b'{"v": 1, "cmd": "abc', fds=child, eof=True)
+        self.assertEqual(B.read_reply(s, 10)["error"], "bad_message")
+        self.assertTrue(self.wait(lambda: self.nfds() <= before + 1), "received descriptors leaked")
+        self.assertEqual(self.seen, [])
+
+    def wait(self, pred, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end:
+            if pred():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_fragments_never_extend_the_original_pending_deadline(self):
+        import select
+        self.broker()
+        with mock.patch.object(B, "PENDING_TIMEOUT", 1.0):
+            child = self.pipes()
+            before = self.nfds()
+            msg = json.dumps({"v": 1, "cmd": "a" * 400, "tty": False}).encode()
+            s = self.raw(msg[:5], fds=child)
+            t0, i = time.monotonic(), 5
+            while i < len(msg) and not select.select([s], [], [], 0.15)[0]:     # dribble one byte per 0.15 s until the broker answers
+                s.send(msg[i:i + 1]); i += 1
+            self.assertEqual(B.read_reply(s, 10), {"error": "timeout"})
+            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertLess(i, len(msg))
+        self.assertTrue(self.wait(lambda: self.nfds() <= before + 1), "received descriptors leaked after timeout")
+        self.assertEqual(self.seen, [])
+
+    def test_too_many_descriptors_in_fragments_are_closed(self):
+        b = self.broker()
+        import array
+        s = self.raw(b'{"v": 1,', fds=self.pipes())
+        before = self.nfds()
+        extra = self.pipes()
+        s.sendmsg([b' "cmd"'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", extra[:1]))])   # a 4th descriptor in a later fragment
+        self.assertEqual(B.read_reply(s, 10), {"error": "too_many_fds"})
+        self.assertTrue(self.wait(lambda: self.nfds() <= before + 1))
+        self.assertEqual(self.seen, [])
+
+    def test_pending_bound_unchanged_with_descriptor_holding_fragments(self):
+        b = self.broker()
+        conns = [self.raw(b'{"v": 1,', fds=self.pipes()) for _ in range(B.MAX_PENDING)]
+        self.assertTrue(self.wait(lambda: len(b.pending) == B.MAX_PENDING and len(b._pst) == B.MAX_PENDING))
+        self.assertLessEqual(sum(len(p.fds) for p in b._pst.values()), B.MAX_PENDING * B.NFDS)
+        extra = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); extra.connect(self.sock); self.socks.append(extra)
+        self.assertTrue(self.wait(lambda: len(b.pending) <= B.MAX_PENDING))
+        self.assertEqual(len(b.pending), len(b._pst))
 
 
 class RuntimeHarnessHelpers(unittest.TestCase):

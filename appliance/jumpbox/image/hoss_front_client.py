@@ -22,6 +22,7 @@ CONNECT_TIMEOUT = 5.0
 REPLY_TIMEOUT = 10.0
 MAX_CMD = 2048
 MAX_REPLY = 4096
+MAX_REQUEST = MAX_CMD * 12 + 64    # must equal hoss_broker.MAX_REQUEST (worst-case json.dumps of 2048 supplementary characters)
 
 
 class LineReader:
@@ -79,7 +80,13 @@ def run(sock_path=SOCK_PATH, cmd=None, tty=None, fds=(0, 1, 2), connect_timeout=
         s.settimeout(connect_timeout)
         s.connect(sock_path)
         msg = json.dumps({"v": 1, "cmd": cmd, "tty": bool(tty)}).encode()
-        s.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", list(fds)))])
+        if len(msg) > MAX_REQUEST:                       # cannot happen for a valid command; never send what the broker must refuse
+            sys.stderr.write("hoss-front: command too long\n")
+            return 64
+        # descriptors go out exactly once with the first byte; a short write continues with plain send of the remainder
+        n = s.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", list(fds)))])
+        if n < len(msg):
+            s.sendall(memoryview(msg)[n:])
         reader = LineReader(s)
         first = reader.read(reply_timeout)
     except (OSError, ValueError):
