@@ -361,13 +361,13 @@ class FrontRuntime(unittest.TestCase):
         lst = [p for p in ps if p["ppid"] == 1 and p["argv0"].startswith("sshd") and p["uid"] == "0"]
         self.assertEqual(len(lst), 1, lst)                                    # the single supervised authentication sshd listener
         self.assertEqual(lst[0]["capeff"], CAPS_MASK)
-        self.assertEqual(self.limits(lst[0]["pid"])["Max processes"], ["16", "16"])
+        self.assertEqual(self.limits(lst[0]["pid"])["Max processes"], ["80", "80"])
         op = [p for p in ps if p["uid"] == "20001"]
         self.assertGreaterEqual(len(op), 2, op)                               # operator-uid session helper(s) + the ForceCommand client
         for p in op:
             self.assertEqual((p["capeff"], p["cap_prm"]), (ZERO, ZERO), p)    # no operator capability at all (in particular no CAP_KILL)
         self.assertTrue(any(p["argv1"] == "/usr/local/bin/hoss-front" for p in op))
-        self.assertLessEqual(len(op), 16)
+        self.assertLessEqual(len(op), 12)   # structural front bound (FRONT_TASKS_PER_IDENTITY); the 80 limit is shared with the backend
         t = self.transports()
         self.assertEqual(len(t), 1)
         self.assertEqual((t[0]["uid"], t[0]["capeff"], t[0]["cap_prm"], t[0]["ppid"], t[0]["pgid"] == t[0]["pid"]), ("19001", ZERO, ZERO, 1, True))
@@ -385,7 +385,7 @@ class FrontRuntime(unittest.TestCase):
         r = sh("docker", "exec", type(self).front, "sh", "-c", "ls /usr/local/bin; ls /data /var/run/secrets 2>&1 | head -n 3", timeout=30)
         self.assertNotIn(b"kubectl", r.stdout)
         self.rec("actual_uid_caps_limits", broker_capeff=b["capeff"], listener_capeff=lst[0]["capeff"], operator_capeff=op[0]["capeff"],
-                 operator_nproc="16/16", transport_uid=t[0]["uid"], transport_capeff=t[0]["capeff"], transport_nproc="40/40",
+                 operator_nproc="80/80", transport_uid=t[0]["uid"], transport_capeff=t[0]["capeff"], transport_nproc="40/40",
                  pids_limit=insp["PidsLimit"], cap_add=sorted(FRONT_CAPS))
         s.stdin.close()
 
@@ -466,7 +466,7 @@ class FrontRuntime(unittest.TestCase):
         self.assertEqual(r.returncode, 75, r.stderr)
         self.assertLess(time.monotonic() - t0, 15)
         self.assertEqual(self.ssh(2, "id -un").stdout.strip(), b"op2")          # per-identity cap, not global
-        self.assertLessEqual(len([p for p in self.procs_in() if p["uid"] == "20001"]), 16)
+        self.assertLessEqual(len([p for p in self.procs_in() if p["uid"] == "20001"]), 12)
         held[0].stdin.close()
         self.assertEqual(held[0].wait(30), 0)
         self.assertTrue(self.wait_for(lambda: len(self.transports()) == 3, 20))

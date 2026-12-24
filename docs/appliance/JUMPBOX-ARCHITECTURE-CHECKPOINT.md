@@ -201,10 +201,10 @@ and every key are staged at runtime, `/etc/passwd|group|shadow` are symlinks int
   the transport drop, SYS_CHROOT sshd privsep, KILL so the root broker can signal uid-19001 transports. Operator-uid and transport processes
   have CapEff/CapPrm = 0 (so no operator CAP_KILL; the bounding set is irrelevant without file caps/ambient and `no-new-privileges`).
   Read-only rootfs, `/tmp` root-only 0700 8 MiB tmpfs, private PID namespace, no privileged/hostPID/hostNetwork.
-* **PID budget (pod `pidsLimit` 256, hard per-uid RLIMIT_NPROC).** Operators 16 each (4 relays x [sshd session + sh + client] = 12, +4);
-  8 identities = 128. Transports (uid 19001, 32 max live) NPROC 40. Root control (exempt from RLIMIT_NPROC in the init user ns; budgeted by
+* **PID budget (pod `pidsLimit` 256, hard per-uid RLIMIT_NPROC).** RLIMIT_NPROC counts a real uid across the whole node, and the frontend operator uid equals that identity's backend uid, so the front limit is **80** = backend 64 + front tasks 12 (4 relays x [sshd session + sh + client]) + 4 slack; four sessions leave the backend 52 tasks. Front pod tasks stay structurally <= 12 per identity (MaxSessions 4, fixed ForceCommand, broker cap);
+  8 identities x 12 = 96. Transports (uid 19001, 32 max live) NPROC 40. Root control (exempt from RLIMIT_NPROC in the init user ns; budgeted by
   the pod limit): broker 1 + sshd listener 1 + <=8 pre-auth (`MaxStartups 4:30:8`) + <=32 `[priv]` monitors = 42; sshd privsep uid <=8.
-  Worst case 128 + 40 + 42 + 8 = **218 <= 256, >= 38 reserved headroom** (checked arithmetically in `test_pid_budget_fits_under_256`). The
+  Worst case 96 + 40 + 42 + 8 = **186 <= 256, 70 reserved headroom (>= 32 required)** (checked arithmetically in `test_pid_budget_fits_under_256`). The
   NPROC values are set as combined soft+hard limits before exec (`limits_pre`), inherited by sshd and from it by operator sessions, which have
   no CAP_SYS_RESOURCE to raise them. Under user-namespace remapping root would not be exempt; that configuration is not used. Memory/CPU
   per identity still require the pending per-identity pods.

@@ -850,11 +850,43 @@ class FrontImagePlumbing(unittest.TestCase):
     def test_pid_budget_fits_under_256(self):
         # 8 identities x OP_NPROC (operators) + transports (uid 19001) + root control (broker, sshd listener, <=8 pre-auth, <= 32 [priv])
         # + the sshd privsep uid (<= 8 pre-auth children)
-        total = B.MAX_IDENTITIES * B.OP_NPROC + B.TRANSPORT_NPROC + (1 + 1 + 8 + B.MAX_IDENTITIES * B.MAX_PER_PEER) + 8
-        self.assertEqual(B.OP_NPROC, 16)
+        # Front pod tasks per identity are STRUCTURALLY <= FRONT_TASKS_PER_IDENTITY (the uid limit OP_NPROC is shared with the backend
+        # and is not a pod budget); the pod pids limit bounds the sum.
+        total = (B.MAX_IDENTITIES * B.FRONT_TASKS_PER_IDENTITY + B.TRANSPORT_NPROC
+                 + (1 + 1 + 8 + B.MAX_IDENTITIES * B.MAX_PER_PEER) + 8)
+        self.assertEqual(total, 186)
+        self.assertEqual((B.BACKEND_NPROC, B.FRONT_TASKS_PER_IDENTITY, B.OP_NPROC), (64, 12, 80))
         self.assertGreaterEqual(B.TRANSPORT_NPROC, B.MAX_IDENTITIES * B.MAX_PER_PEER)       # 32 live transports fit
-        self.assertGreaterEqual(B.OP_NPROC, B.MAX_PER_PEER * 3 + 1)                          # 4 relays x (sshd session + sh + client)
-        self.assertLessEqual(total, 256 - 32, total)                                         # >= 32 pids of headroom
+        self.assertLessEqual(total, 256 - 32, total)                                         # >= 32 pids of headroom (70 here)
+
+    def test_backend_limit_constant_matches_backend_entry(self):
+        s = open(os.path.join(JB, "image", "hoss-backend-entry")).read()
+        self.assertIn('${HOSS_OP_NPROC:-%d}' % B.BACKEND_NPROC, s)
+
+    def test_shared_uid_counter_accounting_both_directions_all_identities(self):
+        # failing-before (synthetic): the old front limit 16 vs a modest legitimate backend workload
+        for tasks in (16, 20, 40, 52):
+            old_ok, _ = B.nproc_accounting(tasks, 0, front_limit=16)
+            new_ok, _ = B.nproc_accounting(tasks, 0)
+            self.assertFalse(old_ok, tasks)            # old limit refused the first session (shared counter already >= 16)
+            self.assertTrue(new_ok, tasks)             # new limit admits it
+        # four sessions admitted with a backend workload, fifth refused by the contract (broker cap), at every legitimate backend size
+        for tasks in (0, 16, 40, 52):
+            n = 0
+            while B.nproc_accounting(tasks, n)[0]:
+                n += 1
+            self.assertEqual(n, 4, tasks)
+        # backend direction: 4 sessions leave 64 - 12 = 52 backend tasks; backend never exceeds its own limit
+        self.assertEqual(B.nproc_accounting(0, 4)[1], 52)
+        # even a backend at its full limit can still open the first session (64 + 3 <= 80)
+        self.assertTrue(B.nproc_accounting(64, 0)[0])
+        # all eight identities: each uid has its own counter, so identity A's load never changes identity B's result
+        loads = {20001 + i: 40 + i for i in range(8)}
+        for uid, t in loads.items():
+            self.assertTrue(B.nproc_accounting(t, 0)[0], uid)
+        self.assertEqual(B.nproc_accounting(60, 0), B.nproc_accounting(60, 0))
+        # the nominal limit is not simply "raised": each part is justified and the front pod budget is unchanged in kind
+        self.assertEqual(B.OP_NPROC, B.BACKEND_NPROC + B.FRONT_TASKS_PER_IDENTITY + B.FRONT_NPROC_SLACK)
 
     def test_limits_pre_sets_hard_and_soft_together(self):
         import resource

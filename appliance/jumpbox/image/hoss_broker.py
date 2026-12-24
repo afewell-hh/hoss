@@ -64,10 +64,28 @@ FRONT_KEYS_DIR = CONTROL_ROOT + "/keys"
 FRONT_ETC = CONTROL_ROOT + "/etc"
 # Hard per-uid limits (RLIMIT_NPROC is counted per REAL uid; uid 0 is exempt in the init user namespace, so control is budgeted by the
 # pod pids limit instead). sshd inherits the operator limits; operator sessions inherit them from sshd and cannot raise them.
-OP_NPROC = 16          # per operator uid: 4 relays x (sshd session + sh + hoss-front client) = 12, +4 headroom
+# RLIMIT_NPROC counts ALL processes of a REAL uid system-wide (every pod/container on the node), not per container. The frontend operator
+# uid is the SAME uid as that identity's backend operator, so backend work (hard limit BACKEND_NPROC) shares one counter with the
+# frontend session tasks. The frontend limit must therefore cover backend tasks + frontend tasks, otherwise ordinary backend work blocks
+# new SSH sessions. Frontend tasks stay structurally bounded (sshd MaxSessions 4, fixed ForceCommand client, broker cap MAX_PER_PEER, pod
+# pids limit 256), so the larger uid limit does not let the front consume more than FRONT_TASKS_PER_IDENTITY per identity.
+BACKEND_NPROC = 64                             # equals hoss-backend-entry's default HOSS_OP_NPROC (checked by test)
+FRONT_TASKS_PER_IDENTITY = MAX_PER_PEER * 3    # 4 relays x (sshd session + sh + hoss-front client) = 12
+FRONT_NPROC_SLACK = 4
+OP_NPROC = BACKEND_NPROC + FRONT_TASKS_PER_IDENTITY + FRONT_NPROC_SLACK   # 80, shared counter with the backend
 OP_NOFILE = 64
 TRANSPORT_NPROC = 40   # uid 19001, shared by all relays: 8 identities x 4 relays = 32 transports, +8 headroom
 TRANSPORT_NOFILE = 64
+
+
+def nproc_accounting(backend_tasks, front_sessions, front_limit=None, backend_limit=None):
+    """Pure accounting of the shared per-uid counter: (can_open_one_more_session, backend_headroom_left).
+    The kernel admits a front fork only while the uid's total task count (backend + front) is below the front limit."""
+    fl = OP_NPROC if front_limit is None else front_limit
+    bl = BACKEND_NPROC if backend_limit is None else backend_limit
+    front_now = front_sessions * 3
+    can_open = front_sessions < MAX_PER_PEER and backend_tasks + front_now + 3 <= fl
+    return can_open, bl - (backend_tasks + front_now)
 
 
 def limits_pre(nproc, nofile):
