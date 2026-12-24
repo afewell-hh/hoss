@@ -205,6 +205,87 @@ def check_limits(rec, uid, nproc, nofile):
     return {"uid": rec["uid"], "nproc": rec["nproc"], "nofile": rec["nofile"]}
 
 
+READY_BUDGET = 60             # unchanged from the default fixture
+READY_STEP = 1
+READY_ATTEMPT_TIMEOUT = 20
+CONTAINER_STATES = ("running", "exited", "created", "paused", "restarting", "dead", "removing")
+REFUSALS = ("busy", "identities", "denied", "spawn_failed")
+REFUSAL_RE = re.compile(rb"hoss-front: refused \(([a-z_]{1,39})\)")
+
+
+def classify_attempt(rc, out, err):
+    """One completed readiness attempt -> (fixed code, admitted-client-marker-seen). Success needs rc 0 AND exactly the op2 identity.
+    rc 255 / other nonzero codes are NOT interpreted as authentication or relay results. Raw bytes are never returned."""
+    marker = any(l.startswith(PREFIX.encode()) for l in err.split(b"\n"))
+    if rc == 0:
+        return ("ok" if out.strip() == b"op2" else "unexpected_output"), marker
+    m = REFUSAL_RE.search(err)
+    if m:
+        why = m.group(1).decode()
+        return ("refused_" + why if why in REFUSALS else "refused_other"), marker
+    if b"hoss-front: broker unavailable" in err:
+        return "broker_unavailable", marker
+    if rc == 255:
+        return "ssh_error_unclassified", marker
+    return "nonzero_exit", marker
+
+
+def run_readiness(probe, front_status, backend_status, transport_seen, now, sleep, budget, step):
+    """Bounded readiness poll. probe() -> (rc, stdout_bytes, stderr_bytes); the status/transport callables return a state, None, or raise.
+    Returns a sanitized summary: fixed codes, integers and enumerated states only (never raw output or exception text)."""
+    ev = {"v": 1, "stage": "poll", "attempts": 0, "outcomes": {}, "last": None, "client_marker": "unknown", "front": "unknown",
+          "backend": "unknown", "transport_record": "unknown", "outcome": "unknown", "reason": "not_run"}
+    end, completed, marker = now() + budget, 0, False
+    while True:
+        ev["attempts"] += 1
+        code = None
+        try:
+            res = probe()
+        except subprocess.TimeoutExpired:           # must precede SubprocessError
+            code = "timeout"
+        except (OSError, subprocess.SubprocessError, ValueError):
+            code = "exec_error"
+        if code is None:
+            if not (isinstance(res, tuple) and len(res) == 3 and type(res[0]) is int and isinstance(res[1], bytes) and isinstance(res[2], bytes)):
+                code = "exec_error"
+            else:
+                completed += 1
+                code, m = classify_attempt(*res)
+                marker = marker or m
+        ev["outcomes"][code] = ev["outcomes"].get(code, 0) + 1
+        ev["last"] = code
+        if code == "ok" or now() >= end:
+            break
+        sleep(step)
+    ev["stage"] = "diagnose"
+
+    def state(fn):
+        try:
+            v = fn()
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return "unknown"
+        return v if v in CONTAINER_STATES else "unknown"
+    ev["front"], ev["backend"] = state(front_status), state(backend_status)
+    ev["client_marker"] = "yes" if marker else ("no" if completed else "unknown")
+    if ev["front"] == "running":                    # never query an exec on a container that is not known to be running
+        try:
+            t = transport_seen()
+        except (OSError, subprocess.SubprocessError, ValueError):
+            t = None
+        ev["transport_record"] = "yes" if t is True else ("no" if t is False else "unknown")
+    last = ev["last"]
+    if last == "ok":
+        ev["outcome"], ev["reason"] = "success", "ok"
+    elif last.startswith("refused_") or last == "broker_unavailable":
+        ev["outcome"], ev["reason"] = "refusal", last
+    elif last == "timeout":
+        ev["outcome"], ev["reason"] = "timeout", last
+    else:
+        ev["outcome"], ev["reason"] = "unknown", last
+    ev["stage"] = "done"
+    return ev
+
+
 def broker_constants():
     spec = importlib.util.spec_from_file_location("limits_broker_consts", os.path.join(JB, "hoss_broker.py"))
     m = importlib.util.module_from_spec(spec)
@@ -283,6 +364,28 @@ class LimitsRuntime(F.FrontRuntime):
             cls.ev["context"] = {"ok": False, "reason": str(e)}      # fixed codes only
             raise
         cls.ev["claims"] = "preexec-only; instrumented image; component-only; not installed; no post-exec or all-state claim"
+
+    def _await_ready(self):
+        """Same positive readiness condition and same 60 s / 20 s-per-attempt bounds as the default, plus a sanitized summary."""
+        cls = type(self)
+        front, be = cls.front, cls.be
+
+        def probe():
+            r = self.ssh(2, "id -un", timeout=READY_ATTEMPT_TIMEOUT)
+            return r.returncode, r.stdout, r.stderr
+
+        def status(name):
+            r = F.sh("docker", "inspect", "--format", "{{.State.Status}}", name, timeout=30)
+            return r.stdout.decode("utf-8", "replace").strip() if r.returncode == 0 else None
+
+        def transport():
+            r = F.sh("docker", "exec", front, "sh", "-c", "test -s %s && echo Y || echo N" % EVIDENCE_PATH, timeout=30)
+            return {b"Y": True, b"N": False}.get(r.stdout.strip()) if r.returncode == 0 else None
+
+        res = run_readiness(probe, lambda: status(front), lambda: status(be), transport,
+                            now=time.monotonic, sleep=time.sleep, budget=READY_BUDGET, step=READY_STEP)
+        cls.ev["readiness"] = res
+        self.assertTrue(res["outcome"] == "success", "front/backend did not become ready (sanitized readiness summary in evidence)")
 
     def test_limits_measurement(self):
         cls = type(self)
@@ -659,6 +762,142 @@ class LimitsLogic(unittest.TestCase):
         out = json.load(open(evp))
         self.assertEqual(out["cleanup"]["containers_left"], [])
         self.assertEqual(out["scope"], SCOPE)
+
+    # ---- readiness summary (Docker-free: probes are fakes, the clock is a counter) --------------------------------------------------------
+    def ready(self, results, front="running", backend="running", transport=True, budget=3):
+        """results: list of probe outcomes (tuple, or an exception instance to raise); the last one repeats."""
+        clock, seq, calls = [0], list(results), []
+
+        def probe():
+            calls.append(1)
+            v = seq.pop(0) if len(seq) > 1 else seq[0]
+            if isinstance(v, BaseException):
+                raise v
+            return v
+
+        def st(v):
+            def f():
+                if isinstance(v, BaseException):
+                    raise v
+                return v
+            return f
+        ev = run_readiness(probe, st(front), st(backend), st(transport), now=lambda: clock[0],
+                           sleep=lambda s: clock.__setitem__(0, clock[0] + s), budget=budget, step=1)
+        return ev, len(calls)
+
+    def test_readiness_success_needs_rc_zero_and_exact_op2(self):
+        ev, n = self.ready([(0, b"op2\n", PREFIX.encode() + b"{}\n")])
+        self.assertEqual((n, ev["outcome"], ev["reason"], ev["stage"], ev["client_marker"], ev["transport_record"]),
+                         (1, "success", "ok", "done", "yes", "yes"))
+        self.assertEqual((ev["front"], ev["backend"]), ("running", "running"))
+        for res, code in (((1, b"op2\n", b""), "nonzero_exit"), ((255, b"op2\n", b""), "ssh_error_unclassified"),
+                          ((0, b"op1\n", b""), "unexpected_output"), ((0, b"", b""), "unexpected_output")):
+            with self.subTest(code):
+                ev, n = self.ready([res])
+                self.assertEqual(ev["outcome"], "unknown")
+                self.assertEqual(ev["last"], code)
+                self.assertEqual(n, 4)                                  # budget 3, step 1: bounded, then stop (never an endless poll)
+
+    def test_readiness_known_refusals_timeouts_and_unclassified_rc_are_distinct(self):
+        for err, code, outcome in ((b"hoss-front: refused (busy)\n", "refused_busy", "refusal"),
+                                   (b"hoss-front: refused (spawn_failed)\n", "refused_spawn_failed", "refusal"),
+                                   (b"hoss-front: refused (weird_x)\n", "refused_other", "refusal"),
+                                   (b"hoss-front: broker unavailable\n", "broker_unavailable", "refusal"),
+                                   (b"Permission denied (publickey).\n", "ssh_error_unclassified", "unknown")):
+            with self.subTest(code):
+                ev, _n = self.ready([(75 if "busy" in code else 255 if outcome == "unknown" else 78, b"", err)])
+                self.assertEqual((ev["outcome"], ev["last"]), (outcome, code))
+        ev, _n = self.ready([subprocess.TimeoutExpired("x", 20)])
+        self.assertEqual((ev["outcome"], ev["reason"], ev["client_marker"]), ("timeout", "timeout", "unknown"))   # nothing completed: marker unknown
+        ev, _n = self.ready([OSError("RAWSECRETMARKER9")])
+        self.assertEqual((ev["outcome"], ev["reason"]), ("unknown", "exec_error"))
+        self.assertNotIn("RAWSECRETMARKER9", json.dumps(ev))
+
+    def test_readiness_unexpected_probe_shapes_are_fixed_failures(self):
+        for bad in (None, "op2", (0, "op2", b""), (0, b"op2", None), (True, b"op2\n", b""), (0, b"op2"), [0, b"op2\n", b""]):
+            with self.subTest(repr(bad)):
+                ev, _n = self.ready([bad])
+                self.assertEqual((ev["outcome"], ev["last"]), ("unknown", "exec_error"))
+
+    def test_readiness_recovers_and_counts_every_attempt(self):
+        ev, n = self.ready([(255, b"", b""), subprocess.TimeoutExpired("x", 20), (0, b"op2\n", b"")], budget=10)
+        self.assertEqual((n, ev["outcome"], ev["attempts"]), (3, "success", 3))
+        self.assertEqual(ev["outcomes"], {"ssh_error_unclassified": 1, "timeout": 1, "ok": 1})
+
+    def test_readiness_unknown_state_is_never_guessed(self):
+        ev, _n = self.ready([(0, b"op2\n", b"")], front=OSError("x"), backend="bogus-state", transport=True)
+        self.assertEqual((ev["front"], ev["backend"], ev["transport_record"]), ("unknown", "unknown", "unknown"))   # no exec on unknown front
+        ev, _n = self.ready([(0, b"op2\n", b"")], front="exited", transport=True)
+        self.assertEqual((ev["front"], ev["transport_record"]), ("exited", "unknown"))
+        for t, want in ((None, "unknown"), (False, "no"), (OSError("x"), "unknown"), ("yes", "unknown")):
+            with self.subTest(repr(t)):
+                ev, _n = self.ready([(0, b"op2\n", b"")], transport=t)
+                self.assertEqual(ev["transport_record"], want)
+        ev, _n = self.ready([(0, b"op2\n", b"")])
+        self.assertEqual(ev["client_marker"], "no")                      # completed attempts but no admitted-client marker seen
+
+    def test_readiness_summary_is_sanitized_and_enumerated(self):
+        marker = b"RAWSECRETMARKER9"
+        ev, _n = self.ready([(1, marker, PREFIX.encode() + marker + b"\nhoss-front: refused (" + marker + b")\n")])
+        blob = json.dumps(ev)
+        self.assertNotIn(marker.decode(), blob)
+        self.assertEqual(set(ev), {"v", "stage", "attempts", "outcomes", "last", "client_marker", "front", "backend",
+                                   "transport_record", "outcome", "reason"})
+        self.assertTrue(all(type(v) is int for v in ev["outcomes"].values()))
+        self.assertIn(ev["outcome"], ("success", "refusal", "timeout", "unknown"))
+
+    def test_limits_await_ready_records_evidence_and_fails_with_a_fixed_message(self):
+        import sys
+        from unittest import mock
+        mod = sys.modules[__name__]
+        T = self.mkcls("run-ready-abcdef12")
+        inst = T("test_limits_measurement")
+        calls = []
+
+        def fsh(*a, **k):
+            calls.append(a)
+            r = subprocess.CompletedProcess(a, 0)
+            r.stdout = b"running\n" if a[1] == "inspect" else b"Y\n"
+            return r
+        ok = subprocess.CompletedProcess([], 0, b"op2\n", b"")
+        with mock.patch.object(F, "sh", fsh), mock.patch.object(T, "ssh", lambda self, *a, **k: ok), mock.patch.object(time, "sleep", lambda s: None):
+            inst._await_ready()
+        self.assertEqual((T.ev["readiness"]["outcome"], T.ev["readiness"]["transport_record"]), ("success", "yes"))
+        bad = subprocess.CompletedProcess([], 0, b"op1 RAWSECRETMARKER9\n", b"")
+        with mock.patch.object(F, "sh", fsh), mock.patch.object(T, "ssh", lambda self, *a, **k: bad), mock.patch.object(time, "sleep", lambda s: None), \
+                mock.patch.object(mod, "READY_BUDGET", 0):
+            with self.assertRaises(AssertionError) as cm:
+                inst._await_ready()
+        self.assertNotIn("RAWSECRETMARKER9", str(cm.exception) + json.dumps(T.ev["readiness"]))
+        self.assertEqual((T.ev["readiness"]["attempts"], T.ev["readiness"]["last"], T.ev["readiness"]["outcome"]), (1, "unexpected_output", "unknown"))
+        self.assertTrue(all(a[0] == "docker" and a[1] in ("inspect", "exec") for a in calls))        # owned-fixture queries only
+
+    def test_default_fixture_readiness_is_unchanged_and_bounds_are_not_enlarged(self):
+        import inspect
+        src = inspect.getsource(F.FrontRuntime._await_ready)
+        for needle in ('+ 60', 'self.ssh(2, "id -un", timeout=20).stdout.strip() == b"op2"', "time.sleep(1)"):
+            self.assertIn(needle, src)
+        self.assertIsNot(LimitsRuntime._await_ready, F.FrontRuntime._await_ready)
+        self.assertEqual((READY_BUDGET, READY_STEP, READY_ATTEMPT_TIMEOUT), (60, 1, 20))
+
+    def test_failed_setup_after_arming_keeps_readiness_evidence_and_cleans_only_owned_objects(self):
+        import tempfile
+        from unittest import mock
+        T = self.mkcls("run-armed-abcdef12")
+        T.CLEANUP_ARMED = True
+        T.created = {("container", T.front), ("network", T.net)}
+        T.ev["readiness"] = {"v": 1, "outcome": "unknown", "reason": "unexpected_output"}
+        shc = []
+        evp = tempfile.mktemp(prefix="limits-ev-")
+        self.addCleanup(lambda: os.path.exists(evp) and os.unlink(evp))
+        with mock.patch.object(F, "sh", lambda *a, **k: shc.append(a)), mock.patch.object(F, "qc", lambda *a, **k: []), \
+                mock.patch.dict(os.environ, {"HOSS_LIMITS_EVIDENCE": evp}):
+            T._cleanup()
+        out = json.load(open(evp))
+        self.assertEqual(out["readiness"]["reason"], "unexpected_output")
+        self.assertEqual(out["outcome"], "fail")                          # setup never completed
+        self.assertEqual(shc, [("docker", "network", "rm", T.net)])       # only recorded non-container objects; containers come from the label list
+        self.assertEqual(out["cleanup"]["containers_left"], [])
 
     def test_names_derive_from_the_run_id_with_no_shared_prefix(self):
         A, B = self.mkcls("run-aaaa-abcdef12"), self.mkcls("run-bbbb-abcdef12")

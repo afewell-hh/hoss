@@ -339,6 +339,10 @@ class FrontRuntime(unittest.TestCase):
                "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "256m", "-v", f"{cls.vol_ctl}:/run/hoss", "-v", f"{cls.vol_bnd}:/run/hoss/bundle:ro", cls.image, timeout=60)
         self.assertEqual(r.returncode, 0, "front container failed to start (name collision or docker error); nothing foreign was removed")
         cls.created.add(("container", cls.front))
+        self._await_ready()
+
+    def _await_ready(self):
+        """Hook (derived diagnostics may replace it). Default: unchanged original behaviour."""
         end = time.monotonic() + 60
         while time.monotonic() < end:          # ready = authentication sshd listening AND a real relayed request succeeds
             if self.ssh(2, "id -un", timeout=20).stdout.strip() == b"op2":

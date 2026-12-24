@@ -1135,7 +1135,13 @@ class LimitsDiagnosticRegistration(unittest.TestCase):
                 "test_wrong_or_missing_version_is_refused", "test_rejected_raw_bytes_never_reach_the_exception_or_its_chain",
                 "test_context_digests_cover_all_six_inputs_and_only_two_change", "test_context_proof_refuses_unintended_states",
                 "test_refused_preflight_makes_no_docker_call_and_writes_sanitized_evidence",
-                "test_clear_preflight_arms_cleanup_for_this_run_only_including_the_bundle_volume"}
+                "test_clear_preflight_arms_cleanup_for_this_run_only_including_the_bundle_volume",
+                "test_readiness_success_needs_rc_zero_and_exact_op2",
+                "test_readiness_known_refusals_timeouts_and_unclassified_rc_are_distinct",
+                "test_readiness_unknown_state_is_never_guessed", "test_readiness_summary_is_sanitized_and_enumerated",
+                "test_limits_await_ready_records_evidence_and_fails_with_a_fixed_message",
+                "test_default_fixture_readiness_is_unchanged_and_bounds_are_not_enlarged",
+                "test_failed_setup_after_arming_keeps_readiness_evidence_and_cleans_only_owned_objects"}
 
     @staticmethod
     def _flat(suite):
