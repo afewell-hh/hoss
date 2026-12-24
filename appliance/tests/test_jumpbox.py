@@ -1164,7 +1164,8 @@ class LimitsDiagnosticRegistration(unittest.TestCase):
         here = os.path.dirname(os.path.abspath(__file__))
         code = ("import json, sys; sys.path[:0] = [%r, %r]\n"
                 "import test_jumpbox_front_runtime as F, test_jumpbox_limits_runtime as L\n"
-                "print(json.dumps([F.ON, L.ON, bool(F.FrontRuntime.__unittest_skip__), bool(L.LimitsRuntime.__unittest_skip__)]))\n"
+                "print(json.dumps([F.ON, L.ON, bool(getattr(F.FrontRuntime, '__unittest_skip__', False)), "
+                "bool(getattr(L.LimitsRuntime, '__unittest_skip__', False))]))\n"
                 % (here, os.path.dirname(here)))
         e = {k: v for k, v in os.environ.items() if k not in ("HOSS_FRONT_RUNTIME", "HOSS_LIMITS_RUNTIME")}
         e.update(env)

@@ -667,9 +667,33 @@ class LimitsLogic(unittest.TestCase):
         self.assertFalse(set(na) & set(nb))
         self.assertTrue(all("run-aaaa-abcdef12" in n for n in na))
         self.assertEqual(A.lbl, "hossjb-front=run-aaaa-abcdef12")
-        os.environ.pop(RUN_ID_ENV, None)
-        gen = LimitsRuntime._new_run_id.__func__(type("G", (LimitsRuntime,), {}))
+        from unittest import mock
+        with mock.patch.dict(os.environ):            # restores the caller's environment (incl. a preexisting run id) on every path
+            os.environ.pop(RUN_ID_ENV, None)
+            gen = LimitsRuntime._new_run_id.__func__(type("G", (LimitsRuntime,), {}))
         self.assertRegex(gen, RUN_ID_RE.pattern)
+
+    def test_caller_run_id_environment_is_restored_whether_preexisting_or_absent_and_on_exceptions(self):
+        from unittest import mock
+        before = os.environ.get(RUN_ID_ENV)
+        try:
+            os.environ[RUN_ID_ENV] = "caller-run-id-abcdef12"          # preexisting id must survive the generated-id check
+            self.test_names_derive_from_the_run_id_with_no_shared_prefix()
+            self.assertEqual(os.environ.get(RUN_ID_ENV), "caller-run-id-abcdef12")
+            os.environ.pop(RUN_ID_ENV, None)                          # absent id must stay absent (nothing leaked in)
+            self.test_names_derive_from_the_run_id_with_no_shared_prefix()
+            self.assertNotIn(RUN_ID_ENV, os.environ)
+            os.environ[RUN_ID_ENV] = "caller-run-id-abcdef12"          # restoration also holds when the body raises
+            with self.assertRaises(RuntimeError):
+                with mock.patch.dict(os.environ):
+                    os.environ.pop(RUN_ID_ENV, None)
+                    raise RuntimeError("boom")
+            self.assertEqual(os.environ.get(RUN_ID_ENV), "caller-run-id-abcdef12")
+        finally:
+            if before is None:
+                os.environ.pop(RUN_ID_ENV, None)
+            else:
+                os.environ[RUN_ID_ENV] = before
 
 
 if __name__ == "__main__":
