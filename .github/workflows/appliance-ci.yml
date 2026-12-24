@@ -22,6 +22,11 @@ on:
         required: false
         default: false
         type: boolean
+      limits_runtime:
+        description: Measure private client and transport limits in the uninstalled test fixture
+        required: false
+        default: false
+        type: boolean
       front_runtime:
         description: Run bounded uninstalled production frontend image SSH diagnostic
         required: false
@@ -290,6 +295,96 @@ jobs:
           path: ${{ runner.temp }}/hoss-backend-runtime.json
           if-no-files-found: warn
           retention-days: 3
+  jumpbox-limits-runtime:
+    name: jumpbox private limits diagnostic
+    if: github.event_name == 'workflow_dispatch' && inputs.limits_runtime
+    needs: appliance-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HOSS_LIMITS_RUN_ID: limits-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install frontend fixture tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml jq openssh-client util-linux
+          python3 --version
+          docker version
+          git rev-parse HEAD
+      - name: Measure only the admitted client and confined transport
+        working-directory: appliance/tests
+        env:
+          HOSS_LIMITS_RUNTIME: '1'
+          HOSS_LIMITS_EVIDENCE: ${{ runner.temp }}/limits.json
+          HOSS_BROKER_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_JUMPBOX_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          TMPDIR: ${{ runner.temp }}/limits-work
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 "$TMPDIR"
+          timeout --kill-after=30s 660s python3 - <<'PYTHON'
+          import os, pathlib, unittest
+          from test_jumpbox_limits_runtime import LimitsRuntime
+
+          class Measured(LimitsRuntime):
+              @classmethod
+              def _preflight(cls):
+                  super()._preflight()
+                  if not cls.CLEANUP_ARMED:
+                      raise RuntimeError("cleanup not armed")
+                  (pathlib.Path(os.environ["TMPDIR"]) / cls.run_id).touch(exist_ok=False)
+
+          suite = unittest.defaultTestLoader.loadTestsFromTestCase(Measured)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.testsRun != 1 or result.skipped:
+              raise SystemExit(1)
+          PYTHON
+          jq -e --arg run "$HOSS_LIMITS_RUN_ID" --arg sha "$GITHUB_SHA" '
+            .source.sha == $sha and .source.sha_check == "matched" and .run_id == $run and .preflight.ok == true and
+            .tests == {"test_limits_measurement":"pass"} and .outcome == "pass" and
+            .limits.ok == true' "$HOSS_LIMITS_EVIDENCE"
+      - name: Independently remove and verify only resources with the armed run label
+        if: always()
+        timeout-minutes: 3
+        run: |
+          set -uo pipefail
+          work="$RUNNER_TEMP/limits-work"
+          label="label=hossjb-front=$HOSS_LIMITS_RUN_ID"
+          failed=0
+          if [[ -f "$work/$HOSS_LIMITS_RUN_ID" ]]; then
+            for kind in container network volume image; do
+              list=(timeout 10 docker "$kind" ls -q --filter "$label")
+              if [[ "$kind" == container ]]; then list+=(-a); fi
+              if ids=$("${list[@]}"); then
+                if [[ -n "$ids" ]]; then
+                  flags=()
+                  if [[ "$kind" == container ]]; then flags=(-f -v); fi
+                  sort -u <<< "$ids" | xargs -r timeout 25 docker "$kind" rm "${flags[@]}" || failed=1
+                fi
+              else
+                failed=1
+              fi
+              left=$("${list[@]}") && [[ -z "$left" ]] || failed=1
+            done
+          else
+            echo "No successful preflight recorded. Docker cleanup disarmed."
+            failed=1
+          fi
+          rm -rf -- "$work" || failed=1
+          [[ ! -e "$work" && "$failed" == 0 ]]
+      - name: Retain sanitized limits evidence
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-limits-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/limits.json
+          if-no-files-found: error
+          retention-days: 3
+
   jumpbox-front-runtime:
     name: jumpbox frontend component diagnostic
     if: github.event_name == 'workflow_dispatch' && inputs.front_runtime
