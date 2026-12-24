@@ -21,6 +21,7 @@ import io
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -59,6 +60,87 @@ def alive(pid):
 
 class _Deadline(Exception):
     pass
+
+
+PKG_DB = "/lib/apk/db/installed"
+PKG_DB_CAP = 2 * 1024 * 1024          # bytes read at most (+1 to detect oversize)
+PKG_TIMEOUT = 20
+PKG_REQUIRED = ("openssh-server", "openssh-client-default", "python3")
+PKG_ALLOW = frozenset(PKG_REQUIRED + ("openssh-client-common", "openssh-keygen", "openssh-server-common", "openssh-sftp-server"))
+_PKG_VER = re.compile(r"[0-9][0-9A-Za-z._+~-]{0,63}")
+_PKG_ARCH = re.compile(r"[a-z0-9_]{1,16}")
+_IMG_ID = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+class PackageEvidenceError(Exception):
+    """Sanitized: the message is a fixed phrase, never raw package-db or docker output."""
+
+
+def parse_apk_installed(data):
+    """Strictly parse an apk `installed` database (bytes). Returns {name: {"version", "arch"}} for allowlisted packages ONLY; every other
+    record is ignored and never emitted. Raises PackageEvidenceError on oversize/non-ASCII/control bytes, a malformed or duplicated
+    allowlisted record (ambiguous), or a missing required package."""
+    if len(data) > PKG_DB_CAP:
+        raise PackageEvidenceError("package database oversized")
+    if not data.strip():
+        raise PackageEvidenceError("package database empty")
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        raise PackageEvidenceError("package database not ASCII")
+    if any(ord(c) < 9 or (13 < ord(c) < 32) or ord(c) == 127 for c in text):
+        raise PackageEvidenceError("package database contains control bytes")
+    out = {}
+    for rec in text.replace("\r", "").split("\n\n"):
+        f, names = {}, []
+        for line in rec.split("\n"):
+            if len(line) >= 2 and line[1] == ":" and line[0] in "PVA":
+                if line[0] == "P":
+                    names.append(line[2:])
+                elif line[0] in f:
+                    f[line[0]] = None                      # duplicated field: poison, rejected below if the record is allowlisted
+                else:
+                    f[line[0]] = line[2:]
+        if not any(n in PKG_ALLOW for n in names):
+            continue
+        if len(names) != 1:
+            raise PackageEvidenceError("ambiguous package record")
+        n = names[0]
+        v, a = f.get("V"), f.get("A")
+        if not (isinstance(v, str) and _PKG_VER.fullmatch(v) and isinstance(a, str) and _PKG_ARCH.fullmatch(a)):
+            raise PackageEvidenceError("malformed package record")
+        if n in out:
+            raise PackageEvidenceError("ambiguous package record")
+        out[n] = {"version": v, "arch": a}
+    if any(r not in out for r in PKG_REQUIRED):
+        raise PackageEvidenceError("required package missing")
+    return out
+
+
+def capture_package_evidence(run, container, image_id, base_ref, source_sha):
+    """run(argv, timeout) -> CompletedProcess-like (returncode, stdout bytes). Bounded local reads inside the ALREADY RUNNING owned front
+    container only (no extra container, no network). The receipt is bound to the exact image id the container was started from.
+    Emits allowlisted names/versions/arch plus the binding ids; raises PackageEvidenceError (sanitized) otherwise."""
+    if not _IMG_ID.fullmatch(image_id or ""):
+        raise PackageEvidenceError("front image id unavailable or malformed")
+
+    def go(argv):
+        try:
+            r = run(argv, PKG_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise PackageEvidenceError("package evidence read timed out")
+        except (OSError, subprocess.SubprocessError):
+            raise PackageEvidenceError("package evidence read failed")
+        if r.returncode != 0:
+            raise PackageEvidenceError("package evidence read failed")
+        return r.stdout
+    got = go(["docker", "inspect", "--format", "{{.Image}}", container]).decode("ascii", "replace").strip()
+    if not _IMG_ID.fullmatch(got):
+        raise PackageEvidenceError("container image id malformed")
+    if got != image_id:
+        raise PackageEvidenceError("container is not running the recorded front image")
+    pk = parse_apk_installed(go(["docker", "exec", container, "head", "-c", str(PKG_DB_CAP + 1), PKG_DB]))
+    return {"front_image_id": image_id, "base_ref": base_ref, "source_sha": source_sha, "packages": {k: pk[k] for k in sorted(pk)}}
 
 
 def remove_owned_containers(list_owned, rm):
@@ -350,6 +432,19 @@ class FrontRuntime(unittest.TestCase):
         self.assertEqual(r.returncode, 0, "front container failed to start (name collision or docker error); nothing foreign was removed")
         cls.created.add(("container", cls.front))
         self._await_ready()
+        self._ensure_packages()
+
+    def _ensure_packages(self):
+        """Once per run: installed package evidence from the owned front container, bound to its exact image id, base and source."""
+        cls = type(self)
+        if "packages" in cls.ev:
+            return
+        try:
+            cls.ev["packages"] = capture_package_evidence(lambda a, t: sh(*a, timeout=t), cls.front, cls.ev.get("front_image_id"),
+                                                          BASE, cls.ev["source"]["sha"])
+        except PackageEvidenceError as e:
+            cls.ev["packages_error"] = str(e)
+            self.fail(f"package evidence: {e}")
 
     def _await_ready(self):
         """Hook (derived diagnostics may replace it). Default: unchanged original behaviour."""

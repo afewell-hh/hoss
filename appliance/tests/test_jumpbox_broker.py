@@ -951,6 +951,89 @@ class FrontHarnessBookkeeping(unittest.TestCase):
         self.assertNotIn("hossjb-front-foreign", removed)
         self.assertEqual(self.F.remove_owned_containers(lambda: [], removed.append), 0)
 
+    # ---- installed package evidence (D9), Docker-free
+    IMGID = "sha256:" + "a" * 64
+
+    @staticmethod
+    def apkdb(**over):
+        recs = {"openssh-server": ("10.0_p1-r9", "x86_64"), "openssh-client-default": ("10.0_p1-r9", "x86_64"),
+                "python3": ("3.12.11-r0", "x86_64"), "busybox": ("1.37.0-r9", "x86_64")}
+        recs.update(over)
+        return "\n".join(f"C:Q1xx\nP:{n}\nV:{v}\nA:{a}\nS:1\n" for n, (v, a) in recs.items() if v is not None).encode()
+
+    def run_factory(self, db, image=None, calls=None, exc=None, rc=0):
+        class R:
+            def __init__(s, out, rc=0): s.stdout, s.returncode = out, rc
+        def run(argv, timeout):
+            if calls is not None:
+                calls.append((argv, timeout))
+            if exc:
+                raise exc
+            if argv[1] == "inspect":
+                return R((image or self.IMGID).encode() + b"\n", rc)
+            return R(db, rc)
+        return run
+
+    def cap(self, db, **kw):
+        return self.F.capture_package_evidence(self.run_factory(db, **kw), "front-c", self.IMGID, "base@sha256:" + "b" * 64, "c" * 40)
+
+    def test_package_evidence_success_binds_ids_and_emits_only_allowlisted(self):
+        calls = []
+        ev = self.cap(self.apkdb(), calls=calls)
+        self.assertEqual(sorted(ev["packages"]), ["openssh-client-default", "openssh-server", "python3"])   # busybox never emitted
+        self.assertEqual(ev["packages"]["python3"], {"version": "3.12.11-r0", "arch": "x86_64"})
+        self.assertEqual((ev["front_image_id"], ev["source_sha"]), (self.IMGID, "c" * 40))
+        self.assertTrue(ev["base_ref"].startswith("base@"))
+        self.assertNotIn("busybox", repr(ev))
+        # bounded local reads in the existing container only; every call has a timeout
+        self.assertTrue(all(a[0] == "docker" for a, _ in calls))
+        self.assertTrue(all(t == self.F.PKG_TIMEOUT for _, t in calls))
+        self.assertEqual([a[1] for a, _ in calls], ["inspect", "exec"])
+        self.assertNotIn("run", [a[1] for a, _ in calls])
+        self.assertIn(str(self.F.PKG_DB_CAP + 1), calls[1][0])
+
+    def expect_err(self, **kw):
+        db = kw.pop("db", self.apkdb())
+        with self.assertRaises(self.F.PackageEvidenceError) as c:
+            self.cap(db, **kw)
+        self.assertNotIn("SECRET", str(c.exception))
+        return str(c.exception)
+
+    def test_package_evidence_fails_on_missing_ambiguous_malformed_oversized_timeout(self):
+        self.expect_err(db=self.apkdb(python3=(None, None)))                                   # required missing
+        self.assertIn("ambiguous", self.expect_err(db=self.apkdb() + b"\nP:python3\nV:3.12.1-r0\nA:x86_64\n"))
+        self.assertIn("ambiguous", self.expect_err(db=b"P:python3\nP:openssh-server\nV:1\nA:x86_64\n\n" + self.apkdb()))
+        for bad in ("", "x y", "1;rm", "1" * 80):
+            self.assertIn("malformed", self.expect_err(db=self.apkdb(python3=(bad, "x86_64")) if bad else b"P:python3\nA:x86_64\n\n" + self.apkdb(python3=(None, None))), bad)
+        self.assertIn("malformed", self.expect_err(db=self.apkdb(python3=("3.12-r0", "X86 64"))))
+        self.assertIn("malformed", self.expect_err(db=self.apkdb() + b"\nP:openssh-keygen\nV:1\nV:2\nA:x86_64\n"))
+        self.assertIn("oversized", self.expect_err(db=b"x" * (self.F.PKG_DB_CAP + 1)))
+        self.assertIn("empty", self.expect_err(db=b"  \n"))
+        self.assertIn("ASCII", self.expect_err(db=self.apkdb() + "\nP:x\nV:é\n".encode()))
+        self.assertIn("control", self.expect_err(db=self.apkdb() + b"\nP:x\x00\n"))
+        self.assertIn("timed out", self.expect_err(exc=subprocess.TimeoutExpired("docker", 20)))
+        self.assertIn("failed", self.expect_err(exc=OSError("SECRET path")))
+        self.assertIn("failed", self.expect_err(rc=1))
+
+    def test_package_evidence_exact_image_binding(self):
+        self.assertIn("recorded front image", self.expect_err(image="sha256:" + "d" * 64))
+        self.assertIn("malformed", self.expect_err(image="not-an-id SECRET"))
+        for bad in (None, "", "sha256:short"):
+            with self.assertRaises(self.F.PackageEvidenceError):
+                self.F.capture_package_evidence(self.run_factory(self.apkdb()), "c", bad, "b", "s")
+
+    def test_package_evidence_wiring_runs_after_ready_once_and_keeps_cleanup_and_limits(self):
+        s = open(self.F.__file__).read()
+        sf = s[s.index("    def start_front("):s.index("    def _await_ready(")]
+        self.assertLess(sf.index("self._await_ready()"), sf.index("self._ensure_packages()"))
+        ep = s[s.index("    def _ensure_packages("):s.index("    def _await_ready(")]
+        self.assertIn('if "packages" in cls.ev', ep)
+        self.assertIn('cls.ev.get("front_image_id")', ep)
+        self.assertIn("cls.ev[\"source\"][\"sha\"]", ep)
+        self.assertNotIn('"run"', ep)                                   # no extra containers
+        self.assertIn("remove_owned_containers(", s)                    # retained label-scoped cleanup
+        self.assertIn('["80", "80"]', s)                                # private limits assertion untouched
+
     def test_cleanup_has_no_generated_name_fallback_and_front_removal_requires_ownership(self):
         s = open(self.F.__file__).read()
         c = s[s.index("def _cleanup("):s.index("# ----", s.index("def _cleanup("))]
