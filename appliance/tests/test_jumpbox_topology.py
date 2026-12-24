@@ -140,7 +140,14 @@ case "$verb" in
   create) echo "SECRET $5 $3"; exit 0;;   # create secret generic NAME -n NS ...
   label) cat "$3"; echo "LABELS ${*:4}"; exit 0;;
   apply)
-    f=$2; [ -e "$S/fail_apply" ] && exit 1
+    f=$2
+    # attempt metadata is recorded BEFORE any injected failure so tests can prove which apply was actually tried
+    if grep -q '^kind: Service$' "$f"; then
+      asn=$(awk '/^kind: Service$/{s=1} s&&/^  name:/{print $2; exit}' "$f")
+      echo "$asn pods=$(grep -c '^kind: Pod$' "$f")" >> "$S/service_attempts"
+    fi
+    if head -n1 "$f" | grep -q "^SECRET hoss-front "; then echo attempt >> "$S/bundle_attempts"; fi
+    [ -e "$S/fail_apply" ] && exit 1
     if [ -e "$S/fail_apply_pod" ] && ! head -n1 "$f" | grep -q '^SECRET' && grep -q "$(cat "$S/fail_apply_pod")" "$f"; then exit 1; fi
     if [ -e "$S/fail_apply_front" ] && head -n1 "$f" | grep -q "^SECRET hoss-front "; then exit 1; fi
     case "$(head -n1 "$f")" in SECRET*) read -r _ ns nm < <(head -n1 "$f"); mkdir -p "$S/secrets/$ns"; grep -o "hoss.dev/bundle=[0-9a-f]*" "$f" | cut -d= -f2 > "$S/secrets/$ns/$nm"; exit 0;; esac
@@ -333,20 +340,58 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.svc_applies()[-1], "hjb-alice-20001 pods=0")
         self.assertEqual(open(pf).read().splitlines(), pod_applies)
 
+    def lines(self, name):
+        f = os.path.join(self.fake, name)
+        return open(f).read().splitlines() if os.path.exists(f) else []
+
     def test_failed_service_apply_blocks_publication(self):
+        # Removing the bundle makes current != desired, so topo_teardown_all withdraws BOTH Pods before the Service apply is rejected.
         self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
         shutil.rmtree(os.path.join(self.fake, "secrets"))                            # no routes published
         os.unlink(os.path.join(self.fake, "services", "hjb-bob-20002"))
         open(os.path.join(self.fake, "fail_apply_service"), "w").close()
+        a0, b0, c0 = len(self.lines("service_attempts")), len(self.lines("bundle_attempts")), len(self.lines("calls"))
         r = self.run_topo("topo_apply_all\n")
         self.assertNotEqual(r.returncode, 0)
+        # the intended fault was reached: the full rebuild (Pod+Service documents) was attempted once per identity and rejected
+        self.assertEqual(sorted(self.lines("service_attempts")[a0:]), ["hjb-alice-20001 pods=1", "hjb-bob-20002 pods=1"])
+        self.assertTrue([l for l in self.lines("calls")[c0:] if l.startswith("delete pod -n hoss-backend")])   # withdrawal happened first
         self.assertEqual(self.routes(), [])                                           # nothing published after the failure
+        self.assertEqual(self.lines("bundle_attempts")[b0:], [])                      # no bundle publication attempted
         self.assertNotIn("hjb-bob-20002", self.svc())
-        self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])
+        self.assertEqual(self.pods(), [])                                             # both Pods withdrawn, none re-created
         os.unlink(os.path.join(self.fake, "fail_apply_service"))
+        a1 = len(self.lines("service_attempts"))
         self.assertEqual(self.run_topo("topo_apply_all\n").returncode, 0)             # recovers
-        self.assertEqual(self.routes(), ["front-bundle"])                             # the single bundle Secret, published after recovery
+        self.assertEqual(sorted(self.lines("service_attempts")[a1:]), ["hjb-alice-20001 pods=1", "hjb-bob-20002 pods=1"])
+        self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])
         self.assertEqual(self.svc(), ["hjb-alice-20001", "hjb-bob-20002"])
+        self.assertEqual(self.routes(), ["front-bundle"])                             # the single bundle Secret, published after recovery
+        self.assertEqual(len(self.lines("bundle_attempts")) - b0, 1)                  # exactly one publication
+
+    def test_failed_service_only_repair_keeps_bundle_and_pods_then_retry_succeeds(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        os.unlink(os.path.join(self.fake, "services", "hjb-alice-20001"))            # Service lost; same-generation Pods and bundle intact
+        open(os.path.join(self.fake, "fail_apply_service"), "w").close()
+        a0, b0, p0 = len(self.lines("service_attempts")), len(self.lines("bundle_attempts")), self.lines("pod_applies")
+        r = self.run_topo("topo_apply_all\n")
+        self.assertNotEqual(r.returncode, 0)
+        # global fault: every identity's Service is attempted exactly once, as a Service-only document
+        self.assertEqual(sorted(self.lines("service_attempts")[a0:]), ["hjb-alice-20001 pods=0", "hjb-bob-20002 pods=0"])
+        self.assertEqual(self.lines("pod_applies"), p0)                               # no Pod churn
+        self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])
+        self.assertEqual(self.routes(), ["front-bundle"])                             # current bundle intact
+        self.assertEqual(self.lines("bundle_attempts")[b0:], [])                      # no new publication attempt
+        self.assertNotIn("hjb-alice-20001", self.svc())
+        os.unlink(os.path.join(self.fake, "fail_apply_service"))
+        a1 = len(self.lines("service_attempts"))
+        r = self.run_topo("topo_apply_all\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(self.lines("service_attempts")[a1:]), ["hjb-alice-20001 pods=0", "hjb-bob-20002 pods=0"])
+        self.assertEqual(self.svc(), ["hjb-alice-20001", "hjb-bob-20002"])
+        self.assertEqual(self.lines("pod_applies"), p0)                               # still no Pod churn
+        self.assertEqual(self.lines("bundle_attempts")[b0:], [])                      # still no new bundle publication
+        self.assertEqual(self.routes(), ["front-bundle"])
 
     def test_generation_mismatch_refused_without_any_mutation(self):
         self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
