@@ -2310,17 +2310,107 @@ class BrokerCollectorIntegration(unittest.TestCase):
         self.assertEqual(self.t.held(), 1)                      # held for good
         self.assertEqual([w[1:] for w in self.waits()], [(self.S, os.WNOHANG)] * 2)   # poll + one exact attempt; no generic wait
         self.assertEqual([w for w in self.waits() if w[2] == 0], [])
-        # later passes with the same stale peek: no retry of that generation, no generic wait, no spin
+        # a later pass is independent: a fresh peek of that number is an unrelated waitable child (no cross-pass blacklist),
+        # reaped by exact nonblocking wait WITHOUT crediting the old reservation
         self.events.clear()
-        self.run_reap(b, [self.S], lambda pid, opts: (_ for _ in ()).throw(AssertionError("wait on a lost generation")))
-        self.assertEqual(self.waits(), [])
+        self.run_reap(b, [self.S], lambda pid, opts: (pid, 0))
+        self.assertEqual([w[1:] for w in self.waits()], [(self.S, os.WNOHANG)])
         self.assertIsNone(res.exit_ok)
+        self.assertIsNotNone(res.poisoned)
+        self.assertEqual(self.t.held(), 1)
         # a missing generic child (unowned peek) yields once instead of spinning
         self.events.clear()
         def gone(pid, opts):
             raise ChildProcessError
         self.run_reap(b, [999], gone)
-        self.assertEqual([w[1:] for w in self.waits()], [(999, 0)])
+        self.assertEqual([w[1:] for w in self.waits()], [(999, os.WNOHANG)])
+
+    def lose(self, b, res_pid, phase):
+        """Reserve a supervisor and lose its status in `phase`: 'poll' (collector.poll, before any peek) or 'exact' (after the first peek)."""
+        res = self.sup(b, pid=res_pid)
+        n = {"n": 0}
+
+        def wp(pid, opts):
+            n["n"] += 1
+            if pid == res_pid and (phase == "poll" or n["n"] > 1):
+                raise ChildProcessError
+            return (0, 0) if pid == res_pid else (pid, 0)
+        return res, wp
+
+    def test_loss_in_both_phases_never_falls_through_to_generic_wait_in_same_pass(self):
+        for phase in ("poll", "exact"):
+            with self.subTest(phase):
+                b = self.make()
+                res, wp = self.lose(b, 600, phase)
+                self.run_reap(b, [600, 601], wp)
+                self.assertEqual([w[1] for w in self.waits()], [600] if phase == "poll" else [600, 600])
+                self.assertEqual(b.collector.pending(), 0)
+                self.assertIsNone(res.exit_ok)
+                self.assertIsNotNone(res.poisoned)
+                self.assertEqual(self.t.held(), 1)
+                self.assertFalse(b._stop)
+                self.assertLess(len(self.events), 10)            # yielded, no spin
+
+    def test_later_pass_pid_reuse_is_unrelated_orphan_then_next_child(self):
+        for phase in ("poll", "exact"):
+            with self.subTest(phase):
+                b = self.make()
+                res, wp = self.lose(b, 600, phase)
+                self.run_reap(b, [600, 601], wp)
+                for _ in range(3):                               # independent later passes, fresh kernel peeks
+                    self.events.clear()
+                    self.run_reap(b, [600, 601], lambda pid, opts: (pid, 0))
+                    self.assertEqual([w[1:] for w in self.waits()], [(600, os.WNOHANG), (601, os.WNOHANG)])
+                self.assertIsNone(res.exit_ok)                   # old reservation never credited
+                self.assertIsNotNone(res.poisoned)
+                self.assertEqual(self.t.held(), 1)               # and still held
+                self.assertEqual(b.collector.pending(), 0)
+
+    def test_later_pass_pid_reuse_as_new_supervisor_is_a_new_generation(self):
+        b = self.make()
+        old, wp = self.lose(b, 600, "poll")
+        self.run_reap(b, [], wp)
+        new = self.sup(b, pid=600)
+        self.assertIsNot(new, old)
+        self.events.clear()
+        self.run_reap(b, [600], lambda pid, opts: (pid, 0))      # exact collection for the NEW reservation only
+        self.assertTrue(new.exit_ok)
+        self.assertIsNone(old.exit_ok)
+        self.assertIsNotNone(old.poisoned)
+        self.assertEqual([w[1:] for w in self.waits()], [(600, os.WNOHANG)])   # collected by the poll; nothing left to peek
+
+    def test_generic_wait_requires_returned_pid_equal_requested_orphan_and_aux(self):
+        for target in ("orphan", "aux"):
+            for collector in (True, False):
+                with self.subTest(target=target, collector=collector):
+                    pid = 999 if target == "orphan" else 700
+                    b = self.make(collector=collector, aux=700 if target == "aux" else None)
+                    # no progress: (0, 0) consumes nothing, never stops, never updates the aux, yields (no spin)
+                    self.run_reap(b, [pid], lambda p, o: (0, 0))
+                    self.assertEqual(len(self.waits()), 1)
+                    self.assertFalse(b._stop)
+                    if target == "aux":
+                        self.assertIsNone(b.aux.returncode)
+                    # a different pid than requested is no progress either
+                    self.events.clear()
+                    self.run_reap(b, [pid], lambda p, o: (p + 1, 0))
+                    self.assertFalse(b._stop)
+                    # interrupted yields
+                    self.events.clear()
+                    def intr(p, o):
+                        raise InterruptedError
+                    self.run_reap(b, [pid], intr)
+                    self.assertEqual(len(self.waits()), 1)
+                    # success consumes exactly once
+                    self.events.clear()
+                    self.run_reap(b, [pid], lambda p, o: (p, 0))
+                    self.assertEqual([w[1] for w in self.waits()], [pid])
+                    self.assertEqual(self.waits()[0][2], os.WNOHANG if collector else 0)
+                    if target == "aux":
+                        self.assertTrue(b._stop)
+                        self.assertEqual(b.aux.returncode, 0)
+                    else:
+                        self.assertFalse(b._stop)
 
     def test_old_pid_generation_is_an_orphan_not_a_supervisor(self):
         b = self.make()
@@ -2330,7 +2420,7 @@ class BrokerCollectorIntegration(unittest.TestCase):
         self.events.clear()
         before = (res.exit_ok, self.t.held())
         self.run_reap(b, [self.S], lambda pid, opts: (pid, 0))  # an unrelated child now reuses the number
-        self.assertEqual([w[1:] for w in self.waits()], [(self.S, 0)])   # generic exact reap (blocking flag 0), not a collector wait
+        self.assertEqual([w[1:] for w in self.waits()], [(self.S, os.WNOHANG)])   # generic exact nonblocking reap, not a collector wait
         self.assertEqual((res.exit_ok, self.t.held()), before)
         res2 = self.sup(b)                                      # a new reservation for the same number is a new generation
         self.assertIsNot(res2, res)
@@ -2342,7 +2432,7 @@ class BrokerCollectorIntegration(unittest.TestCase):
         self.t._live.clear()
         self.run_reap(b, [self.S], lambda pid, opts: (pid, 0))
         self.assertEqual(b.collector.pending(), 0)
-        self.assertEqual([w[1:] for w in self.waits()], [(self.S, 0)])
+        self.assertEqual([w[1:] for w in self.waits()], [(self.S, os.WNOHANG)])
         self.assertIsNone(res.exit_ok)
 
     def test_other_child_categories_unchanged_with_collector(self):

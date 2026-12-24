@@ -428,9 +428,15 @@ class SupervisorCollector:
     def __init__(self, table):
         self.table = table
         self._wait = {}            # pid -> (reservation, handle)
-        self._lost = {}            # pid -> True: generations whose status was lost; the generic orphan path must never wait on these
+        self._lost = set()         # pids whose status was lost DURING THE CURRENT PASS only (see begin_pass); never a cross-pass blacklist
+
+    def begin_pass(self):
+        """Start of one Broker._reap pass: forget last pass's loss markers. A later fresh kernel peek of the same number is new evidence of a
+        waitable child, so it is never treated as the lost generation. The lost reservation itself stays poisoned/held in the table."""
+        self._lost.clear()
 
     def was_lost(self, pid):
+        """True only for a status lost earlier in the SAME pass: the generic orphan path must yield instead of waiting on it."""
         return pid in self._lost and pid not in self._wait
 
     def pids(self):
@@ -445,7 +451,7 @@ class SupervisorCollector:
             if type(pid) is not int or pid <= 0 or pid > MAX_PID or pid in self._wait:
                 return None        # wrong or duplicate pid: ambiguous, held, no wait entry
             h = SupervisorHandle(pid)
-            self._lost.pop(pid, None)      # a new reservation for this number is a new generation
+            self._lost.discard(pid)        # a new reservation for this number is a new generation
             self._wait[pid] = (res, h)
             return h
         return self.table.reserve(starter)
@@ -491,9 +497,7 @@ class SupervisorCollector:
         return self._step(pid)
 
     def _note_lost(self, pid):
-        self._lost[pid] = True
-        while len(self._lost) > 256:         # bounded: drop the oldest marker
-            del self._lost[next(iter(self._lost))]
+        self._lost.add(pid)                  # bounded by reservation capacity per pass; cleared by begin_pass()
 
     def poll(self, skip=()):
         """One pass over the pending entries (except pids in skip: conflicting ownership, left untouched); returns statuses collected."""
@@ -789,6 +793,7 @@ class Broker:
                 continue
             self._reap_owned(pid, rec)
         if self.collector is not None:   # supervisors: exact-pid nonblocking collection, also when orphan cleanup is disabled
+            self.collector.begin_pass()
             self.collector.poll(conflicts)
         if self.reap_orphans:           # PID 1 duty: reap re-parented orphans; owned leaders are never reaped before group cleanup
             while True:
@@ -812,11 +817,15 @@ class Broker:
                         continue         # confirmed collector progress only
                     break                # interrupted / no progress / lost: yield to the event loop (no spin, no fall-through)
                 if self.collector is not None and self.collector.was_lost(pid):
-                    break                # that supervisor generation's status was lost: never a generic wait, never retried
+                    break                # lost earlier in THIS pass: no generic wait, yield (a later pass's fresh peek is new evidence)
                 try:
-                    _, st = os.waitpid(pid, 0)      # reap exactly the peeked pid (auxiliary or unowned orphan)
-                except ChildProcessError:
-                    break                # missing child: yield, never spin on the same peek
+                    # exactly the peeked pid. With the collector enabled the wait is nonblocking (intentional adjustment); the default
+                    # no-collector path keeps its original blocking flag.
+                    rpid, st = os.waitpid(pid, os.WNOHANG if self.collector is not None else 0)
+                except (ChildProcessError, InterruptedError):
+                    break                # missing / interrupted: yield, never spin on the same peek
+                if rpid != pid:
+                    break                # no progress or a different pid: consume nothing, update nothing, yield
                 if self.aux is not None and pid == self.aux.pid:
                     self.aux.returncode = os.waitstatus_to_exitcode(st)
                     self._stop = True
