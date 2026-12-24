@@ -1975,7 +1975,11 @@ class TopologyFixtureWiring(unittest.TestCase):
         # the pinned connection itself uses the same address, and the probes are the same helper as the pinned known_hosts connection
         ssh_src = inspect.getsource(TopologyRuntime.ssh)
         self.assertIn("cls.ip", ssh_src)
-        self.assertEqual(len(_re.findall(r"self\.ssh\([^\n]*user=n\)|self\.ssh\(n, \"true\"\)", body)), 2)
+        # exactly the two direct refusal probes (removal, replay); the successful onboarding poll (a lambda inside poll_ssh) is excluded
+        # by construction, since only whole statements of the exact probe form are counted
+        lines = [l.strip() for l in body.splitlines()]
+        self.assertEqual(lines.count('rc, _o, err = self.ssh(n, "true")'), 1)
+        self.assertEqual(lines.count('rc, _o, err = self.ssh(who, "true", user=n)'), 1)
         self.assertNotIn("SEED_SSH_HOST", inspect.getsource(judge_seed_key_refused))
         self.assertIs(inspect.signature(judge_seed_key_refused).parameters["host"].default, inspect.Parameter.empty)
 
