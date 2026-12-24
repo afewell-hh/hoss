@@ -58,6 +58,40 @@ _LABEL_FMT = {"container": "{{index .Config.Labels \"hossjb-backend\"}}", "image
 _INSPECT = {"container": ("container", "inspect"), "image": ("image", "inspect"), "volume": ("volume", "inspect"), "network": ("network", "inspect")}
 
 
+SELF_LIMITS = {"nproc": (64, 64), "nofile": (256, 256)}   # soft/hard the backend entry applies to the operator session
+_SELF_KEYS = ("uid", "nps", "nph", "nfs", "nfh")
+SELF_CMD = 'echo "SELF uid=$(id -u) nps=$(ulimit -Su) nph=$(ulimit -Hu) nfs=$(ulimit -Sn) nfh=$(ulimit -Hn)"'
+
+
+def parse_self_report(data, uid=UID, limits=SELF_LIMITS):
+    """Strictly parse the single `SELF ...` line the operator session shell printed about ITSELF (bytes or str).
+    Lines are separated by LF ONLY (str.splitlines would also split on VT/FF/FS/GS/RS/NEL/U+2028/U+2029, hiding trailing junk).
+    Returns a dict of bounded integers. Any invalid UTF-8, missing/duplicate/malformed/extra/mismatched field raises ValueError whose
+    message is fixed text and never contains raw session output."""
+    if isinstance(data, (bytes, bytearray)):
+        try:
+            data = bytes(data).decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("self-report: session output is not valid UTF-8") from None
+    lines = [l for l in data.split("\n") if l.startswith("SELF")]      # malformed/duplicate SELF-ish lines count too
+    if len(lines) != 1:
+        raise ValueError(f"self-report: expected exactly one SELF line, found {len(lines)}")
+    parts = lines[0].split(" ")                                         # single ASCII spaces only; anything else breaks the fields
+    if parts[0] != "SELF" or len(parts) != 1 + len(_SELF_KEYS):
+        raise ValueError("self-report: wrong field count or separators")
+    got = {}
+    for p, key in zip(parts[1:], _SELF_KEYS):
+        k, sep, v = p.partition("=")
+        if k != key or sep != "=" or not (1 <= len(v) <= 7) or not v.isascii() or not v.isdigit() or (len(v) > 1 and v[0] == "0"):
+            raise ValueError(f"self-report: field '{key}' missing, malformed or out of order")
+        got[key] = int(v)
+    want = {"uid": uid, "nps": limits["nproc"][0], "nph": limits["nproc"][1], "nfs": limits["nofile"][0], "nfh": limits["nofile"][1]}
+    bad = [k for k in _SELF_KEYS if got[k] != want[k]]
+    if bad:
+        raise ValueError("self-report: mismatched field(s): " + ",".join(bad))
+    return {"uid": got["uid"], "nproc": [got["nps"], got["nph"]], "nofile": [got["nfs"], got["nfh"]]}
+
+
 def owned(kind, name, run_id, runner=sh):
     """True only if the named object exists AND carries this run's ownership label. Missing/foreign/unqueryable => False (never delete)."""
     r = runner("docker", *_INSPECT[kind], "--format", _LABEL_FMT[kind], name, timeout=60)
@@ -119,6 +153,63 @@ class BackendFixtureWiring(unittest.TestCase):
         ns["_cleanup"](cls)
         self.assertEqual(deleted, ["c-mine"])
         self.assertEqual(cls.ev["cleanup"]["skipped_not_owned"], ["container", "volume"])
+
+    def test_self_report_parser_accepts_exact_report_only(self):
+        ok = "noise\nSELF uid=20001 nps=64 nph=64 nfs=256 nfh=256\n"
+        want = {"uid": 20001, "nproc": [64, 64], "nofile": [256, 256]}
+        self.assertEqual(parse_self_report(ok), want)
+        self.assertEqual(parse_self_report(ok.encode()), want)
+        line = "SELF uid=20001 nps=64 nph=64 nfs=256 nfh=256"
+        bad = {
+            "missing-line": "noise\n",
+            "missing-field": "SELF uid=20001 nps=64 nph=64 nfs=256\n",
+            "extra-field": line + " x=1\n",
+            "duplicate-line": ok + ok,
+            "malformed-duplicate": ok + "SELF garbage\n",
+            "out-of-order": "SELF uid=20001 nph=64 nps=64 nfs=256 nfh=256\n",
+            "empty-value": "SELF uid=20001 nps= nph=64 nfs=256 nfh=256\n",
+            "unlimited": "SELF uid=20001 nps=unlimited nph=64 nfs=256 nfh=256\n",
+            "signed": "SELF uid=20001 nps=+64 nph=64 nfs=256 nfh=256\n",
+            "leading-zero": "SELF uid=20001 nps=064 nph=64 nfs=256 nfh=256\n",
+            "oversized": "SELF uid=20001 nps=99999999 nph=64 nfs=256 nfh=256\n",
+            "unicode-digit": "SELF uid=20001 nps=٤٤ nph=64 nfs=256 nfh=256\n",
+            "soft-mismatch": "SELF uid=20001 nps=63 nph=64 nfs=256 nfh=256\n",
+            "hard-mismatch": "SELF uid=20001 nps=64 nph=65 nfs=256 nfh=256\n",
+            "nofile-mismatch": "SELF uid=20001 nps=64 nph=64 nfs=256 nfh=1024\n",
+            "uid-mismatch": "SELF uid=0 nps=64 nph=64 nfs=256 nfh=256\n",
+            "double-space": "SELF  uid=20001 nps=64 nph=64 nfs=256 nfh=256\n",
+            "tab-separator": "SELF\tuid=20001 nps=64 nph=64 nfs=256 nfh=256\n",
+            "trailing-cr": line + "\r\n",
+        }
+        # separators str.splitlines() would treat as line breaks must NOT hide trailing content (no LF follows them)
+        for name, sep in (("vt", "\x0b"), ("ff", "\x0c"), ("fs", "\x1c"), ("gs", "\x1d"), ("rs", "\x1e"), ("nel", "\x85"),
+                          ("ls", " "), ("ps", " ")):
+            bad["junk-after-" + name] = line + sep + " extra=1\n"
+            bad["junk-after-" + name + "-nospace"] = line + sep + "extra=1\n"
+        for label, text in bad.items():
+            with self.subTest(label):
+                with self.assertRaises(ValueError) as c:
+                    parse_self_report(text)
+                self.assertNotIn("SELF uid", str(c.exception))       # sanitized: no raw session output
+                self.assertNotIn("20001", str(c.exception))
+                self.assertNotIn("extra", str(c.exception))
+
+    def test_self_report_invalid_utf8_has_fixed_sanitized_failure(self):
+        for raw in (b"SELF uid=20001 nps=64 nph=64 nfs=256 nfh=256\n\xff\xfe\n", b"\x80SELF uid=20001\n", b"SELF uid=2000\xc3\x28\n"):
+            with self.assertRaises(ValueError) as c:
+                parse_self_report(raw)
+            self.assertEqual(str(c.exception), "self-report: session output is not valid UTF-8")
+
+    def test_self_report_is_in_the_existing_session_and_evidence_is_bounded(self):
+        import inspect
+        body = inspect.getsource(BackendRuntime.test_valid_identity_real_api_ssh_isolation_and_limits)
+        first = body[:body.index("# REAL hoss context")]
+        self.assertIn("SELF_CMD", first)
+        self.assertIn('ev["checks"]["backend_self_report"] = parse_self_report(r.stdout)', first)
+        self.assertIn("ulimit -u; ", first)                           # existing check preserved
+        self.assertNotIn('["backend_self_report"] = r.', first)       # never the raw session output
+        self.assertIn('split("\\n")', first)                          # filtering is LF-only as well
+        self.assertNotIn("splitlines", first)
 
     def test_token_validation_accepts_real_length_jwt_without_regex_bounds(self):
         # musl regcomp caps {n,m} at 255: the production token check must not depend on a bounded repetition (real TokenRequest JWT >255 chars)
@@ -415,9 +506,13 @@ subjects: [{{kind: ServiceAccount, name: {cls.sa}, namespace: default}}]
         self.assertTrue(self.ready(nm), sh("docker", "logs", nm).stdout.decode()[-400:])
         r = self.ssh(nm, "relay", "id -u; echo $HOME; echo $TMPDIR; stat -c %a /home/op /tmp; ulimit -u; "
                                   "[ \"$(stat -c %d /home/op)\" = \"$(stat -c %d /tmp)\" ] && echo samedev; "
-                                  "[ \"$(stat -c %d /home/op)\" != \"$(stat -c %d /)\" ] && echo ownfs; df -k /home/op | tail -n 1")
+                                  "[ \"$(stat -c %d /home/op)\" != \"$(stat -c %d /)\" ] && echo ownfs; df -k /home/op | tail -n 1; " + SELF_CMD)
         self.assertEqual(r.returncode, 0, r.stderr)
-        out = r.stdout.decode().split()
+        try:
+            self.ev["checks"]["backend_self_report"] = parse_self_report(r.stdout)   # bounded ints only, never raw output
+        except ValueError as e:
+            self.fail(str(e))
+        out = " ".join(l for l in r.stdout.decode("utf-8", "replace").split("\n") if not l.startswith("SELF")).split()
         self.assertEqual(out[:3], [str(UID), "/home/op", "/home/op/.tmp"])
         self.assertEqual(out[3:5], ["700", "700"])
         self.assertEqual(out[5], "64")
