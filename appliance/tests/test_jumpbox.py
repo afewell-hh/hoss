@@ -1124,3 +1124,18 @@ class RelayHelper(unittest.TestCase):
             self.skipTest("shellcheck not installed")
         r = subprocess.run([sc, "-S", "warning", self.SRC], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout)
+
+
+class LimitsDiagnosticRegistration(unittest.TestCase):
+    """Pure registration of the opt-in limits diagnostic (test_jumpbox_limits_runtime): its Docker-free logic suite runs in the ordinary
+    target; the runtime class stays skipped unless HOSS_LIMITS_RUNTIME=1. No Docker, no network."""
+
+    def test_pure_logic_suite_runs_and_runtime_class_is_opt_in(self):
+        import test_jumpbox_limits_runtime as L
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(L.LimitsLogic)
+        self.assertGreaterEqual(suite.countTestCases(), 7)
+        res = unittest.TestResult()
+        suite.run(res)
+        self.assertEqual((res.failures, res.errors), ([], []))
+        self.assertEqual(L.LimitsRuntime.__unittest_skip__, not L.ON)
+        self.assertNotIn("HOSS_LIMITS_RUNTIME", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_jumpbox_front_runtime.py")).read())

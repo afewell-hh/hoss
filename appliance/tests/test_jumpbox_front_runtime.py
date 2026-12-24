@@ -75,6 +75,19 @@ def remove_owned_containers(list_owned, rm):
 @unittest.skipUnless(ON, "set HOSS_FRONT_RUNTIME=1 (needs docker, ssh-keygen)")
 class FrontRuntime(unittest.TestCase):
     ev = {}
+    # Fixture hooks for derived opt-in diagnostics (test_jumpbox_limits_runtime). Defaults keep this class' behaviour unchanged.
+    RUN_PREFIX = ""                      # prefix of the unique ownership label value
+    EVIDENCE_ENV = "HOSS_FRONT_EVIDENCE"
+    STRICT_EVIDENCE = False              # True: a failed evidence write fails the run
+
+    @classmethod
+    def _preflight(cls):
+        """Hook: runs inside setUpClass' guarded block BEFORE any object is created; raise to refuse (cleanup then removes nothing owned
+        by anyone else: only objects this run recorded or labelled are ever touched)."""
+
+    @classmethod
+    def _patch_context(cls, ctx):
+        """Hook: may modify the front image build context (a COPY of the sources) after the production files were copied into it."""
 
     # ---------------------------------------------------------------- fixture lifecycle
     def run(self, result=None):
@@ -90,7 +103,7 @@ class FrontRuntime(unittest.TestCase):
         for tool in ("docker", "ssh-keygen"):
             if not shutil.which(tool):
                 raise AssertionError(f"HOSS_FRONT_RUNTIME=1 requires {tool} (no skip when opted in)")
-        cls.run_id = f"{os.getpid()}-{int(time.time())}"
+        cls.run_id = f"{cls.RUN_PREFIX}{os.getpid()}-{int(time.time())}"
         cls.lbl = f"hossjb-front={cls.run_id}"
         cls.front, cls.be, cls.cl = (f"hossjb-front-{os.getpid()}", f"hossjb-front-be-{os.getpid()}", f"hossjb-front-cl-{os.getpid()}")
         cls.image, cls.side = f"localhost/hossjb-front-img:{os.getpid()}", f"localhost/hossjb-front-side:{os.getpid()}"
@@ -104,8 +117,10 @@ class FrontRuntime(unittest.TestCase):
                   "tests": {}, "source": {"sha": sha_, "sha_check": chk}}
         cls._old = (signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(_Deadline("outer deadline"))),
                     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt())))
+        cls.vol_bnd = cls.vol_ctl + "-bundle"       # derived here too so a preflight can name it before _build
         signal.alarm(DEADLINE)
         try:
+            cls._preflight()
             cls._build()
             cls.ev["setup_complete"] = True
         except BaseException:
@@ -156,6 +171,7 @@ class FrontRuntime(unittest.TestCase):
         os.makedirs(ctx)
         for f in SRC_FILES:
             shutil.copy(os.path.join(JB, f), os.path.join(ctx, "Dockerfile" if f == "Containerfile.front" else f))
+        cls._patch_context(ctx)
         sctx = os.path.join(cls.tmp, "sctx")
         os.makedirs(sctx)
         open(os.path.join(sctx, "Dockerfile"), "w").write(SIDE_DOCKERFILE % {"base": BASE, "run": cls.run_id})
@@ -247,16 +263,19 @@ class FrontRuntime(unittest.TestCase):
         c["query_failures"] = failed
         cls.ev["elapsed_s"] = round(time.monotonic() - cls.t0, 1)
         dirty = [k for k, v in c.items() if v]
-        names = [n for n in dir(cls) if n.startswith("test_")]
+        names = [n for n in dir(cls) if n.startswith("test_") and callable(getattr(cls, n))]
         tests = cls.ev.get("tests", {})
         ok = (not dirty and cls.ev.get("setup_complete") is True and bool(names) and all(tests.get(n) == "pass" for n in names)
               and cls.ev["source"]["sha_check"] != "MISMATCH")
         cls.ev["outcome"] = "pass" if ok else "fail"
-        out = os.environ.get("HOSS_FRONT_EVIDENCE") or os.path.join(tempfile.gettempdir(), f"hossjb-front-evidence-{os.getpid()}.json")
+        out = os.environ.get(cls.EVIDENCE_ENV) or os.path.join(tempfile.gettempdir(), f"hossjb-front-evidence-{os.getpid()}.json")
+        write_failed = False
         try:
-            json.dump(cls.ev, open(out, "w"), indent=1, sort_keys=True)       # ids/hashes/booleans only: no keys, env or log text
-        except OSError:
-            pass
+            with open(out, "w") as fh:
+                json.dump(cls.ev, fh, indent=1, sort_keys=True)               # ids/hashes/booleans only: no keys, env or log text
+        except (OSError, TypeError, ValueError):
+            write_failed = True
+        assert not (write_failed and cls.STRICT_EVIDENCE), "evidence could not be written"
         assert not dirty, f"fixture objects survived cleanup or could not be verified absent: {dirty}"
         assert cls.ev["source"]["sha_check"] != "MISMATCH", "GITHUB_SHA does not match the local checkout"
 
