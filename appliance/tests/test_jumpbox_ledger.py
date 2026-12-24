@@ -8,6 +8,7 @@ unlabelled => "/"); real server behaviour is for the lead's own-cluster diagnost
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -3071,45 +3072,114 @@ class DeliveredGate(unittest.TestCase):
     # --- elapsed validation cap (synthetic slow calls; a real 3.137 s sleep never outlives the gate) ----------------------------------
     # fixture kc/uc honour HOSS_KC_TIMEOUT exactly like production (`timeout` owns the slow child); the real production path is
     # exercised separately in ValidationCapProduction below.
+    # The slow child's natural lifetime (SLOW_LIFE) is far beyond every elapsed bound asserted below, so a child that merely finishes on
+    # its own can never be mistaken for one terminated by the cap. Each stub records "pid starttime" (its own identity: a reused pid is
+    # never judged or signalled); evidence is per fixture, never a global process search.
+    SLOW_LIFE = 30
+    SLOW_CMD = ('bash -c \'read -r -a s < /proc/$$/stat; echo "$$ ${s[21]}" >> "$FAKE/slow.pids"; exec sleep %d\'' % SLOW_LIFE)
     SLOW_WHOAMI = ('eval "orig_$(declare -f uc)"\n'
-                   'uc() { case "$*" in "auth whoami"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" bash -c \'echo $$ >> "$FAKE/slow.pids"; exec sleep 3.137\' || return $?;; esac; orig_uc "$@"; }\n')
+                   'uc() { case "$*" in "auth whoami"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" ' + SLOW_CMD + ' || return $?;; esac; orig_uc "$@"; }\n')
     SLOW_CA = ('eval "orig_$(declare -f kc)"\n'
-               'kc() { case "$*" in "get configmap kube-root-ca.crt"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" bash -c \'echo $$ >> "$FAKE/slow.pids"; exec sleep 3.137\' || return $?;; esac; orig_kc "$@"; }\n')
+               'kc() { case "$*" in "get configmap kube-root-ca.crt"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" ' + SLOW_CMD + ' || return $?;; esac; orig_kc "$@"; }\n')
     SLOW_SECRET = ('eval "orig_$(declare -f kc)"\n'
-                   'kc() { case "$*" in "get secret hjb-cred-"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" bash -c \'echo $$ >> "$FAKE/slow.pids"; exec sleep 3.137\' || return $?;; esac; orig_kc "$@"; }\n')
+                   'kc() { case "$*" in "get secret hjb-cred-"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" ' + SLOW_CMD + ' || return $?;; esac; orig_kc "$@"; }\n')
+
+    @staticmethod
+    def proc_state(pid, start):
+        """'live' | 'zombie' | 'absent' for exactly the recorded identity (pid + starttime). A reused pid counts as absent."""
+        try:
+            f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+        except OSError:
+            return "absent"
+        if f[19] != str(start):
+            return "absent"
+        return "zombie" if f[0] == "Z" else "live"
+
+    @classmethod
+    def snapshot(cls, path):
+        """Boundary observation of the recorded slow children; None if the intended slow path never wrote evidence."""
+        if not os.path.exists(path):
+            return None
+        recs = [tuple(l.split()) for l in open(path).read().splitlines() if l.strip()]
+        return [(int(p), st, cls.proc_state(int(p), st)) for p, st in recs if p.isdigit() and st.isdigit()]
+
+    @staticmethod
+    def judge(snap, bystander_alive=True):
+        """Problems in a boundary snapshot ([] = clean). 'zombie' means not executing; it is NOT claimed as reaped."""
+        if snap is None:
+            return ["the intended slow path never ran (no evidence file)"]
+        if not snap:
+            return ["the intended slow path recorded no child (empty evidence)"]
+        out = [f"owned slow process {p} still live at the helper-return boundary" for p, _, st in snap if st == "live"]
+        if not bystander_alive:
+            out.append("unrelated process was affected")
+        return out
+
+    @classmethod
+    def kill_recorded(cls, path):
+        for pid, st, state in (cls.snapshot(path) or []):
+            if state == "live" and cls.proc_state(pid, st) == "live":
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
 
     def timed(self, body, pre, wait="1"):
-        # Evidence is per fixture: each slow stub records its own pid in $FAKE/slow.pids (reset here); no global process search.
         p = os.path.join(self.fake, "slow.pids")
         if os.path.exists(p):
             os.unlink(p)
         self.bystander = subprocess.Popen(["sleep", "300"])
         self.addCleanup(lambda b=self.bystander: (b.kill(), b.wait()))
+        self.addCleanup(self.kill_recorded, p)            # bounded teardown even on failure: recorded identities only
         t0 = time.monotonic()
         r = self.run_topo(body, pre=pre, HOSS_TOPO_VALIDATE_WAIT=wait)
-        return r, time.monotonic() - t0
+        dt = time.monotonic() - t0
+        self.boundary = self.snapshot(p)                  # captured immediately after the helper returns, before any later step
+        self.boundary_bystander = self.bystander.poll() is None
+        return r, dt
 
     def no_slow_left(self):
-        p = os.path.join(self.fake, "slow.pids")
-        self.assertTrue(os.path.exists(p), "the intended slow path never ran")
-        pids = [int(x) for x in open(p).read().split()]
-        self.assertGreaterEqual(len(pids), 1)
-        for pid in pids:
-            end = time.time() + 5
-            while time.time() < end:
-                try:
-                    st = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
-                except OSError:
-                    break
-                if "Z" in st:
-                    break
-                time.sleep(0.1)
-            else:
-                self.fail(f"owned slow process {pid} survived")
-        self.assertIsNone(self.bystander.poll(), "unrelated process was affected")
+        # No polling grace: the boundary observation must already show every owned slow child non-live (the helper returned within a few
+        # seconds, the child's natural lifetime is SLOW_LIFE, so it was terminated rather than outlived).
+        self.assertEqual(self.judge(self.boundary, self.boundary_bystander), [])
+
+    def test_judge_rejects_live_owned_child_promptly_accepts_cleanup_and_flags_missing_evidence(self):
+        d = tempfile.mkdtemp(prefix="hossjb-judge-")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "slow.pids")
+        by = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(lambda: (by.kill(), by.wait()))
+        self.assertEqual(self.judge(self.snapshot(path)), ["the intended slow path never ran (no evidence file)"])
+        open(path, "w").close()
+        self.assertIn("empty evidence", self.judge(self.snapshot(path))[0])
+        c = subprocess.Popen(["sleep", "60"])             # deliberately live, fixture-owned
+        self.addCleanup(lambda: (c.kill(), c.wait()))
+        start = open(f"/proc/{c.pid}/stat").read().rsplit(")", 1)[1].split()[19]
+        open(path, "w").write(f"{c.pid} {start}\n")
+        t0 = time.monotonic()
+        bad = self.judge(self.snapshot(path), by.poll() is None)
+        self.assertLess(time.monotonic() - t0, 1.0)       # rejected promptly, far before the child's natural exit
+        self.assertEqual(len(bad), 1)
+        self.assertIn("still live", bad[0])
+        self.assertIsNone(c.poll())                        # the judge never touches the child
+        open(path, "w").write(f"{c.pid} {int(start) + 1}\n")   # starttime mismatch = a different (reused) pid, not ours
+        self.assertEqual(self.snapshot(path)[0][2], "absent")
+        open(path, "w").write(f"{c.pid} {start}\n")
+        c.kill()                                            # killed, not yet waited: non-executing (zombie), not claimed reaped
+        for _ in range(50):
+            if self.proc_state(c.pid, start) != "live":
+                break
+            time.sleep(0.1)
+        self.assertEqual(self.snapshot(path)[0][2], "zombie")
+        self.assertEqual(self.judge(self.snapshot(path)), [])
+        c.wait()                                            # reaped: absent, also clean
+        self.assertEqual(self.snapshot(path)[0][2], "absent")
+        self.assertEqual(self.judge(self.snapshot(path)), [])
+        self.assertIn("unrelated process was affected", self.judge(self.snapshot(path), False))
+        self.assertIsNone(by.poll())                        # bystander demonstrably alive throughout
 
     def test_mint_gate_enforces_elapsed_cap_and_rejects_late_success(self):
-        r, dt = self.timed(self.add("alice"), self.SLOW_WHOAMI)            # whoami would succeed, but only after 3.137 s > 1 s cap
+        r, dt = self.timed(self.add("alice"), self.SLOW_WHOAMI)            # whoami would succeed, but only after 30 s > 1 s cap
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("validation failed within 1s", r.stderr)
         self.assertLess(dt, 2.8, r.stderr)
