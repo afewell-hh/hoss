@@ -144,9 +144,14 @@ case "$verb" in
     if [ -e "$S/fail_apply_pod" ] && ! head -n1 "$f" | grep -q '^SECRET' && grep -q "$(cat "$S/fail_apply_pod")" "$f"; then exit 1; fi
     if [ -e "$S/fail_apply_front" ] && head -n1 "$f" | grep -q "^SECRET hoss-front "; then exit 1; fi
     case "$(head -n1 "$f")" in SECRET*) read -r _ ns nm < <(head -n1 "$f"); mkdir -p "$S/secrets/$ns"; grep -o "hoss.dev/bundle=[0-9a-f]*" "$f" | cut -d= -f2 > "$S/secrets/$ns/$nm"; exit 0;; esac
+    if grep -q '^kind: Service$' "$f"; then
+      [ -e "$S/fail_apply_service" ] && exit 1
+      sn=$(awk '/^kind: Service$/{s=1} s&&/^  name:/{print $2; exit}' "$f")
+      mkdir -p "$S/services"; echo x > "$S/services/$sn"; echo "$sn pods=$(grep -c '^kind: Pod$' "$f")" >> "$S/service_applies"
+    fi
     awk '/^kind:/{k=$2} /^metadata:/{m=1} m&&/^  name:/{n=$2} m&&/^  namespace:/{ns=$2} /^spec:/{m=0} /^---/{if(k=="Pod")print ns, n; k="";m=0;n="";ns=""} END{if(k=="Pod")print ns, n}' "$f" \
       | while read -r ns nm; do
-          mkdir -p "$S/pods/$ns"; touch "$S/pods/$ns/$nm"
+          mkdir -p "$S/pods/$ns"; touch "$S/pods/$ns/$nm"; echo "$nm" >> "$S/pod_applies"
           uid=$(grep -m1 'hoss.dev/uid:' "$f" | tr -d '" ' | cut -d: -f2); gen=$(grep -m1 'hoss.dev/generation:' "$f" | tr -d '" ' | cut -d: -f2)
           echo "$uid $gen" > "$S/pods/$ns/$nm.meta"
         done
@@ -296,6 +301,67 @@ class Lifecycle(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self.routes(), [])          # bob's backend applied fine but nothing is published after alice's failure
         self.assertEqual(self.pods(), ["hjb-bob-20002"])
+
+    # --- same-generation Pod must not bypass Service reconciliation ---------------------------------------------------------------
+    def svc(self):
+        d = os.path.join(self.fake, "services")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def svc_applies(self):
+        f = os.path.join(self.fake, "service_applies")
+        return open(f).read().splitlines() if os.path.exists(f) else []
+
+    def test_missing_service_restored_with_same_generation_pod_and_idempotent(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        self.assertEqual(self.svc(), ["hjb-alice-20001"])
+        os.unlink(os.path.join(self.fake, "services", "hjb-alice-20001"))            # Service lost, Pod still ready
+        pf = os.path.join(self.fake, "pod_applies")
+        pod_applies = open(pf).read().splitlines()
+        self.assertEqual(pod_applies, ["hjb-alice-20001"])                           # created exactly once (original creation path)
+        r = self.run_topo("topo_apply_all\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.svc(), ["hjb-alice-20001"])
+        self.assertEqual(self.pods(), ["hjb-alice-20001"])
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertEqual(open(pf).read().splitlines(), pod_applies)                  # no Pod (and no PV/PVC with it) re-applied
+        self.assertEqual(self.svc_applies()[-1], "hjb-alice-20001 pods=0")           # only the Service document was applied
+        n1 = len(self.svc_applies())
+        r = self.run_topo("topo_apply_all\n")                                        # repeat: idempotent, still Service-only, no Pod re-apply
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.svc(), ["hjb-alice-20001"])
+        self.assertEqual(len(self.svc_applies()), n1 + 1)
+        self.assertEqual(self.svc_applies()[-1], "hjb-alice-20001 pods=0")
+        self.assertEqual(open(pf).read().splitlines(), pod_applies)
+
+    def test_failed_service_apply_blocks_publication(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        shutil.rmtree(os.path.join(self.fake, "secrets"))                            # no routes published
+        os.unlink(os.path.join(self.fake, "services", "hjb-bob-20002"))
+        open(os.path.join(self.fake, "fail_apply_service"), "w").close()
+        r = self.run_topo("topo_apply_all\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.routes(), [])                                           # nothing published after the failure
+        self.assertNotIn("hjb-bob-20002", self.svc())
+        self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])
+        os.unlink(os.path.join(self.fake, "fail_apply_service"))
+        self.assertEqual(self.run_topo("topo_apply_all\n").returncode, 0)             # recovers
+        self.assertEqual(self.routes(), ["front-bundle"])                             # the single bundle Secret, published after recovery
+        self.assertEqual(self.svc(), ["hjb-alice-20001", "hjb-bob-20002"])
+
+    def test_generation_mismatch_refused_without_any_mutation(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        with open(os.path.join(self.state, "ident", "alice", "gen"), "w") as f:
+            f.write("othergen0123456789\n")                                          # desired generation differs from the live Pod's
+        os.unlink(os.path.join(self.fake, "services", "hjb-alice-20001"))
+        calls = os.path.join(self.fake, "calls")
+        n0 = len(open(calls).read().splitlines())
+        applies = len(self.svc_applies())
+        r = self.run_topo("topo_apply_backend alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("old-generation pod", r.stderr)
+        self.assertEqual(self.svc(), [])                                              # Service NOT restored on the refusal path
+        self.assertEqual(len(self.svc_applies()), applies)
+        self.assertEqual([l for l in open(calls).read().splitlines()[n0:] if l.startswith(("apply", "delete"))], [])
 
     def test_replacement_refused_while_old_generation_pod_exists(self):
         self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)

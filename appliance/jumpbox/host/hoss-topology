@@ -188,6 +188,18 @@ topo_finish_pending() {
   [ "$left" -eq 0 ]
 }
 
+# Apply ONLY the Service document of the canonical backend template (never the Pod/PV/PVC).
+topo_apply_service() {   # name uid gen
+  local t s rc
+  t=$(mktemp) || return 1
+  s=$(mktemp) || { rm -f "$t"; return 1; }
+  render "$1" "$2" "$3" > "$t" && [ -s "$t" ] \
+    && awk '/^---[ \t]*$/ {if (f) printf "%s", b; b = ""; f = 0; next} {b = b $0 "\n"; if ($0 == "kind: Service") f = 1} END {if (f) printf "%s", b}' "$t" > "$s" \
+    && [ -s "$s" ] && grep -q "^  name: hjb-$1-$2\$" "$s" && ! grep -q '^kind: Pod$' "$s" \
+    && kc apply -f "$s" >/dev/null
+  rc=$?; rm -f "$t" "$s"; return $rc
+}
+
 # Start (idempotent) one identity's backend; refuse while ANY pod of that uid exists (old generation must be verified gone first).
 topo_apply_backend() {   # name
   local n=$1 uid gen t out
@@ -196,6 +208,8 @@ topo_apply_backend() {   # name
   if [ -n "$out" ]; then
     local cur; cur=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o jsonpath='{.items[0].metadata.labels.hoss\.dev/generation}') || return 1
     [ "$cur" = "$gen" ] || { tlog "old-generation pod for uid $uid still present; refusing replacement"; return 1; }
+    # Same generation: the Pod (and PV/PVC) are immutable and left alone, but the Service is reconciled from the canonical template.
+    topo_apply_service "$n" "$uid" "$gen" || { tlog "backend Service reconcile failed for $n"; return 1; }
     return 0
   fi
   t=$(mktemp) || return 1
