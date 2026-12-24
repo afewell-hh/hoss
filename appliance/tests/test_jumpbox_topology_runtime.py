@@ -806,6 +806,96 @@ def judge_seed_delivery(obs):
     return {k: True for k in keys}
 
 
+AUDIT_POLICY_IN_K3S = "/etc/hoss/audit-policy.yaml"
+AUDIT_LOG_IN_K3S = "/run/hossjb-audit/audit.log"
+AUDIT_LOG_ARGS = (f"--kube-apiserver-arg=audit-policy-file={AUDIT_POLICY_IN_K3S}", f"--kube-apiserver-arg=audit-log-path={AUDIT_LOG_IN_K3S}",
+                  "--kube-apiserver-arg=audit-log-maxsize=2", "--kube-apiserver-arg=audit-log-maxbackup=1", "--kube-apiserver-arg=audit-log-maxage=1")
+AUDIT_TAIL_BYTES = 1_000_000
+AUDIT_BODY_KEYS = ("requestObject", "responseObject")
+
+
+class AuditNoMatch(AssertionError):
+    """No fresh matching completed event (yet). Retryable inside the bounded observation window; fails the check at its end."""
+
+
+class AuditUnsafe(AssertionError):
+    """Ambiguous or body-logging evidence: never retried, always fails. Messages are fixed strings (never log content)."""
+
+
+def parse_audit_ts(s):
+    """RFC3339 (optionally fractional, Z) -> epoch seconds, or None when unparseable."""
+    import datetime
+    if not isinstance(s, str):
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+    except ValueError:
+        return None
+    return d.timestamp() if d.tzinfo else None
+
+
+def judge_audit_attribution(lines, user, since):
+    """Decide from raw audit lines (bytes/str, consumed in memory and NEVER returned, stored or put in an error) whether EXACTLY ONE fresh,
+    completed, Metadata-level, successful, non-impersonated `list` of the core `nodes` collection by exactly `user` exists with stageTimestamp
+    >= since. Admin/other users, other verbs/resources, failed (non-200) and stale events are excluded; zero matches -> AuditNoMatch, several
+    -> AuditUnsafe(ambiguous), any body field on a candidate -> AuditUnsafe. Returns allowlisted counts only."""
+    if not isinstance(user, str) or not user.startswith("system:serviceaccount:hoss-backend:op-") or not isinstance(since, (int, float)):
+        raise AssertionError("audit judge called with invalid expectation")
+    matched = stale = failed = 0
+    for raw in lines:
+        try:
+            e = json.loads(raw)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            continue
+        if not isinstance(e, dict) or e.get("kind") != "Event" or (e.get("user") or {}).get("username") != user:
+            continue
+        ref = e.get("objectRef") or {}
+        if e.get("verb") != "list" or ref.get("resource") != "nodes" or ref.get("apiGroup", "") != "" or ref.get("namespace") or ref.get("name"):
+            continue
+        if e.get("stage") != "ResponseComplete" or e.get("level") != "Metadata" or "impersonatedUser" in e:
+            continue
+        if any(k in e for k in AUDIT_BODY_KEYS):
+            raise AuditUnsafe("audit event carries a request/response body (policy must be Metadata only)")
+        code = (e.get("responseStatus") or {}).get("code")
+        if code != 200 or isinstance(code, bool):
+            failed += 1
+            continue
+        ts = parse_audit_ts(e.get("stageTimestamp"))
+        if ts is None or ts < since:
+            stale += 1
+            continue
+        matched += 1
+    if matched > 1:
+        raise AuditUnsafe("ambiguous audit evidence: more than one fresh matching event")
+    if matched == 0:
+        raise AuditNoMatch("audit evidence inconclusive: no fresh matching completed Metadata event")
+    return {"audit_event_matched": True, "matching_events": matched, "stale_excluded": stale, "failed_excluded": failed}
+
+
+def read_audit_tail(run, limit=AUDIT_TAIL_BYTES):
+    """Bounded tail of the fixture-private audit log (inside the owned k3s container). Unavailable/failed -> fixed-message failure."""
+    r = run("tail", "-c", str(limit), AUDIT_LOG_IN_K3S)
+    if getattr(r, "returncode", 1) != 0 or not isinstance(r.stdout, bytes) or not r.stdout:
+        raise AuditNoMatch("audit log unavailable or empty")
+    lines = r.stdout.split(b"\n")
+    if len(r.stdout) >= limit:
+        lines = lines[1:]                   # first line may be cut by the byte bound
+    return lines
+
+
+def observe_audit(read, user, since, timeout=60, interval=2, sleep=time.sleep, clock=time.monotonic):
+    """Bounded observation: poll until a fresh match is judged; ambiguous/body evidence fails at once; the window end re-raises the last
+    inconclusive result. Never depends on the controller; the audit file is only read here."""
+    end = clock() + timeout
+    while True:
+        try:
+            return judge_audit_attribution(read(), user, since)
+        except AuditNoMatch:
+            if clock() >= end:
+                raise
+        sleep(interval)
+
+
 def judge_ssh_denial(rc, err, front_ok):
     """Strict judge for 'this key must be refused': ONLY an explicit SSH authentication denial (rc 255, category auth_denied) from a front that
     was independently observed healthy (front_ok is exactly True, e.g. an unrelated login just succeeded through the same pinned host key).
@@ -2099,6 +2189,117 @@ class TopologyFixtureWiring(unittest.TestCase):
         self.assertNotIn("no plain-removal revocation proof", pb)
         self.assertIn("NO independent post-removal API authentication probe", pb)
 
+    # ---- audit attribution (Docker-free): wiring, event judge, bounded observation, sanitization
+    AUD_USER = "system:serviceaccount:hoss-backend:op-20003-e1"
+
+    @staticmethod
+    def aud_ev(**kw):
+        e = {"kind": "Event", "stage": "ResponseComplete", "level": "Metadata", "verb": "list",
+             "user": {"username": "system:serviceaccount:hoss-backend:op-20003-e1"}, "requestURI": "/api/v1/nodes",
+             "objectRef": {"resource": "nodes", "apiVersion": "v1"}, "responseStatus": {"code": 200},
+             "stageTimestamp": "2026-12-24T01:00:10.500000Z"}
+        e.update(kw)
+        return json.dumps(e).encode()
+
+    SINCE = parse_audit_ts("2026-12-24T01:00:05Z")
+
+    def test_audit_runtime_wiring_uses_shipped_policy_read_only_and_orders_before_ssh(self):
+        import inspect
+        boot = inspect.getsource(TopologyRuntime._bootstrap)
+        self.assertIn("'audit-policy.yaml'", boot)
+        self.assertIn("readonly", boot[boot.index("'audit-policy.yaml'"):boot.index("'audit-policy.yaml'") + 200])
+        self.assertIn("*AUDIT_LOG_ARGS", boot)
+        self.assertIn('"audit-policy.yaml"', boot)                       # hashed with the other inputs
+        self.assertIn(f"audit-policy-file={AUDIT_POLICY_IN_K3S}", "".join(AUDIT_LOG_ARGS))
+        self.assertTrue(any("audit-log-maxsize=" in a for a in AUDIT_LOG_ARGS) and any("audit-log-maxbackup=" in a for a in AUDIT_LOG_ARGS)
+                        and any("audit-log-maxage=" in a for a in AUDIT_LOG_ARGS))
+        self.assertTrue(AUDIT_LOG_IN_K3S.startswith("/run/"))            # private tmpfs of the owned container only
+        body = inspect.getsource(TopologyRuntime.test_06c_seed_lifecycle_and_replay_real_cluster)
+        order = [body.index(x) for x in ('self.topo("reconcile"', "seed_pod_ready(", "observe_audit(", "poll_ssh(lambda: self.ssh(n,", "judge_seed_delivery(")]
+        self.assertEqual(order, sorted(order))
+        pre = body[:body.index("observe_audit(")]
+        self.assertNotIn("self.ssh(n", pre)                              # no SSH command for the seeded identity before the audit read
+        self.assertIn('"exec", "-n", "hoss-backend", pod_name', body)    # the identity's own read, not admin impersonation
+        self.assertNotIn("--as", body)
+        self.assertNotIn("print(", inspect.getsource(judge_audit_attribution) + inspect.getsource(read_audit_tail) + inspect.getsource(observe_audit))
+
+    def test_audit_judge_accepts_exactly_one_fresh_matching_event(self):
+        r = judge_audit_attribution([self.aud_ev()], self.AUD_USER, self.SINCE)
+        self.assertEqual(r, {"audit_event_matched": True, "matching_events": 1, "stale_excluded": 0, "failed_excluded": 0})
+        r = judge_audit_attribution([b"not json", self.aud_ev(stageTimestamp="2026-12-24T01:00:01Z"), self.aud_ev(responseStatus={"code": 403}), self.aud_ev()],
+                                    self.AUD_USER, self.SINCE)
+        self.assertEqual((r["matching_events"], r["stale_excluded"], r["failed_excluded"]), (1, 1, 1))
+
+    def test_audit_judge_rejects_every_non_matching_shape(self):
+        other = {"username": "system:serviceaccount:hoss-backend:op-20004-e1"}
+        for label, ev in (("admin", self.aud_ev(user={"username": "system:admin"})), ("other_user", self.aud_ev(user=other)),
+                          ("legacy_group_user", self.aud_ev(user={"username": "system:serviceaccount:hoss-jumpbox:op-erin"})),
+                          ("wrong_epoch", self.aud_ev(user={"username": "system:serviceaccount:hoss-backend:op-20003-e2"})),
+                          ("get_verb", self.aud_ev(verb="get")), ("other_resource", self.aud_ev(objectRef={"resource": "pods"})),
+                          ("single_node", self.aud_ev(objectRef={"resource": "nodes", "name": "n1"})),
+                          ("other_group", self.aud_ev(objectRef={"resource": "nodes", "apiGroup": "metrics.k8s.io"})),
+                          ("request_received", self.aud_ev(stage="RequestReceived")), ("wrong_level", self.aud_ev(level="Request")),
+                          ("impersonated", self.aud_ev(impersonatedUser={"username": "x"})), ("failed", self.aud_ev(responseStatus={"code": 403})),
+                          ("no_status", self.aud_ev(responseStatus=None)), ("stale", self.aud_ev(stageTimestamp="2026-12-24T01:00:01Z")),
+                          ("bad_ts", self.aud_ev(stageTimestamp="garbage")), ("no_ts", self.aud_ev(stageTimestamp=None))):
+            with self.subTest(label), self.assertRaises(AuditNoMatch):
+                judge_audit_attribution([ev], self.AUD_USER, self.SINCE)
+        with self.assertRaises(AuditNoMatch):
+            judge_audit_attribution([], self.AUD_USER, self.SINCE)
+
+    def test_audit_judge_ambiguous_and_body_evidence_are_unsafe(self):
+        with self.assertRaises(AuditUnsafe):
+            judge_audit_attribution([self.aud_ev(), self.aud_ev()], self.AUD_USER, self.SINCE)
+        for k in AUDIT_BODY_KEYS:
+            with self.assertRaises(AuditUnsafe):
+                judge_audit_attribution([self.aud_ev(**{k: {"x": 1}})], self.AUD_USER, self.SINCE)
+        for bad_user in ("system:admin", "", None, "system:serviceaccount:hoss-jumpbox:op-erin"):
+            with self.assertRaises(AssertionError):
+                judge_audit_attribution([self.aud_ev()], bad_user, self.SINCE)
+
+    def test_audit_failures_and_results_never_carry_log_content(self):
+        secret = "SENTINEL-SECRET-VALUE"
+        lines = [self.aud_ev(user={"username": "system:serviceaccount:hoss-backend:op-20003-e1"}, annotations={"x": secret}, requestURI="/x/" + secret,
+                             requestObject={"k": secret}), self.aud_ev(), self.aud_ev(auditID=secret)]
+        for case in (lines[:1], lines[1:], lines[2:], [b"{" + secret.encode()]):
+            try:
+                r = judge_audit_attribution(case, self.AUD_USER, self.SINCE)
+                self.assertTrue(secret not in json.dumps(r) and set(r) == {"audit_event_matched", "matching_events", "stale_excluded", "failed_excluded"})
+            except AssertionError as e:
+                self.assertNotIn(secret, str(e))
+                self.assertNotIn(self.AUD_USER, str(e))
+
+    def test_audit_tail_reader_fails_closed_and_is_bounded(self):
+        class R:
+            def __init__(self, rc, out): self.returncode, self.stdout = rc, out
+        with self.assertRaises(AuditNoMatch):
+            read_audit_tail(lambda *c: R(1, b""))
+        with self.assertRaises(AuditNoMatch):
+            read_audit_tail(lambda *c: R(0, b""))
+        seen = []
+        self.assertEqual(read_audit_tail(lambda *c: (seen.append(c), R(0, b"a\nb\n"))[1]), [b"a", b"b", b""])
+        self.assertEqual(seen[0], ("tail", "-c", str(AUDIT_TAIL_BYTES), AUDIT_LOG_IN_K3S))
+        self.assertEqual(read_audit_tail(lambda *c: R(0, b"cut\nfull\n"), limit=9), [b"full", b""])    # first (possibly cut) line dropped at the bound
+
+    def test_audit_observation_is_bounded_retries_only_inconclusive(self):
+        now = [0.0]
+        clock, sleep = (lambda: now[0]), (lambda s: now.__setitem__(0, now[0] + s))
+        calls = []
+
+        def read():
+            calls.append(now[0])
+            return [self.aud_ev()] if now[0] >= 6 else []
+        self.assertEqual(observe_audit(read, self.AUD_USER, self.SINCE, timeout=20, interval=2, sleep=sleep, clock=clock)["matching_events"], 1)
+        self.assertEqual(calls, [0.0, 2.0, 4.0, 6.0])
+        now[0] = 0.0
+        with self.assertRaises(AuditNoMatch):
+            observe_audit(lambda: [], self.AUD_USER, self.SINCE, timeout=5, interval=2, sleep=sleep, clock=clock)
+        self.assertLessEqual(now[0], 8)                                  # bounded: gives up at the window end
+        n = []
+        with self.assertRaises(AuditUnsafe):
+            observe_audit(lambda: (n.append(1), [self.aud_ev(), self.aud_ev()])[1], self.AUD_USER, self.SINCE, timeout=50, sleep=sleep, clock=clock)
+        self.assertEqual(len(n), 1)                                      # ambiguous evidence is never retried
+
     def test_runtime_test_list_matches_methods(self):
         names = sorted(n for n in dir(TopologyRuntime) if n.startswith("test_"))
         self.assertEqual(names, sorted(RUNTIME_TESTS))
@@ -2396,7 +2597,7 @@ class TopologyRuntime(unittest.TestCase):
         h = cls.ev["hashes"]
         for f in BACKEND_SRC + FRONT_SRC:
             h[f] = sha(os.path.join(IMG, f))
-        for f in ("hoss-topology", "backend.yaml.tmpl", "topology.yaml"):
+        for f in ("hoss-topology", "backend.yaml.tmpl", "topology.yaml", "audit-policy.yaml"):
             h[f] = sha(os.path.join(HOST, f))
         h["test_sha256"] = sha(os.path.abspath(__file__))
         for tag, ctxd, extra in ((BACKEND_IMAGE, bctx, ["-f", os.path.join(bctx, "Containerfile")]), (FRONT_IMAGE, fctx, [])):
@@ -2410,12 +2611,14 @@ class TopologyRuntime(unittest.TestCase):
         # --- one fresh owned cluster (privilege confined to this container; the fixture dir is mounted read-only)
         r = sh("docker", "network", "create", "--label", cls.lbl, cls.net)
         assert r.returncode == 0, "network create failed"
-        mounts = ["--mount", f"type=bind,src={fx},dst={fx},readonly"]
+        mounts = ["--mount", f"type=bind,src={fx},dst={fx},readonly",
+                  # the ACTUAL shipped audit policy, read-only; the audit log lives only in the owned container's tmpfs (bounded 2 MiB x 2, 1 day)
+                  "--mount", f"type=bind,src={os.path.join(HOST, 'audit-policy.yaml')},dst={AUDIT_POLICY_IN_K3S},readonly"]
         for name, p in tars.items():
             mounts += ["--mount", f"type=bind,src={p},dst=/var/lib/rancher/k3s/agent/images/{name},readonly"]
         cls.docker_run("--name", cls.k3s, "--network", cls.net, "--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run", "--pids-limit", "4096",
                        "--memory", "3g", *mounts, K3S_IMAGE, "server", "--disable=servicelb", "--disable=traefik", "--disable=metrics-server",
-                       "--disable=local-storage", timeout=120)
+                       "--disable=local-storage", *AUDIT_LOG_ARGS, timeout=120)
         cls.ip = sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cls.k3s, check=True).stdout.decode().strip()
         assert cls.ip, "no k3s container IP"
         cls.until("k3s node Ready", lambda: b" Ready" in cls.kc("get", "nodes", "--no-headers").stdout, 300)
@@ -2998,6 +3201,15 @@ class TopologyRuntime(unittest.TestCase):
         obs["front_bundle_names_identity"] = sorted(names) == sorted(["alice", n])
         self.until("front Deployment ready", lambda: self.kc("get", "deployment", "hoss-front", "-n", "hoss-front", "-o",
                                                               "jsonpath={.status.readyReplicas}").stdout.strip() == b"1", 240)
+        # Audit attribution: the identity's OWN node collection read, made from inside its backend Pod as the operator account with its
+        # own credential (NOT via SSH, NOT admin impersonation), strictly before any SSH command for this identity.
+        audit_since = time.time()
+        rd = self.kc("exec", "-n", "hoss-backend", pod_name, "--", "su", "-s", "/bin/bash", "op", "-c",
+                     "/usr/local/bin/kubectl --context hoss get nodes --no-headers 2>/dev/null | awk '{print $2}'", timeout=90)
+        self.assertEqual(rd.returncode, 0)
+        self.assertTrue(rd.stdout.startswith(b"Ready"), "identity's own node read did not succeed")
+        seed["audit_attribution"] = observe_audit(lambda: read_audit_tail(lambda *c: sh("docker", "exec", cls.k3s, *c, timeout=60)),
+                                                  sa_user, audit_since)
         ok, attempts, _rc, cat = poll_ssh(lambda: self.ssh(n, "true"), 240, 5)
         obs["ssh_login"] = ok
         self.assertTrue(ok, f"seeded identity could not log in (attempts={attempts}, last_category={cat})")
@@ -3114,8 +3326,9 @@ class TopologyRuntime(unittest.TestCase):
                 judge_seed_key_refused(rc_, err_, True, n, cls.ip)
         seed["scope"] = ("component only, disposable fixture cluster: seed onboarding via public reconcile, unchanged-reconcile no-op measured by Pod/container/"
                          "server-object identities, plain remove judged by the production bound removal receipt, replay of the consumed seed. The home slot "
-                         "is mounted by the fixture (installed home provisioning unproven). No independent post-removal API authentication probe; no "
-                         "installer staging, systemd, scheduled/batch rotation, audit, operation watchdog, offline/reboot or full appliance claim")
+                         "is mounted by the fixture (installed home provisioning unproven). Audit: only the shipped Metadata policy's attribution of the "
+                         "seeded identity's own node list (fixture cluster, bounded private log). No independent post-removal API authentication probe; no "
+                         "installer staging, systemd, scheduled/batch rotation, operation watchdog, offline/reboot or full appliance claim")
         self.ev["seed"] = seed
 
     def test_07_invalid_credential_never_ready_nothing_published(self):

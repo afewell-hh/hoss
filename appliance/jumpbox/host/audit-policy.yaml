@@ -1,9 +1,14 @@
-# HOSS API audit policy. Every request by a jumpbox operator identity is recorded with its authenticated username
-# (system:serviceaccount:hoss-jumpbox:op-<name>) at Metadata level (no request/response bodies, so no secret contents).
+# HOSS API audit policy. Every request by a jumpbox operator identity is recorded with its authenticated username at Metadata
+# level (no request/response bodies, so no secret contents):
+#   per-identity backend (topology):  system:serviceaccount:hoss-backend:op-<uid>-e<epoch>   (group system:serviceaccounts:hoss-backend)
+#   legacy single pod:                system:serviceaccount:hoss-jumpbox:op-<name>           (group system:serviceaccounts:hoss-jumpbox)
+# Rule order matters (first match wins): both operator groups come first, then all mutations, then a final None.
 apiVersion: audit.k8s.io/v1
 kind: Policy
 omitStages: ["RequestReceived"]
 rules:
+  - level: Metadata
+    userGroups: ["system:serviceaccounts:hoss-backend"]
   - level: Metadata
     userGroups: ["system:serviceaccounts:hoss-jumpbox"]
   - level: Metadata

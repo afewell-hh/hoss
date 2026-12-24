@@ -313,7 +313,17 @@ class ManifestPosture(unittest.TestCase):
 
     def test_audit_policy_attributes_operators(self):
         p = yaml.safe_load(open(os.path.join(JB, "host", "audit-policy.yaml")))
-        self.assertEqual(p["rules"][0]["userGroups"], ["system:serviceaccounts:hoss-jumpbox"])
+        rules = p["rules"]
+        self.assertEqual(p["omitStages"], ["RequestReceived"])
+        # exact ordered rule list: backend group first, legacy group second, mutations, final None (first match wins)
+        self.assertEqual(rules, [
+            {"level": "Metadata", "userGroups": ["system:serviceaccounts:hoss-backend"]},
+            {"level": "Metadata", "userGroups": ["system:serviceaccounts:hoss-jumpbox"]},
+            {"level": "Metadata", "verbs": ["create", "update", "patch", "delete", "deletecollection"]},
+            {"level": "None"}])
+        # no body logging anywhere, and only Metadata/None levels
+        self.assertEqual({r["level"] for r in rules}, {"Metadata", "None"})
+        self.assertNotIn("Request", json.dumps(p).replace("RequestReceived", ""))
         self.assertNotIn("RequestResponse", json.dumps(p))
 
 

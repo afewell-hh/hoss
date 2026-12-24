@@ -95,6 +95,12 @@ pending set, the replayed entry retired, no route/identity for the name, both ke
 booleans, fixed labels and judge outputs only.
 
 Limits: component level on a disposable cluster. No independent post-removal API authentication probe (the production receipt is the evidence).
-Not claimed: installer staging, systemd, scheduled/batch rotation, audit (plan §4.6 now states the validation event verb is `list`; implementation
-and runtime proof remain pending), operation watchdog, offline/reboot, or full appliance acceptance. Corrected wording: the producer case's
+Audit attribution (plan §4.6, unrun by the author): the pinned disposable k3s server starts with the ACTUAL shipped `audit-policy.yaml` bound
+read-only (its sha256 is in `hashes`) and a private, size/age-bounded audit log in the container's tmpfs. In `test_06c`, after the public reconcile
+and Pod readiness and before any SSH command for the seeded identity, the fixture performs the identity's own `kubectl --context hoss get nodes`
+inside its backend Pod (not via SSH, no impersonation) and requires exactly one fresh `ResponseComplete`, Metadata-level, HTTP 200, non-impersonated
+`list` of core `nodes` by exactly `system:serviceaccount:hoss-backend:op-<uid>-e1` (admin, other users, stale, failed, ambiguous or body-carrying events
+fail; unavailable/inconclusive data fails after a bounded window). Raw log lines are consumed in memory only; the evidence `seed.audit_attribution`
+holds counts only. The controller never reads the audit file.
+Not claimed: installer staging, systemd, scheduled/batch rotation, audit beyond that fixture attribution, operation watchdog, offline/reboot, or full appliance acceptance. Corrected wording: the producer case's
 `limits` no longer says "no plain-removal revocation proof" (the accepted 9240a4d result proves the production receipt and disposal).
