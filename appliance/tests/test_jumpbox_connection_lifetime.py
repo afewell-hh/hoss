@@ -3,13 +3,19 @@
 Question: can a dedicated per-connection supervisor, acting as a Linux child subreaper, attribute an orphaned descendant to its
 connection so that a slot is released only after the whole owned tree is reaped?
 
-The supervisor is a forked child of the test process that sets PR_SET_CHILD_SUBREAPER on ITSELF only; the unittest runner's own
-child handling is never changed and the runner never waits on anything but the supervisor it created. Tree:
+Per scenario the test process forks ONE isolated outer guard, which sets PR_SET_CHILD_SUBREAPER on itself and reports readiness BEFORE any
+worker exists. The guard forks the per-connection supervisor (also a subreaper), waits for it with pidfd (no polling), reports its real
+wait status, then drains its OWN tree with waitpid(-1) to ECHILD under a real deadline, even if the supervisor crashed or was aborted:
 
-    test process --(socketpair)--> supervisor (subreaper) -> worker (exits early) -> grandchild (benign, blocks on a pipe)
+    test process --(guard channel)--> guard (subreaper) -> supervisor (subreaper; own channel to the test process)
+                                                              -> worker (exits early) -> grandchild (benign, blocks on a pipe)
 
+The unittest runner never becomes a subreaper and never makes a wildcard wait: it reaps only the guard it forked. The guard's drain
+result is recorded separately from supervisor success. The slot has ONE guarded completion path (Conn.complete): it releases only for the
+current token, only on a valid success ack (exact clean grandchild status + ECHILD), a normal zero supervisor exit reported by its parent
+(the guard), and the guard reaped by the test; every incomplete/timed-out/invalid/failed outcome stays held, also through cleanup.
 Every process has an independent alarm() lifetime, every wait has a monotonic deadline, unused inherited descriptors are closed, and the
-only signal ever sent is SIGKILL to a supervisor pid this test created and has not yet reaped (cleanup only).
+only signal ever sent is SIGKILL to a pid this test (or its guard) created and has not yet reaped.
 NOT capacity evidence: nothing here bounds task counts or speaks to D3/D5 or production readiness.
 """
 import ctypes
@@ -23,14 +29,17 @@ import sys
 import time
 import unittest
 
-LINUX = sys.platform.startswith("linux")
+LINUX = sys.platform.startswith("linux") and hasattr(os, "pidfd_open")
 PR_SET_CHILD_SUBREAPER = 36
 PR_GET_CHILD_SUBREAPER = 37
 WORKER_STATUS = 7
 SUP_LIFETIME = 30
+GUARD_LIFETIME = 45
 WORKER_LIFETIME = 10
 GRAND_LIFETIME = 20
 STEP = 10.0          # deadline for each normal handshake step (monotonic seconds)
+DRAIN = 10.0         # deadline for the guard to drain its own tree to ECHILD
+EXPECTED_ACK = {"ack": True, "grand_exit": 0, "echild": True}
 
 
 class SlotTable:
@@ -89,6 +98,13 @@ def put(fd, obj):
     os.write(fd, (json.dumps(obj) + "\n").encode())
 
 
+def put_safe(fd, obj):
+    try:
+        put(fd, obj)
+    except OSError:
+        pass
+
+
 def set_subreaper():
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
@@ -97,7 +113,7 @@ def set_subreaper():
     return libc.prctl(PR_GET_CHILD_SUBREAPER, ctypes.byref(v), 0, 0, 0) == 0 and v.value == 1
 
 
-def _worker(hold_r, wr_w, keep_extra):
+def _worker(hold_r, wr_w):
     """Direct worker: starts one grandchild, waits until it is alive, reports its pid, then exits WORKER_STATUS leaving it behind."""
     code = 99
     try:
@@ -134,6 +150,9 @@ def _supervisor(ctl, mode):
         if not ok:
             code = 4
             return
+        if mode == "primitive":                                       # primitive-only: no worker tree is launched
+            code = 0
+            return
         hold_r, hold_w = os.pipe()
         wr_r, wr_w = os.pipe()
         w = os.fork()
@@ -141,7 +160,7 @@ def _supervisor(ctl, mode):
             os.close(hold_w)
             os.close(wr_r)
             os.close(ctl)
-            _worker(hold_r, wr_w, None)
+            _worker(hold_r, wr_w)
         os.close(hold_r)
         os.close(wr_w)
         m = Lines(wr_r).get(STEP)
@@ -169,11 +188,126 @@ def _supervisor(ctl, mode):
             echild = False
         except ChildProcessError as e:
             echild = e.errno == errno.ECHILD
-        put(ctl, {"ack": True, "grand_exit": os.WEXITSTATUS(gst) if os.WIFEXITED(gst) else None, "echild": echild})
-        code = 0
+        grand_exit = os.WEXITSTATUS(gst) if os.WIFEXITED(gst) else None
+        if mode == "noack_clean":                                     # clean exit, never acknowledges
+            code = 0
+            return
+        if mode == "badack":                                          # invalid acknowledgment, then clean exit
+            put(ctl, {"ack": True, "grand_exit": 1, "echild": False})
+            code = 0
+            return
+        put(ctl, {"ack": True, "grand_exit": grand_exit, "echild": echild})
+        code = 3 if mode == "ack_bad_exit" else 0                     # valid ack, then (optionally) a failing exit
     except BaseException:
         code = 96
     finally:
+        os._exit(code)
+
+
+class _DrainTimeout(Exception):
+    pass
+
+
+def _drain(sup_pid):
+    """Guard-only: reap every child of THIS (subreaper) process to ECHILD under a real deadline. Returns (result, n_reaped)."""
+    def on_alarm(*_):
+        raise _DrainTimeout()
+    n = 0
+    signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, DRAIN)
+    try:
+        while True:
+            try:
+                os.waitpid(-1, 0)
+                n += 1
+            except ChildProcessError:
+                return "echild", n
+    except _DrainTimeout:
+        try:
+            os.killpg(sup_pid, signal.SIGKILL)                        # the supervisor's own process group only
+        except OSError:
+            pass
+        return "timeout", n
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def _kill(pid):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _guard(gch, sch, mode):
+    """Outer isolated subreaper for ONE scenario. Alive (and reporting so) before the supervisor or any worker forks."""
+    code, pid, reaped, drained = 97, None, False, False
+    try:
+        signal.alarm(GUARD_LIFETIME)
+        close_except({0, 1, 2, gch, sch})
+        ok = set_subreaper()
+        put_safe(gch, {"guard_subreaper": ok})
+        if not ok:
+            code = 4
+            return
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.setpgid(0, 0)
+                os.close(gch)
+                _supervisor(sch, mode)
+            finally:
+                os._exit(95)
+        try:
+            os.setpgid(pid, pid)
+        except OSError:
+            pass
+        os.close(sch)
+        pfd = os.pidfd_open(pid)
+        buf, listen = b"", True
+        while True:
+            r = select.select([pfd] + ([gch] if listen else []), [], [])[0]
+            if pfd in r:
+                break
+            d = os.read(gch, 4096)
+            if not d:                                                 # test process vanished: do not leave the tree running
+                listen = False
+                _kill(pid)
+                continue
+            buf += d
+            while b"\n" in buf:
+                line, _, buf = buf.partition(b"\n")
+                try:
+                    c = json.loads(line).get("cmd")
+                except Exception:
+                    c = None
+                if c == "abort":
+                    _kill(pid)
+                elif c == "probe":
+                    alive = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+                    put_safe(gch, {"alive": alive})
+        _, st = os.waitpid(pid, 0)
+        reaped = True
+        put_safe(gch, {"sup_status": st})
+        res, n = _drain(pid)
+        drained = True
+        put_safe(gch, {"drain": res, "extra": n})
+        code = 0 if res == "echild" else 2
+    except BaseException:
+        code = 96
+    finally:
+        try:
+            if pid:
+                if not reaped:
+                    _kill(pid)
+                    try:
+                        os.waitpid(pid, 0)
+                    except ChildProcessError:
+                        pass
+                if not drained:
+                    _drain(pid)
+        except BaseException:
+            pass
         os._exit(code)
 
 
@@ -183,41 +317,121 @@ class Conn:
         self.token = table.reserve()                                  # reserve BEFORE any process exists
         if self.token is None:
             raise RuntimeError("slot busy")
-        self.pid, self.reaped, self.status, self.sock = None, False, None, None
+        self.pid, self.reaped, self.status = None, False, None
+        self.sock = self.gsock = None
+        self.g, self.ack, self.released = {}, None, False
         try:
-            parent, child = socket.socketpair()
+            gp, gc = socket.socketpair()
+            sp, sc = socket.socketpair()
             pid = os.fork()
             if pid == 0:
-                parent.close()
-                _supervisor(child.detach(), mode)                     # never returns
-            child.close()
-            self.pid, self.sock = pid, parent
-            self.rd = Lines(parent.fileno())
+                gp.close()
+                sp.close()
+                _guard(gc.detach(), sc.detach(), mode)                # never returns
+            gc.close()
+            sc.close()
+            self.pid, self.gsock, self.sock = pid, gp, sp
+            self.rd, self.gd = Lines(sp.fileno()), Lines(gp.fileno())
         except BaseException:
             self.cleanup()
             raise
 
-    def reap(self, block=True):
+    # ---- channels ------------------------------------------------------------------------------------------------------------
+    def recv(self, timeout):
+        """Next message from the supervisor; an ack is recorded as this connection's terminal message."""
+        m = self.rd.get(timeout)
+        if isinstance(m, dict) and "ack" in m:
+            self.ack = m
+        return m
+
+    def send(self, obj):
+        put(self.sock.fileno(), obj)
+
+    def guard_get(self, key, timeout=STEP):
+        end = time.monotonic() + timeout
+        while key not in self.g:
+            m = self.gd.get(max(end - time.monotonic(), 0.001))
+            if not isinstance(m, dict):
+                return m
+            self.g.update(m)
+        return self.g[key]
+
+    def sup_alive(self):
+        """Nonblocking liveness proof from the supervisor's parent (guard): waitid(WNOHANG|WNOWAIT) saw no exit."""
+        self.g.pop("alive", None)
+        put(self.gsock.fileno(), {"cmd": "probe"})
+        return self.guard_get("alive")
+
+    @property
+    def sup_exit(self):
+        st = self.g.get("sup_status")
+        return os.WEXITSTATUS(st) if st is not None and os.WIFEXITED(st) else None
+
+    # ---- the guard process owned by THIS test (the only child the runner ever waits for) ---------------------------------------
+    def reap(self, timeout=STEP * 2):
         if self.pid is None or self.reaped:
-            return
-        p, st = os.waitpid(self.pid, 0 if block else os.WNOHANG)
-        if p:
-            self.reaped, self.status = True, st
+            return True
+        pfd = os.pidfd_open(self.pid)
+        try:
+            ready = select.select([pfd], [], [], timeout)[0]
+        finally:
+            os.close(pfd)
+        if not ready:
+            return False
+        try:
+            _, self.status = os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+        self.reaped = True
+        return True
+
+    def finish(self):
+        """Collect the supervisor's wait status and the guard's drain result, then reap the guard."""
+        self.guard_get("sup_status")
+        self.guard_get("drain")
+        assert self.reap(), "guard did not exit"
+
+    # ---- the one guarded completion path -------------------------------------------------------------------------------------
+    def _success(self):
+        a = self.ack
+        valid = (isinstance(a, dict) and set(a) == {"ack", "grand_exit", "echild"} and a["ack"] is True
+                 and type(a["grand_exit"]) is int and a["grand_exit"] == 0 and a["echild"] is True)
+        return valid and self.sup_exit == 0 and self.reaped
+
+    def complete(self, token):
+        """Release the slot iff `token` is this live connection's reservation AND the connection fully succeeded. Else it stays held."""
+        if self.released or token is not self.token:
+            raise ValueError("stale or foreign completion token")
+        if not self._success():
+            return False
+        self.table.release(self.token)
+        self.released = True
+        return True
 
     def cleanup(self):
-        """Test cleanup only: SIGKILL the supervisor THIS test created (if unreaped), reap it, close the channel. Never releases the slot."""
+        """Test cleanup only: abort the guard's supervisor, let the guard drain its own tree, reap ONLY the guard. Never releases the slot."""
         if self.pid is not None and not self.reaped:
-            try:
-                os.kill(self.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                self.reap()
-            except ChildProcessError:
+            if self.gsock is not None:
+                try:
+                    put(self.gsock.fileno(), {"cmd": "abort"})
+                except OSError:
+                    pass
+                self.guard_get("drain", STEP)
+            if not self.reap(STEP):
+                try:
+                    os.kill(self.pid, signal.SIGKILL)                 # last resort: the helper this test created
+                except ProcessLookupError:
+                    pass
+                try:
+                    os.waitpid(self.pid, 0)
+                except ChildProcessError:
+                    pass
                 self.reaped = True
-        if self.sock is not None:
-            self.sock.close()
-            self.sock = None
+        for name in ("sock", "gsock"):
+            s = getattr(self, name)
+            if s is not None:
+                s.close()
+                setattr(self, name, None)
 
 
 class SlotLogic(unittest.TestCase):
@@ -235,7 +449,7 @@ class SlotLogic(unittest.TestCase):
         self.assertEqual(t.n, 2)
 
 
-@unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER and /proc/self/fd are Linux primitives")
+@unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER, pidfd and /proc/self/fd are Linux primitives")
 class SubreaperLifetime(unittest.TestCase):
     def conn(self, table, mode="ok"):
         c = Conn(table, mode)
@@ -243,65 +457,162 @@ class SubreaperLifetime(unittest.TestCase):
         return c
 
     def handshake(self, c):
-        m = c.rd.get(STEP)
+        self.assertIs(c.guard_get("guard_subreaper"), True, "outer guard must be a live subreaper before any worker forks")
+        m = c.recv(STEP)
         self.assertEqual(m, {"subreaper": True}, "required Linux primitive unavailable: PR_SET_CHILD_SUBREAPER")
-        t = c.rd.get(STEP)
+        t = c.recv(STEP)
         self.assertIsInstance(t, dict, t)
+        self.assertEqual(t["workers"], 1)
+        self.assertEqual(t["worker_exit"], WORKER_STATUS)             # direct worker's real wait status
+        self.assertTrue(t["nohang_zero"])                             # WNOHANG returned 0, not ECHILD
+        self.assertTrue(t["child_live"])                              # adopted grandchild still alive
         return t
 
-    def test_primitive_available_in_isolated_child(self):
-        t = SlotTable()
-        c = self.conn(t)
-        self.assertEqual(c.rd.get(STEP), {"subreaper": True})
+    def held(self, table, c):
+        """The slot is still held: current token cannot be re-reserved and the table is unchanged."""
+        self.assertIsNone(table.reserve())
+        self.assertEqual(table.n, 1)
+        self.assertIs(table.token, c.token)
 
-    def test_full_lifecycle_release_only_after_ack_and_reap(self):
+    def assert_drain(self, c, extra):
+        self.assertEqual(c.g.get("drain"), "echild")                  # outer cleanup result, separate from supervisor success
+        self.assertEqual(c.g.get("extra"), extra)
+
+    # ---- primitive only: no worker tree --------------------------------------------------------------------------------------
+    def test_primitive_available_in_isolated_child(self):
+        table = SlotTable()
+        c = self.conn(table, "primitive")
+        self.assertIs(c.guard_get("guard_subreaper"), True)
+        self.assertEqual(c.recv(STEP), {"subreaper": True})
+        self.assertEqual(c.recv(STEP), "eof")                         # nothing else was launched
+        c.finish()
+        self.assertEqual(c.sup_exit, 0)
+        self.assert_drain(c, 0)                                       # no worker tree existed to drain
+        self.assertFalse(c.complete(c.token))                         # no ack: never released
+        self.held(table, c)
+
+    # ---- success path: the same completion path is exercised at every stage --------------------------------------------------
+    def test_full_lifecycle_release_only_after_ack_status_and_reap(self):
         table = SlotTable()
         c = self.conn(table)
-        tree = self.handshake(c)
-        self.assertEqual(tree["workers"], 1)
-        self.assertEqual(tree["worker_exit"], WORKER_STATUS)          # direct worker's real wait status
-        self.assertTrue(tree["nohang_zero"])                          # WNOHANG returned 0, not ECHILD
-        self.assertTrue(tree["child_live"])                           # adopted grandchild still alive
+        self.handshake(c)
         # direct-worker exit alone does not free the slot; early reuse is refused and creates nothing
+        self.assertFalse(c.complete(c.token))                         # before acknowledgment
         self.assertIsNone(table.reserve())
         with self.assertRaises(RuntimeError):
             Conn(table)
         self.assertEqual(table.n, 1)
-        os.write(c.sock.fileno(), b'{"cmd": "release"}\n')
-        ack = c.rd.get(STEP)
-        self.assertEqual(ack, {"ack": True, "grand_exit": 0, "echild": True})   # known child reaped, real ECHILD
-        self.assertIsNone(table.reserve(), "ack alone must not free the slot")
-        c.reap()                                                      # supervisor itself must be reaped by the parent
-        self.assertTrue(os.WIFEXITED(c.status) and os.WEXITSTATUS(c.status) == 0)
-        table.release(c.token)
+        c.send({"cmd": "release"})
+        self.assertEqual(c.recv(STEP), EXPECTED_ACK)                  # known child reaped, real ECHILD
+        self.assertFalse(c.complete(c.token), "ack alone must not free the slot")            # after ack, before status/reap
+        self.assertEqual(c.guard_get("sup_status") is not None, True)
+        self.assertFalse(c.complete(c.token), "supervisor status without parent reap must not free the slot")
+        self.guard_drain_then_reap(c)
+        self.held_before_complete(table, c)
+        self.assertTrue(c.complete(c.token))                          # after success
         fresh = table.reserve()
         self.assertIsNotNone(fresh)
         self.assertEqual(table.n, 2)
+        with self.assertRaises(ValueError):                           # stale token: this connection already completed
+            c.complete(c.token)
+        with self.assertRaises(ValueError):
+            c.complete(object())                                      # foreign token
+        self.assertIs(table.token, fresh)                             # the fresh reservation is untouched
+        self.assert_drain(c, 0)
 
-    def _no_false_release(self, mode, ack_wait):
+    def guard_drain_then_reap(self, c):
+        self.assertEqual(c.guard_get("drain"), "echild")
+        self.assertTrue(c.reap())
+        self.assertEqual(c.sup_exit, 0)
+
+    def held_before_complete(self, table, c):
+        self.assertIsNone(table.reserve())
+        self.assertEqual(table.n, 1)
+
+    # ---- failure / incomplete outcomes: all stay held, including through cleanup ---------------------------------------------
+    def _release(self, mode):
         table = SlotTable()
         c = self.conn(table, mode)
         self.handshake(c)
-        os.write(c.sock.fileno(), b'{"cmd": "release"}\n')
-        r = c.rd.get(ack_wait)
-        self.assertIn(r, ("eof", "timeout"))                          # no acknowledgment
-        self.assertIsNone(table.reserve())                            # slot stays held: no false release
-        self.assertEqual(table.n, 1)
+        c.send({"cmd": "release"})
         return table, c
 
+    def _finish_held(self, table, c, extra):
+        c.finish()
+        self.assertFalse(c.complete(c.token))
+        self.held(table, c)
+        c.cleanup()
+        self.assertTrue(c.reaped)
+        self.assertFalse(c.complete(c.token))
+        self.held(table, c)
+        self.assert_drain(c, extra)
+
     def test_crash_does_not_release(self):
-        table, c = self._no_false_release("crash", STEP)
-        c.reap()
-        self.assertFalse(os.WIFEXITED(c.status) and os.WEXITSTATUS(c.status) == 0)
-        self.assertIsNone(table.reserve())
+        table, c = self._release("crash")
+        self.assertEqual(c.recv(STEP), "eof")                         # channel closed by the dying supervisor, not a timeout
+        self.assertIsNone(c.ack)
+        c.finish()
+        self.assertEqual(c.sup_exit, 9)                               # normal exit status 9, not a signal
+        self._finish_held(table, c, 1)                                # its adopted grandchild was drained by the outer guard
 
     def test_missing_ack_deadline_does_not_release(self):
         t0 = time.monotonic()
-        table, c = self._no_false_release("silent", 1.0)
-        self.assertLess(time.monotonic() - t0, 5)
-        c.cleanup()                                                   # bounded, owned-child cleanup
+        table, c = self._release("silent")
+        self.assertEqual(c.recv(1.0), "timeout")                      # must be a timeout: neither ack nor EOF
+        self.assertTrue(c.sup_alive())                                # nonblocking wait: supervisor is still running before cleanup
+        self.assertIsNone(c.ack)
+        self.assertFalse(c.complete(c.token))
+        self.held(table, c)
+        self.assertLess(time.monotonic() - t0, 5)                     # upper deadline preserved
+        c.cleanup()                                                   # abort + owned-tree drain + guard reap, bounded
         self.assertTrue(c.reaped)
-        self.assertIsNone(table.reserve())                            # cleanup never frees the slot either
+        self.assertEqual(c.sup_exit, None)                            # killed by the abort, no normal exit
+        self.assertFalse(c.complete(c.token))
+        self.held(table, c)
+        self.assert_drain(c, 1)
+
+    def test_clean_exit_without_ack_does_not_release(self):
+        table, c = self._release("noack_clean")
+        self.assertEqual(c.recv(STEP), "eof")
+        c.finish()
+        self.assertEqual(c.sup_exit, 0)                               # clean exit alone is not success
+        self.assertIsNone(c.ack)
+        self._finish_held(table, c, 0)
+
+    def test_invalid_ack_does_not_release(self):
+        table, c = self._release("badack")
+        self.assertEqual(c.recv(STEP), {"ack": True, "grand_exit": 1, "echild": False})
+        c.finish()
+        self.assertEqual(c.sup_exit, 0)
+        self._finish_held(table, c, 0)
+
+    def test_valid_ack_then_nonzero_exit_does_not_release(self):
+        table, c = self._release("ack_bad_exit")
+        self.assertEqual(c.recv(STEP), EXPECTED_ACK)                  # a valid acknowledgment alone is not success
+        c.finish()
+        self.assertEqual(c.sup_exit, 3)
+        self._finish_held(table, c, 0)
+
+    def test_foreign_and_stale_tokens_are_rejected(self):
+        table = SlotTable()
+        c = self.conn(table, "primitive")
+        with self.assertRaises(ValueError):
+            c.complete(object())
+        with self.assertRaises(ValueError):
+            c.complete(None)
+        self.held(table, c)
+
+    # ---- outer subreaper drains the owned tree when the test aborts early (exception path) -----------------------------------
+    def test_cleanup_after_incomplete_connection_drains_owned_tree(self):
+        table = SlotTable()
+        c = self.conn(table)
+        self.handshake(c)                                             # supervisor + worker + adopted grandchild are all live
+        c.cleanup()                                                   # as an exception in the test body would trigger
+        self.assertTrue(c.reaped)
+        self.assertEqual(c.g.get("drain"), "echild")
+        self.assertEqual(c.g.get("extra"), 1)                         # the orphaned grandchild was reaped by the outer guard
+        self.assertFalse(c.complete(c.token))
+        self.held(table, c)
 
 
 if __name__ == "__main__":
