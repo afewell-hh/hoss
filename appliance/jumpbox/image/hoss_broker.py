@@ -253,7 +253,8 @@ class ConnectionReservations:
         return res, None
 
     def _check(self, res, supervisor=None, need_owner=False):
-        if self._live.get(res) is not res:
+        # type first: None / unhashable / arbitrary objects are rejected before any dereference or hashing
+        if type(res) is not ConnectionReservation or self._live.get(res) is not res:
             raise ValueError("stale or foreign reservation")
         if need_owner and (res.supervisor is None or supervisor is not res.supervisor):
             raise ValueError("event from a supervisor that does not own this reservation")
@@ -292,6 +293,15 @@ class ConnectionReservations:
             return self._poison(res, "abnormal or unproven supervisor exit")
         res.exit_ok = True
         return self._try_free(res)
+
+    def is_live(self, res):
+        """True iff `res` is a live reservation of THIS table (never raises)."""
+        return type(res) is ConnectionReservation and self._live.get(res) is res
+
+    def supervisor_lost(self, res, supervisor):
+        """The bound supervisor's wait status can never be collected (e.g. ECHILD): missing evidence, the slot stays held for good."""
+        self._check(res, supervisor, need_owner=True)
+        return self._poison(res, "supervisor status lost")
 
     def channel_eof(self, res, source):
         """EOF on the report channel of `source`, which must own `res` (else ValueError, no change). Without a clean terminal report already
@@ -393,6 +403,77 @@ def send_request(sock, data, fds):
     n = sock.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", list(fds)))])
     if n < len(data):
         sock.sendall(memoryview(data)[n:])
+
+
+class SupervisorHandle:
+    """Owned handle for ONE trusted direct child supervisor; identity is object identity, the pid is only the wait target."""
+    __slots__ = ("pid",)
+
+    def __init__(self, pid):
+        self.pid = pid
+
+
+class SupervisorCollector:
+    """DISABLED parent-side status collector for a reservation table (not wired anywhere).
+
+    * reserve() takes the reservation BEFORE the trusted spawn callback runs (refused when full: no child is created).
+    * Each successful start is bound to a fresh SupervisorHandle and the callback's own direct-child pid. A pid that is not a positive int
+      or is already indexed for a live wait is an ambiguous start (held, never indexed, never waited on).
+    * poll() does ONLY exact-pid nonblocking waitpid(pid, WNOHANG): no wildcard wait, no signals, no delays. The wait entry is retired
+      the moment a status is collected (or lost) and the pid is never waited on again for that generation, whatever happens to the
+      terminal evidence. The collected raw wait status goes through supervisor_exit unchanged; nothing is inferred.
+    * The pid index is separate from reservation identity; it holds <= one entry per live reservation (<= capacity)."""
+
+    def __init__(self, table):
+        self.table = table
+        self._wait = {}            # pid -> (reservation, handle)
+
+    def pending(self):
+        return len(self._wait)
+
+    def reserve(self, spawn):
+        def starter(res):
+            pid = spawn(res)       # StartFailedNoChild / other errors propagate to the table's rules
+            if type(pid) is not int or pid <= 0 or pid in self._wait:
+                return None        # wrong or duplicate pid: ambiguous, held, no wait entry
+            h = SupervisorHandle(pid)
+            self._wait[pid] = (res, h)
+            return h
+        return self.table.reserve(starter)
+
+    def poll(self):
+        """One pass over the pending entries; returns the number of statuses collected."""
+        done = 0
+        for pid, (res, h) in list(self._wait.items()):
+            if not self.table.is_live(res) or res.supervisor is not h:
+                del self._wait[pid]          # ownership lost: never wait for this generation again
+                continue
+            try:
+                rpid, status = os.waitpid(pid, os.WNOHANG)
+            except InterruptedError:
+                continue                     # try again on the next poll
+            except ChildProcessError:
+                del self._wait[pid]
+                self._deliver(self.table.supervisor_lost, res, h)
+                continue
+            except OSError:
+                continue                     # unknown failure: keep the entry, nothing inferred
+            if rpid == 0:
+                continue                     # still running
+            del self._wait[pid]              # retire on collection, before any evidence handling
+            if rpid != pid:
+                self._deliver(self.table.supervisor_lost, res, h)
+                continue
+            done += 1
+            self._deliver(self.table.supervisor_exit, res, h, status)
+        return done
+
+    @staticmethod
+    def _deliver(fn, *args):
+        try:
+            fn(*args)
+        except ValueError:
+            pass                             # ownership already lost: nothing more to do, and never wait again
 
 
 class _Child:

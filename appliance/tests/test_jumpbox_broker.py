@@ -1789,6 +1789,216 @@ class ConnectionReservationTests(unittest.TestCase):
             self.assertNotIn(forbidden, seg, forbidden)
         self.assertNotIn("ConnectionReservations", src[src.index("class Broker"):])
 
+    def test_event_apis_reject_missing_foreign_and_unhashable_reservations(self):
+        rs = self.mk(2)
+        res, _, sup = self.start(rs)
+        other = self.mk(2)
+        foreign, _, fsup = self.start(other)
+        before = (res.state, res.terminal, res.exit_ok, res.poisoned, rs.held(), res.supervisor)
+        for bad in (None, [], {}, object(), foreign, "x", 1):
+            for call in (lambda b=bad: rs.channel_eof(b, sup), lambda b=bad: rs.terminal_report(b, sup, dict(CLEAN)),
+                         lambda b=bad: rs.supervisor_exit(b, sup, 0)):
+                with self.assertRaises(ValueError, msg=repr(bad)):
+                    call()
+        self.assertEqual((res.state, res.terminal, res.exit_ok, res.poisoned, rs.held(), res.supervisor), before)
+        self.assertEqual((foreign.terminal, foreign.exit_ok, foreign.poisoned), (None, None, None))
+        self.assertTrue(rs.terminal_report(res, sup, dict(CLEAN)) is False)
+        self.assertTrue(rs.supervisor_exit(res, sup, 0))       # the valid reservation still works untouched
+
+    def test_ownerless_reservation_still_raises_valueerror(self):
+        rs = self.mk(1)
+
+        def starter(res):
+            return None
+        res, why = rs.reserve(starter)
+        self.assertEqual(why, "ambiguous")
+        with self.assertRaises(ValueError):
+            rs.supervisor_exit(res, object(), 0)
+        self.assertEqual(rs.held(), 1)
+
+
+def _child_on_pipe():
+    """Benign direct child: blocks reading a control pipe, then exits with the byte-selected code (c=clean, f=exit 3). Returns (pid, wfd)."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(w)
+            b = os.read(r, 1)
+            os._exit(0 if b == b"c" else 3)
+        finally:
+            os._exit(9)
+    os.close(r)
+    return pid, w
+
+
+class SupervisorCollectorTests(unittest.TestCase):
+    """Real benign forked children controlled through pipes; exact-pid collection only. Every child is killed/reaped by exact pid at cleanup."""
+
+    def setUp(self):
+        self.kids, self.fds = [], []
+        self.addCleanup(self.cleanup)
+        self.t = B.ConnectionReservations(2)
+        self.c = B.SupervisorCollector(self.t)
+
+    def cleanup(self):
+        for fd in self.fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for pid in self.kids:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+
+    def spawn(self):
+        pid, w = _child_on_pipe()
+        self.kids.append(pid)
+        self.fds.append(w)
+        return pid, w
+
+    def start(self):
+        info = {}
+
+        def sp(res):
+            info["pid"], info["w"] = self.spawn()
+            return info["pid"]
+        res, why = self.c.reserve(sp)
+        return res, why, info
+
+    def collect(self, n=1, deadline=10):
+        end = time.monotonic() + deadline
+        got = 0
+        while got < n and time.monotonic() < end:
+            got += self.c.poll()
+        return got
+
+    def test_still_running_then_clean_exit_both_event_orders(self):
+        for order in ("report_first", "exit_first"):
+            with self.subTest(order):
+                res, why, info = self.start()
+                self.assertIsNone(why)
+                self.assertEqual(self.c.poll(), 0)                    # still running: nothing collected or inferred
+                self.assertEqual((res.exit_ok, self.c.pending()), (None, 1))
+                if order == "report_first":
+                    self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))
+                os.write(info["w"], b"c")
+                self.assertEqual(self.collect(), 1)
+                self.assertEqual(self.c.pending(), 0)
+                if order == "exit_first":
+                    self.assertEqual(self.t.held(), 1)
+                    self.assertTrue(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))
+                self.assertEqual(self.t.held(), 0)
+                self.kids.remove(info["pid"])
+
+    def test_nonzero_exit_holds_slot_but_is_collected(self):
+        res, _, info = self.start()
+        os.write(info["w"], b"f")
+        self.assertEqual(self.collect(), 1)
+        self.assertEqual(self.c.pending(), 0)
+        self.assertIsNotNone(res.poisoned)
+        self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))
+        self.assertEqual(self.t.held(), 1)
+
+    def test_failed_evidence_does_not_prevent_collection_and_no_second_wait(self):
+        res, _, info = self.start()
+        self.t.channel_eof(res, res.supervisor)                       # poisoned before the child exits
+        os.write(info["w"], b"c")
+        self.assertEqual(self.collect(), 1)
+        self.assertEqual(self.t.held(), 1)
+        with self.assertRaises(ChildProcessError):                    # already collected exactly once; nobody else may wait it
+            os.waitpid(info["pid"], os.WNOHANG)
+        self.kids.remove(info["pid"])
+
+    def test_unrelated_child_is_left_for_its_own_parent_wait(self):
+        res, _, info = self.start()
+        upid, uw = self.spawn()
+        os.write(info["w"], b"c")
+        os.write(uw, b"c")
+        self.assertEqual(self.collect(), 1)
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            p, st = os.waitpid(upid, os.WNOHANG)                      # still collectable by its own parent wait
+            if p:
+                break
+        self.assertEqual((p, os.WEXITSTATUS(st)), (upid, 0))
+        self.kids.remove(upid)
+
+    def test_refusal_at_capacity_creates_no_child(self):
+        self.start(); self.start()
+        calls = []
+        res, why = self.c.reserve(lambda r: calls.append(1))
+        self.assertEqual((res, why, calls), (None, "full", []))
+        self.assertEqual(self.c.pending(), 2)
+
+    def test_lost_status_echild_poisons_and_retires(self):
+        res, _, info = self.start()
+        os.write(info["w"], b"c")
+        os.waitpid(info["pid"], 0)                                    # someone else reaped it: our exact wait gets ECHILD
+        self.kids.remove(info["pid"])
+        self.assertEqual(self.c.poll(), 0)
+        self.assertEqual(self.c.pending(), 0)
+        self.assertIsNotNone(res.poisoned)
+        self.assertEqual(self.t.held(), 1)
+        self.assertIsNone(res.exit_ok)                                # no inferred zero status
+
+    def test_duplicate_live_pid_is_ambiguous_and_original_untouched(self):
+        res, _, info = self.start()
+        r2, why = self.c.reserve(lambda r: info["pid"])
+        self.assertEqual(why, "ambiguous")
+        self.assertIsNone(r2.supervisor)
+        self.assertEqual(self.c.pending(), 1)
+        self.assertIsNone(res.poisoned)
+        os.write(info["w"], b"c")
+        self.assertEqual(self.collect(), 1)
+        self.assertTrue(self.t.is_live(r2))                           # held, never freed by events
+
+    def test_bad_pids_are_ambiguous_and_never_indexed(self):
+        for bad in (None, 0, -5, True, "7", 1.0):
+            r, why = self.c.reserve(lambda x, b=bad: b)
+            self.assertEqual(why, "ambiguous", repr(bad))
+        self.assertEqual(self.c.pending(), 0)
+
+    def test_numeric_pid_reuse_with_stale_generation(self):
+        res, _, info = self.start()
+        stale_handle = res.supervisor
+        os.write(info["w"], b"f")
+        self.assertEqual(self.collect(), 1)
+        self.kids.remove(info["pid"])
+        # the same numeric pid is handed to a new generation by a (simulated) starter; it is just a fresh handle
+        res2, why = self.c.reserve(lambda r: info["pid"])
+        self.assertIsNone(why)
+        self.assertIsNot(res2.supervisor, stale_handle)
+        with self.assertRaises(ValueError):                           # the stale generation's handle cannot speak for the new one
+            self.t.supervisor_exit(res2, stale_handle, 0)
+        self.assertIsNone(res2.exit_ok)
+
+    def test_entry_dropped_when_ownership_lost_without_waiting(self):
+        res, _, info = self.start()
+        self.t._live.clear()                                          # simulate loss of ownership
+        self.assertEqual(self.c.poll(), 0)
+        self.assertEqual(self.c.pending(), 0)
+        os.write(info["w"], b"c")
+        time.sleep(0.2)
+        pid, st = os.waitpid(info["pid"], 0)                          # the collector never reaped it
+        self.assertEqual(pid, info["pid"])
+        self.kids.remove(info["pid"])
+
+    def test_no_wildcard_wait_or_signals_in_collector_source(self):
+        with open(SRC) as fh:
+            src = fh.read()
+        seg = src[src.index("class SupervisorCollector"):src.index("class _Child")]
+        for forbidden in ("waitpid(-1", "os.wait(", "waitid", "os.kill", "killpg", "sleep", "WEXITSTATUS", "returncode"):
+            self.assertNotIn(forbidden, seg, forbidden)
+        self.assertIn("os.waitpid(pid, os.WNOHANG)", seg)
+        self.assertNotIn("SupervisorCollector", src[src.index("class Broker"):])
+
 
 if __name__ == "__main__":
     unittest.main()
