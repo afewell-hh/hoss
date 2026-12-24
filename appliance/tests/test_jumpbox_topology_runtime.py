@@ -817,13 +817,10 @@ def judge_ssh_denial(rc, err, front_ok):
     return "auth_denied"
 
 
-SEED_SSH_HOST = "127.0.0.1"
-
-
-def judge_seed_key_refused(rc, err, front_ok, user, host=SEED_SSH_HOST):
+def judge_seed_key_refused(rc, err, front_ok, user, host):
     """STRICT judge for the seed removal/replay probes: the whole stderr must be exactly ONE OpenSSH remote authentication denial
     '<user>@<host>: Permission denied (publickey).' for the intended login and pinned destination, rc 255, from a front independently observed
-    healthy. Any extra/mixed line (local key-load errors, transport errors), wrong user/host, bare or ambiguous text is inconclusive and raises.
+    healthy. `host` is REQUIRED: the actual destination the pinned SSH connection used (never inferred from stderr, no default). Any extra/mixed line (local key-load errors, transport errors), wrong user/host, bare or ambiguous text is inconclusive and raises.
     Returns a fixed label only."""
     if front_ok is not True:
         raise AssertionError("front health not established: a refusal would be inconclusive")
@@ -1934,27 +1931,53 @@ class TopologyFixtureWiring(unittest.TestCase):
                 judge_ssh_denial(255, "Permission denied (publickey).", fo)
 
     def test_seed_key_refused_requires_one_remote_publickey_denial_for_intended_login(self):
-        ok = "erin@127.0.0.1: Permission denied (publickey).\n"
-        self.assertEqual(judge_seed_key_refused(255, ok, True, "erin"), "auth_denied")
+        H = "192.0.2.44"                       # non-loopback fixture destination (like the real fresh-network container IP)
+        ok = f"erin@{H}: Permission denied (publickey).\n"
+        self.assertEqual(judge_seed_key_refused(255, ok, True, "erin", H), "auth_denied")
         for label, rc, err in (
                 ("transport_permission", 255, "ssh: connect to host 192.0.2.1 port 22: Permission denied\n"),
                 ("local_keyload_then_denial", 255, 'Load key "/x/k": Permission denied\n' + ok),
                 ("denial_then_local_error", 255, ok + 'Warning: Identity file /x/k not accessible: No such file or directory.\n'),
-                ("missing_key", 255, "Warning: Identity file /x/k not accessible: No such file or directory.\nerin@127.0.0.1: Permission denied (publickey).\n"),
-                ("wrong_user", 255, "alice@127.0.0.1: Permission denied (publickey).\n"),
+                ("missing_key", 255, f"Warning: Identity file /x/k not accessible: No such file or directory.\nerin@{H}: Permission denied (publickey).\n"),
+                ("wrong_user", 255, f"alice@{H}: Permission denied (publickey).\n"),
                 ("wrong_host", 255, "erin@192.0.2.1: Permission denied (publickey).\n"),
+                ("loopback_denial", 255, "erin@127.0.0.1: Permission denied (publickey).\n"),
                 ("bare", 255, "Permission denied (publickey).\n"), ("bare_word", 255, "Permission denied"),
-                ("other_methods", 255, "erin@127.0.0.1: Permission denied (publickey,password).\n"),
+                ("other_methods", 255, f"erin@{H}: Permission denied (publickey,password).\n"),
                 ("wrong_rc", 1, ok), ("timeout_rc", 124, ok), ("ok_rc", 0, ok), ("empty", 255, ""), ("none", 255, None),
                 ("duplicated", 255, ok + ok)):
             with self.subTest(label):
                 with self.assertRaises(AssertionError):
-                    judge_seed_key_refused(rc, err, True, "erin")
+                    judge_seed_key_refused(rc, err, True, "erin", H)
         for fo in (False, None, 1, "yes"):
             with self.assertRaises(AssertionError):
-                judge_seed_key_refused(255, ok, fo, "erin")
+                judge_seed_key_refused(255, ok, fo, "erin", H)
         with self.assertRaises(AssertionError):
-            judge_seed_key_refused(255, ok, True, "")
+            judge_seed_key_refused(255, ok, True, "", H)
+        # the expected destination is mandatory and never inferred: no default, loopback only if it is the real destination
+        with self.assertRaises(TypeError):
+            judge_seed_key_refused(255, ok, True, "erin")
+        for bad_host in ("", None, 0, "127.0.0.1", "192.0.2.45"):
+            with self.assertRaises(AssertionError, msg=str(bad_host)):
+                judge_seed_key_refused(255, ok, True, "erin", bad_host)
+        self.assertEqual(judge_seed_key_refused(255, "erin@127.0.0.1: Permission denied (publickey).\n", True, "erin", "127.0.0.1"), "auth_denied")
+
+    def test_seed_case_passes_the_pinned_ssh_destination_to_every_strict_judge_call(self):
+        import inspect
+        import re as _re
+        body = inspect.getsource(TopologyRuntime.test_06c_seed_lifecycle_and_replay_real_cluster)
+        calls = _re.findall(r"judge_seed_key_refused\(([^)\n]*)\)", body)
+        self.assertEqual(len(calls), 3, calls)          # removal, replay (both keys, one loop), inconclusive controls
+        for c in calls:
+            self.assertTrue(c.rstrip().endswith(", cls.ip"), c)
+            self.assertNotIn("127.0.0.1", c)
+        self.assertNotIn("SEED_SSH_HOST", body)
+        # the pinned connection itself uses the same address, and the probes are the same helper as the pinned known_hosts connection
+        ssh_src = inspect.getsource(TopologyRuntime.ssh)
+        self.assertIn("cls.ip", ssh_src)
+        self.assertEqual(len(_re.findall(r"self\.ssh\([^\n]*user=n\)|self\.ssh\(n, \"true\"\)", body)), 2)
+        self.assertNotIn("SEED_SSH_HOST", inspect.getsource(judge_seed_key_refused))
+        self.assertIs(inspect.signature(judge_seed_key_refused).parameters["host"].default, inspect.Parameter.empty)
 
     def test_seed_owned_ok_requires_secret_uid_label_and_install_ledger(self):
         st = {"ledger": "L" * 8, "op": "b" * 24}
@@ -3035,7 +3058,7 @@ class TopologyRuntime(unittest.TestCase):
         self.assertEqual((self._fileval(os.path.join(alice_dir, "uid")), self._fileval(os.path.join(alice_dir, "gen"))), (alice_uid, alice_gen))
         front_ok = ok                              # the unrelated login just succeeded through the same pinned healthy front
         rc, _o, err = self.ssh(n, "true")
-        seed["removed_key_refused"] = judge_seed_key_refused(rc, err, front_ok, n) == "auth_denied"   # strict remote denial; fixed label, no raw error
+        seed["removed_key_refused"] = judge_seed_key_refused(rc, err, front_ok, n, cls.ip) == "auth_denied"   # strict remote denial; fixed label, no raw error
         self.assertTrue(seed["removed_key_refused"])
         seed["removal_unrelated_identity_preserved"] = True
         # 5. replay: re-stage the consumed seed with a DIFFERENT valid key; nothing may be created
@@ -3066,7 +3089,7 @@ class TopologyRuntime(unittest.TestCase):
         self.assertTrue(ok, f"unrelated operator service broken by the replay (attempts={attempts}, last_category={cat})")
         for who in (n, n + "-replay"):                                               # neither the old nor the replayed key admits the name
             rc, _o, err = self.ssh(who, "true", user=n)
-            self.assertEqual(judge_seed_key_refused(rc, err, ok, n), "auth_denied")
+            self.assertEqual(judge_seed_key_refused(rc, err, ok, n, cls.ip), "auth_denied")
         seed["replay"]["old_and_replayed_keys_refused"] = True
         self.assertEqual(summarize_pods(self.pods("hoss-backend", "app=hoss-backend")).keys(), alice_pods.keys())
         seed["replay"]["unrelated_operator_service_intact"] = True
@@ -3084,7 +3107,7 @@ class TopologyRuntime(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 judge_ssh_denial(rc_, err_, True)
             with self.assertRaises(AssertionError):
-                judge_seed_key_refused(rc_, err_, True, n)
+                judge_seed_key_refused(rc_, err_, True, n, cls.ip)
         seed["scope"] = ("component only, disposable fixture cluster: seed onboarding via public reconcile, unchanged-reconcile no-op measured by Pod/container/"
                          "server-object identities, plain remove judged by the production bound removal receipt, replay of the consumed seed. The home slot "
                          "is mounted by the fixture (installed home provisioning unproven). No independent post-removal API authentication probe; no "
