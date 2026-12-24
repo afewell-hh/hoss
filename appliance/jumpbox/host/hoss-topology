@@ -320,10 +320,12 @@ topo_apply_all() {   # global guard first; committed pending adds are retired on
 # Every identity carrying a recorded server grant must still have >= TTL_MIN of remaining validity and an unregressed clock. Seam identities
 # (no cred.state) are unaffected. Any unreadable state fails closed.
 topo_creds_publishable() {   # names...
-  local n cs ex iss
+  local n cs ex iss m
   for n in "$@"; do
     cs=$TOPO_STATE/ident/$n/cred.state
-    [ -e "$cs" ] || [ -L "$cs" ] || continue
+    # re-classify at THIS last check: only a confirmed fixture (explicit marker, no cred.state) is skipped; lost/ambiguous production state fails
+    m=$(topo_ident_mode "$TOPO_STATE/ident/$n") || { tlog "identity $n: neither production credential state nor an explicit fixture marker at the final check; nothing published"; return 1; }
+    [ "$m" = prod ] || continue
     { [ -f "$cs" ] && [ ! -L "$cs" ] && ex=$(pend_get "$cs" server_expiry_wall) && iss=$(pend_get "$cs" issued_wall) \
       && [[ $ex =~ ^[0-9]+$ ]] && [[ $iss =~ ^[0-9]+$ ]]; } || { tlog "credential state of $n unreadable"; return 1; }
     topo_remaining_ok "$ex" "$iss" || { tlog "credential of $n: validity insufficient for publication"; return 1; }
@@ -348,12 +350,13 @@ topo_ident_mode() {   # identdir
 # then through a private tokenFile kubeconfig (never argv): the expected epoch-qualified ServiceAccount username and an own Ready node read.
 # Missing, inconsistent, unreadable or inconclusive evidence refuses. $1 = root-private scratch dir (caller removes it); $2 = identity name.
 topo_deliver_check() {   # scratch name
-  local s=$1 n=$2 d=$TOPO_STATE/ident/$2 uid led op ep want lab b64 i who ok=0 ph=state
+  local s=$1 n=$2 d=$TOPO_STATE/ident/$2 uid led op ep want lab b64 who ok=0 ph=state
   uid=$(cat "$d/uid" 2>/dev/null) && led=$(cat "$d/ledger" 2>/dev/null) && op=$(cat "$d/op" 2>/dev/null) && ep=$(topo_rot_cur_epoch "$d") \
     && [[ $uid =~ ^[1-9][0-9]{4,9}$ ]] && [[ $led =~ ^[0-9a-f]{32}$ ]] && [[ $op =~ ^[0-9a-f]{24}$ ]] || { tlog "delivered credential of $n: phase=$ph identity state unreadable; nothing published"; return 1; }
   want="system:serviceaccount:$NSB:op-$uid-e$ep"
   ph=secret   # ONE read of the delivered Secret: ownership, token and CA come from the same snapshot (no credential on argv or in logs)
-  b64=$(kc get secret "hjb-cred-$uid" -n "$NSB" -o json) && [ -n "$b64" ] \
+  vcap_begin "$s"   # ONE elapsed window for this identity's whole delivered check (Secret read, token/CA, identity, node read)
+  b64=$(vcap_call kc get secret "hjb-cred-$uid" -n "$NSB" -o json) && [ -n "$b64" ] \
     && jq -e --arg l "$led" --arg o "$op" '.kind == "Secret" and (.metadata.labels["hoss.dev/ledger"] == $l) and (.metadata.labels["hoss.dev/op"] == $o)' <<<"$b64" >/dev/null 2>&1 \
     || { tlog "delivered credential of $n: phase=$ph Secret absent, unreadable or not owned by this identity; nothing published"; return 1; }
   ph=token
@@ -368,26 +371,29 @@ topo_deliver_check() {   # scratch name
     "$API_SERVER" "$s/ca.crt" "$s/token" > "$s/deliver.kubeconfig" && chmod 0600 "$s/deliver.kubeconfig" || return 1
   UKC=$s/deliver.kubeconfig
   ph=identity
-  for ((i = 0; i < VALIDATE_WAIT || i == 0; i++)); do
-    who=$(uc auth whoami -o 'jsonpath={.status.userInfo.username}' 2>/dev/null) || who=
+  while :; do
+    who=$(vcap_call uc auth whoami -o 'jsonpath={.status.userInfo.username}') || who=
     if [ -n "$who" ] && [ "$who" != "$want" ]; then tlog "delivered credential of $n: phase=$ph authenticates as the wrong identity; nothing published"; return 1; fi
-    if [ "$who" = "$want" ] && uc get nodes --no-headers 2>/dev/null | grep -Eq '[[:space:]]Ready([,[:space:]]|$)'; then ok=1; break; fi
-    [ "$i" -ge $((VALIDATE_WAIT - 1)) ] || sleep 1
+    if [ "$who" = "$want" ] && vcap_call uc get nodes --no-headers | grep -Eq '[[:space:]]Ready([,[:space:]]|$)'; then ok=1; break; fi
+    vcap_more || break
+    vcap_sleep
   done
   [ "$ok" = 1 ] || { tlog "delivered credential of $n: phase=identity/node-read not confirmed within ${VALIDATE_WAIT}s; nothing published"; return 1; }
 }
 # every production identity, ONE trusted CA fetch, scratch removed on every path (token/kubeconfig never outlive each identity's check)
 topo_deliver_gate() {   # scratch names...
-  local s=$1 n m ca i=0 rc=0 anyprod=0; shift
+  local s=$1 n m ca rc=0 anyprod=0; shift
   for n in "$@"; do
     m=$(topo_ident_mode "$TOPO_STATE/ident/$n") || { tlog "identity $n: neither production credential state nor an explicit fixture marker; nothing published"; return 1; }
     [ "$m" != prod ] || anyprod=1
   done
   [ "$anyprod" = 1 ] || return 0   # fixture-only snapshot: no delivered credential to check
+  vcap_begin "$s"
   while :; do
-    ca=$(kc get configmap kube-root-ca.crt -n "$NSB" -o 'jsonpath={.data.ca\.crt}' 2>/dev/null) || ca=
+    ca=$(vcap_call kc get configmap kube-root-ca.crt -n "$NSB" -o 'jsonpath={.data.ca\.crt}') || ca=
     [ -n "$ca" ] && break
-    i=$((i + 1)); [ "$i" -lt "$VALIDATE_WAIT" ] || break; sleep 1
+    vcap_more || break
+    vcap_sleep
   done
   { [ -n "$ca" ] && [ "${#ca}" -le 16384 ] && grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$ca" && ! grep -q 'PRIVATE KEY' <<<"$ca"; } \
     || { tlog "trusted cluster CA unavailable or malformed; nothing published"; return 1; }
@@ -821,6 +827,49 @@ topo_now() { date +%s; }
 # operator-identity client: a minimal root-private kubeconfig ($UKC) only; the admin KUBECONFIG is stripped from the environment.
 declare -F uc >/dev/null || uc() { env -u KUBECONFIG timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl --kubeconfig "$UKC" "$@" 9>&-; }
 
+# ---- local ELAPSED validation cap (plan §4.5). One window of VALIDATE_WAIT seconds per gate: every call is clamped to the time left (a
+# wedged call is killed with its whole process tree), every retry sleep is clamped, and a call that finishes AFTER the deadline is rejected
+# even if it succeeded. VALIDATE_WAIT=0 keeps the fixture semantics: exactly one unclamped attempt. This is NOT the global pass watchdog.
+vnow_ms() { local e=${EPOCHREALTIME:-}; if [ -n "$e" ]; then e=${e/[.,]/}; echo $((e / 1000)); else echo $(($(date +%s%N) / 1000000)); fi; }
+vcap_begin() {   # private_dir : output scratch (may hold credential JSON; created 0600 by umask 077, always removed)
+  V_DIR=$1; V_CAP=$VALIDATE_WAIT; V_END=$(($(vnow_ms) + VALIDATE_WAIT * 1000))
+}
+vcap_more() { [ "$V_CAP" -gt 0 ] && [ "$(vnow_ms)" -lt "$V_END" ]; }   # another attempt is allowed (never with a zero wait)
+vcap_sleep() {   # <= 1 s, never past the deadline
+  local l=$((V_END - $(vnow_ms))); [ "$l" -gt 0 ] || return 0; [ "$l" -le 1000 ] || l=1000
+  sleep "$(printf '%d.%03d' $((l / 1000)) $((l % 1000)))"
+}
+v_descendants() {   # pid : all descendants (pure /proc walk)
+  local f p line pp c; local -a kids=()
+  for f in /proc/[0-9]*/stat; do
+    p=${f#/proc/}; p=${p%/stat}; line=$(<"$f") 2>/dev/null || continue
+    line=${line##*) }; read -r _ pp _ <<<"$line"
+    [ "$pp" = "$1" ] && kids+=("$p")
+  done
+  for c in ${kids[@]+"${kids[@]}"}; do echo "$c"; v_descendants "$c"; done
+}
+# Run a command with stdout captured; 124 = cap hit (or finished late: output discarded). stdout is re-emitted only for an in-time result.
+vcap_call() {   # cmd...
+  local f pid rc left d
+  if [ "$V_CAP" -le 0 ]; then "$@" 2>/dev/null; return; fi
+  left=$((V_END - $(vnow_ms))); [ "$left" -gt 0 ] || return 124
+  f=$(mktemp "$V_DIR/.v-XXXXXX") || return 1
+  ( HOSS_KC_TIMEOUT=$(((left + 999) / 1000)) "$@" ) >"$f" 2>/dev/null 9>&- &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$(vnow_ms)" -ge "$V_END" ]; then
+      kill -STOP "$pid" 2>/dev/null
+      for d in $(v_descendants "$pid"); do kill -KILL "$d" 2>/dev/null; done
+      kill -KILL "$pid" 2>/dev/null; kill -CONT "$pid" 2>/dev/null
+      wait "$pid" 2>/dev/null; rm -f "$f"; return 124
+    fi
+    sleep 0.05
+  done
+  wait "$pid"; rc=$?
+  if [ "$(vnow_ms)" -gt "$V_END" ]; then rm -f "$f"; return 124; fi
+  cat "$f"; rm -f "$f"; return $rc
+}
+
 # 0 = absent or exactly ours (ledger+op labels), 1 = foreign / unknown outcome. kind name ns|- ledger op
 topo_obj_prov() {
   local lab; local -a nsa=()
@@ -941,17 +990,19 @@ topo_mint() {   # uid [epoch]
 
 # §4.5 gate, for the credential that will actually be delivered ($SCR/token + $SCR/ca.crt). Bounded retry only for propagation.
 topo_gate() {   # uid [epoch]
-  local uid=$1 want="system:serviceaccount:$NSB:op-$1-e${2:-1}" i who ok=0
+  local uid=$1 want="system:serviceaccount:$NSB:op-$1-e${2:-1}" who ok=0
   UKC=$SCR/user.kubeconfig
   printf 'apiVersion: v1\nkind: Config\nclusters:\n- name: hoss\n  cluster:\n    server: %s\n    certificate-authority: %s\nusers:\n- name: op\n  user:\n    tokenFile: %s\ncontexts:\n- name: hoss\n  context:\n    cluster: hoss\n    user: op\ncurrent-context: hoss\n' \
     "$API_SERVER" "$SCR/ca.crt" "$SCR/token" > "$UKC" && chmod 0600 "$UKC" || return 1
   kc get --raw /readyz >/dev/null || { tlog "API not ready; nothing published"; return 1; }
   kc get nodes --no-headers 2>/dev/null | grep -Eq '[[:space:]]Ready([,[:space:]]|$)' || { tlog "no Ready node; nothing published"; return 1; }
-  for ((i = 0; i < VALIDATE_WAIT || i == 0; i++)); do
-    who=$(uc auth whoami -o 'jsonpath={.status.userInfo.username}' 2>/dev/null) || who=
+  vcap_begin "$SCR"
+  while :; do
+    who=$(vcap_call uc auth whoami -o 'jsonpath={.status.userInfo.username}') || who=
     if [ -n "$who" ] && [ "$who" != "$want" ]; then tlog "credential authenticates as the wrong identity; refusing"; return 1; fi
-    if [ "$who" = "$want" ] && uc get nodes --no-headers 2>/dev/null | grep -Eq '[[:space:]]Ready([,[:space:]]|$)'; then ok=1; break; fi
-    [ "$i" -ge $((VALIDATE_WAIT - 1)) ] || sleep 1
+    if [ "$who" = "$want" ] && vcap_call uc get nodes --no-headers | grep -Eq '[[:space:]]Ready([,[:space:]]|$)'; then ok=1; break; fi
+    vcap_more || break
+    vcap_sleep
   done
   [ "$ok" = 1 ] || { tlog "own-identity or node-read validation failed within ${VALIDATE_WAIT}s; nothing published"; return 1; }
 }
@@ -1024,11 +1075,13 @@ topo_add_prod_run() {
   printf '%s\n' "$sauid" > "$t/sa.uid" && printf '%s\n' "$crbuid" > "$t/crb.uid" || return 1
   pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A3 || return 1
   # A4: CA, TokenRequest capture, server-grant bounds, API identity/admission gate on the credential to be delivered
-  local ca i=0
+  local ca
+  vcap_begin "$SCR"
   while :; do
-    ca=$(kc get configmap kube-root-ca.crt -n "$NSB" -o 'jsonpath={.data.ca\.crt}' 2>/dev/null) || ca=
+    ca=$(vcap_call kc get configmap kube-root-ca.crt -n "$NSB" -o 'jsonpath={.data.ca\.crt}') || ca=
     [ -n "$ca" ] && break
-    i=$((i + 1)); [ "$i" -lt "$VALIDATE_WAIT" ] || break; sleep 1
+    vcap_more || break
+    vcap_sleep
   done
   { [ -n "$ca" ] && [ "${#ca}" -le 16384 ] && grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$ca" && ! grep -q 'PRIVATE KEY' <<<"$ca"; } \
     || { topo_prod_fail "cluster CA unavailable or malformed; nothing published"; return 1; }
@@ -1148,11 +1201,13 @@ topo_rot_have_evidence() {   # the old-credential proof is present, or a matchin
 }
 
 topo_fetch_ca() {   # -> $SCR/ca.crt
-  local ca i=0
+  local ca
+  vcap_begin "$SCR"
   while :; do
-    ca=$(kc get configmap kube-root-ca.crt -n "$NSB" -o 'jsonpath={.data.ca\.crt}' 2>/dev/null) || ca=
+    ca=$(vcap_call kc get configmap kube-root-ca.crt -n "$NSB" -o 'jsonpath={.data.ca\.crt}') || ca=
     [ -n "$ca" ] && break
-    i=$((i + 1)); [ "$i" -lt "$VALIDATE_WAIT" ] || break; sleep 1
+    vcap_more || break
+    vcap_sleep
   done
   { [ -n "$ca" ] && [ "${#ca}" -le 16384 ] && grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$ca" && ! grep -q 'PRIVATE KEY' <<<"$ca"; } \
     || { tlog "cluster CA unavailable or malformed"; return 1; }

@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 from helpers import ROOT
@@ -3037,6 +3038,109 @@ class DeliveredGate(unittest.TestCase):
                 'for k in a b c e; do echo "$k=$(topo_ident_mode $d/$k || echo bad)"; done\n')
         r = self.run_topo(body)
         self.assertEqual(r.stdout.split(), ["a=prod", "b=fixture", "c=bad", "e=bad"])
+
+    # --- final check re-classifies the identity kind (no silent skip of lost production state) ---------------------------------------
+    def test_state_lost_after_delivery_before_final_check_fails_whole_bundle_then_recovers(self):
+        self.start("alice")
+        self.force_publish()
+        pre = ('eval "orig_$(declare -f topo_deliver_gate)"\n'
+               'topo_deliver_gate() { orig_topo_deliver_gate "$@" || return 1; cp "$TOPO_STATE/ident/alice/cred.state" "$FAKE/cs.bak" '
+               '&& rm -f "$TOPO_STATE/ident/alice/cred.state"; }\n'
+               'eval "orig_$(declare -f topo_front_restore)"\n'
+               'topo_front_restore() { echo called >> "$FAKE/restore_called"; orig_topo_front_restore "$@"; }\n')
+        r = self.run_topo("topo_apply_all\n", pre=pre)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("final check", r.stderr)
+        self.assertEqual(self.routes(), [])                                              # nothing published
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "restore_called")))      # front not restored
+        self.assertTrue(os.path.exists(self.sp("front", "dirty")))                       # retry intent retained
+        self.no_scratch()
+        shutil.copy(os.path.join(self.fake, "cs.bak"), self.sp("ident", "alice", "cred.state"))   # repair
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertFalse(os.path.exists(self.sp("front", "dirty")))
+
+    def test_confirmed_fixture_is_still_skipped_by_the_final_check(self):
+        body = ('d=$TOPO_STATE/ident/fx; mkdir -p $d; : > $d/fixture; topo_creds_publishable fx; echo "fixture_rc=$?"\n'
+                'rm -f $d/fixture; topo_creds_publishable fx; echo "none_rc=$?"\n')
+        r = self.run_topo(body)
+        self.assertIn("fixture_rc=0", r.stdout)
+        self.assertIn("none_rc=1", r.stdout)
+
+    # --- elapsed validation cap (synthetic slow calls; a real 3.137 s sleep never outlives the gate) ----------------------------------
+    SLOW_WHOAMI = ('eval "orig_$(declare -f uc)"\n'
+                   'uc() { case "$*" in "auth whoami"*) sleep 3.137;; esac; orig_uc "$@"; }\n')
+    SLOW_CA = ('eval "orig_$(declare -f kc)"\n'
+               'kc() { case "$*" in "get configmap kube-root-ca.crt"*) sleep 3.137;; esac; orig_kc "$@"; }\n')
+    SLOW_SECRET = ('eval "orig_$(declare -f kc)"\n'
+                   'kc() { case "$*" in "get secret hjb-cred-"*) sleep 3.137;; esac; orig_kc "$@"; }\n')
+
+    def timed(self, body, pre, wait="1"):
+        t0 = time.monotonic()
+        r = self.run_topo(body, pre=pre, HOSS_TOPO_VALIDATE_WAIT=wait)
+        return r, time.monotonic() - t0
+
+    def no_slow_left(self):
+        self.assertNotEqual(subprocess.run(["pgrep", "-f", "sleep 3.137"], capture_output=True).returncode, 0, "slow call leaked")
+
+    def test_mint_gate_enforces_elapsed_cap_and_rejects_late_success(self):
+        r, dt = self.timed(self.add("alice"), self.SLOW_WHOAMI)            # whoami would succeed, but only after 3.137 s > 1 s cap
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("validation failed within 1s", r.stderr)
+        self.assertLess(dt, 2.8, r.stderr)
+        self.assertEqual(self.routes(), [])
+        self.assertNotIn(TOKEN_MARK, r.stderr + r.stdout)
+        self.no_slow_left()
+        self.no_scratch()
+        r = self.run_topo(self.add("alice"))                                # a later, unslowed invocation recovers
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_mint_ca_fetch_is_capped(self):
+        r, dt = self.timed(self.add("alice"), self.SLOW_CA)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertLess(dt, 2.8, r.stderr)
+        self.assertEqual(self.routes(), [])
+        self.no_slow_left()
+        self.no_scratch()
+
+    def test_delivered_identity_gate_enforces_elapsed_cap_and_retries_cleanly(self):
+        self.start("alice")
+        self.force_publish()
+        r, dt = self.timed("topo_apply_all\n", self.SLOW_WHOAMI)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not confirmed within 1s", r.stderr)
+        self.assertIn("nothing published", r.stderr)
+        self.assertLess(dt, 3.5, r.stderr)                                    # one clamped window, not iterations of full-length calls
+        self.assertEqual(self.routes(), [])
+        self.assertTrue(os.path.exists(self.sp("front", "dirty")))
+        self.assertNotIn(TOKEN_MARK, r.stderr + r.stdout)
+        self.no_slow_left()
+        self.no_scratch()
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_delivered_secret_read_and_trusted_ca_fetch_are_capped(self):
+        self.start("alice")
+        for pre, want in ((self.SLOW_SECRET, "phase=secret"), (self.SLOW_CA, "trusted cluster CA unavailable")):
+            with self.subTest(want):
+                self.force_publish()
+                r, dt = self.timed("topo_apply_all\n", pre)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(want, r.stderr)
+                self.assertLess(dt, 3.5, r.stderr)
+                self.assertEqual(self.routes(), [])
+                self.assertNotIn(TOKEN_MARK, r.stderr + r.stdout)
+                self.no_slow_left()
+                self.no_scratch()
+                self.assertEqual(self.reconcile().returncode, 0)
+
+    def test_zero_wait_keeps_single_attempt_fixture_semantics(self):
+        r = self.run_topo(self.add("alice"), HOSS_TOPO_VALIDATE_WAIT="0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.routes(), ["front-bundle"])
 
 
 if __name__ == "__main__":
