@@ -1083,7 +1083,7 @@ class OrphanReapOrdering(unittest.TestCase):
 
     def make(self, owned, aux_pid=None):
         b = object.__new__(B.Broker)
-        b.children, b.aux, b._stop, b.reap_orphans = {}, None, False, True
+        b.children, b.aux, b._stop, b.reap_orphans, b.collector = {}, None, False, True, None
         self.events = []
         b._finish = lambda rec, st: (self.events.append(("finish", rec.pid, st)), b.children.pop(rec.pid, None))
         b._killpg = lambda rec, sig: self.events.append(("killpg", rec.pid, sig))
@@ -2172,7 +2172,221 @@ class SupervisorCollectorTests(unittest.TestCase):
         for forbidden in ("waitpid(-1", "os.wait(", "waitid", "os.kill", "killpg", "sleep", "WEXITSTATUS", "returncode"):
             self.assertNotIn(forbidden, seg, forbidden)
         self.assertIn("os.waitpid(pid, os.WNOHANG)", seg)
-        self.assertNotIn("SupervisorCollector", src[src.index("class Broker"):])
+        # the Broker only accepts an optional collector; nothing in the production entrypoints constructs one
+        self.assertNotIn("SupervisorCollector(", src[src.index("class Broker"):])
+
+
+class BrokerCollectorIntegration(unittest.TestCase):
+    """Optional SupervisorCollector inside Broker._reap, driven ONLY by mocked os.waitid/os.waitpid (no real wildcard wait, no real
+    children, no signals). The mock records every wait so exactness is asserted directly."""
+
+    S, OLD = 4242, 4243
+
+    class R:
+        def __init__(self, pid): self.si_pid = pid
+
+    def make(self, reap_orphans=True, collector=True, relay=(), aux=None):
+        b = object.__new__(B.Broker)
+        self.t = B.ConnectionReservations(3)
+        b.collector = B.SupervisorCollector(self.t) if collector else None
+        b.children, b.aux, b._stop, b.reap_orphans = {}, None, False, reap_orphans
+        self.events = []
+        b._finish = lambda rec, st: (self.events.append(("finish", rec.pid)), b.children.pop(rec.pid, None))
+        b._killpg = lambda rec, sig: self.events.append(("killpg", rec.pid, sig))
+        b._aux_check = lambda: None
+        for pid in relay:
+            b.children[pid] = mock.Mock(pid=pid)
+        if aux:
+            b.aux = mock.Mock(pid=aux, returncode=None)
+        return b
+
+    def sup(self, b, pid=None):
+        res, why = b.reserve_supervisor(lambda r: pid or self.S)
+        self.assertEqual(why, None)
+        return res
+
+    def run_reap(self, b, peek, waitpid):
+        """peek: list of pids the P_ALL peek shows in order (each shown until waitpid consumed it); waitpid(pid, opts) scripted."""
+        shown = list(peek)
+
+        def waitid(idtype, _id, opts):
+            self.events.append(("waitid", idtype, bool(opts & os.WNOWAIT)))
+            if idtype == os.P_PID:
+                return None
+            return self.R(shown[0]) if shown else None
+
+        def wp(pid, opts):
+            self.events.append(("waitpid", pid, opts))
+            out = waitpid(pid, opts)
+            if out[0] and shown and shown[0] == pid:
+                shown.pop(0)
+            return out
+        with mock.patch.object(B.os, "waitid", waitid), mock.patch.object(B.os, "waitpid", wp):
+            b._reap()
+
+    def waits(self):
+        return [e for e in self.events if e[0] == "waitpid"]
+
+    def test_supervisor_exiting_after_poll_is_collected_exactly_not_as_orphan_both_orders(self):
+        for order in ("report_first", "exit_first"):
+            with self.subTest(order):
+                b = self.make()
+                res = self.sup(b)
+                if order == "report_first":
+                    self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))
+                calls = {"n": 0}
+
+                def wp(pid, opts):
+                    calls["n"] += 1
+                    return (0, 0) if calls["n"] == 1 else (pid, 0)     # running at the poll, exited before the peek
+                self.run_reap(b, [self.S], wp)
+                self.assertEqual([w[1:] for w in self.waits()], [(self.S, os.WNOHANG)] * 2)   # poll, then exact nonblocking
+                self.assertEqual(b.collector.pending(), 0)
+                self.assertFalse(b._stop)
+                if order == "exit_first":
+                    self.assertEqual(self.t.held(), 1)
+                    self.assertTrue(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))
+                self.assertEqual(self.t.held(), 0)
+                self.assertTrue(all(e[2] for e in self.events if e[0] == "waitid" and e[1] == os.P_ALL))
+                self.assertEqual([e for e in self.events if e[0] in ("killpg", "finish")], [])
+
+    def test_collector_polled_when_orphan_cleanup_disabled(self):
+        b = self.make(reap_orphans=False)
+        res = self.sup(b)
+        self.run_reap(b, [], lambda pid, opts: (pid, 0))
+        self.assertEqual(self.t.held(), 1)                      # exit credited, report still missing
+        self.assertTrue(res.exit_ok)
+        self.assertEqual(b.collector.pending(), 0)
+        self.assertEqual([e for e in self.events if e[0] == "waitid" and e[1] == os.P_ALL], [])   # no wildcard peek at all
+
+    def test_interruption_and_no_progress_yield_then_recover(self):
+        b = self.make()
+        res = self.sup(b)
+        state = {"n": 0, "mode": "intr"}
+
+        def wp(pid, opts):
+            state["n"] += 1
+            if state["n"] == 1:
+                return (0, 0)                                   # poll: still running
+            if state["mode"] == "intr":
+                raise InterruptedError
+            if state["mode"] == "none":
+                return (0, 0)
+            return (pid, 0)
+        for mode in ("intr", "none"):
+            state.update(n=0, mode=mode)
+            self.run_reap(b, [self.S], wp)
+            self.assertEqual(state["n"], 2, "exactly one exact attempt, then yield (no spin, no generic fall-through)")
+            self.assertEqual(b.collector.pending(), 1)
+            self.assertIsNone(res.exit_ok)
+            self.assertEqual([w[1] for w in self.waits()], [self.S, self.S])
+            self.events.clear()
+        state.update(n=0, mode="ok")                            # recovery on a later pass (exact collection, not the poll)
+        self.run_reap(b, [self.S], wp)
+        self.assertEqual(b.collector.pending(), 0)
+        self.assertTrue(res.exit_ok)
+
+    def test_lost_status_is_never_a_clean_exit(self):
+        b = self.make()
+        res = self.sup(b)
+        n = {"n": 0}
+
+        def wp(pid, opts):
+            n["n"] += 1
+            if n["n"] == 1:
+                return (0, 0)
+            raise ChildProcessError
+        self.run_reap(b, [self.S], wp)
+        self.assertEqual(b.collector.pending(), 0)
+        self.assertIsNone(res.exit_ok)
+        self.assertIsNotNone(res.poisoned)
+        self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))
+        self.assertEqual(self.t.held(), 1)                      # held for good
+
+    def test_old_pid_generation_is_an_orphan_not_a_supervisor(self):
+        b = self.make()
+        res = self.sup(b)
+        self.run_reap(b, [], lambda pid, opts: (pid, 0))        # first generation collected and retired
+        self.assertEqual(b.collector.pending(), 0)
+        self.events.clear()
+        before = (res.exit_ok, self.t.held())
+        self.run_reap(b, [self.S], lambda pid, opts: (pid, 0))  # an unrelated child now reuses the number
+        self.assertEqual([w[1:] for w in self.waits()], [(self.S, 0)])   # generic exact reap (blocking flag 0), not a collector wait
+        self.assertEqual((res.exit_ok, self.t.held()), before)
+        res2 = self.sup(b)                                      # a new reservation for the same number is a new generation
+        self.assertIsNot(res2, res)
+        self.assertIsNone(res2.exit_ok)
+
+    def test_ownership_lost_entry_retired_without_wait_then_orphan_path(self):
+        b = self.make()
+        res = self.sup(b)
+        self.t._live.clear()
+        self.run_reap(b, [self.S], lambda pid, opts: (pid, 0))
+        self.assertEqual(b.collector.pending(), 0)
+        self.assertEqual([w[1:] for w in self.waits()], [(self.S, 0)])
+        self.assertIsNone(res.exit_ok)
+
+    def test_other_child_categories_unchanged_with_collector(self):
+        b = self.make(relay=[501], aux=700)
+        res = self.sup(b)
+        peeks = [999, 501, 700]
+        self.run_reap(b, peeks, lambda pid, opts: (0, 0) if pid == self.S else (pid, 0))
+        ev = [e for e in self.events if e[0] in ("killpg", "waitpid", "finish") and e[1:2] != (self.S,)]
+        self.assertEqual([e[0] for e in ev], ["waitpid", "killpg", "waitpid", "finish", "waitpid"])
+        self.assertEqual([e[1] for e in ev if e[0] == "waitpid"], [999, 501, 700])
+        self.assertTrue(b._stop)
+        self.assertEqual(b.collector.pending(), 1)              # supervisor still running: untouched
+        self.assertIsNone(res.exit_ok)
+
+    def test_default_without_collector_is_unchanged(self):
+        b = self.make(collector=False)
+        self.assertIsNone(b.collector)
+        self.run_reap(b, [999], lambda pid, opts: (pid, 0))
+        self.assertEqual([w[1:] for w in self.waits()], [(999, 0)])
+        with self.assertRaises(RuntimeError):
+            b.reserve_supervisor(lambda r: 1)
+        with self.assertRaises(TypeError):
+            B.Broker.__init__(object.__new__(B.Broker), "x", None, None, collector=object())
+
+    def test_overlapping_ownership_rejected_at_reserve_and_at_dispatch(self):
+        b = self.make(relay=[501], aux=700)
+        for pid in (501, 700):
+            res, why = b.reserve_supervisor(lambda r, p=pid: p)
+            self.assertEqual(why, "ambiguous")
+            self.assertFalse(b.collector.owns(pid))
+        self.assertEqual(b.collector.pending(), 0)
+        # forced claim by two owners: nobody consumes the status
+        b2 = self.make()
+        self.sup(b2, pid=600)
+        b2.children[600] = mock.Mock(pid=600)                   # (impossible for live children) a second claimant appears afterwards
+        self.run_reap(b2, [600], lambda pid, opts: (0, 0))
+        self.assertEqual([w[1:] for w in self.waits()], [(600, os.WNOHANG)])   # only the collector's own poll; the peek consumed nothing
+        self.assertIn(600, b2.children)
+        self.assertEqual(b2.collector.pending(), 1)
+        self.assertEqual([e for e in self.events if e[0] in ("killpg", "finish")], [])
+
+    def test_pid_validation_and_bounded_index(self):
+        for bad in (0, -1, True, 2 ** 31, "7", None, 1.0):
+            b = self.make()
+            res, why = b.collector.reserve(lambda r, p=bad: p)
+            self.assertEqual(why, "ambiguous", bad)
+            self.assertEqual(b.collector.pending(), 0)
+            self.assertEqual(self.t.held(), 1)                  # held for good, never indexed
+        b = self.make()
+        self.assertIsNone(b.collector.reserve(lambda r: 2 ** 31 - 1)[1])   # the largest representable pid is accepted
+        b3 = self.make()
+        for i in range(3):
+            self.sup(b3, pid=1000 + i)
+        self.assertEqual(b3.collector.reserve(lambda r: 5000), (None, "full"))
+        self.assertLessEqual(b3.collector.pending(), 3)
+
+    def test_reap_source_has_no_wildcard_wait_or_signal_to_supervisors(self):
+        with open(SRC) as fh:
+            src = fh.read()
+        seg = src[src.index("    def _reap(self):"):src.index("    def poll(self, timeout")]
+        for forbidden in ("waitpid(-1", "os.wait(", "os.kill(", "collector.kill", "sup.kill"):
+            self.assertNotIn(forbidden, seg, forbidden)
+        self.assertIn("collector.collect_exact(pid)", seg)
 
 
 if __name__ == "__main__":

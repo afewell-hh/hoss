@@ -50,6 +50,7 @@ MAX_PENDING = 16
 PENDING_TIMEOUT = 5.0
 GRACE = 3.0
 MIN_UID = 20001
+MAX_PID = 2**31 - 1   # pid_t is a signed 32-bit value
 
 # fixed production constants (main() uses ONLY these)
 BOUNDARY = "/run/hoss"   # fixed trust boundary: every ancestor of the control paths up to here must be root-owned, not group/other-writable
@@ -434,38 +435,57 @@ class SupervisorCollector:
     def reserve(self, spawn):
         def starter(res):
             pid = spawn(res)       # StartFailedNoChild / other errors propagate to the table's rules
-            if type(pid) is not int or pid <= 0 or pid in self._wait:
+            if type(pid) is not int or pid <= 0 or pid > MAX_PID or pid in self._wait:
                 return None        # wrong or duplicate pid: ambiguous, held, no wait entry
             h = SupervisorHandle(pid)
             self._wait[pid] = (res, h)
             return h
         return self.table.reserve(starter)
 
+    def owns(self, pid):
+        """True while pid is indexed for a live wait (a lookup only; nothing is waited on)."""
+        return pid in self._wait
+
+    def _step(self, pid):
+        """Exact-pid nonblocking wait for ONE indexed entry. Returns None (no progress: running, interrupted or unknown failure; the entry
+        is kept), 'exit' (a real wait status was collected and delivered), 'lost' (status lost: delivered as a loss, never as a clean exit)
+        or 'retired' (ownership already gone: entry dropped, nothing waited)."""
+        ent = self._wait.get(pid)
+        if ent is None:
+            return None
+        res, h = ent
+        if not self.table.is_live(res) or res.supervisor is not h:
+            del self._wait[pid]              # ownership lost: never wait for this generation again
+            return "retired"
+        try:
+            rpid, status = os.waitpid(pid, os.WNOHANG)
+        except InterruptedError:
+            return None                      # try again on the next poll
+        except ChildProcessError:
+            del self._wait[pid]
+            self._deliver(self.table.supervisor_lost, res, h)
+            return "lost"
+        except OSError:
+            return None                      # unknown failure: keep the entry, nothing inferred
+        if rpid == 0:
+            return None                      # still running
+        del self._wait[pid]                  # retire on collection, before any evidence handling
+        if rpid != pid:
+            self._deliver(self.table.supervisor_lost, res, h)
+            return "lost"
+        self._deliver(self.table.supervisor_exit, res, h, status)
+        return "exit"
+
+    def collect_exact(self, pid):
+        """Exact-child collection for a status a PID-1 peek already showed (see Broker._reap); same result codes as _step."""
+        return self._step(pid)
+
     def poll(self):
         """One pass over the pending entries; returns the number of statuses collected."""
         done = 0
-        for pid, (res, h) in list(self._wait.items()):
-            if not self.table.is_live(res) or res.supervisor is not h:
-                del self._wait[pid]          # ownership lost: never wait for this generation again
-                continue
-            try:
-                rpid, status = os.waitpid(pid, os.WNOHANG)
-            except InterruptedError:
-                continue                     # try again on the next poll
-            except ChildProcessError:
-                del self._wait[pid]
-                self._deliver(self.table.supervisor_lost, res, h)
-                continue
-            except OSError:
-                continue                     # unknown failure: keep the entry, nothing inferred
-            if rpid == 0:
-                continue                     # still running
-            del self._wait[pid]              # retire on collection, before any evidence handling
-            if rpid != pid:
-                self._deliver(self.table.supervisor_lost, res, h)
-                continue
-            done += 1
-            self._deliver(self.table.supervisor_exit, res, h, status)
+        for pid in list(self._wait):
+            if self._step(pid) == "exit":
+                done += 1
         return done
 
     @staticmethod
@@ -485,11 +505,14 @@ class _Child:
 
 class Broker:
     def __init__(self, sock_path, argv_for, allowed, getpeer=peer_uid, min_uid=MIN_UID, grace=GRACE, confine=None,
-                 reap_orphans=False, per_peer=MAX_PER_PEER, identities=MAX_IDENTITIES, listener=None):
+                 reap_orphans=False, per_peer=MAX_PER_PEER, identities=MAX_IDENTITIES, listener=None, collector=None):
         """argv_for(uid, cmd, tty) -> fixed transport argv; allowed(uid) -> bool (the control-owned route table);
         confine=(uid, gid) drops to the dedicated transport identity before exec (None in library tests)."""
         self.argv_for, self.allowed, self.getpeer, self.min_uid, self.grace = argv_for, allowed, getpeer, min_uid, grace
         self.confine, self.reap_orphans = confine, reap_orphans
+        if collector is not None and type(collector) is not SupervisorCollector:
+            raise TypeError("collector must be a SupervisorCollector (or None, the default: behaviour unchanged)")
+        self.collector = collector      # optional, DISABLED by default: no supervisor starter is wired anywhere
         self.adm = Admission(per_peer, identities)
         self.children, self.pending, self._pst = {}, {}, {}   # pending: conn -> ORIGINAL deadline; _pst: conn -> PendingRequest
         self.sel = selectors.DefaultSelector()
@@ -671,6 +694,19 @@ class Broker:
         self.aux = subprocess.Popen(argv, stdin=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin", "LANG": "C"}, close_fds=True,
                                     start_new_session=True, preexec_fn=pre)
 
+    def reserve_supervisor(self, spawn):
+        """Reserve through the collector (library hook; nothing calls it). A pid that already belongs to a relay child or the auxiliary is
+        overlapping ownership: it is reported as an ambiguous start (held, never indexed, never waited on by the collector)."""
+        if self.collector is None:
+            raise RuntimeError("no supervisor collector configured")
+
+        def guarded(res):
+            pid = spawn(res)
+            if type(pid) is int and (pid in self.children or (self.aux is not None and pid == self.aux.pid)):
+                return None
+            return pid
+        return self.collector.reserve(guarded)
+
     def _aux_check(self):
         a = self.aux
         if a is not None and a.returncode is None and a.poll() is not None:
@@ -715,6 +751,8 @@ class Broker:
             if r is None:
                 continue
             self._reap_owned(pid, rec)
+        if self.collector is not None:   # supervisors: exact-pid nonblocking collection, also when orphan cleanup is disabled
+            self.collector.poll()
         if self.reap_orphans:            # PID 1 duty: reap re-parented orphans; owned leaders are never reaped before group cleanup
             while True:
                 try:
@@ -725,8 +763,17 @@ class Broker:
                     break
                 pid = r.si_pid
                 rec = self.children.get(pid)
+                sup = self.collector is not None and self.collector.owns(pid)
+                if (rec is not None) + sup + (self.aux is not None and pid == self.aux.pid) > 1:
+                    sys.stderr.write("hoss-broker: ambiguous child ownership; not waiting on it\n")
+                    break                # no handler may consume a status with more than one claimant; yield to the loop
                 if rec is not None:
                     self._reap_owned(pid, rec)
+                    continue
+                if sup:
+                    # a supervisor exited after the poll above: exact-child nonblocking wait, never the generic orphan path
+                    if self.collector.collect_exact(pid) is None:
+                        break            # interrupted / no progress: yield to the event loop (no spin, no fall-through)
                     continue
                 try:
                     _, st = os.waitpid(pid, 0)      # reap exactly the peeked pid (auxiliary or unowned orphan)
