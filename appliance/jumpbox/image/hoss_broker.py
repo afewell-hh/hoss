@@ -114,13 +114,16 @@ def front_tasks_bound_per_uid(backend_tasks, limit=None):
 
 
 def front_pod_worst_case(backend_by_uid=None, identities=MAX_IDENTITIES):
-    """Worst-case front pod task count that the PER-UID limits alone allow (not what the pod cgroup allows): every identity's front
-    tasks up to its kernel bound + transports (uid 19001) + root control (broker, listener, <= 8 pre-auth [priv]+privsep pairs, one
-    [priv] per authenticated connection that the per-uid bound lets exist). Returns (total, per_uid_front_bound)."""
+    """ANALYSIS ONLY (callers: tests/docs; no runtime decision uses it). NOT an enforced upper bound and NOT an admission fix.
+    Conservative scenario of what the PER-UID kernel limits alone allow: every identity's front tasks up to its kernel bound
+    + transports (uid 19001, constant) + root control (broker, listener = 2; <= 8 pre-auth [priv]+privsep = 16 constants)
+    + one root monitor ([priv]) per single operator task (each task modeled as its own authenticated connection, which
+    is conservative: idle authenticated connections need not have a session client, so no division by two; odd residual counts
+    count fully). Exclusions: no real sshd/session task layout, pending/reaping transitions, kernel/cgroup accounting overhead,
+    or other pod processes. Returns (total, per_uid_front_bound)."""
     backend_by_uid = backend_by_uid or {}
     per_uid = [front_tasks_bound_per_uid(backend_by_uid.get(i, 0)) for i in range(identities)]
-    # one root [priv] per authenticated connection; a connection costs >= 2 operator-uid tasks (sshd session + client), so <= per_uid // 2
-    priv = sum(b // 2 for b in per_uid)
+    priv = sum(per_uid)   # one monitor per operator task (conservative; see docstring)
     return sum(per_uid) + TRANSPORT_NPROC + 2 + 16 + priv, per_uid
 
 

@@ -1428,13 +1428,39 @@ class FrontImagePlumbing(unittest.TestCase):
         self.assertEqual(B.front_tasks_bound_per_uid(200), 0)
         worst, per_uid = B.front_pod_worst_case()            # backends idle: each uid may hold up to 80 front tasks
         self.assertEqual(per_uid, [80] * 8)
-        # Documented CONFLICT (reported to lead, not asserted away): per-uid limits alone allow far more than pod pids - headroom, so the
-        # >= 32 spare pids are guaranteed only by the pod cgroup limit itself (a flood fails closed on the front pod, never overruns it).
+        # Documented CONFLICT (reported to lead, not asserted away): per-uid limits alone allow far more than pod pids - headroom.
+        # A 256 cgroup cap does NOT reserve 32 spare pids: the cap bounds the total only, so a flood could consume the headroom too.
+        # The >= 32 spare requirement therefore remains an OPEN admission finding, not something the cap provides.
         self.assertGreater(worst, B.FRONT_POD_PIDS - B.FRONT_PIDS_HEADROOM)
         # with every backend at its own full limit the per-uid front ceiling shrinks to the 16 slack tasks
         worst_busy, per_uid_busy = B.front_pod_worst_case({i: 64 for i in range(8)})
         self.assertEqual(per_uid_busy, [16] * 8)
         self.assertLess(worst_busy, worst)
+
+    def test_worst_case_model_exact_arithmetic_idle_odd_and_busy(self):
+        # Analysis-only conservative model: one monitor per single operator task (no halving). NOT an enforced bound.
+        const = B.TRANSPORT_NPROC + 2 + 16            # 58
+        limit = B.FRONT_POD_PIDS - B.FRONT_PIDS_HEADROOM
+        self.assertEqual((const, limit), (58, 224))
+        # idle backends: 8 x 80 operator tasks + 8 x 80 monitors + constants
+        total, per_uid = B.front_pod_worst_case()
+        self.assertEqual(per_uid, [80] * 8)
+        self.assertEqual(total, 640 + 640 + const)
+        self.assertEqual(total, 1338)
+        self.assertGreater(total, limit)
+        # mixed with odd residuals: backends 64, 63, 51, 13, idle x4 -> 16, 17, 29, 67, 80 x4
+        total, per_uid = B.front_pod_worst_case({0: 64, 1: 63, 2: 51, 3: 13})
+        self.assertEqual(per_uid, [16, 17, 29, 67, 80, 80, 80, 80])
+        self.assertEqual(sum(per_uid), 449)
+        self.assertEqual(total, 449 + 449 + const)     # odd counts (17, 29, 67) are not rounded down
+        self.assertEqual(total, 956)
+        self.assertGreater(total, limit)
+        # fully busy backends: 8 x 16 operator tasks + 8 x 16 monitors + constants
+        total, per_uid = B.front_pod_worst_case({i: 64 for i in range(8)})
+        self.assertEqual(per_uid, [16] * 8)
+        self.assertEqual(total, 128 + 128 + const)
+        self.assertEqual(total, 314)
+        self.assertGreater(total, limit)               # even fully busy backends exceed 224 in this conservative model
 
     def test_pending_connections_are_part_of_the_model(self):
         # four admitted relays + one pending connection: the kernel cap still admits it at an idle backend, but a backend at 64 cannot
