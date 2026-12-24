@@ -206,7 +206,10 @@ class ConnectionReservations:
     * A slot is freed ONLY when, for the same reservation, BOTH (a) an explicit clean terminal report with no remaining children and (b) the
       actual collected wait status of the bound supervisor showing a normal zero exit have arrived (either order). There is no token-only
       release. Incomplete evidence stays held; failed/abnormal/conflicting evidence or EOF without a report poisons the reservation (held).
-    * Stale (already freed/unknown) or wrong-owner events raise ValueError and touch no reservation.
+    * Each live reservation has its own distinct supervisor object; a starter returning a handle already bound to a live reservation is an
+      ambiguous (held) start that does not disturb the original.
+    * Stale (already freed/unknown) or wrong-source events (reports, EOF and exits alike) raise ValueError and touch no reservation.
+      Held (ambiguous/failed/conflicting) evidence is held for the table lifetime; there is no timeout release.
     * State is exactly the live reservations (<= capacity); freed reservations leave no history.
     """
 
@@ -241,6 +244,11 @@ class ConnectionReservations:
         if sup is None:
             res.state, res.poisoned = "ambiguous", "starter returned no supervisor"
             return res, "ambiguous"
+        if any(o.supervisor is sup for o in self._live.values()):
+            # an already-bound handle: not proven to be a distinct owned supervisor. Hold it (no owner bound, so no event can ever free
+            # it) and leave the original reservation and its owner untouched.
+            res.state, res.poisoned = "ambiguous", "starter returned an already-bound supervisor"
+            return res, "ambiguous"
         res.supervisor, res.state = sup, "running"
         return res, None
 
@@ -261,10 +269,11 @@ class ConnectionReservations:
             return True
         return False
 
-    def terminal_report(self, res, report):
-        """Terminal cleanup report for `res`. Only {"terminal": True, "clean": True, "remaining_children": 0} counts; anything else poisons.
-        Returns True iff this event completed the reservation (slot freed)."""
-        self._check(res)
+    def terminal_report(self, res, source, report):
+        """Terminal cleanup report for `res`, which must come from the supervisor handle `source` that owns `res` (checked together with the
+        reservation identity; a foreign source raises ValueError and changes nothing). Only {"terminal": True, "clean": True,
+        "remaining_children": 0} counts; anything else poisons. Returns True iff this event completed the reservation (slot freed)."""
+        self._check(res, source, need_owner=True)
         if res.poisoned is not None:
             return False
         good = (isinstance(report, dict) and set(report) == {"terminal", "clean", "remaining_children"} and report["terminal"] is True
@@ -284,9 +293,10 @@ class ConnectionReservations:
         res.exit_ok = True
         return self._try_free(res)
 
-    def channel_eof(self, res):
-        """EOF on the report channel. Without a clean terminal report already recorded this is a missing-evidence failure (held for good)."""
-        self._check(res)
+    def channel_eof(self, res, source):
+        """EOF on the report channel of `source`, which must own `res` (else ValueError, no change). Without a clean terminal report already
+        recorded this is a missing-evidence failure (held for good)."""
+        self._check(res, source, need_owner=True)
         if res.terminal != "clean":
             self._poison(res, "EOF without a terminal report")
         return False

@@ -984,20 +984,38 @@ class BrokerReservationWithRealSupervisor(unittest.TestCase):
         self.assertEqual(len(self.conns), n)                      # nothing forked when full
         self.drive(ca, "ok")
         self.drive(cb, "ok")
-        self.assertFalse(self.rs.terminal_report(a, self.terminal(ca)))            # terminal first for a
+        self.assertFalse(self.rs.terminal_report(a, ca, self.terminal(ca)))            # terminal first for a
         self.assertFalse(self.rs.supervisor_exit(b, cb, self.exit_status(cb)))     # exit first for b
         self.assertEqual(self.rs.held(), 2)                        # no cross-credit
         with self.assertRaises(ValueError):
             self.rs.supervisor_exit(a, cb, self.exit_status(cb))                   # wrong owner
         self.assertTrue(self.rs.supervisor_exit(a, ca, self.exit_status(ca)))
         self.assertEqual(self.rs.held(), 1)
-        self.assertTrue(self.rs.terminal_report(b, self.terminal(cb)))
+        self.assertTrue(self.rs.terminal_report(b, cb, self.terminal(cb)))
         self.assertEqual(self.rs.held(), 0)
         with self.assertRaises(ValueError):                        # stale after completion
-            self.rs.terminal_report(a, self.terminal(ca))
+            self.rs.terminal_report(a, ca, self.terminal(ca))
         again, why, c3 = self.start()                              # the freed slots are reusable
         self.assertIsNone(why)
         self.assertIsNot(again, a)
+
+    def test_real_wrong_source_and_duplicate_owner_are_rejected(self):
+        a, _, ca = self.start()
+        b, _, cb = self.start()
+        self.drive(ca, "ok")
+        self.drive(cb, "ok")
+        for call in (lambda: self.rs.terminal_report(a, cb, self.terminal(ca)), lambda: self.rs.channel_eof(a, cb)):
+            with self.assertRaises(ValueError):
+                call()
+        self.assertEqual((a.terminal, a.poisoned, b.terminal, b.poisoned), (None,) * 4)
+        self.rs = self.B.ConnectionReservations(3)
+        a, _, ca = self.start()
+        dup, why = self.rs.reserve(lambda r: ca)                   # the live owner's handle again: held, original untouched
+        self.assertEqual(why, "ambiguous")
+        self.drive(ca, "ok")
+        self.assertFalse(self.rs.terminal_report(a, ca, self.terminal(ca)))
+        self.assertTrue(self.rs.supervisor_exit(a, ca, self.exit_status(ca)))
+        self.assertEqual(self.rs.held(), 1)
 
     def _failure(self, mode):
         res, why, c = self.start(mode)
@@ -1013,13 +1031,13 @@ class BrokerReservationWithRealSupervisor(unittest.TestCase):
                 term, st = self.terminal(c), self.exit_status(c)
                 if mode in ("crash", "noack_clean"):
                     self.assertFalse(term["clean"])               # no ack: nothing proved cleanup
-                    self.rs.channel_eof(res)                      # the report channel hit EOF without a report
+                    self.rs.channel_eof(res, c)                   # the report channel hit EOF without a report
                 elif mode == "badack":
                     self.assertFalse(term["clean"])
                 else:
                     self.assertTrue(term["clean"])                # valid ack but the supervisor then exited non-zero
                     self.assertEqual(c.sup_exit, 3)
-                self.rs.terminal_report(res, term)
+                self.rs.terminal_report(res, c, term)
                 if st is not None:
                     self.assertFalse(self.rs.supervisor_exit(res, c, st))
                 self.assertEqual(self.rs.held(), 1)
@@ -1036,7 +1054,7 @@ class BrokerReservationWithRealSupervisor(unittest.TestCase):
         c.cleanup()                                                # abort + owned-tree drain + guard reap (instrumentation)
         st = self.exit_status(c)
         self.assertFalse(self.terminal(c)["clean"])                # no ack was ever received
-        self.rs.terminal_report(res, self.terminal(c))
+        self.rs.terminal_report(res, c, self.terminal(c))
         if st is not None:
             self.assertFalse(self.rs.supervisor_exit(res, c, st))  # aborted: not a normal zero exit
         self.assertEqual(self.rs.held(), 1)
