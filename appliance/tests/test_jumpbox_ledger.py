@@ -3072,19 +3072,41 @@ class DeliveredGate(unittest.TestCase):
     # fixture kc/uc honour HOSS_KC_TIMEOUT exactly like production (`timeout` owns the slow child); the real production path is
     # exercised separately in ValidationCapProduction below.
     SLOW_WHOAMI = ('eval "orig_$(declare -f uc)"\n'
-                   'uc() { case "$*" in "auth whoami"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" sleep 3.137 || return $?;; esac; orig_uc "$@"; }\n')
+                   'uc() { case "$*" in "auth whoami"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" bash -c \'echo $$ >> "$FAKE/slow.pids"; exec sleep 3.137\' || return $?;; esac; orig_uc "$@"; }\n')
     SLOW_CA = ('eval "orig_$(declare -f kc)"\n'
-               'kc() { case "$*" in "get configmap kube-root-ca.crt"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" sleep 3.137 || return $?;; esac; orig_kc "$@"; }\n')
+               'kc() { case "$*" in "get configmap kube-root-ca.crt"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" bash -c \'echo $$ >> "$FAKE/slow.pids"; exec sleep 3.137\' || return $?;; esac; orig_kc "$@"; }\n')
     SLOW_SECRET = ('eval "orig_$(declare -f kc)"\n'
-                   'kc() { case "$*" in "get secret hjb-cred-"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" sleep 3.137 || return $?;; esac; orig_kc "$@"; }\n')
+                   'kc() { case "$*" in "get secret hjb-cred-"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" bash -c \'echo $$ >> "$FAKE/slow.pids"; exec sleep 3.137\' || return $?;; esac; orig_kc "$@"; }\n')
 
     def timed(self, body, pre, wait="1"):
+        # Evidence is per fixture: each slow stub records its own pid in $FAKE/slow.pids (reset here); no global process search.
+        p = os.path.join(self.fake, "slow.pids")
+        if os.path.exists(p):
+            os.unlink(p)
+        self.bystander = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(lambda b=self.bystander: (b.kill(), b.wait()))
         t0 = time.monotonic()
         r = self.run_topo(body, pre=pre, HOSS_TOPO_VALIDATE_WAIT=wait)
         return r, time.monotonic() - t0
 
     def no_slow_left(self):
-        self.assertNotEqual(subprocess.run(["pgrep", "-f", "sleep 3.137"], capture_output=True).returncode, 0, "slow call leaked")
+        p = os.path.join(self.fake, "slow.pids")
+        self.assertTrue(os.path.exists(p), "the intended slow path never ran")
+        pids = [int(x) for x in open(p).read().split()]
+        self.assertGreaterEqual(len(pids), 1)
+        for pid in pids:
+            end = time.time() + 5
+            while time.time() < end:
+                try:
+                    st = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
+                except OSError:
+                    break
+                if "Z" in st:
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail(f"owned slow process {pid} survived")
+        self.assertIsNone(self.bystander.poll(), "unrelated process was affected")
 
     def test_mint_gate_enforces_elapsed_cap_and_rejects_late_success(self):
         r, dt = self.timed(self.add("alice"), self.SLOW_WHOAMI)            # whoami would succeed, but only after 3.137 s > 1 s cap
@@ -3228,14 +3250,46 @@ class ValidationCapProduction(unittest.TestCase):
     def test_per_call_limit_is_the_smaller_of_K_and_remaining_window_never_enlarged(self):
         # K=1 < window=6: both kc and uc through vcap_call must pass 1 (the regression passed 6)
         self.run_v('vcap_call kc get x >/dev/null; vcap_call uc get x >/dev/null\n', wait="6", k=1)
-        self.assertEqual([c[c.index("-k") + 2] for c in self.tlog()], ["1", "1"], self.tlog())
+        self.assertEqual([float(c[c.index("-k") + 2]) for c in self.tlog()], [1.0, 1.0], self.tlog())
         # K=10 > window=4: first call gets 4; after a 2 s sleep the remaining window (about 2 s) is what the next call gets
         os.unlink(os.path.join(self.fake, "timeout.log"))
         self.run_v('vcap_call kc get x >/dev/null; sleep 2; vcap_call kc get x >/dev/null\n', wait="4", k=10)
-        got = [int(c[c.index("-k") + 2]) for c in self.tlog()]
-        self.assertEqual(got[0], 4)
-        self.assertIn(got[1], (1, 2))
+        got = [float(c[c.index("-k") + 2]) for c in self.tlog()]
+        self.assertTrue(3.8 <= got[0] <= 4.0, got)
+        self.assertTrue(1.0 <= got[1] <= 2.1, got)
         self.assertTrue(all(g <= 10 for g in got))
+
+    def test_fractional_K_is_preserved_for_both_wrappers_and_never_enlarged(self):
+        for k, want in (("0.5", 0.5), ("0.1", 0.1), ("2.5", 2.5), ("1.", 1.0)):
+            with self.subTest(k):
+                if os.path.exists(os.path.join(self.fake, "timeout.log")):
+                    os.unlink(os.path.join(self.fake, "timeout.log"))
+                self.run_v('vcap_call kc get x >/dev/null; vcap_call uc get x >/dev/null\n', wait="6", k=k)
+                self.assertEqual([float(c[c.index("-k") + 2]) for c in self.tlog()], [want, want], self.tlog())
+
+    def test_remaining_window_below_K_is_what_the_call_gets_fractionally(self):
+        self.run_v('sleep 0.6; vcap_call kc get x >/dev/null; vcap_call uc get x >/dev/null\n', wait="1", k=30)
+        got = [float(c[c.index("-k") + 2]) for c in self.tlog()]
+        self.assertEqual(len(got), 2)
+        self.assertTrue(all(0 < g <= 0.4 for g in got), got)
+
+    def test_invalid_K_is_rejected_before_the_call_runs_never_replaced(self):
+        for k in ("bogus", "0", "-3", "1e2", "0.0", "."):
+            with self.subTest(k):
+                for f in os.listdir(self.fake):
+                    os.unlink(os.path.join(self.fake, f))
+                r, _ = self.run_v('out=$(vcap_call kc get x); echo "rc=$? out=[$out]"; out=$(vcap_call uc get x); echo "rc=$? out=[$out]"\n',
+                                  wait="6", k=k)
+                self.assertEqual(r.stdout.count("rc=1 out=[]"), 2, (r.stdout, r.stderr))
+                self.assertIn("HOSS_KC_TIMEOUT", r.stderr)
+                self.assertEqual(self.tlog(), [])                       # no call was made, nothing silently defaulted
+                self.assertEqual(self.pids("stub.pids"), [])
+                self.assertEqual(os.listdir(self.scr), [])
+
+    def test_empty_K_means_the_documented_default_60_but_window_still_clamps(self):
+        self.run_v('vcap_call kc get x >/dev/null\n', wait="6", k="")
+        g = [float(c[c.index("-k") + 2]) for c in self.tlog()]
+        self.assertTrue(len(g) == 1 and 5.8 <= g[0] <= 6.0, g)
 
     def test_retry_sleeps_and_total_elapsed_stay_inside_the_window(self):
         body = 'n=0; while vcap_more; do n=$((n+1)); vcap_sleep; done; echo "attempts=$n"\n'

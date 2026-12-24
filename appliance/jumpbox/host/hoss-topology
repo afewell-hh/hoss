@@ -845,12 +845,17 @@ vcap_sleep() {   # <= 1 s, never past the deadline
 # rounded up to whole seconds): it never exceeds K. (`timeout -k 5` inside kc/uc may add its kill grace; a result that lands after the
 # deadline is rejected below, so the gate still fails closed.) No polling, so fast calls pay no delay.
 vcap_call() {   # cmd...
-  local f rc left k=${HOSS_KC_TIMEOUT:-60} t
+  local f rc left k=${HOSS_KC_TIMEOUT:-60} t kms fr
   if [ "$V_CAP" -le 0 ]; then "$@" 2>/dev/null; return; fi
+  # Configured per-call bound K: positive decimal seconds, 1 ms resolution (extra fractional digits truncated). An unset/empty value
+  # means 60. Anything else (non-numeric, zero, negative) is REJECTED before the call runs: it is never silently replaced by a larger bound.
+  if [[ $k =~ ^([0-9]+)(\.([0-9]*))?$ ]]; then
+    fr=${BASH_REMATCH[3]}000; kms=$((10#${BASH_REMATCH[1]} * 1000 + 10#${fr:0:3}))
+  else kms=0; fi
+  [ "$kms" -gt 0 ] || { tlog "HOSS_KC_TIMEOUT='$k' is not a positive number of seconds; refusing (no silent default)"; return 1; }
   left=$((V_END - $(vnow_ms))); [ "$left" -gt 0 ] || return 124
-  t=$(((left + 999) / 1000))
-  [[ $k =~ ^[0-9]+$ ]] && [ "$k" -gt 0 ] || k=60
-  [ "$t" -lt "$k" ] || t=$k
+  [ "$left" -lt "$kms" ] || left=$kms           # min(remaining window, K) in ms; never exceeds K, fractional values preserved
+  t=$(printf '%d.%03d' $((left / 1000)) $((left % 1000)))
   f=$(mktemp "$V_DIR/.v-XXXXXX") || return 1
   HOSS_KC_TIMEOUT=$t "$@" >"$f" 2>/dev/null 9>&-; rc=$?
   if [ "$(vnow_ms)" -gt "$V_END" ]; then rm -f "$f"; return 124; fi
