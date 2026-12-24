@@ -52,6 +52,96 @@ class AdmissionTable(unittest.TestCase):
         self.assertEqual(a.try_admit(99, object()), "identities")
         self.assertNotIn(99, a.live)
 
+    def test_production_defaults_eight_peers_by_four_tokens_bookkeeping(self):
+        """Bookkeeping only (real Admission table, in memory): not a claim about enforced connection limits or runtime headroom."""
+        a = B.Admission()
+        self.assertEqual((a.per_peer, a.identities, B.MAX_PER_PEER, B.MAX_IDENTITIES), (4, 8, 4, 8))
+        uids = [20001 + i for i in range(8)]
+        toks = {u: [] for u in uids}
+
+        def snapshot():
+            return {u: set(s) for u, s in a.live.items()}
+
+        def check():
+            self.assertEqual(set(a.live), {u for u in uids if toks[u]})
+            for u in uids:
+                self.assertEqual(a.live.get(u, set()), set(toks[u]), u)
+                self.assertEqual(a.count(u), len(toks[u]), u)
+
+        for _round in range(4):                       # round-robin: every peer gets its n-th token before any gets its (n+1)-th
+            for u in uids:
+                t = object()
+                self.assertIsNone(a.try_admit(u, t))
+                toks[u].append(t)
+                check()
+        self.assertTrue(all(len(toks[u]) == 4 for u in uids))
+        self.assertEqual(sum(len(s) for s in a.live.values()), 32)
+        full = snapshot()
+        for u in uids:                                # every fifth is busy and changes nothing
+            self.assertEqual(a.try_admit(u, object()), "busy")
+            self.assertEqual(snapshot(), full)
+        self.assertEqual(a.try_admit(30001, object()), "identities")   # a ninth identity is refused without mutation
+        self.assertNotIn(30001, a.live)
+        self.assertEqual(snapshot(), full)
+        check()
+
+        # release and replace one token of one peer
+        u0, u1 = uids[0], uids[1]
+        old = toks[u0].pop(0)
+        a.release(u0, old)
+        check()
+        self.assertEqual(a.count(u0), 3)
+        self.assertEqual(a.count(u1), 4)
+        new = object()
+        self.assertIsNone(a.try_admit(u0, new))
+        toks[u0].append(new)
+        check()
+        self.assertEqual(a.try_admit(u0, object()), "busy")
+        before = snapshot()
+        a.release(u0, old)                            # stale duplicate release of an already-released token
+        self.assertEqual(snapshot(), before)
+        self.assertIn(new, a.live[u0])
+        a.release(u1, new)                            # wrong-peer release of a token that belongs to another peer
+        a.release(u0, toks[u1][0])
+        self.assertEqual(snapshot(), before)
+        a.release(99999, new)                         # unknown peer
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(a.try_admit(u0, object()), "busy")
+        self.assertEqual(a.try_admit(30001, object()), "identities")
+        check()
+
+        # drain one entire peer, then its identity slot is reusable by a new identity; the old peer cannot rejoin while 8 are live
+        for t in list(toks[u1]):
+            a.release(u1, t)
+            toks[u1].remove(t)
+            check()
+        self.assertNotIn(u1, a.live)
+        self.assertEqual(len(a.live), 7)
+        self.assertEqual(a.count(u1), 0)
+        newcomer = 30001
+        nt = []
+        for _ in range(4):
+            t = object()
+            self.assertIsNone(a.try_admit(newcomer, t))
+            nt.append(t)
+        self.assertEqual(a.live[newcomer], set(nt))
+        self.assertEqual(len(a.live), 8)
+        self.assertEqual(a.try_admit(newcomer, object()), "busy")
+        self.assertEqual(a.try_admit(u1, object()), "identities")      # the drained peer must wait for a free slot
+        self.assertNotIn(u1, a.live)
+        for u in uids[2:] + [u0]:                                      # other peers untouched by the swap
+            self.assertEqual(a.live[u], set(toks[u]), u)
+
+        # drain everything to empty
+        toks[newcomer] = nt
+        for u in [u for u in toks if toks[u]]:
+            for t in list(toks[u]):
+                a.release(u, t)
+                toks[u].remove(t)
+        self.assertEqual(a.live, {})
+        self.assertEqual([a.count(u) for u in uids + [newcomer]], [0] * 9)
+        self.assertIsNone(a.try_admit(u1, object()))                    # table is fully reusable afterwards
+
 
 class Schema(unittest.TestCase):
     def test_valid_and_forged_messages(self):
