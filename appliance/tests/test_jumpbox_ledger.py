@@ -595,6 +595,12 @@ parse() { name=""; ns=""; sel=""; out=""
   while [ $# -gt 0 ]; do case "$1" in -n) ns=$2; shift;; -l) sel=$2; shift;; -o) out=$2; shift;; -*) ;; *) [ -n "$name" ] || name=$1;; esac; shift; done; }
 match() { local pair k v got; for pair in ${sel//,/ }; do k=${pair%%=*}; v=${pair#*=}; k=${k#hoss.dev/}
     got=$(sed -n "s/^$k=//p" "$1/labels" 2>/dev/null); [ "$got" = "$v" ] || return 1; done; return 0; }
+case "$1 $2 $3" in   # delivered-credential model: the controller's own Secret writes are captured, `get secret -o json` reads them back
+  "create secret generic")
+    case "$4" in hjb-cred-*) for a in "$@"; do case "$a" in
+      --from-file=token=*) cp "${a#--from-file=token=}" "$S/credtoken.${4#hjb-cred-}";;
+      --from-file=ca.crt=*) cp "${a#--from-file=ca.crt=}" "$S/credca.${4#hjb-cred-}";; esac; done;; esac;;
+esac
 case "$1 $2" in
   "get --raw") [ -e "$S/fail_ready" ] && exit 1; exit 0;;
   "get nodes") [ -e "$S/no_node" ] || echo "node1   Ready   control-plane   1d   v1.37"; exit 0;;
@@ -643,6 +649,16 @@ case "$1 $2" in
       exit 0;; esac;;
   "get secret")
     parse "${@:3}"
+    case "$out" in json)
+      [ -e "$S/fail_get_deliver" ] && exit 1
+      [ -e "$S/secrets/$ns/$name" ] || { echo NotFound >&2; exit 1; }
+      lab=$(cat "$S/labels.$name" 2>/dev/null); u=${name#hjb-cred-}
+      [ -e "$S/deliver_no_label" ] && lab="/"
+      tk=$(base64 -w0 "$S/credtoken.$u" 2>/dev/null); ca=$(base64 -w0 "$S/credca.$u" 2>/dev/null)
+      [ -e "$S/deliver_bad_ca" ] && ca=$(printf 'OTHER' | base64 -w0)
+      [ -e "$S/deliver_no_token" ] && tk=
+      jq -n --arg l "${lab%%/*}" --arg o "${lab#*/}" --arg t "$tk" --arg c "$ca" \
+        '{kind:"Secret",metadata:{labels:{"hoss.dev/ledger":$l,"hoss.dev/op":$o}},data:({"ca.crt":$c} + (if $t == "" then {} else {token:$t} end))}'; exit 0;; esac
     case "$out" in *metadata.uid*)
       [ -e "$S/fail_get_secret" ] && exit 1
       [ -e "$S/secrets/$ns/$name" ] || exit 0
@@ -2879,6 +2895,148 @@ class SeedOnboarding(unittest.TestCase):
         self.assertEqual(self.seeds(), [])
         self.assertEqual(self.calls().count("create token"), mints)
         self.assertEqual(self.marker("alice")["source"], "tombstone")
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# #83 plan §3.0/§4.5: delivered-credential gate in the SHARED publication path (topo_deliver_gate), after backend readiness and before the
+# final all-identity validity check. Synthetic fixtures (PWRAP/ROTWRAP/ROT_PRE): component evidence only, no real API/k3s, not installed.
+@unittest.skipUnless(shutil.which("bash") and shutil.which("ssh-keygen") and shutil.which("jq") and shutil.which("base64"), "bash, ssh-keygen, jq and base64 required")
+class DeliveredGate(unittest.TestCase):
+    JSON = "get secret hjb-cred-{u} -n hoss-backend -o json"
+
+    def setUp(self):
+        Rotation.setUp(self)
+
+    run_topo = Rotation.run_topo
+    add = Producer.add
+    flag = Producer.flag
+    unflag = Producer.unflag
+    sp = Producer.sp
+    ls = Producer.ls
+    routes = Producer.routes
+    calls = Producer.calls
+    start = Rotation.start
+    reconcile = Rotation.reconcile
+
+    def fresh(self):
+        for p in (self.state, self.fake):
+            shutil.rmtree(p, True)
+        os.makedirs(self.fake)
+
+    def reads(self, uid):
+        return self.calls().count(self.JSON.format(u=uid))
+
+    def force_publish(self):
+        os.makedirs(self.sp("front"), exist_ok=True)
+        open(self.sp("front", "dirty"), "w").close()              # durable retry intent: the next reconcile withdraws, recycles and republishes
+
+    def no_scratch(self):
+        self.assertEqual([d for d in self.ls(self.state) + self.ls(self.state, "front") if d.startswith(".tmp-")], [])
+
+    def test_gate_runs_after_readiness_before_publication_and_never_leaks_the_token(self):
+        self.start("alice")
+        c = self.calls().splitlines()
+        gate = next(i for i, l in enumerate(c) if l == self.JSON.format(u=20001))
+        pub = next(i for i, l in enumerate(c) if l.startswith("create secret generic front-bundle"))
+        self.assertLess(gate, pub)
+        self.assertEqual(self.routes(), ["front-bundle"])
+        uc = open(os.path.join(self.fake, "uc_calls")).read()
+        self.assertIn("auth whoami", uc)
+        self.assertIn("get nodes", uc)
+        for f in ("calls", "env.log", "uc_calls"):
+            self.assertNotIn(TOKEN_MARK, open(os.path.join(self.fake, f)).read(), f)
+        self.no_scratch()
+
+    def test_failure_modes_block_the_whole_bundle_report_phase_then_recover_in_a_fresh_process(self):
+        cases = (("deliver_no_label", None, "phase=secret"), ("fail_get_deliver", None, "phase=secret"), ("deliver_no_token", None, "phase=token"),
+                 ("deliver_bad_ca", None, "phase=ca"), ("whoami_override", "system:serviceaccount:hoss-backend:op-99999-e1\n", "wrong identity"),
+                 ("no_node_perm", None, "phase=identity/node-read"))
+        for knob, content, want in cases:
+            with self.subTest(knob):
+                self.fresh()
+                self.start("alice", "bob")
+                self.assertEqual(self.routes(), ["front-bundle"])
+                self.force_publish()
+                self.flag(knob, content or "")
+                r = self.reconcile()
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(want, r.stderr)
+                self.assertIn("nothing published", r.stderr)
+                self.assertEqual(self.routes(), [])                                   # whole bundle withheld, front stays withdrawn
+                self.assertTrue(os.path.exists(self.sp("front", "dirty")))            # retry intent retained
+                self.assertTrue(os.path.isdir(self.sp("ident", "alice")) and os.path.isdir(self.sp("ident", "bob")))
+                self.assertNotIn(TOKEN_MARK, r.stderr + r.stdout)
+                self.no_scratch()
+                self.unflag(knob)
+                r = self.reconcile()                                                  # a later, separate invocation completes the retry
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.routes(), ["front-bundle"])
+                self.assertFalse(os.path.exists(self.sp("front", "dirty")))
+
+    def test_one_bad_identity_blocks_the_other_and_names_only_the_bad_one(self):
+        self.start("alice", "bob")
+        open(os.path.join(self.fake, "credca.20002"), "w").write("OTHER\n")           # bob's delivered CA is inconsistent
+        self.force_publish()
+        r = self.reconcile()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("delivered credential of bob", r.stderr)
+        self.assertNotIn("delivered credential of alice", r.stderr)
+        self.assertEqual(self.routes(), [])
+
+    def test_absent_delivered_secret_is_refused(self):
+        self.start("alice", "bob")
+        os.unlink(os.path.join(self.fake, "secrets", "hoss-backend", "hjb-cred-20002"))
+        self.force_publish()
+        r = self.reconcile()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("delivered credential of bob", r.stderr)
+        self.assertEqual(self.routes(), [])
+
+    def test_time_budget_consumed_by_the_gate_is_caught_by_the_final_validity_check(self):
+        self.start("alice")
+        self.force_publish()
+        pre = 'eval "orig_$(declare -f topo_deliver_gate)"\ntopo_deliver_gate() { orig_topo_deliver_gate "$@" || return 1; echo 100000 > "$FAKE/clock_off"; }\n'
+        r = self.run_topo("topo_apply_all\n", pre=pre)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("credential validity insufficient after readiness", r.stderr)
+        self.assertEqual(self.routes(), [])
+        os.unlink(os.path.join(self.fake, "clock_off"))
+        self.assertEqual(self.reconcile().returncode, 0)
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_unchanged_reconcile_does_not_gate_or_churn(self):
+        self.start("alice")
+        reads, uc = self.reads(20001), open(os.path.join(self.fake, "uc_calls")).read()
+        self.assertEqual(self.reconcile().returncode, 0)
+        self.assertEqual(self.reads(20001), reads)
+        self.assertEqual(open(os.path.join(self.fake, "uc_calls")).read(), uc)
+
+    def test_republication_after_an_unrelated_change_gates_every_existing_identity(self):
+        self.start("alice")
+        self.assertEqual(self.run_topo(self.add("bob")).returncode, 0)
+        self.assertEqual((self.reads(20001), self.reads(20002)), (2, 1))
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_rotation_publication_gates_the_new_epoch(self):
+        self.start("alice")
+        r = self.run_topo("topo_rotate alice\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreaterEqual(self.reads(20001), 2)
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_missing_production_state_never_implies_a_fixture(self):
+        self.start("alice")
+        os.unlink(self.sp("ident", "alice", "cred.state"))
+        r = self.reconcile()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("neither production credential state nor an explicit fixture marker", r.stderr)
+        self.assertEqual(self.routes(), ["front-bundle"])                              # refused before any withdrawal
+
+    def test_identity_kind_classification(self):
+        body = ('d=$TOPO_STATE/x; mkdir -p $d/a $d/b $d/c $d/e; : > $d/a/cred.state; : > $d/b/fixture; : > $d/c/cred.state; : > $d/c/fixture\n'
+                'for k in a b c e; do echo "$k=$(topo_ident_mode $d/$k || echo bad)"; done\n')
+        r = self.run_topo(body)
+        self.assertEqual(r.stdout.split(), ["a=prod", "b=fixture", "c=bad", "e=bad"])
 
 
 if __name__ == "__main__":

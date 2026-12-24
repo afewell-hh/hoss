@@ -329,6 +329,80 @@ topo_creds_publishable() {   # names...
     topo_remaining_ok "$ex" "$iss" || { tlog "credential of $n: validity insufficient for publication"; return 1; }
   done
 }
+# Explicit identity kind. A production identity has a regular cred.state and NO fixture marker; a fixture-seam identity has the
+# `fixture` marker (written only by topo_add) and no cred.state. Anything else (missing/unreadable state, both, symlinks) is neither:
+# missing production state NEVER implies a fixture. Prints prod|fixture.
+topo_ident_mode() {   # identdir
+  local cs=$1/cred.state fx=$1/fixture
+  if [ -e "$cs" ] || [ -L "$cs" ]; then
+    { [ -f "$cs" ] && [ ! -L "$cs" ] && [ ! -e "$fx" ] && [ ! -L "$fx" ]; } || return 1
+    echo prod; return 0
+  fi
+  { [ -f "$fx" ] && [ ! -L "$fx" ]; } || return 1
+  echo fixture
+}
+
+# Delivered-credential gate (plan §4.5), run in the SHARED publication path after readiness for EVERY production identity of the snapshot
+# (add, seed, rotation, recovery, republication after an unrelated change). It checks the credential Secret as DELIVERED to the backend
+# (hjb-cred-<uid>), not the mint scratch: exact ownership labels, token/CA readable and well-formed, delivered CA == trusted cluster CA,
+# then through a private tokenFile kubeconfig (never argv): the expected epoch-qualified ServiceAccount username and an own Ready node read.
+# Missing, inconsistent, unreadable or inconclusive evidence refuses. $1 = root-private scratch dir (caller removes it); $2 = identity name.
+topo_deliver_check() {   # scratch name
+  local s=$1 n=$2 d=$TOPO_STATE/ident/$2 uid led op ep want lab b64 i who ok=0 ph=state
+  uid=$(cat "$d/uid" 2>/dev/null) && led=$(cat "$d/ledger" 2>/dev/null) && op=$(cat "$d/op" 2>/dev/null) && ep=$(topo_rot_cur_epoch "$d") \
+    && [[ $uid =~ ^[1-9][0-9]{4,9}$ ]] && [[ $led =~ ^[0-9a-f]{32}$ ]] && [[ $op =~ ^[0-9a-f]{24}$ ]] || { tlog "delivered credential of $n: phase=$ph identity state unreadable; nothing published"; return 1; }
+  want="system:serviceaccount:$NSB:op-$uid-e$ep"
+  ph=secret   # ONE read of the delivered Secret: ownership, token and CA come from the same snapshot (no credential on argv or in logs)
+  b64=$(kc get secret "hjb-cred-$uid" -n "$NSB" -o json) && [ -n "$b64" ] \
+    && jq -e --arg l "$led" --arg o "$op" '.kind == "Secret" and (.metadata.labels["hoss.dev/ledger"] == $l) and (.metadata.labels["hoss.dev/op"] == $o)' <<<"$b64" >/dev/null 2>&1 \
+    || { tlog "delivered credential of $n: phase=$ph Secret absent, unreadable or not owned by this identity; nothing published"; return 1; }
+  ph=token
+  jq -j '.data.token // empty' <<<"$b64" 2>/dev/null | base64 -d > "$s/token" 2>/dev/null \
+    && chmod 0600 "$s/token" && [ -s "$s/token" ] && [ "$(wc -c < "$s/token")" -le 8192 ] && grep -Eq '^[A-Za-z0-9._~+/=-]{20,8192}$' "$s/token" \
+    || { b64=; tlog "delivered credential of $n: phase=$ph token missing or malformed; nothing published"; return 1; }
+  ph=ca
+  jq -j '.data["ca.crt"] // empty' <<<"$b64" 2>/dev/null | base64 -d > "$s/dca.crt" 2>/dev/null && [ -s "$s/dca.crt" ] && cmp -s "$s/dca.crt" "$s/ca.crt" \
+    || { b64=; tlog "delivered credential of $n: phase=$ph delivered CA missing or differs from the trusted cluster CA; nothing published"; return 1; }
+  b64=
+  printf 'apiVersion: v1\nkind: Config\nclusters:\n- name: hoss\n  cluster:\n    server: %s\n    certificate-authority: %s\nusers:\n- name: op\n  user:\n    tokenFile: %s\ncontexts:\n- name: hoss\n  context:\n    cluster: hoss\n    user: op\ncurrent-context: hoss\n' \
+    "$API_SERVER" "$s/ca.crt" "$s/token" > "$s/deliver.kubeconfig" && chmod 0600 "$s/deliver.kubeconfig" || return 1
+  UKC=$s/deliver.kubeconfig
+  ph=identity
+  for ((i = 0; i < VALIDATE_WAIT || i == 0; i++)); do
+    who=$(uc auth whoami -o 'jsonpath={.status.userInfo.username}' 2>/dev/null) || who=
+    if [ -n "$who" ] && [ "$who" != "$want" ]; then tlog "delivered credential of $n: phase=$ph authenticates as the wrong identity; nothing published"; return 1; fi
+    if [ "$who" = "$want" ] && uc get nodes --no-headers 2>/dev/null | grep -Eq '[[:space:]]Ready([,[:space:]]|$)'; then ok=1; break; fi
+    [ "$i" -ge $((VALIDATE_WAIT - 1)) ] || sleep 1
+  done
+  [ "$ok" = 1 ] || { tlog "delivered credential of $n: phase=identity/node-read not confirmed within ${VALIDATE_WAIT}s; nothing published"; return 1; }
+}
+# every production identity, ONE trusted CA fetch, scratch removed on every path (token/kubeconfig never outlive each identity's check)
+topo_deliver_gate() {   # scratch names...
+  local s=$1 n m ca i=0 rc=0 anyprod=0; shift
+  for n in "$@"; do
+    m=$(topo_ident_mode "$TOPO_STATE/ident/$n") || { tlog "identity $n: neither production credential state nor an explicit fixture marker; nothing published"; return 1; }
+    [ "$m" != prod ] || anyprod=1
+  done
+  [ "$anyprod" = 1 ] || return 0   # fixture-only snapshot: no delivered credential to check
+  while :; do
+    ca=$(kc get configmap kube-root-ca.crt -n "$NSB" -o 'jsonpath={.data.ca\.crt}' 2>/dev/null) || ca=
+    [ -n "$ca" ] && break
+    i=$((i + 1)); [ "$i" -lt "$VALIDATE_WAIT" ] || break; sleep 1
+  done
+  { [ -n "$ca" ] && [ "${#ca}" -le 16384 ] && grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$ca" && ! grep -q 'PRIVATE KEY' <<<"$ca"; } \
+    || { tlog "trusted cluster CA unavailable or malformed; nothing published"; return 1; }
+  printf '%s\n' "$ca" > "$s/ca.crt" || return 1
+  for n in "$@"; do
+    m=$(topo_ident_mode "$TOPO_STATE/ident/$n") || { rc=1; tlog "identity $n: state changed during validation; nothing published"; break; }
+    [ "$m" = prod ] || continue
+    topo_deliver_check "$s" "$n" || rc=1
+    rm -f "$s/token" "$s/dca.crt" "$s/deliver.kubeconfig"
+    [ "$rc" -eq 0 ] || break
+  done
+  rm -f "$s/token" "$s/dca.crt" "$s/deliver.kubeconfig" "$s/ca.crt"
+  return $rc
+}
+
 topo_apply_core() {
   local d n fail=0 t sum cur chg=0 df=$FRONT_DIR/dirty
   local -a names=()
@@ -339,10 +413,11 @@ topo_apply_core() {
   [ "${#names[@]}" -le "$MAX_IDENTITIES" ] || { tlog "more than $MAX_IDENTITIES identities"; return 1; }
   # Fail safe on credential expiry (no refresh exists in this slice): an identity whose recorded server expiry has passed (or whose
   # cred.state is unreadable) is never (re)published as Ready. Seam identities carry no cred.state and are not affected.
-  local cs ex now
+  local cs ex now m
   for n in "${names[@]}"; do
     cs=$TOPO_STATE/ident/$n/cred.state
-    [ -e "$cs" ] || [ -L "$cs" ] || continue
+    m=$(topo_ident_mode "$TOPO_STATE/ident/$n") || { tlog "identity $n has neither production credential state nor an explicit fixture marker; nothing published"; return 1; }
+    [ "$m" = prod ] || continue
     { [ -f "$cs" ] && [ ! -L "$cs" ] && ex=$(pend_get "$cs" server_expiry_wall) && [[ $ex =~ ^[0-9]+$ ]] && now=$(topo_now) && [[ $now =~ ^[0-9]+$ ]]; } \
       || { tlog "credential state of $n unreadable; nothing published"; return 1; }
     [ "$ex" -gt "$now" ] || { tlog "credential of $n expired at epoch $ex; nothing published (run: rotate $n)"; return 1; }
@@ -370,6 +445,9 @@ topo_apply_core() {
   if [ "$chg" -eq 1 ]; then
     # Readiness waits are sequential and can take minutes: recheck the server-issued validity (and clock regression) IMMEDIATELY before any
     # publication/restoration. Failure leaves the front withdrawn (fail closed, retry intent kept); no rotation exists to repair it.
+    # Delivered-credential gate for every production identity (§4.5), then the final all-identity validity check immediately before publication.
+    mkdir -m 0700 "$t/dlv" || { rm -rf "$t"; return 1; }
+    topo_deliver_gate "$t/dlv" "${names[@]}" || { rm -rf "$t"; tlog "delivered-credential gate failed: nothing published or restored; retry pending"; return 1; }
     topo_creds_publishable "${names[@]}" || { rm -rf "$t"; tlog "credential validity insufficient after readiness: nothing published; retry pending"; return 1; }
     topo_publish_bundle "$t/bundle.json" "$sum" || { rm -rf "$t"; tlog "bundle publication failed; retry pending"; return 1; }
     topo_front_restore || { rm -rf "$t"; tlog "front replicas not restored; retry pending"; return 1; }
@@ -1478,7 +1556,7 @@ topo_add() {   # name uid|auto token ca authorized_keys   -- FIXTURE SEAM ONLY (
   t=$(mktemp -d "$TOPO_STATE/ident/.new-XXXXXX") || return 1
   { ssh-keygen -q -t ed25519 -N '' -C "hoss-relay-$uid" -f "$t/relay" && ssh-keygen -q -t ed25519 -N '' -C "hoss-backend-$uid" -f "$t/hostkey" \
     && topo_norm_keys "$ak" > "$t/authorized_keys" && printf '%s\n' "$uid" > "$t/uid" && printf '%s\n' "$gen" > "$t/gen" \
-    && printf '%s\n' "$op" > "$t/op" && printf '%s\n' "$led" > "$t/ledger"; } >/dev/null \
+    && printf '%s\n' "$op" > "$t/op" && printf '%s\n' "$led" > "$t/ledger" && printf 'fixture-seam\n' > "$t/fixture"; } >/dev/null \
     || { tlog "staging failed; intent retained for recovery"; return 1; }
   # A5: the Secret carries the exact ownership labels; a crash/timeout after this is recovered by label, never by name alone
   secret_apply "$NSB" "hjb-cred-$uid" "hoss.dev/uid=$uid $(own_labels "$led" "$op")" --from-file=token="$tok" --from-file=ca.crt="$ca" \
