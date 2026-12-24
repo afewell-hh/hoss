@@ -1539,5 +1539,203 @@ class FrontImagePlumbing(unittest.TestCase):
         self.assertNotIn("skipTest", s)
 
 
+CLEAN = {"terminal": True, "clean": True, "remaining_children": 0}
+
+
+class ConnectionReservationTests(unittest.TestCase):
+    """The ACTUAL B.ConnectionReservations code (disabled library component). Supervisors here are sentinel objects; the real owned
+    supervisor outcomes are connected in test_jumpbox_connection_lifetime. Nothing is spawned."""
+
+    def mk(self, cap=2):
+        self.calls = []
+        return B.ConnectionReservations(cap)
+
+    def start(self, rs, sup=None):
+        sup = sup if sup is not None else object()
+
+        def starter(res):
+            self.calls.append(res)
+            return sup
+        res, why = rs.reserve(starter)
+        return res, why, sup
+
+    def test_capacity_is_explicit_positive_int_without_default(self):
+        for bad in (0, -1, 1.0, True, None, "2"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                B.ConnectionReservations(bad)
+        with self.assertRaises(TypeError):
+            B.ConnectionReservations()
+
+    def test_full_refuses_before_invoking_the_starter(self):
+        rs = self.mk(1)
+        _, why, _ = self.start(rs)
+        self.assertIsNone(why)
+        n = len(self.calls)
+        r2, why2, _ = self.start(rs)
+        self.assertEqual((r2, why2), (None, "full"))
+        self.assertEqual(len(self.calls), n)
+        self.assertEqual(rs.held(), 1)
+
+    def test_reserved_before_start_and_fresh_identity_bound_to_supervisor(self):
+        rs = self.mk(2)
+        seen = []
+        sup = object()
+
+        def starter(res):
+            seen.append(rs.held())
+            return sup
+        res, _ = rs.reserve(starter)
+        self.assertEqual(seen, [1])
+        self.assertIs(res.supervisor, sup)
+        res2, _, _ = self.start(rs)
+        self.assertIsNot(res, res2)
+        self.assertNotEqual(res.generation, res2.generation)
+
+    def test_definite_no_child_failure_frees_but_ambiguous_does_not(self):
+        rs = self.mk(1)
+
+        def nochild(res):
+            raise B.StartFailedNoChild()
+        self.assertEqual(rs.reserve(nochild), (None, "no_child"))
+        self.assertEqual(rs.held(), 0)
+        for exc in (OSError("spawn"), RuntimeError("x")):
+            rs = self.mk(1)
+
+            def amb(res, exc=exc):
+                raise exc
+            res, why = rs.reserve(amb)
+            self.assertEqual(why, "ambiguous")
+            self.assertEqual(rs.held(), 1)
+            self.assertEqual(rs.reserve(lambda r: object()), (None, "full"))
+            with self.assertRaises(ValueError):          # no supervisor bound: no exit event can ever match it
+                rs.supervisor_exit(res, object(), 0)
+            self.assertFalse(rs.terminal_report(res, CLEAN))
+            self.assertEqual(rs.held(), 1)
+        rs = self.mk(1)
+        _, why = rs.reserve(lambda r: None)              # starter returned no owned supervisor
+        self.assertEqual(why, "ambiguous")
+        self.assertEqual(rs.held(), 1)
+        rs = self.mk(1)
+
+        def interrupted(res):
+            raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            rs.reserve(interrupted)
+        self.assertEqual(rs.held(), 1)                   # an interrupt mid-start never frees the slot
+
+    def test_both_event_orders_free_only_when_both_arrive(self):
+        for order in ("terminal_first", "exit_first"):
+            with self.subTest(order):
+                rs = self.mk(1)
+                res, _, sup = self.start(rs)
+                term = lambda: rs.terminal_report(res, CLEAN)
+                ext = lambda: rs.supervisor_exit(res, sup, 0)
+                first, second = (term, ext) if order == "terminal_first" else (ext, term)
+                self.assertFalse(first())
+                self.assertEqual(rs.held(), 1)
+                self.assertEqual(rs.reserve(lambda r: object()), (None, "full"))
+                self.assertTrue(second())
+                self.assertEqual(rs.held(), 0)
+                self.assertEqual(len(rs._live), 0)       # no retired history
+
+    def test_no_token_only_release(self):
+        rs = self.mk(1)
+        public = sorted(n for n in dir(rs) if not n.startswith("_"))
+        self.assertEqual(public, ["capacity", "channel_eof", "held", "reserve", "supervisor_exit", "terminal_report"])
+
+    def test_incomplete_failed_and_malformed_evidence_stays_held(self):
+        bad_reports = [None, {}, {"terminal": True}, dict(CLEAN, clean=False), dict(CLEAN, remaining_children=1),
+                       dict(CLEAN, remaining_children=True), dict(CLEAN, remaining_children=False), dict(CLEAN, extra=1),
+                       dict(CLEAN, terminal=1), "clean", [CLEAN]]
+        for rep in bad_reports:
+            with self.subTest(report=rep):
+                rs = self.mk(1)
+                res, _, sup = self.start(rs)
+                self.assertFalse(rs.terminal_report(res, rep))
+                self.assertFalse(rs.supervisor_exit(res, sup, 0))
+                self.assertFalse(rs.terminal_report(res, CLEAN))      # a later good report cannot undo the failure
+                self.assertEqual(rs.held(), 1)
+        for st in (3 << 8, 9, 1, True, None, "0", 0.0, -1):
+            with self.subTest(status=st):
+                rs = self.mk(1)
+                res, _, sup = self.start(rs)
+                self.assertFalse(rs.supervisor_exit(res, sup, st))
+                self.assertFalse(rs.terminal_report(res, CLEAN))
+                self.assertFalse(rs.supervisor_exit(res, sup, 0))
+                self.assertEqual(rs.held(), 1)
+
+    def test_eof_without_report_never_frees(self):
+        rs = self.mk(1)
+        res, _, sup = self.start(rs)
+        self.assertFalse(rs.channel_eof(res))
+        self.assertFalse(rs.supervisor_exit(res, sup, 0))
+        self.assertFalse(rs.terminal_report(res, CLEAN))
+        self.assertEqual(rs.held(), 1)
+        rs = self.mk(1)                                  # EOF after a clean report is harmless
+        res, _, sup = self.start(rs)
+        rs.terminal_report(res, CLEAN)
+        rs.channel_eof(res)
+        self.assertTrue(rs.supervisor_exit(res, sup, 0))
+
+    def test_conflicting_evidence_poisons(self):
+        rs = self.mk(1)
+        res, _, sup = self.start(rs)
+        self.assertFalse(rs.supervisor_exit(res, sup, 0))
+        self.assertFalse(rs.supervisor_exit(res, sup, 9))        # conflicting second status
+        self.assertFalse(rs.terminal_report(res, CLEAN))
+        self.assertEqual(rs.held(), 1)
+        rs = self.mk(1)
+        res, _, sup = self.start(rs)
+        rs.terminal_report(res, CLEAN)
+        self.assertFalse(rs.terminal_report(res, dict(CLEAN, clean=False)))   # conflicting second report
+        self.assertFalse(rs.supervisor_exit(res, sup, 0))
+        self.assertEqual(rs.held(), 1)
+
+    def test_wrong_owner_and_interleaved_reservations_have_no_cross_credit(self):
+        rs = self.mk(2)
+        a, _, sa = self.start(rs)
+        b, _, sb = self.start(rs)
+        with self.assertRaises(ValueError):
+            rs.supervisor_exit(a, sb, 0)                         # b's supervisor reporting for a
+        with self.assertRaises(ValueError):
+            rs.supervisor_exit(a, object(), 0)
+        with self.assertRaises(ValueError):
+            rs.terminal_report(object(), CLEAN)                  # unknown reservation
+        self.assertEqual((a.terminal, a.exit_ok, a.poisoned, b.terminal, b.exit_ok, b.poisoned), (None,) * 6)
+        self.assertFalse(rs.terminal_report(a, CLEAN))
+        self.assertFalse(rs.supervisor_exit(b, sb, 0))
+        self.assertEqual(rs.held(), 2)                           # a has only a report, b only an exit: neither is complete
+        self.assertTrue(rs.terminal_report(b, CLEAN))
+        self.assertEqual(rs.held(), 1)
+        self.assertIs(rs._live.get(a), a)
+        self.assertTrue(rs.supervisor_exit(a, sa, 0))
+        self.assertEqual(rs.held(), 0)
+
+    def test_stale_events_after_slot_reuse_do_not_touch_the_new_reservation(self):
+        rs = self.mk(1)
+        old, _, so = self.start(rs)
+        rs.terminal_report(old, CLEAN)
+        self.assertTrue(rs.supervisor_exit(old, so, 0))
+        new, why, sn = self.start(rs)
+        self.assertIsNone(why)
+        for call in (lambda: rs.terminal_report(old, CLEAN), lambda: rs.supervisor_exit(old, so, 0), lambda: rs.channel_eof(old),
+                     lambda: rs.supervisor_exit(old, sn, 0), lambda: rs.supervisor_exit(new, so, 0)):
+            with self.assertRaises(ValueError):
+                call()
+        self.assertEqual((new.terminal, new.exit_ok, new.poisoned), (None, None, None))
+        self.assertEqual(rs.held(), 1)
+
+    def test_independent_of_relay_admission_and_not_wired_or_spawning(self):
+        rs = self.mk(1)
+        adm = B.Admission(per_peer=1, identities=1)
+        self.start(rs)
+        self.assertIsNone(adm.try_admit(20001, object()))        # a held connection reservation does not consume relay admission
+        src = open(SRC).read()
+        seg = src[src.index("class ConnectionReservations"):src.index("def validate_message")]
+        for forbidden in ("fork", "subprocess", "Popen", "setsid", "waitpid", "socket", "Admission", "try_admit"):
+            self.assertNotIn(forbidden, seg, forbidden)
+        self.assertNotIn("ConnectionReservations", src[src.index("class Broker"):])
+
+
 if __name__ == "__main__":
     unittest.main()

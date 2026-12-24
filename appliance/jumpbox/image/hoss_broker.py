@@ -181,6 +181,117 @@ class Admission:
         return len(self.live.get(uid, ()))
 
 
+class StartFailedNoChild(Exception):
+    """Raised by a supervisor starter that can PROVE no child/process was created (e.g. failed before any spawn). Only this frees a
+    reservation without terminal evidence; every other starter failure is ambiguous and keeps the slot held."""
+
+
+class ConnectionReservation:
+    """One reservation: a fresh identity bound to (at most) one owned supervisor. Identity is object identity, never a reusable number."""
+    __slots__ = ("generation", "supervisor", "state", "terminal", "exit_ok", "poisoned")
+
+    def __init__(self, generation):
+        self.generation = generation
+        self.supervisor = None
+        self.state = "starting"   # starting | running | ambiguous
+        self.terminal = None      # None (no report yet) | "clean"
+        self.exit_ok = None       # None (no collected status yet) | True (normal zero exit of the bound supervisor)
+        self.poisoned = None      # reason string once evidence failed/conflicted: the slot can then never be freed by events
+
+
+class ConnectionReservations:
+    """Pre-worker connection admission, independent of the relay admission table. DISABLED library component: nothing in the broker uses it yet.
+
+    * capacity is explicit (positive int, no default); a reservation is taken BEFORE the supplied starter runs; the starter never runs when full.
+    * A slot is freed ONLY when, for the same reservation, BOTH (a) an explicit clean terminal report with no remaining children and (b) the
+      actual collected wait status of the bound supervisor showing a normal zero exit have arrived (either order). There is no token-only
+      release. Incomplete evidence stays held; failed/abnormal/conflicting evidence or EOF without a report poisons the reservation (held).
+    * Stale (already freed/unknown) or wrong-owner events raise ValueError and touch no reservation.
+    * State is exactly the live reservations (<= capacity); freed reservations leave no history.
+    """
+
+    def __init__(self, capacity):
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError("capacity must be an explicit positive integer")
+        self.capacity = capacity
+        self._live = {}
+        self._gen = 0
+
+    def held(self):
+        return len(self._live)
+
+    def reserve(self, starter):
+        """(reservation, None) when started; (None, 'full') when at capacity (starter NOT invoked); (None, 'no_child') for a definite
+        no-child start failure (slot freed); (reservation, 'ambiguous') when the start outcome is unknown (slot stays held, no events can free it)."""
+        if len(self._live) >= self.capacity:
+            return None, "full"
+        self._gen += 1
+        res = ConnectionReservation(self._gen)
+        self._live[res] = res
+        try:
+            sup = starter(res)
+        except StartFailedNoChild:
+            del self._live[res]
+            return None, "no_child"
+        except BaseException as e:
+            res.state, res.poisoned = "ambiguous", "ambiguous start"   # held first, so even an interrupt cannot free it
+            if not isinstance(e, Exception):
+                raise
+            return res, "ambiguous"
+        if sup is None:
+            res.state, res.poisoned = "ambiguous", "starter returned no supervisor"
+            return res, "ambiguous"
+        res.supervisor, res.state = sup, "running"
+        return res, None
+
+    def _check(self, res, supervisor=None, need_owner=False):
+        if self._live.get(res) is not res:
+            raise ValueError("stale or foreign reservation")
+        if need_owner and (res.supervisor is None or supervisor is not res.supervisor):
+            raise ValueError("event from a supervisor that does not own this reservation")
+
+    def _poison(self, res, why):
+        if res.poisoned is None:
+            res.poisoned = why
+        return False
+
+    def _try_free(self, res):
+        if res.poisoned is None and res.terminal == "clean" and res.exit_ok is True:
+            del self._live[res]
+            return True
+        return False
+
+    def terminal_report(self, res, report):
+        """Terminal cleanup report for `res`. Only {"terminal": True, "clean": True, "remaining_children": 0} counts; anything else poisons.
+        Returns True iff this event completed the reservation (slot freed)."""
+        self._check(res)
+        if res.poisoned is not None:
+            return False
+        good = (isinstance(report, dict) and set(report) == {"terminal", "clean", "remaining_children"} and report["terminal"] is True
+                and report["clean"] is True and type(report["remaining_children"]) is int and report["remaining_children"] == 0)
+        if not good:
+            return self._poison(res, "failed or malformed terminal report")
+        res.terminal = "clean"            # an identical duplicate is idempotent
+        return self._try_free(res)
+
+    def supervisor_exit(self, res, supervisor, status):
+        """The actual integer wait status collected for the bound supervisor. Normal zero exit counts; anything else poisons."""
+        self._check(res, supervisor, need_owner=True)
+        if res.poisoned is not None:
+            return False
+        if type(status) is not int or not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+            return self._poison(res, "abnormal or unproven supervisor exit")
+        res.exit_ok = True
+        return self._try_free(res)
+
+    def channel_eof(self, res):
+        """EOF on the report channel. Without a clean terminal report already recorded this is a missing-evidence failure (held for good)."""
+        self._check(res)
+        if res.terminal != "clean":
+            self._poison(res, "EOF without a terminal report")
+        return False
+
+
 def validate_message(data):
     """(cmd, tty, None) or (None, None, reason). Exact schema {"v":1,"cmd":null|str,"tty":bool}; bounded; nothing else accepted."""
     if len(data) > MAX_REQUEST:

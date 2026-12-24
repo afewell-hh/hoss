@@ -903,5 +903,152 @@ class SubreaperLifetime(unittest.TestCase):
         self.assertTrue(os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, st)
 
 
+def _load_broker():
+    import importlib.util
+    p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "jumpbox", "image", "hoss_broker.py")
+    spec = importlib.util.spec_from_file_location("hoss_broker_lifetime", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+class _PreReserved:
+    """Lets the existing Conn fixture run under a reservation the broker component already took: Conn's own reserve() returns that identity."""
+
+    def __init__(self, res):
+        self.res, self.given = res, False
+
+    def reserve(self):
+        if self.given:
+            return None
+        self.given = True
+        return self.res
+
+
+@unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER, pidfd and /proc/self/fd are Linux primitives")
+class BrokerReservationWithRealSupervisor(unittest.TestCase):
+    """Connects the REAL private-fixture owned supervisor (Conn: guard + subreaper supervisor + benign grandchild) to the ACTUAL
+    broker.ConnectionReservations. Evidence is derived only from what the fixture really observed: the supervisor's ack/ECHILD result
+    (-> terminal report) and the wait status its parent (the guard) collected (-> supervisor_exit). Benign children only; no listener, no SSH."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.B = _load_broker()
+
+    def setUp(self):
+        self.rs = self.B.ConnectionReservations(2)
+        self.conns = []
+        self.addCleanup(self.cleanup_all)
+
+    def cleanup_all(self):
+        for c in self.conns:
+            c.cleanup()                                           # instrumentation only: never reports to the component
+
+    def start(self, mode="ok"):
+        def starter(res):
+            c = Conn(_PreReserved(res), mode)
+            self.conns.append(c)
+            return c
+        res, why = self.rs.reserve(starter)
+        return res, why, (self.conns[-1] if res is not None and why is None else None)
+
+    def handshake(self, c):
+        self.assertIs(c.guard_get("guard_subreaper"), True)
+        self.assertEqual(c.recv(STEP), {"subreaper": True})
+        t = c.recv(STEP)
+        self.assertIsInstance(t, dict, t)
+
+    def terminal(self, c):
+        """What the fixture actually proved about cleanup: valid ack + guard-reported drain to ECHILD (never assumed)."""
+        clean = c.ack == EXPECTED_ACK and c.g.get("drain") == "echild"
+        return {"terminal": True, "clean": clean, "remaining_children": 0 if clean else 1}
+
+    def exit_status(self, c):
+        """The supervisor wait status collected by its parent; None (unproven) unless the guard actually reported one."""
+        st = c.g.get("sup_status")
+        return st if type(st) is int else None
+
+    def drive(self, c, mode):
+        self.handshake(c)
+        c.send({"cmd": "release"})
+        if mode != "silent":
+            c.recv(STEP)                                          # ack, or EOF for crash/noack_clean
+        c.finish()
+
+    def test_two_interleaved_real_supervisors_free_independently_in_both_orders(self):
+        a, _, ca = self.start()
+        b, _, cb = self.start()
+        self.assertEqual(self.rs.held(), 2)
+        n = len(self.conns)
+        self.assertEqual(self.rs.reserve(lambda r: self.fail("starter invoked while full")), (None, "full"))
+        self.assertEqual(len(self.conns), n)                      # nothing forked when full
+        self.drive(ca, "ok")
+        self.drive(cb, "ok")
+        self.assertFalse(self.rs.terminal_report(a, self.terminal(ca)))            # terminal first for a
+        self.assertFalse(self.rs.supervisor_exit(b, cb, self.exit_status(cb)))     # exit first for b
+        self.assertEqual(self.rs.held(), 2)                        # no cross-credit
+        with self.assertRaises(ValueError):
+            self.rs.supervisor_exit(a, cb, self.exit_status(cb))                   # wrong owner
+        self.assertTrue(self.rs.supervisor_exit(a, ca, self.exit_status(ca)))
+        self.assertEqual(self.rs.held(), 1)
+        self.assertTrue(self.rs.terminal_report(b, self.terminal(cb)))
+        self.assertEqual(self.rs.held(), 0)
+        with self.assertRaises(ValueError):                        # stale after completion
+            self.rs.terminal_report(a, self.terminal(ca))
+        again, why, c3 = self.start()                              # the freed slots are reusable
+        self.assertIsNone(why)
+        self.assertIsNot(again, a)
+
+    def _failure(self, mode):
+        res, why, c = self.start(mode)
+        self.assertIsNone(why)
+        self.drive(c, mode)
+        return res, c
+
+    def test_real_failure_outcomes_never_free_the_slot(self):
+        for mode in ("crash", "noack_clean", "badack", "ack_bad_exit"):
+            with self.subTest(mode):
+                self.rs = self.B.ConnectionReservations(1)
+                res, c = self._failure(mode)
+                term, st = self.terminal(c), self.exit_status(c)
+                if mode in ("crash", "noack_clean"):
+                    self.assertFalse(term["clean"])               # no ack: nothing proved cleanup
+                    self.rs.channel_eof(res)                      # the report channel hit EOF without a report
+                elif mode == "badack":
+                    self.assertFalse(term["clean"])
+                else:
+                    self.assertTrue(term["clean"])                # valid ack but the supervisor then exited non-zero
+                    self.assertEqual(c.sup_exit, 3)
+                self.rs.terminal_report(res, term)
+                if st is not None:
+                    self.assertFalse(self.rs.supervisor_exit(res, c, st))
+                self.assertEqual(self.rs.held(), 1)
+                self.assertEqual(self.rs.reserve(lambda r: self.fail("starter invoked while held")), (None, "full"))
+
+    def test_real_missing_ack_deadline_then_abort_never_frees(self):
+        self.rs = self.B.ConnectionReservations(1)
+        res, why, c = self.start("silent")
+        self.handshake(c)
+        c.send({"cmd": "release"})
+        self.assertEqual(c.recv(1.0), "timeout")                   # neither ack nor EOF
+        # nothing has been reported: still held
+        self.assertEqual(self.rs.held(), 1)
+        c.cleanup()                                                # abort + owned-tree drain + guard reap (instrumentation)
+        st = self.exit_status(c)
+        self.assertFalse(self.terminal(c)["clean"])                # no ack was ever received
+        self.rs.terminal_report(res, self.terminal(c))
+        if st is not None:
+            self.assertFalse(self.rs.supervisor_exit(res, c, st))  # aborted: not a normal zero exit
+        self.assertEqual(self.rs.held(), 1)
+
+    def test_real_start_failure_is_ambiguous_not_freed(self):
+        self.rs = self.B.ConnectionReservations(1)
+        with mock.patch.object(os, "fork", side_effect=OSError(errno.EAGAIN, "fork")):
+            res, why = self.rs.reserve(lambda r: Conn(_PreReserved(r), "ok"))
+        self.assertEqual(why, "ambiguous")                         # a failed Conn() start is not proof that no child exists
+        self.assertEqual(self.rs.held(), 1)
+        self.assertEqual(self.rs.reserve(lambda r: self.fail("starter invoked while held")), (None, "full"))
+
+
 if __name__ == "__main__":
     unittest.main()
