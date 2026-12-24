@@ -398,6 +398,121 @@ class Live(unittest.TestCase):
             os.close(fd)
 
 
+class _FailFirstSpawn(B.Broker):
+    """Fixture broker: the FIRST _spawn raises one synchronous OSError before any child exists; later spawns are the real ones."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.spawn_calls = 0
+        self.held_at_failure = None
+
+    def _spawn(self, uid, cmd, tty, fds):
+        self.spawn_calls += 1
+        if self.spawn_calls == 1:
+            self.held_at_failure = (self.adm.count(uid), len(self.children))
+            raise OSError("injected spawn failure")
+        return super()._spawn(uid, cmd, tty, fds)
+
+
+class SpawnFailedRollback(unittest.TestCase):
+    """Post-admit, pre-child spawn_failed rollback through the real request path (own fixture; Live's tests are not inherited).
+
+    Component-level only: it does not prove headroom, resource limits or close any admission finding."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-spawnfail-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.sock = os.path.join(self.t, "b.sock")
+        self.me = os.getuid()
+        self.socks, self.fds = [], []
+        self.broker = self.th = None
+        self.addCleanup(self.teardown)
+
+    def teardown(self):
+        for s in self.socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+        for fd in self.fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if self.broker:
+            self.broker.stop()
+            self.th.join(timeout=20)
+
+    def wait_for(self, pred, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            if pred():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def request(self):
+        """One ordinary owned request; returns (socket, reply, our ends of the three pipes, the child-side ends already closed by us)."""
+        pairs = [os.pipe(), os.pipe(), os.pipe()]
+        child = [pairs[0][0], pairs[1][1], pairs[2][1]]
+        mine = [pairs[0][1], pairs[1][0], pairs[2][0]]
+        self.fds.extend(mine)
+        try:
+            s, rep = B.request(self.sock, None, False, child)
+        finally:
+            for fd in child:
+                os.close(fd)
+        self.socks.append(s)
+        return s, rep, mine
+
+    def test_spawn_failure_rolls_back_token_pending_child_and_descriptors(self):
+        self.broker = _FailFirstSpawn(self.sock, lambda uid, cmd, tty: ["/bin/sleep", "60"], lambda u: u == self.me,
+                                      min_uid=0, grace=1.0, per_peer=1)
+        self.th = threading.Thread(target=self.broker.run, daemon=True)
+        self.th.start()
+
+        s1, rep1, mine1 = self.request()
+        self.assertEqual(rep1, {"error": "spawn_failed"})
+        # the injection point really ran after admission and before any child: one token held, no child
+        self.assertEqual(self.broker.spawn_calls, 1)
+        self.assertEqual(self.broker.held_at_failure, (1, 0))
+        # nothing stale remains
+        self.assertTrue(self.wait_for(lambda: self.broker.adm.count(self.me) == 0 and not self.broker.adm.live), "token not released")
+        self.assertEqual(self.broker.children, {})
+        self.assertTrue(self.wait_for(lambda: not self.broker.pending), "pending connection left behind")
+        # owned pipe ends released: with the child-side ends closed by us and the broker's copies closed, the stdout/stderr read
+        # ends see EOF and writing to stdin hits a broken pipe (bounded polling, nonblocking)
+        for fd in mine1:
+            os.set_blocking(fd, False)
+
+        def released():
+            for fd in (mine1[1], mine1[2]):
+                try:
+                    if os.read(fd, 1) != b"":
+                        return False
+                except BlockingIOError:
+                    return False
+            try:
+                os.write(mine1[0], b"x")
+            except BrokenPipeError:
+                return True
+            except BlockingIOError:
+                return False
+            return False
+        self.assertTrue(self.wait_for(released, 10), "broker kept a received descriptor after spawn_failed")
+
+        # capacity (per_peer=1) is reusable by the next ordinary request, which spawns for real
+        s2, rep2, mine2 = self.request()
+        self.assertEqual(rep2, {"ok": True})
+        self.assertEqual(self.broker.spawn_calls, 2)
+        self.assertEqual(self.broker.adm.count(self.me), 1)
+        self.assertEqual(len(self.broker.children), 1)
+        pid = next(iter(self.broker.children))
+        s2.close()      # client EOF cancels the owned transport; it must be reaped and the slot freed
+        self.assertTrue(self.wait_for(lambda: not alive(pid), 10), "owned transport survived client EOF")
+        self.assertTrue(self.wait_for(lambda: self.broker.adm.count(self.me) == 0 and self.broker.children == {}), "slot not released")
+
+
 class MainEntry(unittest.TestCase):
     def test_main_takes_no_arguments_and_refuses_outside_pid1(self):
         r = subprocess.run([sys.executable, "-I", SRC, "--socket", "/tmp/x"], capture_output=True, text=True, timeout=30)
