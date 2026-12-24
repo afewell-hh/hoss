@@ -761,9 +761,10 @@ class RequestBound(unittest.TestCase):
     def test_too_many_descriptors_in_fragments_are_closed(self):
         b = self.broker()
         import array
-        s = self.raw(b'{"v": 1,', fds=self.pipes())
-        before = self.nfds()
+        child = self.pipes()
         extra = self.pipes()
+        before = self.nfds()   # baseline BEFORE raw: no asynchronously received copies are counted
+        s = self.raw(b'{"v": 1,', fds=child)
         s.sendmsg([b' "cmd"'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", extra[:1]))])   # a 4th descriptor in a later fragment
         self.assertEqual(B.read_reply(s, 10), {"error": "too_many_fds"})
         self.assertTrue(self.wait(lambda: self.nfds() <= before + 1))
