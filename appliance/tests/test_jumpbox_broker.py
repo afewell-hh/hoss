@@ -2209,14 +2209,20 @@ class BrokerCollectorIntegration(unittest.TestCase):
         """peek: list of pids the P_ALL peek shows in order (each shown until waitpid consumed it); waitpid(pid, opts) scripted."""
         shown = list(peek)
 
+        def guard():
+            if len(self.events) > 50:      # hard event limit: a spinning regression fails fast instead of looping forever
+                raise AssertionError("runaway wait loop in _reap")
+
         def waitid(idtype, _id, opts):
             self.events.append(("waitid", idtype, bool(opts & os.WNOWAIT)))
+            guard()
             if idtype == os.P_PID:
                 return None
             return self.R(shown[0]) if shown else None
 
         def wp(pid, opts):
             self.events.append(("waitpid", pid, opts))
+            guard()
             out = waitpid(pid, opts)
             if out[0] and shown and shown[0] == pid:
                 shown.pop(0)
@@ -2302,6 +2308,19 @@ class BrokerCollectorIntegration(unittest.TestCase):
         self.assertIsNotNone(res.poisoned)
         self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))
         self.assertEqual(self.t.held(), 1)                      # held for good
+        self.assertEqual([w[1:] for w in self.waits()], [(self.S, os.WNOHANG)] * 2)   # poll + one exact attempt; no generic wait
+        self.assertEqual([w for w in self.waits() if w[2] == 0], [])
+        # later passes with the same stale peek: no retry of that generation, no generic wait, no spin
+        self.events.clear()
+        self.run_reap(b, [self.S], lambda pid, opts: (_ for _ in ()).throw(AssertionError("wait on a lost generation")))
+        self.assertEqual(self.waits(), [])
+        self.assertIsNone(res.exit_ok)
+        # a missing generic child (unowned peek) yields once instead of spinning
+        self.events.clear()
+        def gone(pid, opts):
+            raise ChildProcessError
+        self.run_reap(b, [999], gone)
+        self.assertEqual([w[1:] for w in self.waits()], [(999, 0)])
 
     def test_old_pid_generation_is_an_orphan_not_a_supervisor(self):
         b = self.make()
@@ -2360,10 +2379,36 @@ class BrokerCollectorIntegration(unittest.TestCase):
         self.sup(b2, pid=600)
         b2.children[600] = mock.Mock(pid=600)                   # (impossible for live children) a second claimant appears afterwards
         self.run_reap(b2, [600], lambda pid, opts: (0, 0))
-        self.assertEqual([w[1:] for w in self.waits()], [(600, os.WNOHANG)])   # only the collector's own poll; the peek consumed nothing
+        self.assertEqual(self.waits(), [])                      # conflict detected before any handler: not even the collector's poll
         self.assertIn(600, b2.children)
         self.assertEqual(b2.collector.pending(), 1)
         self.assertEqual([e for e in self.events if e[0] in ("killpg", "finish")], [])
+
+    def test_conflicting_claim_checked_before_any_handler_both_directions(self):
+        for reap_orphans in (True, False):
+            for claim in ("relay", "aux"):
+                with self.subTest(reap_orphans=reap_orphans, claim=claim):
+                    b = self.make(reap_orphans=reap_orphans)
+                    res = self.sup(b, pid=600)
+                    self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))   # valid CLEAN already delivered
+                    held = self.t.held()
+                    polled = []
+                    if claim == "relay":
+                        b.children[600] = mock.Mock(pid=600)
+                    else:
+                        b.aux = mock.Mock(pid=600, returncode=None)
+                        b.aux.poll = lambda: polled.append(1) or 0
+                        b._aux_check = lambda: B.Broker._aux_check(b)      # real aux poll must be skipped on conflict
+                    self.events.clear()
+                    self.run_reap(b, [600], lambda pid, opts: (pid, 0))
+                    self.assertEqual(self.waits(), [])
+                    self.assertEqual([e for e in self.events if e[0] in ("killpg", "finish")], [])
+                    self.assertEqual(polled, [])
+                    self.assertEqual(self.t.held(), held)                  # nothing released or credited
+                    self.assertIsNone(res.exit_ok)
+                    self.assertEqual(b.collector.pending(), 1)
+                    self.assertFalse(b._stop)
+                    self.assertEqual([e for e in self.events if e[0] == "waitid" and e[1] == os.P_PID], [])
 
     def test_pid_validation_and_bounded_index(self):
         for bad in (0, -1, True, 2 ** 31, "7", None, 1.0):

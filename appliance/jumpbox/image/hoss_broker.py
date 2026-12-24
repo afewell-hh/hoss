@@ -428,6 +428,13 @@ class SupervisorCollector:
     def __init__(self, table):
         self.table = table
         self._wait = {}            # pid -> (reservation, handle)
+        self._lost = {}            # pid -> True: generations whose status was lost; the generic orphan path must never wait on these
+
+    def was_lost(self, pid):
+        return pid in self._lost and pid not in self._wait
+
+    def pids(self):
+        return list(self._wait)
 
     def pending(self):
         return len(self._wait)
@@ -438,6 +445,7 @@ class SupervisorCollector:
             if type(pid) is not int or pid <= 0 or pid > MAX_PID or pid in self._wait:
                 return None        # wrong or duplicate pid: ambiguous, held, no wait entry
             h = SupervisorHandle(pid)
+            self._lost.pop(pid, None)      # a new reservation for this number is a new generation
             self._wait[pid] = (res, h)
             return h
         return self.table.reserve(starter)
@@ -463,6 +471,7 @@ class SupervisorCollector:
             return None                      # try again on the next poll
         except ChildProcessError:
             del self._wait[pid]
+            self._note_lost(pid)
             self._deliver(self.table.supervisor_lost, res, h)
             return "lost"
         except OSError:
@@ -471,6 +480,7 @@ class SupervisorCollector:
             return None                      # still running
         del self._wait[pid]                  # retire on collection, before any evidence handling
         if rpid != pid:
+            self._note_lost(pid)
             self._deliver(self.table.supervisor_lost, res, h)
             return "lost"
         self._deliver(self.table.supervisor_exit, res, h, status)
@@ -480,10 +490,17 @@ class SupervisorCollector:
         """Exact-child collection for a status a PID-1 peek already showed (see Broker._reap); same result codes as _step."""
         return self._step(pid)
 
-    def poll(self):
-        """One pass over the pending entries; returns the number of statuses collected."""
+    def _note_lost(self, pid):
+        self._lost[pid] = True
+        while len(self._lost) > 256:         # bounded: drop the oldest marker
+            del self._lost[next(iter(self._lost))]
+
+    def poll(self, skip=()):
+        """One pass over the pending entries (except pids in skip: conflicting ownership, left untouched); returns statuses collected."""
         done = 0
         for pid in list(self._wait):
+            if pid in skip:
+                continue
             if self._step(pid) == "exit":
                 done += 1
         return done
@@ -740,9 +757,29 @@ class Broker:
             st = 0
         self._finish(rec, st)
 
+    def _claimants(self, pid):
+        return ((pid in self.children) + (self.collector is not None and self.collector.owns(pid))
+                + (self.aux is not None and pid == self.aux.pid))
+
+    def _conflicts(self):
+        """Pids claimed by more than one live owner. Computed BEFORE any handler runs: no wait, poll, signal, finish, credit or release
+        may touch such a pid, so an ambiguous status is left untouched."""
+        cand = set(self.children)
+        if self.collector is not None:
+            cand.update(self.collector.pids())
+        if self.aux is not None:
+            cand.add(self.aux.pid)
+        return {p for p in cand if self._claimants(p) > 1}
+
     def _reap(self):
-        self._aux_check()
+        conflicts = self._conflicts()
+        if conflicts:
+            sys.stderr.write("hoss-broker: ambiguous child ownership; not waiting on it\n")
+        if self.aux is None or self.aux.pid not in conflicts:
+            self._aux_check()
         for pid, rec in list(self.children.items()):
+            if pid in conflicts:
+                continue
             try:
                 r = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             except ChildProcessError:
@@ -752,8 +789,8 @@ class Broker:
                 continue
             self._reap_owned(pid, rec)
         if self.collector is not None:   # supervisors: exact-pid nonblocking collection, also when orphan cleanup is disabled
-            self.collector.poll()
-        if self.reap_orphans:            # PID 1 duty: reap re-parented orphans; owned leaders are never reaped before group cleanup
+            self.collector.poll(conflicts)
+        if self.reap_orphans:           # PID 1 duty: reap re-parented orphans; owned leaders are never reaped before group cleanup
             while True:
                 try:
                     r = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)   # peek only: nothing is reaped here
@@ -764,21 +801,22 @@ class Broker:
                 pid = r.si_pid
                 rec = self.children.get(pid)
                 sup = self.collector is not None and self.collector.owns(pid)
-                if (rec is not None) + sup + (self.aux is not None and pid == self.aux.pid) > 1:
-                    sys.stderr.write("hoss-broker: ambiguous child ownership; not waiting on it\n")
+                if pid in conflicts or self._claimants(pid) > 1:
                     break                # no handler may consume a status with more than one claimant; yield to the loop
                 if rec is not None:
                     self._reap_owned(pid, rec)
                     continue
                 if sup:
                     # a supervisor exited after the poll above: exact-child nonblocking wait, never the generic orphan path
-                    if self.collector.collect_exact(pid) is None:
-                        break            # interrupted / no progress: yield to the event loop (no spin, no fall-through)
-                    continue
+                    if self.collector.collect_exact(pid) == "exit":
+                        continue         # confirmed collector progress only
+                    break                # interrupted / no progress / lost: yield to the event loop (no spin, no fall-through)
+                if self.collector is not None and self.collector.was_lost(pid):
+                    break                # that supervisor generation's status was lost: never a generic wait, never retried
                 try:
                     _, st = os.waitpid(pid, 0)      # reap exactly the peeked pid (auxiliary or unowned orphan)
                 except ChildProcessError:
-                    continue
+                    break                # missing child: yield, never spin on the same peek
                 if self.aux is not None and pid == self.aux.pid:
                     self.aux.returncode = os.waitstatus_to_exitcode(st)
                     self._stop = True
