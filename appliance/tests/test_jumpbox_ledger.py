@@ -3199,18 +3199,69 @@ class DeliveredGate(unittest.TestCase):
         self.no_slow_left()
         self.no_scratch()
 
-    def test_delivered_identity_gate_enforces_elapsed_cap_and_retries_cleanly(self):
+    def no_live_if_entered(self):
+        # The one-second shared window may expire before whoami is entered on a slow runner (Secret read + local preparation count against
+        # it). Whether the probe was entered is NOT asserted here (see the dedicated exercise and the expiry-before-entry test); any child
+        # that WAS recorded must still be non-live at the helper-return boundary, and the bystander must be untouched.
+        if self.boundary is not None:
+            self.assertEqual(self.judge(self.boundary, self.boundary_bystander), [])
+        else:
+            self.assertTrue(self.boundary_bystander)
+
+    def test_delivered_identity_gate_one_second_window_refuses_fail_closed_and_retries_cleanly(self):
         self.start("alice")
         self.force_publish()
         r, dt = self.timed("topo_apply_all\n", self.SLOW_WHOAMI)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("not confirmed within 1s", r.stderr)
-        self.assertIn("nothing published", r.stderr)
+        self.assertIn("nothing published", r.stderr)                          # refused whether the window expired before or inside whoami
+        self.assertIn("1s", r.stderr)
         self.assertLess(dt, 3.5, r.stderr)                                    # one clamped window, not iterations of full-length calls
         self.assertEqual(self.routes(), [])
         self.assertTrue(os.path.exists(self.sp("front", "dirty")))
         self.assertNotIn(TOKEN_MARK, r.stderr + r.stdout)
-        self.no_slow_left()
+        self.no_live_if_entered()
+        self.no_scratch()
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_delivered_whoami_slow_path_is_always_exercised_and_terminated_within_its_window(self):
+        # Dedicated invocation: the window leaves ample setup margin (secret read + preparation) so the real slow whoami is ALWAYS entered.
+        # Missing evidence is a failure here (judge reports it); nothing about the evidence requirement is relaxed.
+        W = 8
+        self.start("alice")
+        self.force_publish()
+        r, dt = self.timed("topo_apply_all\n", self.SLOW_WHOAMI, wait=str(W))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"not confirmed within {W}s", r.stderr)
+        self.assertIn("nothing published", r.stderr)
+        self.assertLess(dt, W + 2.5, r.stderr)                                # tight vs window; the child's natural life (30 s) is far beyond it
+        self.assertGreaterEqual(dt, 1.0, r.stderr)                            # it genuinely waited on the slow call, not an instant refusal
+        self.assertEqual(self.routes(), [])
+        self.assertTrue(os.path.exists(self.sp("front", "dirty")))
+        self.assertNotIn(TOKEN_MARK, r.stderr + r.stdout)
+        self.no_slow_left()                                                   # requires recorded evidence AND a non-live owned child
+        self.assertGreaterEqual(len(self.boundary), 1)
+        self.no_scratch()
+        r = self.reconcile()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_delivered_gate_window_expiring_before_whoami_entry_fails_closed_without_entering_probe(self):
+        # Pre-call delay inside the shared window (delivered Secret read) longer than the one-second window: whoami must never be entered.
+        delay = ('eval "orig_$(declare -f kc)"\n'
+                 'kc() { case "$*" in "get secret hjb-cred-"*) sleep 1.6;; esac; orig_kc "$@"; }\n')
+        self.start("alice")
+        self.force_publish()
+        r, dt = self.timed("topo_apply_all\n", delay + self.SLOW_WHOAMI)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("nothing published", r.stderr)
+        self.assertLess(dt, 4.5, r.stderr)
+        self.assertEqual(self.routes(), [])
+        self.assertTrue(os.path.exists(self.sp("front", "dirty")))
+        self.assertNotIn(TOKEN_MARK, r.stderr + r.stdout)
+        self.assertIsNone(self.boundary, "whoami was entered although the shared window had already expired")
+        self.assertTrue(self.boundary_bystander)
         self.no_scratch()
         r = self.reconcile()
         self.assertEqual(r.returncode, 0, r.stderr)
