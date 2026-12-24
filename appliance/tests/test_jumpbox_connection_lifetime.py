@@ -21,6 +21,7 @@ NOT capacity evidence: nothing here bounds task counts or speaks to D3/D5 or pro
 import ctypes
 import errno
 import json
+import math
 import os
 import select
 import signal
@@ -41,7 +42,14 @@ STEP = 10.0          # deadline for each normal handshake step (monotonic second
 DRAIN = 10.0         # deadline for the guard to drain its own tree to ECHILD
 FINAL = 10.0         # bounded final reap after a missed drain deadline (children also have independent alarm lifetimes)
 DRAIN_WAIT = DRAIN + FINAL + STEP   # how long the test waits for the guard's drain message: both drain phases plus a handshake step
-GUARD_LIFETIME = SUP_LIFETIME + DRAIN + FINAL + 20   # supervisor lifetime + both drain phases + margin: the guard outlives its own drain
+
+
+def lifetime_secs(*parts):
+    """signal.alarm() accepts only an int: the positive whole-second lifetime for the sum of `parts`, rounded UP (never reduces margin)."""
+    return max(1, math.ceil(sum(parts)))
+
+
+GUARD_LIFETIME = lifetime_secs(SUP_LIFETIME, DRAIN, FINAL, 20)   # supervisor lifetime + both drain phases + margin (int seconds)
 EXPECTED_ACK = {"ack": True, "grand_exit": 0, "echild": True}
 
 
@@ -468,13 +476,23 @@ class Conn:
 
     def cleanup(self):
         """Test cleanup only: abort the guard's supervisor, let the guard drain its own tree, reap ONLY the guard. Never releases the slot."""
+        try:
+            self._cleanup_guard()
+        finally:
+            for name in ("sock", "gsock"):                            # sockets are closed even if the bounded reap itself raised
+                s = getattr(self, name)
+                if s is not None:
+                    setattr(self, name, None)
+                    s.close()
+
+    def _cleanup_guard(self):
         if self.pid is not None and not self.reaped:
             if self.gsock is not None:
                 try:
                     put(self.gsock.fileno(), {"cmd": "abort"})
+                    self.guard_get("drain", DRAIN_WAIT)
                 except OSError:
-                    pass
-                self.guard_get("drain", DRAIN_WAIT)
+                    pass                                              # a reset/closed channel is never proof of anything: fall through to the bounded reap
             if not self.reap(STEP):
                 try:
                     os.kill(self.pid, signal.SIGKILL)                 # last resort: the helper this test created
@@ -485,11 +503,6 @@ class Conn:
                     os.waitpid(self.pid, 0)                           # cleanup bookkeeping only: never recorded as completion proof
                 except ChildProcessError:
                     pass
-        for name in ("sock", "gsock"):
-            s = getattr(self, name)
-            if s is not None:
-                s.close()
-                setattr(self, name, None)
 
 
 def good_evidence():
@@ -543,6 +556,84 @@ class SlotLogic(unittest.TestCase):
             t.complete(a, good_evidence())                            # stale token + valid evidence against a live fresh reservation
         self.assertIs(t.token, fresh)
         self.assertIsNone(t.reserve())
+
+
+class LifetimeAndCleanupLogic(unittest.TestCase):
+    """Portable (no Linux primitives, no real processes): alarm lifetimes are valid ints; cleanup is bounded and never counts a reset as proof."""
+
+    def test_lifetimes_are_positive_integers_that_never_shrink_the_margin(self):
+        self.assertIs(type(GUARD_LIFETIME), int)
+        self.assertGreater(GUARD_LIFETIME, 0)
+        self.assertGreaterEqual(GUARD_LIFETIME, SUP_LIFETIME + DRAIN + FINAL + 20)    # sufficient: supervisor + both drain phases + margin
+        self.assertGreater(GUARD_LIFETIME, SUP_LIFETIME + DRAIN + FINAL)
+        self.assertEqual(lifetime_secs(70.0), 70)
+        self.assertEqual(lifetime_secs(70.01), 71)                                     # rounds UP
+        self.assertEqual(lifetime_secs(0.2), 1)
+        self.assertEqual(lifetime_secs(0), 1)
+        for v in (lifetime_secs(DRAIN, FINAL), lifetime_secs(SUP_LIFETIME, DRAIN, FINAL, 20.5)):
+            self.assertIs(type(v), int)
+
+    @unittest.skipUnless(hasattr(signal, "alarm"), "signal.alarm unavailable")
+    def test_guard_lifetime_is_accepted_by_signal_alarm(self):
+        # the exact failure seen in CI: alarm(float) raised TypeError before any readiness. Armed then immediately cancelled.
+        try:
+            signal.alarm(GUARD_LIFETIME)
+        finally:
+            signal.alarm(0)
+
+    def _fake_conn(self, guard_get_exc=None, reap_result=False):
+        class Sock:
+            def __init__(self):
+                self.closed = False
+
+            def fileno(self):
+                return 99
+
+            def close(self):
+                self.closed = True
+        c = object.__new__(Conn)
+        c.pid, c.reaped, c.status, c.guard_waited = 424242, False, None, False
+        c.sock, c.gsock, c.g = Sock(), Sock(), {}
+        sock, gsock = c.sock, c.gsock
+        c.guard_get = mock.Mock(side_effect=guard_get_exc)
+        c.reap = mock.Mock(return_value=reap_result)
+        return c, sock, gsock
+
+    def test_cleanup_survives_connection_reset_and_still_reaps_once_and_closes(self):
+        mod = sys.modules[__name__]
+        for where in ("put", "guard_get"):
+            with self.subTest(where):
+                c, sock, gsock = self._fake_conn(guard_get_exc=ConnectionResetError(errno.ECONNRESET, "reset") if where == "guard_get" else None)
+                put_exc = ConnectionResetError(errno.ECONNRESET, "reset") if where == "put" else None
+                with mock.patch.object(mod, "put", side_effect=put_exc), mock.patch.object(os, "kill") as kill, \
+                        mock.patch.object(os, "waitpid", return_value=(424242, 0)) as wp:
+                    c.cleanup()
+                kill.assert_called_once_with(424242, signal.SIGKILL)   # bounded owned-guard fallback when the channel is dead
+                self.assertEqual(wp.call_count, 1)                     # exactly one wait on the owned guard
+                self.assertTrue(c.reaped)
+                self.assertFalse(c.guard_waited)                       # cleanup bookkeeping: never completion proof
+                self.assertIsNone(c.status)
+                self.assertNotIn("drain", c.g)                         # a reset is not a drain report
+                self.assertTrue(sock.closed and gsock.closed)
+                self.assertIsNone(c.sock)
+                self.assertIsNone(c.gsock)
+
+    def test_cleanup_closes_sockets_even_if_the_bounded_reap_raises(self):
+        c, sock, gsock = self._fake_conn()
+        c.reap = mock.Mock(side_effect=OSError(errno.EBADF, "boom"))
+        with mock.patch.object(sys.modules[__name__], "put"):
+            with self.assertRaises(OSError):
+                c.cleanup()
+        self.assertTrue(sock.closed and gsock.closed)
+
+    def test_cleanup_does_not_wait_again_when_already_reaped(self):
+        c, sock, gsock = self._fake_conn()
+        c.reaped = True
+        with mock.patch.object(os, "waitpid") as wp, mock.patch.object(os, "kill") as kill:
+            c.cleanup()
+        wp.assert_not_called()
+        kill.assert_not_called()
+        self.assertTrue(sock.closed and gsock.closed)
 
 
 @unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER, pidfd and /proc/self/fd are Linux primitives")
@@ -710,17 +801,28 @@ class SubreaperLifetime(unittest.TestCase):
                     kw = dict(side_effect=lambda pid, fl, st=fault: (pid, st))
                 else:
                     kw = dict(side_effect=fault)
-                with mock.patch.object(os, "waitpid", **kw) as wp:
-                    self.assertTrue(c.reap())
-                    self.assertTrue(c.reaped)                         # bookkeeping only
-                    self.assertTrue(c.reap())                         # must NOT wait again on a pid that may be recycled
-                    self.assertEqual(wp.call_count, 1)
-                if label == "echild":
-                    self.assertFalse(c.guard_waited)
-                self.assertFalse(c.complete(c.token), label)
-                self.held(table, c)
-                real(c.pid, 0)                                        # this test really owns the zombie guard: collect it exactly once
-                c.cleanup()
+                try:
+                    try:
+                        with mock.patch.object(os, "waitpid", **kw) as wp:
+                            self.assertTrue(c.reap())
+                            self.assertTrue(c.reaped)                 # bookkeeping only
+                            self.assertTrue(c.reap())                 # must NOT wait again on a pid that may be recycled
+                            self.assertEqual(wp.call_count, 1)
+                    finally:
+                        # Outside the mock, even if an assertion above failed: the mock consumed the wait, so if the connection is marked
+                        # reaped the REAL guard is still an uncollected zombie that this test owns (no recycle possible while it is
+                        # a zombie). Collect it exactly once. If it is not marked reaped, cleanup() below really reaps it instead.
+                        if c.reaped:
+                            try:
+                                real(c.pid, 0)
+                            except ChildProcessError:
+                                pass
+                    if label == "echild":
+                        self.assertFalse(c.guard_waited)
+                    self.assertFalse(c.complete(c.token), label)
+                    self.held(table, c)
+                finally:
+                    c.cleanup()                                       # runs on failure too; skips the guard wait when already collected
                 self.assertFalse(c.complete(c.token), label)
                 self.held(table, c)
 
