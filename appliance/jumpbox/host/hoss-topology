@@ -828,7 +828,7 @@ topo_now() { date +%s; }
 declare -F uc >/dev/null || uc() { env -u KUBECONFIG timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl --kubeconfig "$UKC" "$@" 9>&-; }
 
 # ---- local ELAPSED validation cap (plan §4.5). One window of VALIDATE_WAIT seconds per gate: every call is clamped to the time left (a
-# wedged call is killed with its whole process tree), every retry sleep is clamped, and a call that finishes AFTER the deadline is rejected
+# wedged call is stopped by the timeout that owns it), every retry sleep is clamped, and a call that finishes AFTER the deadline is rejected
 # even if it succeeded. VALIDATE_WAIT=0 keeps the fixture semantics: exactly one unclamped attempt. This is NOT the global pass watchdog.
 vnow_ms() { local e=${EPOCHREALTIME:-}; if [ -n "$e" ]; then e=${e/[.,]/}; echo $((e / 1000)); else echo $(($(date +%s%N) / 1000000)); fi; }
 vcap_begin() {   # private_dir : output scratch (may hold credential JSON; created 0600 by umask 077, always removed)
@@ -839,33 +839,20 @@ vcap_sleep() {   # <= 1 s, never past the deadline
   local l=$((V_END - $(vnow_ms))); [ "$l" -gt 0 ] || return 0; [ "$l" -le 1000 ] || l=1000
   sleep "$(printf '%d.%03d' $((l / 1000)) $((l % 1000)))"
 }
-v_descendants() {   # pid : all descendants (pure /proc walk)
-  local f p line pp c; local -a kids=()
-  for f in /proc/[0-9]*/stat; do
-    p=${f#/proc/}; p=${p%/stat}; line=$(<"$f") 2>/dev/null || continue
-    line=${line##*) }; read -r _ pp _ <<<"$line"
-    [ "$pp" = "$1" ] && kids+=("$p")
-  done
-  for c in ${kids[@]+"${kids[@]}"}; do echo "$c"; v_descendants "$c"; done
-}
 # Run a command with stdout captured; 124 = cap hit (or finished late: output discarded). stdout is re-emitted only for an in-time result.
+# Ownership (plan §6.1): the call is SYNCHRONOUS. The bound is the production kc/uc's own `timeout`, whose child it owns and which signals
+# that child's group; this helper never guesses or signals PIDs. The per-call limit handed down is min(configured K, remaining window
+# rounded up to whole seconds): it never exceeds K. (`timeout -k 5` inside kc/uc may add its kill grace; a result that lands after the
+# deadline is rejected below, so the gate still fails closed.) No polling, so fast calls pay no delay.
 vcap_call() {   # cmd...
-  local f pid rc left d
+  local f rc left k=${HOSS_KC_TIMEOUT:-60} t
   if [ "$V_CAP" -le 0 ]; then "$@" 2>/dev/null; return; fi
   left=$((V_END - $(vnow_ms))); [ "$left" -gt 0 ] || return 124
+  t=$(((left + 999) / 1000))
+  [[ $k =~ ^[0-9]+$ ]] && [ "$k" -gt 0 ] || k=60
+  [ "$t" -lt "$k" ] || t=$k
   f=$(mktemp "$V_DIR/.v-XXXXXX") || return 1
-  ( HOSS_KC_TIMEOUT=$(((left + 999) / 1000)) "$@" ) >"$f" 2>/dev/null 9>&- &
-  pid=$!
-  while kill -0 "$pid" 2>/dev/null; do
-    if [ "$(vnow_ms)" -ge "$V_END" ]; then
-      kill -STOP "$pid" 2>/dev/null
-      for d in $(v_descendants "$pid"); do kill -KILL "$d" 2>/dev/null; done
-      kill -KILL "$pid" 2>/dev/null; kill -CONT "$pid" 2>/dev/null
-      wait "$pid" 2>/dev/null; rm -f "$f"; return 124
-    fi
-    sleep 0.05
-  done
-  wait "$pid"; rc=$?
+  HOSS_KC_TIMEOUT=$t "$@" >"$f" 2>/dev/null 9>&-; rc=$?
   if [ "$(vnow_ms)" -gt "$V_END" ]; then rm -f "$f"; return 124; fi
   cat "$f"; rm -f "$f"; return $rc
 }

@@ -3069,12 +3069,14 @@ class DeliveredGate(unittest.TestCase):
         self.assertIn("none_rc=1", r.stdout)
 
     # --- elapsed validation cap (synthetic slow calls; a real 3.137 s sleep never outlives the gate) ----------------------------------
+    # fixture kc/uc honour HOSS_KC_TIMEOUT exactly like production (`timeout` owns the slow child); the real production path is
+    # exercised separately in ValidationCapProduction below.
     SLOW_WHOAMI = ('eval "orig_$(declare -f uc)"\n'
-                   'uc() { case "$*" in "auth whoami"*) sleep 3.137;; esac; orig_uc "$@"; }\n')
+                   'uc() { case "$*" in "auth whoami"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" sleep 3.137 || return $?;; esac; orig_uc "$@"; }\n')
     SLOW_CA = ('eval "orig_$(declare -f kc)"\n'
-               'kc() { case "$*" in "get configmap kube-root-ca.crt"*) sleep 3.137;; esac; orig_kc "$@"; }\n')
+               'kc() { case "$*" in "get configmap kube-root-ca.crt"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" sleep 3.137 || return $?;; esac; orig_kc "$@"; }\n')
     SLOW_SECRET = ('eval "orig_$(declare -f kc)"\n'
-                   'kc() { case "$*" in "get secret hjb-cred-"*) sleep 3.137;; esac; orig_kc "$@"; }\n')
+                   'kc() { case "$*" in "get secret hjb-cred-"*) timeout -k 1 "${HOSS_KC_TIMEOUT:-60}" sleep 3.137 || return $?;; esac; orig_kc "$@"; }\n')
 
     def timed(self, body, pre, wait="1"):
         t0 = time.monotonic()
@@ -3141,6 +3143,123 @@ class DeliveredGate(unittest.TestCase):
         r = self.run_topo(self.add("alice"), HOSS_TOPO_VALIDATE_WAIT="0")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.routes(), ["front-bundle"])
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("timeout"), "bash and timeout required")
+class ValidationCapProduction(unittest.TestCase):
+    """The REAL production kc/uc (their own `timeout`) driven through vcap_call with an owned synthetic K3S executable. No kc/uc override,
+    no PID walking. Evidence is per-fixture (pid files written by the stub), never a global pgrep. Fixture-level, not Flatcar."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-vcap-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.fake, self.scr, self.bin = (os.path.join(self.t, n) for n in ("fake", "scr", "bin"))
+        for d in (self.fake, self.scr, self.bin):
+            os.makedirs(d)
+        self.k3s = os.path.join(self.t, "k3s")
+        open(self.k3s, "w").write('#!/bin/bash\necho $$ >> "$FAKE/stub.pids"\n'
+                                  'case "${STUB_MODE:-ok}" in\n'
+                                  '  ok) echo "OUT";;\n'
+                                  '  slow) sleep 300 & echo $! >> "$FAKE/child.pids"; wait;;\n'
+                                  'esac\n')
+        os.chmod(self.k3s, 0o755)
+        shim = os.path.join(self.bin, "timeout")
+        open(shim, "w").write(f'#!/bin/bash\necho "$*" >> "$FAKE/timeout.log"\nexec {shutil.which("timeout")} "$@"\n')
+        os.chmod(shim, 0o755)
+        self.bystander = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(lambda: (self.bystander.kill(), self.bystander.wait()))
+
+    def run_v(self, body, wait="1", k=None, mode="ok", timeout=60):
+        env = dict(os.environ, FAKE=self.fake, STUB_MODE=mode, HOSS_K3S=self.k3s, HOSS_TOPO_STATE=os.path.join(self.t, "state"),
+                   HOSS_JUMPBOX_ASSETS=HOST, HOSS_TOPO_SOURCE_ONLY="1", HOSS_TOPO_VALIDATE_WAIT=wait,
+                   PATH=self.bin + os.pathsep + os.environ["PATH"])
+        if k is not None:
+            env["HOSS_KC_TIMEOUT"] = str(k)
+        script = f'source "{TOPO}"\nUKC={self.t}/ukc\nvcap_begin "{self.scr}"\n' + body
+        t0 = time.monotonic()
+        r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=timeout)
+        return r, time.monotonic() - t0
+
+    def tlog(self):
+        p = os.path.join(self.fake, "timeout.log")
+        return [l.split() for l in open(p).read().splitlines()] if os.path.exists(p) else []
+
+    def pids(self, name):
+        p = os.path.join(self.fake, name)
+        return [int(x) for x in open(p).read().split()] if os.path.exists(p) else []
+
+    @staticmethod
+    def alive(pid):
+        try:
+            return "Z" not in open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            return False
+
+    def gone(self, pid):
+        end = time.time() + 5
+        while time.time() < end:
+            if not self.alive(pid):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def test_slow_call_is_bounded_owned_work_gone_bystander_untouched_no_leftovers(self):
+        for fn in ("kc get x", "uc get nodes"):
+            with self.subTest(fn):
+                for f in os.listdir(self.fake):
+                    os.unlink(os.path.join(self.fake, f))
+                r, dt = self.run_v(f'out=$(vcap_call {fn}); echo "rc=$?"; echo "out=[$out]"\n', wait="1", mode="slow")
+                self.assertIn("rc=124", r.stdout, r.stderr)
+                self.assertIn("out=[]", r.stdout)
+                self.assertLess(dt, 5, r.stderr)
+                stub, child = self.pids("stub.pids"), self.pids("child.pids")
+                self.assertEqual((len(stub), len(child)), (1, 1))
+                for p in stub + child:
+                    self.assertTrue(self.gone(p), f"owned process {p} survived")
+                self.assertTrue(self.alive(self.bystander.pid), "unrelated process was affected")
+                self.assertEqual(os.listdir(self.scr), [])
+
+    def test_early_exit_returns_immediately_with_output_and_clean_scratch(self):
+        r, dt = self.run_v('out=$(vcap_call kc get x); echo "rc=$? out=[$out]"\n', wait="30")
+        self.assertIn("rc=0 out=[OUT]", r.stdout, r.stderr)
+        self.assertLess(dt, 5)                                      # no mandatory polling delay, no waiting for the window
+        self.assertEqual(os.listdir(self.scr), [])
+
+    def test_per_call_limit_is_the_smaller_of_K_and_remaining_window_never_enlarged(self):
+        # K=1 < window=6: both kc and uc through vcap_call must pass 1 (the regression passed 6)
+        self.run_v('vcap_call kc get x >/dev/null; vcap_call uc get x >/dev/null\n', wait="6", k=1)
+        self.assertEqual([c[c.index("-k") + 2] for c in self.tlog()], ["1", "1"], self.tlog())
+        # K=10 > window=4: first call gets 4; after a 2 s sleep the remaining window (about 2 s) is what the next call gets
+        os.unlink(os.path.join(self.fake, "timeout.log"))
+        self.run_v('vcap_call kc get x >/dev/null; sleep 2; vcap_call kc get x >/dev/null\n', wait="4", k=10)
+        got = [int(c[c.index("-k") + 2]) for c in self.tlog()]
+        self.assertEqual(got[0], 4)
+        self.assertIn(got[1], (1, 2))
+        self.assertTrue(all(g <= 10 for g in got))
+
+    def test_retry_sleeps_and_total_elapsed_stay_inside_the_window(self):
+        body = 'n=0; while vcap_more; do n=$((n+1)); vcap_sleep; done; echo "attempts=$n"\n'
+        r, dt = self.run_v(body, wait="2")
+        self.assertLess(dt, 4, r.stderr)
+        self.assertGreaterEqual(dt, 1.5)
+
+    def test_late_success_from_an_unbounded_call_is_rejected(self):
+        # a call that ignores its limit entirely and succeeds after the deadline must still be rejected, with its output discarded
+        r, dt = self.run_v('kc() { sleep 1.4; echo LATE; }\nout=$(vcap_call kc); echo "rc=$? out=[$out]"\n', wait="1")
+        self.assertIn("rc=124 out=[]", r.stdout, r.stderr)
+        self.assertEqual(os.listdir(self.scr), [])
+
+    def test_zero_wait_is_a_single_unclamped_attempt(self):
+        r, dt = self.run_v('out=$(vcap_call kc get x); echo "rc=$? out=[$out]"; vcap_more; echo "more=$?"\n', wait="0")
+        self.assertIn("rc=0 out=[OUT]", r.stdout, r.stderr)
+        self.assertIn("more=1", r.stdout)
+        self.assertEqual(self.tlog()[0][self.tlog()[0].index("-k") + 2], "60")     # configured K untouched
+
+    def test_no_pid_walking_or_numeric_signals_in_the_cap_helpers(self):
+        s = open(TOPO).read()
+        blk = s[s.index("vnow_ms() {"):s.index("# 0 = absent or exactly ours")]
+        for bad in ("v_descendants", "/proc/", "kill -", "kill \"", "pgrep", "pkill", "sleep 0.05"):
+            self.assertNotIn(bad, blk, bad)
 
 
 if __name__ == "__main__":
