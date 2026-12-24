@@ -329,14 +329,24 @@ class FrontRuntime(unittest.TestCase):
                 pass
         type(self).procs.clear()
 
+    @classmethod
+    def _front_run_argv(cls):
+        """`docker run` argv of the front, shaped like the pod. In the pod /run is an emptyDir that kubelet creates 0777, and main_front's
+        staging chmods /run to 0755 (sshd StrictModes). The read-only rootfs of a bare container has no writable /run, so the chmod fails
+        (EROFS), staging fails and the front exits 78: /run must be a writable 0777 tmpfs here exactly as in the pod. The control volume
+        and the read-only bundle mount nest beneath it."""
+        return ["docker", "run", "-d", "--name", cls.front, "--label", cls.lbl, "--network", cls.net, "--read-only",
+                "--tmpfs", "/run:size=4m,mode=0777", "--tmpfs", "/tmp:size=8m,mode=0700", "--cap-drop", "ALL",
+                *[x for c in FRONT_CAPS for x in ("--cap-add", c)],
+                "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "256m", "-v", f"{cls.vol_ctl}:/run/hoss",
+                "-v", f"{cls.vol_bnd}:/run/hoss/bundle:ro", cls.image]
+
     def start_front(self):
         cls = type(self)
         if ("container", cls.front) in cls.created:     # only a front THIS run created; a foreign same-named container is never removed
             sh("docker", "rm", "-f", "-v", cls.front, timeout=60)
             cls.created.discard(("container", cls.front))
-        r = sh("docker", "run", "-d", "--name", cls.front, "--label", cls.lbl, "--network", cls.net, "--read-only",
-               "--tmpfs", "/tmp:size=8m,mode=0700", "--cap-drop", "ALL", *[x for c in FRONT_CAPS for x in ("--cap-add", c)],
-               "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "256m", "-v", f"{cls.vol_ctl}:/run/hoss", "-v", f"{cls.vol_bnd}:/run/hoss/bundle:ro", cls.image, timeout=60)
+        r = sh(*cls._front_run_argv(), timeout=60)
         self.assertEqual(r.returncode, 0, "front container failed to start (name collision or docker error); nothing foreign was removed")
         cls.created.add(("container", cls.front))
         self._await_ready()

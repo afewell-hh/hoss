@@ -230,7 +230,45 @@ def classify_attempt(rc, out, err):
     return "nonzero_exit", marker
 
 
-def run_readiness(probe, front_status, backend_status, transport_seen, now, sleep, budget, step):
+EXIT_RE = re.compile(rb"([0-9]{1,3}) (true|false)\n?")
+MAX_LOG = 16384
+# Fixed allowlist of the broker's own startup messages (hoss_broker.main_front). Only the CATEGORY is ever recorded; the variable
+# tail of a line (exception text, paths) is never kept. A line must match in full, from its start.
+STARTUP_PATTERNS = (
+    ("bad_arguments", re.compile(rb"hoss-broker: takes no arguments")),
+    ("not_pid1", re.compile(rb"hoss-broker: refusing to run: not PID 1 of a private PID namespace")),
+    ("not_root", re.compile(rb"hoss-broker: must run as root; refusing to start")),
+    ("staging_failed", re.compile(rb"hoss-broker: trusted-material staging failed: .*; refusing to start")),
+    ("staged_material_unsafe", re.compile(rb"hoss-broker: staged control material missing/unsafe; refusing to start")),
+    ("refused_to_start", re.compile(rb"hoss-broker: refusing to start: .*")),
+    ("sshd_start_failed", re.compile(rb"hoss-broker: cannot start the authentication sshd: .*")),
+    ("sshd_exited", re.compile(rb"hoss-broker: authentication sshd exited; shutting down.*")),
+)
+
+
+def parse_exit(blob):
+    """'<code> <oom>' from the fixed inspect format -> (int 0..255 | "unknown", "yes"|"no"|"unknown"). Anything else is unknown."""
+    if not isinstance(blob, bytes) or len(blob) > 16:
+        return "unknown", "unknown"
+    m = EXIT_RE.fullmatch(blob)
+    if not m or int(m.group(1)) > 255:
+        return "unknown", "unknown"
+    return int(m.group(1)), ("yes" if m.group(2) == b"true" else "no")
+
+
+def classify_startup(blob):
+    """Raw bounded log bytes -> one fixed category (first matching line) or "unknown". The raw text is never returned."""
+    if not isinstance(blob, bytes):
+        return "unknown"
+    for line in blob[:MAX_LOG].split(b"\n"):
+        line = line.rstrip(b"\r")
+        for cat, rx in STARTUP_PATTERNS:
+            if rx.fullmatch(line):
+                return cat
+    return "unknown"
+
+
+def run_readiness(probe, front_status, backend_status, transport_seen, now, sleep, budget, step, front_info=None, front_log=None):
     """Bounded readiness poll. probe() -> (rc, stdout_bytes, stderr_bytes); the status/transport callables return a state, None, or raise.
     Returns a sanitized summary: fixed codes, integers and enumerated states only (never raw output or exception text)."""
     ev = {"v": 1, "stage": "poll", "attempts": 0, "outcomes": {}, "last": None, "client_marker": "unknown", "front": "unknown",
@@ -273,6 +311,16 @@ def run_readiness(probe, front_status, backend_status, transport_seen, now, slee
         except (OSError, subprocess.SubprocessError, ValueError):
             t = None
         ev["transport_record"] = "yes" if t is True else ("no" if t is False else "unknown")
+    if ev["front"] == "exited":                     # only the owned, exited front: bounded exit status, OOM flag, fixed startup category
+        def grab(fn):
+            if fn is None:
+                return None
+            try:
+                return fn()
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return None
+        ev["front_exit"], ev["front_oom"] = parse_exit(grab(front_info))
+        ev["front_startup"] = classify_startup(grab(front_log))
     last = ev["last"]
     if last == "ok":
         ev["outcome"], ev["reason"] = "success", "ok"
@@ -382,8 +430,17 @@ class LimitsRuntime(F.FrontRuntime):
             r = F.sh("docker", "exec", front, "sh", "-c", "test -s %s && echo Y || echo N" % EVIDENCE_PATH, timeout=30)
             return {b"Y": True, b"N": False}.get(r.stdout.strip()) if r.returncode == 0 else None
 
+        def exit_info():        # fixed format on the owned front only
+            r = F.sh("docker", "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}}", front, timeout=30)
+            return r.stdout if r.returncode == 0 else None
+
+        def startup_log():      # bounded tail of the owned front; only ever classified, never stored
+            r = F.sh("docker", "logs", "--tail", "40", front, timeout=30)
+            return (r.stderr + r.stdout)[:MAX_LOG] if r.returncode == 0 else None
+
         res = run_readiness(probe, lambda: status(front), lambda: status(be), transport,
-                            now=time.monotonic, sleep=time.sleep, budget=READY_BUDGET, step=READY_STEP)
+                            now=time.monotonic, sleep=time.sleep, budget=READY_BUDGET, step=READY_STEP,
+                            front_info=exit_info, front_log=startup_log)
         cls.ev["readiness"] = res
         self.assertTrue(res["outcome"] == "success", "front/backend did not become ready (sanitized readiness summary in evidence)")
 
@@ -835,6 +892,75 @@ class LimitsLogic(unittest.TestCase):
                 self.assertEqual(ev["transport_record"], want)
         ev, _n = self.ready([(0, b"op2\n", b"")])
         self.assertEqual(ev["client_marker"], "no")                      # completed attempts but no admitted-client marker seen
+
+    # ---- exited-front diagnostic (fixed categories only) ----------------------------------------------------------------------------------
+    def exited(self, info, log, **kw):
+        clock = [0]
+        return run_readiness(lambda: (255, b"", b""), lambda: "exited", lambda: "running", lambda: True, now=lambda: clock[0],
+                             sleep=lambda s: clock.__setitem__(0, clock[0] + s), budget=1, step=1, front_info=info, front_log=log)
+
+    def test_exited_front_records_exit_oom_and_known_startup_category(self):
+        for line, cat in ((b"hoss-broker: trusted-material staging failed: staging failed: Read-only file system; refusing to start", "staging_failed"),
+                          (b"hoss-broker: staged control material missing/unsafe; refusing to start", "staged_material_unsafe"),
+                          (b"hoss-broker: refusing to start: relay directory or an ancestor missing or unsafe", "refused_to_start"),
+                          (b"hoss-broker: cannot start the authentication sshd: boom", "sshd_start_failed"),
+                          (b"hoss-broker: authentication sshd exited; shutting down (PID 1 exit tears the namespace down)", "sshd_exited"),
+                          (b"hoss-broker: must run as root; refusing to start", "not_root"),
+                          (b"hoss-broker: refusing to run: not PID 1 of a private PID namespace", "not_pid1")):
+            with self.subTest(cat):
+                ev = self.exited(lambda: b"78 false\n", lambda: b"noise\n" + line + b"\n")
+                self.assertEqual((ev["front_exit"], ev["front_oom"], ev["front_startup"]), (78, "no", cat))
+                self.assertEqual((ev["outcome"], ev["transport_record"]), ("unknown", "unknown"))   # still a failure; no exec on a dead front
+        ev = self.exited(lambda: b"137 true\n", lambda: b"")
+        self.assertEqual((ev["front_exit"], ev["front_oom"], ev["front_startup"]), (137, "yes", "unknown"))
+
+    def test_exited_front_unknown_malformed_timeout_and_sensitive_input_stay_unknown_and_failed(self):
+        sensitive = b"PRIVATEKEYMARKER9 -----BEGIN OPENSSH PRIVATE KEY----- token=abc"
+        bad_logs = (b"", b"hoss-broker: something else entirely\n", b"x hoss-broker: takes no arguments\n", b"hoss-broker: takes no arguments extra\n",
+                    b"\xff\xfe" + sensitive, sensitive + b"\n", b"hoss-broker: " + sensitive, "str-not-bytes", None, 5)
+        for lg in bad_logs:
+            with self.subTest(repr(lg)[:30]):
+                ev = self.exited(lambda: b"78 false\n", lambda lg=lg: lg)
+                self.assertEqual(ev["front_startup"], "unknown")
+                self.assertEqual(ev["outcome"], "unknown")
+                self.assertNotIn("PRIVATEKEYMARKER9", json.dumps(ev))
+        for info in (b"", b"abc", b"300 false\n", b"78 maybe\n", b"78 false\nextra", b"-1 false", b"78 false" + b" " * 40, "78 false", None, 7):
+            with self.subTest(repr(info)[:30]):
+                ev = self.exited(lambda info=info: info, lambda: b"")
+                self.assertEqual((ev["front_exit"], ev["front_oom"]), ("unknown", "unknown"))
+        for exc in (subprocess.TimeoutExpired("docker", 30), OSError("RAWSECRETMARKER9"), ValueError("RAWSECRETMARKER9")):
+            with self.subTest(type(exc).__name__):
+                def boom(exc=exc):
+                    raise exc
+                ev = self.exited(boom, boom)
+                self.assertEqual((ev["front_exit"], ev["front_oom"], ev["front_startup"], ev["outcome"]), ("unknown", "unknown", "unknown", "unknown"))
+                self.assertNotIn("RAWSECRETMARKER9", json.dumps(ev))
+        ev = self.exited(None, None)
+        self.assertEqual((ev["front_exit"], ev["front_startup"]), ("unknown", "unknown"))
+
+    def test_exited_front_diagnostic_is_only_for_an_exited_front_and_never_a_success(self):
+        called = []
+        for state in ("running", "created", "unknown"):
+            clock = [0]
+            ev = run_readiness(lambda: (255, b"", b""), lambda s=state: s, lambda: "running", lambda: None, now=lambda: clock[0],
+                               sleep=lambda s: clock.__setitem__(0, clock[0] + s), budget=1, step=1,
+                               front_info=lambda: called.append(1) or b"1 false\n", front_log=lambda: called.append(1) or b"")
+            self.assertNotIn("front_exit", ev)
+        self.assertEqual(called, [])
+        ev = self.exited(lambda: b"0 false\n", lambda: b"")
+        self.assertNotEqual(ev["outcome"], "success")
+
+    def test_front_fixture_gives_the_front_a_writable_run_like_the_pod(self):
+        # failing before: the front ran with a read-only rootfs and no /run tmpfs, so main_front's chmod of /run (staging) failed with EROFS
+        T = self.mkcls("run-argv-abcdef12")
+        argv = T._front_run_argv()
+        self.assertIn("--read-only", argv)
+        i = argv.index("/run:size=4m,mode=0777")
+        self.assertEqual(argv[i - 1], "--tmpfs")
+        self.assertEqual(sum(1 for a in argv if a.startswith("/run:")), 1)
+        self.assertIn(f"{T.vol_ctl}:/run/hoss", argv)
+        self.assertEqual(argv[-1], T.image)
+        self.assertIn(T.front, argv)
 
     def test_readiness_summary_is_sanitized_and_enumerated(self):
         marker = b"RAWSECRETMARKER9"
