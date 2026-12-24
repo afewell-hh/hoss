@@ -1130,12 +1130,53 @@ class LimitsDiagnosticRegistration(unittest.TestCase):
     """Pure registration of the opt-in limits diagnostic (test_jumpbox_limits_runtime): its Docker-free logic suite runs in the ordinary
     target; the runtime class stays skipped unless HOSS_LIMITS_RUNTIME=1. No Docker, no network."""
 
-    def test_pure_logic_suite_runs_and_runtime_class_is_opt_in(self):
+    EXPECTED = {"test_patch_applies_once_and_changes_bytes", "test_anchor_refusals", "test_client_reports_only_after_admission",
+                "test_good_records_match_the_actual_production_constants", "test_wrong_values_are_each_refused_independently",
+                "test_wrong_or_missing_version_is_refused", "test_rejected_raw_bytes_never_reach_the_exception_or_its_chain",
+                "test_context_digests_cover_all_six_inputs_and_only_two_change", "test_context_proof_refuses_unintended_states",
+                "test_refused_preflight_makes_no_docker_call_and_writes_sanitized_evidence",
+                "test_clear_preflight_arms_cleanup_for_this_run_only_including_the_bundle_volume"}
+
+    @staticmethod
+    def _flat(suite):
+        for t in suite:
+            if isinstance(t, unittest.TestSuite):
+                yield from LimitsDiagnosticRegistration._flat(t)
+            else:
+                yield t
+
+    def test_pure_logic_suite_is_discovered_and_each_case_passes_without_skips(self):
         import test_jumpbox_limits_runtime as L
-        suite = unittest.defaultTestLoader.loadTestsFromTestCase(L.LimitsLogic)
-        self.assertGreaterEqual(suite.countTestCases(), 7)
-        res = unittest.TestResult()
-        suite.run(res)
-        self.assertEqual((res.failures, res.errors), ([], []))
-        self.assertEqual(L.LimitsRuntime.__unittest_skip__, not L.ON)
-        self.assertNotIn("HOSS_LIMITS_RUNTIME", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_jumpbox_front_runtime.py")).read())
+        tests = list(self._flat(unittest.defaultTestLoader.loadTestsFromTestCase(L.LimitsLogic)))
+        self.assertTrue(self.EXPECTED <= {t._testMethodName for t in tests}, self.EXPECTED - {t._testMethodName for t in tests})
+        self.assertGreaterEqual(len(tests), 14)
+        for t in tests:
+            with self.subTest(t._testMethodName):               # each pure failure is surfaced individually, with its own traceback
+                res = unittest.TestResult()
+                t.run(res)
+                self.assertEqual(res.testsRun, 1)
+                self.assertEqual(res.skipped, [], "pure case was skipped")
+                self.assertEqual([m for _t, m in res.failures + res.errors], [])
+
+    def _opt_in_state(self, **env):
+        """Import both modules in a FRESH interpreter under exactly the given opt-in environment. Imports only: no fixture ever starts."""
+        import sys
+        here = os.path.dirname(os.path.abspath(__file__))
+        code = ("import json, sys; sys.path[:0] = [%r, %r]\n"
+                "import test_jumpbox_front_runtime as F, test_jumpbox_limits_runtime as L\n"
+                "print(json.dumps([F.ON, L.ON, bool(F.FrontRuntime.__unittest_skip__), bool(L.LimitsRuntime.__unittest_skip__)]))\n"
+                % (here, os.path.dirname(here)))
+        e = {k: v for k, v in os.environ.items() if k not in ("HOSS_FRONT_RUNTIME", "HOSS_LIMITS_RUNTIME")}
+        e.update(env)
+        r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60, env=e, cwd=here)
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_default_off_both_runtime_classes_skipped(self):
+        self.assertEqual(self._opt_in_state(), [False, False, True, True])
+
+    def test_limits_opt_in_does_not_enable_the_front_runtime(self):
+        self.assertEqual(self._opt_in_state(HOSS_LIMITS_RUNTIME="1"), [False, True, True, False])
+
+    def test_front_opt_in_does_not_enable_the_limits_runtime(self):
+        self.assertEqual(self._opt_in_state(HOSS_FRONT_RUNTIME="1"), [True, False, False, True])

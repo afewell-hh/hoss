@@ -79,6 +79,49 @@ class FrontRuntime(unittest.TestCase):
     RUN_PREFIX = ""                      # prefix of the unique ownership label value
     EVIDENCE_ENV = "HOSS_FRONT_EVIDENCE"
     STRICT_EVIDENCE = False              # True: a failed evidence write fails the run
+    SCOPE = ""                           # non-empty: stamped into every evidence file (success and failure)
+    CLEANUP_ARMED = True                 # derived classes set False until their preflight proved every generated name/label free
+
+    @classmethod
+    def _new_run_id(cls):
+        return f"{cls.RUN_PREFIX}{os.getpid()}-{int(time.time())}"
+
+    @classmethod
+    def _name_tag(cls):
+        return str(os.getpid())
+
+    @classmethod
+    def _set_names(cls):
+        t = cls._name_tag()
+        cls.lbl = f"hossjb-front={cls.run_id}"
+        cls.front, cls.be, cls.cl = (f"hossjb-front-{t}", f"hossjb-front-be-{t}", f"hossjb-front-cl-{t}")
+        cls.image, cls.side = f"localhost/hossjb-front-img:{t}", f"localhost/hossjb-front-side:{t}"
+        cls.net = f"hossjb-front-net-{t}"
+        cls.vol_ctl, cls.vol_be, cls.vol_cl = (f"hossjb-front-ctl-{t}", f"hossjb-front-be-{t}", f"hossjb-front-cl-{t}")
+        cls.vol_bnd = cls.vol_ctl + "-bundle"
+
+    @classmethod
+    def _write_evidence(cls):
+        """Returns True when the write failed. Ids/hashes/booleans only: no keys, env or log text."""
+        if cls.SCOPE:
+            cls.ev["scope"] = cls.SCOPE
+        out = os.environ.get(cls.EVIDENCE_ENV) or os.path.join(tempfile.gettempdir(), f"hossjb-front-evidence-{os.getpid()}.json")
+        try:
+            with open(out, "w") as fh:
+                json.dump(cls.ev, fh, indent=1, sort_keys=True)
+        except (OSError, TypeError, ValueError):
+            return True
+        return False
+
+    @classmethod
+    def _refused_cleanup(cls):
+        """Unarmed: setup was refused before this run owned anything. NO Docker call of any kind; sanitized failure evidence only."""
+        signal.alarm(0)
+        shutil.rmtree(cls.tmp, ignore_errors=True)       # this run's own mkdtemp
+        cls.ev["cleanup"] = {"armed": False, "docker_calls": 0}
+        cls.ev["outcome"] = "fail"
+        cls.ev["elapsed_s"] = round(time.monotonic() - cls.t0, 1)
+        cls._write_evidence()
 
     @classmethod
     def _preflight(cls):
@@ -103,12 +146,8 @@ class FrontRuntime(unittest.TestCase):
         for tool in ("docker", "ssh-keygen"):
             if not shutil.which(tool):
                 raise AssertionError(f"HOSS_FRONT_RUNTIME=1 requires {tool} (no skip when opted in)")
-        cls.run_id = f"{cls.RUN_PREFIX}{os.getpid()}-{int(time.time())}"
-        cls.lbl = f"hossjb-front={cls.run_id}"
-        cls.front, cls.be, cls.cl = (f"hossjb-front-{os.getpid()}", f"hossjb-front-be-{os.getpid()}", f"hossjb-front-cl-{os.getpid()}")
-        cls.image, cls.side = f"localhost/hossjb-front-img:{os.getpid()}", f"localhost/hossjb-front-side:{os.getpid()}"
-        cls.net = f"hossjb-front-net-{os.getpid()}"
-        cls.vol_ctl, cls.vol_be, cls.vol_cl = (f"hossjb-front-ctl-{os.getpid()}", f"hossjb-front-be-{os.getpid()}", f"hossjb-front-cl-{os.getpid()}")
+        cls.run_id = cls._new_run_id()
+        cls._set_names()
         cls.created, cls.procs = set(), []
         cls.tmp = tempfile.mkdtemp(prefix="hossjb-front-")
         cls.t0 = time.monotonic()
@@ -117,7 +156,6 @@ class FrontRuntime(unittest.TestCase):
                   "tests": {}, "source": {"sha": sha_, "sha_check": chk}}
         cls._old = (signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(_Deadline("outer deadline"))),
                     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt())))
-        cls.vol_bnd = cls.vol_ctl + "-bundle"       # derived here too so a preflight can name it before _build
         signal.alarm(DEADLINE)
         try:
             cls._preflight()
@@ -226,6 +264,9 @@ class FrontRuntime(unittest.TestCase):
 
     @classmethod
     def _cleanup(cls):
+        if not cls.CLEANUP_ARMED:
+            cls._refused_cleanup()
+            return
         c = cls.ev.setdefault("cleanup", {})
         for p in cls.procs:
             if p.poll() is None:
@@ -268,13 +309,7 @@ class FrontRuntime(unittest.TestCase):
         ok = (not dirty and cls.ev.get("setup_complete") is True and bool(names) and all(tests.get(n) == "pass" for n in names)
               and cls.ev["source"]["sha_check"] != "MISMATCH")
         cls.ev["outcome"] = "pass" if ok else "fail"
-        out = os.environ.get(cls.EVIDENCE_ENV) or os.path.join(tempfile.gettempdir(), f"hossjb-front-evidence-{os.getpid()}.json")
-        write_failed = False
-        try:
-            with open(out, "w") as fh:
-                json.dump(cls.ev, fh, indent=1, sort_keys=True)               # ids/hashes/booleans only: no keys, env or log text
-        except (OSError, TypeError, ValueError):
-            write_failed = True
+        write_failed = cls._write_evidence()
         assert not (write_failed and cls.STRICT_EVIDENCE), "evidence could not be written"
         assert not dirty, f"fixture objects survived cleanup or could not be verified absent: {dirty}"
         assert cls.ev["source"]["sha_check"] != "MISMATCH", "GITHUB_SHA does not match the local checkout"
