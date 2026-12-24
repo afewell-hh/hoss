@@ -381,65 +381,6 @@ BACKEND_OP_LIMITS = {"nproc": "64", "nofile": "256"}       # backend operator (t
 TRANSPORT_UID = 19001
 WORKLOAD_TASKS = 20       # legitimate backend workload: >= 16 (the old frontend limit) and far below 64
 WORKLOAD_SECS = 120       # every workload/session process self-expires; teardown kills the owned ssh clients anyway
-# Runs INSIDE the front container (PID 1 = broker). Walks ONLY the descendants of PID 1 through /proc/<pid>/task/*/children and reads, per
-# task, the Uid line of /proc/<pid>/status and the two "Max processes"/"Max open files" lines of /proc/<pid>/limits. It never reads
-# cmdline, environ, fd, maps or any other field, and prints only (uid, soft, hard) numbers. It is a fixture-only read by the owner of the
-# fixture; there is no endpoint in the product for it.
-LIMITS_PROBE = (
-    "import os,re,json\n"
-    "def kids(p):\n"
-    "    o=[]\n"
-    "    try:\n"
-    "        for t in os.listdir('/proc/%d/task'%p):\n"
-    "            o+=open('/proc/%d/task/%s/children'%(p,t)).read().split()\n"
-    "    except OSError:\n"
-    "        pass\n"
-    "    return [int(x) for x in o]\n"
-    "seen=[];st=kids(1)\n"
-    "while st and len(seen)<512:\n"
-    "    p=st.pop();seen.append(p);st+=kids(p)\n"
-    "rows=[]\n"
-    "for p in seen:\n"
-    "    try:\n"
-    "        u=int(re.search(r'^Uid:\\s+(\\d+)',open('/proc/%d/status'%p).read(),re.M).group(1))\n"
-    "        l=open('/proc/%d/limits'%p).read()\n"
-    "        a=re.search(r'^Max processes\\s+(\\S+)\\s+(\\S+)',l,re.M);b=re.search(r'^Max open files\\s+(\\S+)\\s+(\\S+)',l,re.M)\n"
-    "        rows.append([u,a.group(1),a.group(2),b.group(1),b.group(2)])\n"
-    "    except (OSError,AttributeError):\n"
-    "        pass\n"
-    "print(json.dumps(rows))\n")
-
-
-def parse_limit_rows(text):
-    """Strict parse of the probe output: one JSON list of [uid(int), nproc_soft, nproc_hard, nofile_soft, nofile_hard] (strings for limits)."""
-    try:
-        rows = json.loads(text.strip())
-    except ValueError:
-        raise AssertionError("limits probe output is not JSON")
-    if not isinstance(rows, list) or not rows:
-        raise AssertionError("limits probe returned no tasks (children interface unavailable?)")
-    for r in rows:
-        if not (isinstance(r, list) and len(r) == 5 and type(r[0]) is int and all(isinstance(x, str) and re.fullmatch(r"\d+|unlimited", x) for x in r[1:])):
-            raise AssertionError("limits probe row malformed")
-    return rows
-
-
-def judge_front_limits(rows, operator_uids, min_rows=2):
-    """Pure. Every observed task of each admitted operator uid must carry BOTH soft and hard frontend limits, and every transport task
-    its own; at least `min_rows` operator tasks per uid must have been observed (a missing context is a failure, never a pass).
-    Returns allowlisted {uid: {"tasks": n, "nproc": [soft, hard], "nofile": [soft, hard]}}."""
-    out = {}
-    for uid, exp in [(u, FRONT_OP_LIMITS) for u in operator_uids] + [(TRANSPORT_UID, FRONT_TRANSPORT_LIMITS)]:
-        mine = [r for r in rows if r[0] == uid]
-        if len(mine) < (min_rows if uid != TRANSPORT_UID else 1):
-            raise AssertionError(f"too few observed tasks for uid {uid}: {len(mine)}")
-        for r in mine:
-            if (r[1], r[2], r[3], r[4]) != (exp["nproc"], exp["nproc"], exp["nofile"], exp["nofile"]):
-                raise AssertionError(f"uid {uid}: limits {r[1:]} differ from expected soft/hard {exp}")
-        out[str(uid)] = {"tasks": len(mine), "nproc": [mine[0][1], mine[0][2]], "nofile": [mine[0][3], mine[0][4]]}
-    return out
-
-
 def judge_backend_limits(out):
     """Pure. `ulimit -Su/-Hu/-Sn/-Hn` printed by the admitted backend shell as k=v lines -> soft and hard must both match."""
     a = kv(out)
@@ -449,26 +390,153 @@ def judge_backend_limits(out):
     return {"nproc": [a["su"], a["hu"]], "nofile": [a["sn"], a["hn"]]}
 
 
+FINISH_EXIT = 37          # distinct exit of the controlled normal completion (relayed by the broker only after waitpid + release)
+FINISH_TIMEOUT_EXIT = 38  # the finisher's own bounded wait expired: NOT a controlled completion
+BUSY_DIAG = "hoss-front: refused (busy)"
+LIVE_MIN, LIVE_MAX = 16, 63
+LIVE_MARGIN = 20          # every check must happen at least this many seconds before the workload's own expiry
+FRONT_LIMITS_STATUS = {"status": "blocked", "reason": (
+    "the admitted front client's own soft/hard NPROC/NOFILE cannot be read without enumerating other processes or changing the "
+    "production client bytes; the unmeasured front limits are not claimed")}
+
+
 def workload_argv(key, kh, ip, user, tasks=WORKLOAD_TASKS, secs=WORKLOAD_SECS):
-    """One benign, self-expiring backend workload: `tasks` bounded sleeps, then a marker and a held foreground sleep (SESSION-UP)."""
+    """One benign, self-expiring backend workload run by the session's OWN shell: `tasks` bounded sleeps (its own children), then a marker
+    and, every 3 s until `secs` elapsed, a bounded liveness acknowledgment `LIVE <n>` where n counts only those own children still alive
+    (kill -0). It ends by itself (exit 0) and its children self-expire."""
     tasks, secs = int(tasks), int(secs)
-    if not 16 <= tasks <= 40 or not 10 <= secs <= 300:
+    if not LIVE_MIN <= tasks <= 40 or not 30 <= secs <= 300:
         raise ValueError("workload outside the benign envelope")
-    cmd = (f"i=0; while [ $i -lt {tasks} ]; do sleep {secs} & i=$((i+1)); done; echo SESSION-UP; exec sleep {secs}")
+    cmd = (f"pids=''; i=0; while [ $i -lt {tasks} ]; do sleep {secs} & pids=\"$pids $!\"; i=$((i+1)); done; "
+           f"live() {{ n=0; for p in $pids; do kill -0 $p 2>/dev/null && n=$((n+1)); done; echo $n; }}; echo SESSION-UP; t=0; "
+           f"while [ $t -lt {secs} ]; do echo \"LIVE $(live)\"; sleep 3; t=$((t+3)); done; exit 0")
     a = ssh_argv(key, kh, ip, user, cmd)
     return a[:1] + ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"] + a[1:]
 
 
-def judge_fifth_refused(rc, err, seconds):
-    """A fifth concurrent session must be refused promptly by the broker contract: non-zero, not an auth/host-key failure, bounded time."""
-    low = (err or "").lower()
-    if rc == 0 or rc == 124:
-        raise AssertionError("fifth session was not refused promptly")
-    if "permission denied" in low or "host key" in low:
-        raise AssertionError("fifth session refusal is an authentication/host-key failure, not an admission refusal")
+def finisher_argv(key, kh, ip, user):
+    """A session that stays up until the fixture writes one line to its stdin, then exits FINISH_EXIT (controlled normal completion).
+    Its own bounded wait (100 s) exits FINISH_TIMEOUT_EXIT instead, which the judge rejects."""
+    cmd = f"echo SESSION-UP; read -t 100 x || exit {FINISH_TIMEOUT_EXIT}; exit {FINISH_EXIT}"
+    a = ssh_argv(key, kh, ip, user, cmd)
+    return a[:1] + ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"] + a[1:]
+
+
+def judge_busy_refusal(rc, out, err, seconds):
+    """The 5th concurrent session of one identity: status EXACTLY 75, stdout empty, stderr exactly the busy diagnostic (the client also
+    returns 75 for the identity cap, whose diagnostic differs). 78, 255, timeout, auth/host-key failures, extra/ambiguous output and
+    generic errors are all rejected."""
+    if rc != 75:
+        raise AssertionError("fifth session was not refused with status 75")
+    if (out or "").strip():
+        raise AssertionError("refused session produced stdout")
+    lines = [l.strip() for l in (err or "").splitlines() if l.strip()]
+    if lines != [BUSY_DIAG]:
+        raise AssertionError("refusal diagnostic is not exactly the busy diagnostic")
     if seconds > 30:
         raise AssertionError("fifth session refusal was not prompt")
     return True
+
+
+def judge_live_count(n):
+    """Pure. A confirmed live count of the workload's own children: an int in [16, 63] (target 20; never missing/stale/near the 64 cap)."""
+    if type(n) is not int or not LIVE_MIN <= n <= LIVE_MAX:
+        raise AssertionError("workload live count missing or outside the modest range")
+    return n
+
+
+def check_not_near_expiry(started, secs, now, margin=LIVE_MARGIN):
+    if now - started > secs - margin:
+        raise AssertionError("workload is too close to its own expiry for the check to be meaningful")
+
+
+def judge_finisher_exit(rc):
+    if rc != FINISH_EXIT:
+        raise AssertionError("controlled completion did not relay its distinct exit status")
+    return True
+
+
+WORKLOAD_ORDER = ("live_before_extra", "admitted_four", "live_after_admit", "busy_refused", "live_after_refusal", "bystander_ok",
+                  "live_after_bystander", "finisher_exit_relayed", "reuse_admitted", "busy_refused_again", "live_after_reuse")
+
+
+def judge_workload_events(events):
+    """Pure. Accepted only if EVERY step happened exactly once and in this order; reuse can never precede the relayed controlled exit
+    (which the broker sends only after waitpid and release in _finish)."""
+    if tuple(events) != WORKLOAD_ORDER:
+        raise AssertionError("workload steps missing, repeated or out of order")
+    return True
+
+
+def judge_cleanup(unreaped):
+    if unreaped:
+        raise AssertionError("owned workload sessions could not all be stopped and reaped")
+    return True
+
+
+def stop_sessions(procs):
+    """Kill and reap every owned session client; returns the pids that could not be reaped (never raises)."""
+    left = []
+    for p in procs:
+        try:
+            if p.poll() is None:
+                p.kill()
+            p.wait(10)
+        except Exception:
+            left.append(getattr(p, "pid", 0))
+    return left
+
+
+class AckReader:
+    """Bounded line reader over one session's stdout fd (own buffer; never mixed with buffered file reads)."""
+
+    def __init__(self, fd, select_mod=None, read=os.read, clock=time.monotonic):
+        import select as _select
+        self.fd, self.sel, self.read, self.clock = fd, select_mod or _select, read, clock
+        self.buf, self.eof = b"", False
+
+    def drain(self):
+        """Discard everything already available (complete lines only; a partial tail is kept) so only FRESH lines count afterwards."""
+        while not self.eof:
+            r, _, _ = self.sel.select([self.fd], [], [], 0)
+            if not r:
+                break
+            d = self.read(self.fd, 4096)
+            if not d:
+                self.eof = True
+            else:
+                self.buf += d
+        self.buf = self.buf[self.buf.rfind(b"\n") + 1:]
+
+    def line(self, secs):
+        end = self.clock() + secs
+        while b"\n" not in self.buf:
+            left = end - self.clock()
+            if self.eof or left <= 0:
+                return None
+            r, _, _ = self.sel.select([self.fd], [], [], left)
+            if r:
+                d = self.read(self.fd, 4096)
+                if not d:
+                    self.eof = True
+                else:
+                    self.buf += d
+        l, _, self.buf = self.buf.partition(b"\n")
+        return l.decode("utf-8", "replace").strip()
+
+    def next_live(self, secs):
+        """Count from the next FRESH `LIVE <n>` acknowledgment; None on timeout, EOF or any malformed line."""
+        self.drain()
+        end = self.clock() + secs
+        while True:
+            left = end - self.clock()
+            if left <= 0:
+                return None
+            l = self.line(left)
+            m = re.fullmatch(r"LIVE (\d{1,3})", l) if l is not None else None
+            if m:
+                return int(m.group(1))
+            return None
 
 
 def wait_session_up(proc, secs, select_mod=None):
@@ -2414,38 +2482,18 @@ class TopologyFixtureWiring(unittest.TestCase):
         self.assertGreaterEqual(WORKLOAD_TASKS, 16)
         self.assertLess(WORKLOAD_TASKS, int(BACKEND_OP_LIMITS["nproc"]) - 12)
 
-    def test_limits_probe_is_self_scoped_and_reads_only_uid_and_limits(self):
-        compile(LIMITS_PROBE, "probe", "exec")
-        for banned in ("cmdline", "environ", "/fd", "maps", "mem", "listdir('/proc')", 'listdir("/proc")'):
-            self.assertNotIn(banned, LIMITS_PROBE, banned)
-        self.assertIn("kids(1)", LIMITS_PROBE)                               # descendants of the front's PID 1 only
-        self.assertIn("/status", LIMITS_PROBE); self.assertIn("/limits", LIMITS_PROBE)
-
-    def test_parse_limit_rows_is_strict(self):
-        self.assertEqual(parse_limit_rows('[[20001,"80","80","64","64"]]'), [[20001, "80", "80", "64", "64"]])
-        for bad in ("", "[]", "{}", "not json", '[[1,2,3]]', '[["20001","80","80","64","64"]]', '[[20001,"80","80","64","x;id"]]'):
-            with self.assertRaises(AssertionError, msg=bad):
-                parse_limit_rows(bad)
-
-    def test_front_limit_judge_requires_soft_and_hard_for_every_observed_task_and_present_contexts(self):
-        def rows():
-            base = [[20001, "80", "80", "64", "64"], [20001, "80", "80", "64", "64"], [20002, "80", "80", "64", "64"],
-                    [20002, "80", "80", "64", "64"], [19001, "40", "40", "64", "64"], [0, "80", "80", "64", "64"]]
-            return base
-        ok = judge_front_limits(rows(), [20001, 20002])
-        self.assertEqual(ok["20001"], {"tasks": 2, "nproc": ["80", "80"], "nofile": ["64", "64"]})
-        self.assertEqual(sorted(ok), ["19001", "20001", "20002"])
-        for idx, repl in ((0, [20001, "16", "80", "64", "64"]),        # soft lower than hard is not the contract
-                          (1, [20001, "80", "16", "64", "64"]),
-                          (2, [20002, "80", "80", "1024", "1024"]),
-                          (4, [19001, "unlimited", "unlimited", "64", "64"])):
-            r = rows(); r[idx] = repl
-            with self.assertRaises(AssertionError, msg=repl):
-                judge_front_limits(r, [20001, 20002])
-        with self.assertRaises(AssertionError):                       # a missing operator context is a failure, not a pass
-            judge_front_limits([r for r in rows() if r[0] != 20002], [20001, 20002])
-        with self.assertRaises(AssertionError):                       # only the root listener observed
-            judge_front_limits([[0, "80", "80", "64", "64"]], [20001])
+    def test_no_process_enumeration_or_cross_user_probe_remains(self):
+        import inspect
+        src = open(os.path.abspath(__file__)).read()
+        for banned in ("LIMITS_" + "PROBE", "_front_" + "rows", "parse_limit_" + "rows", "judge_front_" + "limits", "kids(" + "1)",
+                       "/proc/%d/" + "task", "/chil" + "dren"):
+            self.assertNotIn(banned, src, banned)
+        for fn in (TopologyRuntime.test_05b_operator_limits_measured_in_admitted_contexts,
+                   TopologyRuntime.test_05c_positive_backend_workload_with_extra_session):
+            s = inspect.getsource(fn)
+            for banned in ('"exec"', "python3", "/proc", "docker"):
+                self.assertNotIn(banned, s, (fn.__name__, banned))
+        self.assertEqual(FRONT_LIMITS_STATUS["status"], "blocked")
 
     def test_backend_limit_judge_checks_soft_and_hard(self):
         good = "su=64\nhu=64\nsn=256\nhn=256\n"
@@ -2454,32 +2502,112 @@ class TopologyFixtureWiring(unittest.TestCase):
             with self.assertRaises(AssertionError, msg=bad):
                 judge_backend_limits(bad)
 
-    def test_workload_envelope_and_fifth_refusal_judge(self):
+    def test_workload_envelope_and_scripts(self):
         a = workload_argv("k", "kh", "10.0.0.1", "alice")
-        self.assertIn("SESSION-UP", a[-1]); self.assertIn(f"-lt {WORKLOAD_TASKS}", a[-1])
+        self.assertIn("SESSION-UP", a[-1]); self.assertIn(f"-lt {WORKLOAD_TASKS}", a[-1]); self.assertIn("kill -0", a[-1])
+        self.assertIn("LIVE", a[-1])
         for t in (0, 15, 41, 500):
             with self.assertRaises(ValueError):
                 workload_argv("k", "kh", "10.0.0.1", "alice", tasks=t)
-        with self.assertRaises(ValueError):
-            workload_argv("k", "kh", "10.0.0.1", "alice", secs=100000)
-        self.assertTrue(judge_fifth_refused(1, "", 3.0))
-        self.assertTrue(judge_fifth_refused(255, "Connection closed by remote host", 3.0))
-        for rc, err, secs in ((0, "", 1), (124, "", 1), (255, "Permission denied (publickey)", 1), (255, "Host key verification failed", 1), (1, "", 31)):
-            with self.assertRaises(AssertionError):
-                judge_fifth_refused(rc, err, secs)
+        for s in (29, 100000):
+            with self.assertRaises(ValueError):
+                workload_argv("k", "kh", "10.0.0.1", "alice", secs=s)
+        f = finisher_argv("k", "kh", "10.0.0.1", "alice")[-1]
+        self.assertIn(f"exit {FINISH_EXIT}", f); self.assertIn(f"exit {FINISH_TIMEOUT_EXIT}", f); self.assertIn("read -t", f)
+        self.assertNotEqual(FINISH_EXIT, FINISH_TIMEOUT_EXIT)
+        self.assertTrue(LIVE_MIN <= WORKLOAD_TASKS <= LIVE_MAX)
+
+    def test_busy_refusal_requires_status_75_and_exact_diagnostic(self):
+        self.assertTrue(judge_busy_refusal(75, "", BUSY_DIAG + "\n", 2.0))
+        bad = ((75, "", "hoss-front: refused (identities)\n", 2.0),       # the other 75: identity cap
+               (78, "", "hoss-front: refused (unavailable)\n", 2.0), (255, "", "Connection closed by remote host\n", 2.0),
+               (124, "", "ssh timed out", 2.0), (255, "", "Permission denied (publickey).\n", 2.0),
+               (255, "", "Host key verification failed.\n", 2.0), (1, "", "", 2.0), (0, "", "", 2.0),
+               (75, "", "", 2.0), (75, "", BUSY_DIAG + "\nextra\n", 2.0), (75, "", "warning\n" + BUSY_DIAG + "\n", 2.0),
+               (75, "x\n", BUSY_DIAG + "\n", 2.0), (75, "", BUSY_DIAG + "\n", 31.0), (75, "", "hoss-front: refused (busy) now\n", 2.0))
+        for args in bad:
+            with self.assertRaises(AssertionError, msg=args):
+                judge_busy_refusal(*args)
+
+    def test_live_count_range_expiry_and_finisher_judges(self):
+        self.assertEqual(judge_live_count(20), 20)
+        self.assertEqual((judge_live_count(16), judge_live_count(63)), (16, 63))
+        for bad in (None, 0, 15, 64, 200, "20", True, -1):
+            with self.assertRaises(AssertionError, msg=bad):
+                judge_live_count(bad)
+        check_not_near_expiry(0, 120, 99)
+        with self.assertRaises(AssertionError):                           # early expiry: the workload is about to end on its own
+            check_not_near_expiry(0, 120, 101)
+        self.assertTrue(judge_finisher_exit(FINISH_EXIT))
+        for rc in (0, 1, FINISH_TIMEOUT_EXIT, 75, 255, 124, 143):
+            with self.assertRaises(AssertionError, msg=rc):
+                judge_finisher_exit(rc)
+
+    def test_workload_event_order_rejects_premature_reuse_and_missing_steps(self):
+        self.assertTrue(judge_workload_events(list(WORKLOAD_ORDER)))
+        ev = list(WORKLOAD_ORDER)
+        i, j = ev.index("finisher_exit_relayed"), ev.index("reuse_admitted")
+        swapped = ev[:]; swapped[i], swapped[j] = swapped[j], swapped[i]   # reuse before the relayed controlled exit
+        for bad in (swapped, ev[:-1], ev + ["live_after_reuse"], [e for e in ev if e != "live_after_refusal"],
+                    [e for e in ev if e != "finisher_exit_relayed"], ev[1:], []):
+            with self.assertRaises(AssertionError, msg=bad):
+                judge_workload_events(bad)
+
+    def test_cleanup_failure_is_reported_and_sessions_are_reaped(self):
+        class P:
+            def __init__(self, fail=False): self.fail, self.killed, self.pid = fail, False, 7
+            def poll(self): return None
+            def kill(self): self.killed = True
+            def wait(self, t):
+                if self.fail: raise subprocess.TimeoutExpired("x", t)
+        a, b = P(), P(fail=True)
+        left = stop_sessions([a, b])
+        self.assertTrue(a.killed and b.killed)                             # one failure never skips the others
+        self.assertEqual(left, [7])
+        with self.assertRaises(AssertionError):
+            judge_cleanup(left)
+        self.assertTrue(judge_cleanup(stop_sessions([P()])))
+
+    def test_ack_reader_is_bounded_fresh_only_and_strict(self):
+        import threading
+        r, w = os.pipe()
+        self.addCleanup(lambda: [os.close(x) for x in (r, w) if x >= 0])
+        rd = AckReader(r)
+        os.write(w, b"LIVE 3\nLIVE 4\n")                                   # stale acknowledgments are never reused
+        t = threading.Timer(0.3, lambda: os.write(w, b"LIVE 20\n")); t.start()
+        self.assertEqual(rd.next_live(5), 20)
+        t.join()
+        t0 = time.monotonic()
+        self.assertIsNone(rd.next_live(1))                                 # missing count: bounded None, not a pass
+        self.assertLess(time.monotonic() - t0, 3)
+        t = threading.Timer(0.3, lambda: os.write(w, b"garbage\n")); t.start()
+        self.assertIsNone(rd.next_live(5))                                 # malformed is not a count
+        t.join()
+        t = threading.Timer(0.3, lambda: os.write(w, b"LIVE 2x\n")); t.start()
+        self.assertIsNone(rd.next_live(5))
+        t.join()
+        os.close(w)
+        self.assertIsNone(rd.next_live(1))                                 # EOF (session ended early)
+        w = -1
 
     def test_limit_and_workload_tests_wiring(self):
         import inspect
         self.assertLess(RUNTIME_TESTS.index("test_05_pid_namespaces_per_identity"), RUNTIME_TESTS.index("test_05b_operator_limits_measured_in_admitted_contexts"))
         self.assertLess(RUNTIME_TESTS.index("test_05c_positive_backend_workload_with_extra_session"), RUNTIME_TESTS.index("test_06_remove_replaces_all_pods_and_retires_uid"))
         b = inspect.getsource(TopologyRuntime.test_05b_operator_limits_measured_in_admitted_contexts)
-        self.assertIn("judge_front_limits(", b); self.assertIn("judge_backend_limits(", b)
-        self.assertNotIn("docker", b)                                          # no unrelated docker-exec shell stands in for the SSH worker
+        self.assertIn("judge_backend_limits(", b); self.assertIn("FRONT_LIMITS_STATUS", b)
         c = inspect.getsource(TopologyRuntime.test_05c_positive_backend_workload_with_extra_session)
-        self.assertLess(c.index("workload_argv"), c.index("range(3)"))        # the workload exists BEFORE the extra sessions open
-        self.assertLess(c.index("judge_fifth_refused("), c.index("slot_reusable_after_reap"))
-        self.assertIn("finally:", c); self.assertIn("kill_sessions(held)", c)
-        for banned in ("range(100", "while True", "stress", "yes >", "xargs"):
+        idx = [c.index(f'ev.append("{e}")') for e in WORKLOAD_ORDER]       # every step is recorded exactly where the order says
+        self.assertEqual(idx, sorted(idx))
+        for e in WORKLOAD_ORDER:
+            self.assertEqual(c.count(f'ev.append("{e}")'), 1, e)
+        self.assertLess(c.index("judge_workload_events(ev)"), c.index("finally:"))
+        self.assertLess(c.index("fin.stdin.write"), c.index("judge_finisher_exit("))
+        self.assertLess(c.index("judge_finisher_exit("), c.index('ev.append("reuse_admitted")'))
+        self.assertEqual(c.count("judge_busy_refusal("), 2)
+        self.assertNotIn("poll_ssh", c)                                     # reuse is ONE attempt, never a retry loop
+        self.assertIn("stop_sessions(held)", c); self.assertIn("judge_cleanup(left)", c)
+        for banned in ("range(100", "while True", "stress", "yes >", "xargs", "kill()"):
             self.assertNotIn(banned, c)
         for k in ("operator_limits", "workload"):
             self.assertIn(k, EVIDENCE_KEYS)
@@ -3007,75 +3135,89 @@ class TopologyRuntime(unittest.TestCase):
             observed[n] = (f"hjb-{n}-{u}", parse_pidns(out))
         self.ev["pid_namespaces"] = check_pidns_boundary(front, bes, control, observed)
 
-    def _open(self, n, argv_fn=session_argv):
+    def _open(self, n, argv_fn=session_argv, stdin_pipe=False):
         cls = type(self)
         p = subprocess.Popen(argv_fn(os.path.join(cls.fx, "keys", n), os.path.join(cls.fx, "known_hosts"), cls.ip, n),
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                             stdin=subprocess.PIPE if stdin_pipe else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         cls.session_procs.append(p)        # always killed by _cleanup, whatever happens next
         return p
 
-    def _front_rows(self):
-        fname = list(self.pods("hoss-front", "app=hoss-front"))[0]
-        r = self.kc("exec", "-n", "hoss-front", fname, "--", "python3", "-I", "-c", LIMITS_PROBE, timeout=60)
-        self.assertEqual(r.returncode, 0, "limits probe failed")
-        return parse_limit_rows(r.stdout.decode())
-
     def test_05b_operator_limits_measured_in_admitted_contexts(self):
-        """MEASURES (does not infer) soft AND hard NPROC/NOFILE of the frontend operator context while real admitted sessions are held:
-        the tasks measured are the sshd post-auth session/sh/client of each operator uid and the broker's transports (uid 19001), found as
-        descendants of the front's PID 1 (read-only fixture probe: uid + two limit lines per task, nothing else). The backend limits are
-        measured by the admitted session's own shell (`ulimit`). No separately started exec shell stands in for the SSH worker."""
-        procs = []
-        try:
-            for n, _u in IDENTITIES:
-                p = self._open(n)
-                procs.append(p)
-                self.assertTrue(wait_session_up(p, 30), f"{n} benign session did not come up")
-            front = judge_front_limits(self._front_rows(), [u for _n, u in IDENTITIES])
-            backend = {}
-            for n, _u in IDENTITIES:
-                rc, out, err = self.ssh(n, "echo su=$(ulimit -Su); echo hu=$(ulimit -Hu); echo sn=$(ulimit -Sn); echo hn=$(ulimit -Hn)")
-                self.assertEqual(rc, 0, f"{n} backend limit probe failed")
-                backend[n] = judge_backend_limits(out)
-        finally:
-            kill_sessions(procs)
-        self.ev["operator_limits"] = {"method": "front: descendants of PID 1, uid+limits lines only; backend: the session's own ulimit",
-                                      "front": front, "backend": backend}
+        """Backend: MEASURES soft AND hard NPROC/NOFILE from the admitted SSH session's own shell (`ulimit`), for each identity.
+        Front: BLOCKED (recorded as such, never claimed): the admitted client's own limits cannot be read without enumerating other
+        processes or altering production client bytes, so no front limit (operator or transport) is asserted here."""
+        backend = {}
+        for n, _u in IDENTITIES:
+            rc, out, err = self.ssh(n, "echo su=$(ulimit -Su); echo hu=$(ulimit -Hu); echo sn=$(ulimit -Sn); echo hn=$(ulimit -Hn)")
+            self.assertEqual(rc, 0, f"{n} backend limit probe failed")
+            backend[n] = judge_backend_limits(out)
+        self.ev["operator_limits"] = {"method": "backend: the admitted session's own ulimit; front: blocked (not measured)",
+                                      "front": dict(FRONT_LIMITS_STATUS), "backend": backend}
 
     def test_05c_positive_backend_workload_with_extra_session(self):
-        """One legitimate fixture-owned backend workload (WORKLOAD_TASKS benign bounded sleeps, >= the old front limit 16, far below the
-        backend limit 64) is held while MORE supported sessions are opened: alice reaches exactly four admitted sessions, the fifth is
-        refused promptly, a freed slot is reusable after the old session was reaped, and bob is unaffected. No saturation, no fork storm."""
-        cls = type(self)
+        """One owned workload (its own supervised children, WORKLOAD_TASKS >= 16, far below the backend limit 64) acknowledges its live
+        count before AND after every later step. alice then holds exactly four sessions, the fifth is refused with 75 + the exact busy
+        diagnostic, bob is unaffected, a controlled session completes with a distinct exit relayed by the broker (sent only after
+        waitpid and release), the freed slot is reused at once (single attempt), and a fifth is refused again. No saturation."""
         wl = {"tasks": WORKLOAD_TASKS}
-        held = []
+        ev, counts, held = [], [], []
+        left = []
         try:
-            p0 = self._open("alice", workload_argv)
-            held.append(p0)
-            self.assertTrue(wait_session_up(p0, 60), "workload session did not come up")
-            for i in range(3):                                       # sessions 2..4 are opened AFTER the workload exists
+            pw = self._open("alice", workload_argv)
+            held.append(pw)
+            started = time.monotonic()
+            rd = AckReader(pw.stdout.fileno())
+            self.assertEqual(rd.line(60), "SESSION-UP", "workload session did not come up")
+
+            def live():
+                check_not_near_expiry(started, WORKLOAD_SECS, time.monotonic())
+                self.assertEqual(pw.poll(), None, "workload session ended early")
+                counts.append(judge_live_count(rd.next_live(15)))
+
+            live(); ev.append("live_before_extra")
+            for i in range(2):                                       # sessions 2 and 3 are opened AFTER the workload is confirmed
                 p = self._open("alice")
                 held.append(p)
                 self.assertTrue(wait_session_up(p, 30), f"alice session {i + 2} (with workload held) did not come up")
-            wl["admitted_sessions"] = len(held)
-            rows = [r for r in self._front_rows() if r[0] == IDENTITIES[0][1]]
-            wl["front_tasks_alice"] = len(rows)                       # count only (observed, not asserted as a structural bound)
-            self.assertLessEqual(len(rows), 80 - WORKLOAD_TASKS)
+            fin = self._open("alice", finisher_argv, stdin_pipe=True)
+            held.append(fin)
+            self.assertTrue(wait_session_up(fin, 30), "alice controlled session did not come up")
+            self.assertEqual(len(held), 4)
+            self.assertTrue(all(p.poll() is None for p in held), "an admitted session ended early")
+            ev.append("admitted_four")
+            live(); ev.append("live_after_admit")
             t0 = time.monotonic()
             rc, out, err = self.ssh("alice", "true", timeout=40)
-            judge_fifth_refused(rc, err, time.monotonic() - t0)
-            wl["fifth_refused"] = True
+            judge_busy_refusal(rc, out, err, time.monotonic() - t0)
+            ev.append("busy_refused")
+            live(); ev.append("live_after_refusal")
             rc, out, err = self.ssh("bob", "echo uid=$(id -u)")       # a different identity is unaffected by alice's load/cap
             self.assertEqual((rc, out.strip()), (0, f"uid={IDENTITIES[1][1]}"))
-            wl["other_identity_unaffected"] = True
-            held[1].kill()                                            # end one admitted session; its slot frees only after the reap
-            held[1].wait(10)
-            ok, attempts, _rc, _cat = poll_ssh(lambda: self.ssh("alice", "true"), 60, 2)
-            self.assertTrue(ok, "freed admission slot was not reusable after the session ended")
-            wl["slot_reusable_after_reap"] = True
-            wl["slot_retry_attempts"] = attempts
+            ev.append("bystander_ok")
+            live(); ev.append("live_after_bystander")
+            fin.stdin.write("\n"); fin.stdin.flush(); fin.stdin.close()   # controlled normal completion of one admitted session
+            try:
+                frc = fin.wait(30)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("controlled session did not complete")
+            judge_finisher_exit(frc)                                  # the broker relays this only after waitpid + release (_finish)
+            ev.append("finisher_exit_relayed")
+            p = self._open("alice")                                   # ONE attempt, no retry/poll: the slot must already be free
+            held.append(p)
+            self.assertTrue(wait_session_up(p, 30), "freed slot was not reusable immediately after the relayed exit")
+            ev.append("reuse_admitted")
+            t0 = time.monotonic()
+            rc, out, err = self.ssh("alice", "true", timeout=40)
+            judge_busy_refusal(rc, out, err, time.monotonic() - t0)   # exactly four live again: one slot was freed, one reused
+            ev.append("busy_refused_again")
+            live(); ev.append("live_after_reuse")
+            judge_workload_events(ev)
         finally:
-            kill_sessions(held)
+            left = stop_sessions(held)
+        judge_cleanup(left)
+        wl.update(live_counts=counts, admitted_sessions=4, refusal_status=75, busy_diagnostic_exact=True, other_identity_unaffected=True,
+                  finisher_exit=FINISH_EXIT, reuse_immediate=True, refused_again=True, cleanup_unreaped=0,
+                  reap_confirmed_by="broker exit reply sent after waitpid and release")
         self.ev["workload"] = wl
 
     def test_06_remove_replaces_all_pods_and_retires_uid(self):
