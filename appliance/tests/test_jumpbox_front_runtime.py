@@ -88,10 +88,11 @@ def parse_apk_installed(data):
         text = data.decode("ascii")
     except UnicodeDecodeError:
         raise PackageEvidenceError("package database not ASCII")
-    if any(ord(c) < 9 or (13 < ord(c) < 32) or ord(c) == 127 for c in text):
+    text = text.replace("\r\n", "\n")                      # exact CRLF pairs only; any other CR survives and is rejected below
+    if any((ord(c) < 32 and c not in "\n\t") or ord(c) == 127 for c in text):
         raise PackageEvidenceError("package database contains control bytes")
     out = {}
-    for rec in text.replace("\r", "").split("\n\n"):
+    for rec in text.split("\n\n"):
         f, names = {}, []
         for line in rec.split("\n"):
             if len(line) >= 2 and line[1] == ":" and line[0] in "PVA":

@@ -1015,6 +1015,21 @@ class FrontHarnessBookkeeping(unittest.TestCase):
         self.assertIn("failed", self.expect_err(exc=OSError("SECRET path")))
         self.assertIn("failed", self.expect_err(rc=1))
 
+    def test_package_evidence_crlf_normalized_but_other_controls_rejected(self):
+        crlf = self.apkdb().replace(b"\n", b"\r\n")
+        ev = self.cap(crlf)                                                  # exact CRLF pairs are accepted
+        self.assertEqual(ev["packages"]["python3"], {"version": "3.12.11-r0", "arch": "x86_64"})
+        for label, db in (("embedded CR", self.apkdb() + b"\nP:x\rV:1\n"),
+                          ("VT", self.apkdb() + b"\nP:x\x0bV:1\n"),
+                          ("FF", self.apkdb() + b"\nP:x\x0cV:1\n"),
+                          ("DEL", self.apkdb() + b"\nP:x\x7f\n"),
+                          ("trailing CR", self.apkdb() + b"\r"),
+                          ("CR in allowlisted version", self.apkdb().replace(b"V:3.12.11-r0\n", b"V:3.12.11\r-r0\n"))):
+            msg = self.expect_err(db=db)
+            self.assertIn("control", msg, label)
+            self.assertNotIn("3.12", msg, label)                              # sanitized: no record content echoed
+            self.assertNotIn("P:x", msg, label)
+
     def test_package_evidence_exact_image_binding(self):
         self.assertIn("recorded front image", self.expect_err(image="sha256:" + "d" * 64))
         self.assertIn("malformed", self.expect_err(image="not-an-id SECRET"))
@@ -1023,7 +1038,8 @@ class FrontHarnessBookkeeping(unittest.TestCase):
                 self.F.capture_package_evidence(self.run_factory(self.apkdb()), "c", bad, "b", "s")
 
     def test_package_evidence_wiring_runs_after_ready_once_and_keeps_cleanup_and_limits(self):
-        s = open(self.F.__file__).read()
+        with open(self.F.__file__) as fh:
+            s = fh.read()
         sf = s[s.index("    def start_front("):s.index("    def _await_ready(")]
         self.assertLess(sf.index("self._await_ready()"), sf.index("self._ensure_packages()"))
         ep = s[s.index("    def _ensure_packages("):s.index("    def _await_ready(")]
@@ -1035,7 +1051,8 @@ class FrontHarnessBookkeeping(unittest.TestCase):
         self.assertIn('["80", "80"]', s)                                # private limits assertion untouched
 
     def test_cleanup_has_no_generated_name_fallback_and_front_removal_requires_ownership(self):
-        s = open(self.F.__file__).read()
+        with open(self.F.__file__) as fh:
+            s = fh.read()
         c = s[s.index("def _cleanup("):s.index("# ----", s.index("def _cleanup("))]
         self.assertNotIn("[cls.front, cls.be, cls.cl]", c)
         self.assertIn('if ("container", cls.front) in cls.created', s)
