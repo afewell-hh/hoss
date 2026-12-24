@@ -817,6 +817,24 @@ def judge_ssh_denial(rc, err, front_ok):
     return "auth_denied"
 
 
+SEED_SSH_HOST = "127.0.0.1"
+
+
+def judge_seed_key_refused(rc, err, front_ok, user, host=SEED_SSH_HOST):
+    """STRICT judge for the seed removal/replay probes: the whole stderr must be exactly ONE OpenSSH remote authentication denial
+    '<user>@<host>: Permission denied (publickey).' for the intended login and pinned destination, rc 255, from a front independently observed
+    healthy. Any extra/mixed line (local key-load errors, transport errors), wrong user/host, bare or ambiguous text is inconclusive and raises.
+    Returns a fixed label only."""
+    if front_ok is not True:
+        raise AssertionError("front health not established: a refusal would be inconclusive")
+    if rc != 255 or not isinstance(err, str) or not isinstance(user, str) or not user or not isinstance(host, str) or not host:
+        raise AssertionError("inconclusive: not an explicit remote SSH authentication denial")
+    lines = [l.strip() for l in err.strip().splitlines() if l.strip()]
+    if lines != [f"{user}@{host}: Permission denied (publickey)."]:
+        raise AssertionError("inconclusive: not exactly one remote publickey denial for the intended login and destination")
+    return "auth_denied"
+
+
 def seed_pod_ready(pods, expected_name):
     """ONE observed snapshot ({name: pod object}): exactly the expected seeded Pod, non-empty container statuses all ready, and a real Ready
     condition. Absent/empty statuses are never ready."""
@@ -829,20 +847,23 @@ def seed_pod_ready(pods, expected_name):
     return any(c.get("type") == "Ready" and c.get("status") == "True" for c in st.get("conditions") or [])
 
 
-def seed_owned_ok(sa, crb, sec, st, marker, uid, sa_name):
+def seed_owned_ok(sa, crb, sec, st, marker, uid, sa_name, install_ledger):
     """Owned-object evidence of the seeded identity against the installation ledger/op of the committed state AND the permanent marker:
-    SA/CRB/credential Secret all carry the exact ledger/op/uid labels (SA+CRB also the epoch), CRB role is the intended operator role and its
+    SA/CRB/credential Secret all carry the exact ledger/op/uid labels (SA+CRB also the epoch; the Secret's uid label is what production
+    sets and replay inventories select on), the installation's own ledger.id (read explicitly by the caller) equals the state's ledger, CRB role is the intended operator role and its
     only subject is the owned SA. Pure; returns a bool."""
     try:
         want = {"hoss.dev/ledger": st["ledger"], "hoss.dev/op": st["op"], "hoss.dev/uid": str(uid)}
         if not all(want.values()) or marker["ledger"] != st["ledger"] or marker["op"] != st["op"]:
+            return False
+        if not isinstance(install_ledger, str) or not install_ledger or install_ledger != st["ledger"]:
             return False
         for o in (sa, crb):
             lab = o["metadata"]["labels"]
             if any(lab.get(k) != v for k, v in want.items()) or lab.get("hoss.dev/epoch") != "1":
                 return False
         slab = sec["metadata"]["labels"]
-        if any(slab.get(k) != want[k] for k in ("hoss.dev/ledger", "hoss.dev/op")):
+        if any(slab.get(k) != want[k] for k in ("hoss.dev/ledger", "hoss.dev/op", "hoss.dev/uid")):
             return False
         return crb["roleRef"]["name"] == "hoss-operator" and \
             [(s["kind"], s["name"], s["namespace"]) for s in crb["subjects"]] == [("ServiceAccount", sa_name, "hoss-backend")]
@@ -1912,6 +1933,43 @@ class TopologyFixtureWiring(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 judge_ssh_denial(255, "Permission denied (publickey).", fo)
 
+    def test_seed_key_refused_requires_one_remote_publickey_denial_for_intended_login(self):
+        ok = "erin@127.0.0.1: Permission denied (publickey).\n"
+        self.assertEqual(judge_seed_key_refused(255, ok, True, "erin"), "auth_denied")
+        for label, rc, err in (
+                ("transport_permission", 255, "ssh: connect to host 192.0.2.1 port 22: Permission denied\n"),
+                ("local_keyload_then_denial", 255, 'Load key "/x/k": Permission denied\n' + ok),
+                ("denial_then_local_error", 255, ok + 'Warning: Identity file /x/k not accessible: No such file or directory.\n'),
+                ("missing_key", 255, "Warning: Identity file /x/k not accessible: No such file or directory.\nerin@127.0.0.1: Permission denied (publickey).\n"),
+                ("wrong_user", 255, "alice@127.0.0.1: Permission denied (publickey).\n"),
+                ("wrong_host", 255, "erin@192.0.2.1: Permission denied (publickey).\n"),
+                ("bare", 255, "Permission denied (publickey).\n"), ("bare_word", 255, "Permission denied"),
+                ("other_methods", 255, "erin@127.0.0.1: Permission denied (publickey,password).\n"),
+                ("wrong_rc", 1, ok), ("timeout_rc", 124, ok), ("ok_rc", 0, ok), ("empty", 255, ""), ("none", 255, None),
+                ("duplicated", 255, ok + ok)):
+            with self.subTest(label):
+                with self.assertRaises(AssertionError):
+                    judge_seed_key_refused(rc, err, True, "erin")
+        for fo in (False, None, 1, "yes"):
+            with self.assertRaises(AssertionError):
+                judge_seed_key_refused(255, ok, fo, "erin")
+        with self.assertRaises(AssertionError):
+            judge_seed_key_refused(255, ok, True, "")
+
+    def test_seed_owned_ok_requires_secret_uid_label_and_install_ledger(self):
+        st = {"ledger": "L" * 8, "op": "b" * 24}
+        mk = dict(st)
+        lab = {"hoss.dev/ledger": "L" * 8, "hoss.dev/op": "b" * 24, "hoss.dev/uid": "20004", "hoss.dev/epoch": "1"}
+        sa = {"metadata": {"labels": dict(lab)}}
+        crb = {"metadata": {"labels": dict(lab)}, "roleRef": {"name": "hoss-operator"},
+               "subjects": [{"kind": "ServiceAccount", "name": "op-20004-e1", "namespace": "hoss-backend"}]}
+        sec = lambda **o: {"metadata": {"labels": {k: v for k, v in dict({k: lab[k] for k in ("hoss.dev/ledger", "hoss.dev/op", "hoss.dev/uid")}, **o).items() if v is not None}}}
+        self.assertTrue(seed_owned_ok(sa, crb, sec(), st, mk, 20004, "op-20004-e1", "L" * 8))
+        self.assertFalse(seed_owned_ok(sa, crb, sec(**{"hoss.dev/uid": None}), st, mk, 20004, "op-20004-e1", "L" * 8))      # missing label
+        self.assertFalse(seed_owned_ok(sa, crb, sec(**{"hoss.dev/uid": "20005"}), st, mk, 20004, "op-20004-e1", "L" * 8))   # wrong UID
+        for il in (None, "", "M" * 8):
+            self.assertFalse(seed_owned_ok(sa, crb, sec(), st, mk, 20004, "op-20004-e1", il), repr(il))
+
     def test_seed_pod_ready_requires_single_snapshot_with_real_ready(self):
         def pod(**st):
             return {"status": st}
@@ -1933,8 +1991,8 @@ class TopologyFixtureWiring(unittest.TestCase):
         sa = {"metadata": {"labels": dict(lab)}}
         crb = {"metadata": {"labels": dict(lab)}, "roleRef": {"name": "hoss-operator"},
                "subjects": [{"kind": "ServiceAccount", "name": "op-20004-e1", "namespace": "hoss-backend"}]}
-        sec = {"metadata": {"labels": {k: lab[k] for k in ("hoss.dev/ledger", "hoss.dev/op")}}}
-        self.assertTrue(seed_owned_ok(sa, crb, sec, st, mk, 20004, "op-20004-e1"))
+        sec = {"metadata": {"labels": {k: lab[k] for k in ("hoss.dev/ledger", "hoss.dev/op", "hoss.dev/uid")}}}
+        self.assertTrue(seed_owned_ok(sa, crb, sec, st, mk, 20004, "op-20004-e1", "L" * 8))
         bad = [(dict(sa, metadata={"labels": dict(lab, **{"hoss.dev/uid": "1"})}), crb, sec, st, mk),
                (sa, dict(crb, roleRef={"name": "cluster-admin"}), sec, st, mk),
                (sa, dict(crb, subjects=[]), sec, st, mk),
@@ -1943,7 +2001,7 @@ class TopologyFixtureWiring(unittest.TestCase):
                (sa, crb, sec, {"ledger": "", "op": ""}, mk), (None, crb, sec, st, mk),
                (dict(sa, metadata={"labels": dict(lab, **{"hoss.dev/epoch": "2"})}), crb, sec, st, mk)]
         for i, a in enumerate(bad):
-            self.assertFalse(seed_owned_ok(*a, 20004, "op-20004-e1"), i)
+            self.assertFalse(seed_owned_ok(*a, 20004, "op-20004-e1", "L" * 8), i)
 
     def replay_snap(self, **o):
         s = {"marker_text": "m", "next_uid": "20005", "ident_dirs": ["alice", ".removed-erin.1"], "owned_sa": ["serviceaccount/a"],
@@ -2004,7 +2062,7 @@ class TopologyFixtureWiring(unittest.TestCase):
         self.assertIn("NOT installed/offline acceptance", body)
         self.assertIn("no independent post-removal api authentication probe", body.lower())
         # strict denial judging and single-snapshot readiness are what the case actually uses (no weak inline `rc != 0` refusal proof)
-        for need in ("judge_ssh_denial(", "seed_pod_ready(", "seed_owned_ok("):
+        for need in ("judge_ssh_denial(", "judge_seed_key_refused(", "seed_pod_ready(", "seed_owned_ok(", 'os.path.join(state, "ledger.id")'):
             self.assertIn(need, body, need)
         self.assertNotIn("rc != 0 and classify_ssh_failure", body)
         self.assertNotIn("assertNotEqual(norm_key_digest(keys_text)", body)
@@ -2904,7 +2962,7 @@ class TopologyRuntime(unittest.TestCase):
         obs["sa_uid_receipt_matches_live"] = sa["metadata"]["uid"] == self._fileval(os.path.join(ident, "sa.uid"))
         obs["crb_uid_receipt_matches_live"] = crb["metadata"]["uid"] == self._fileval(os.path.join(ident, "crb.uid"))
         sec = self.kcj("get", "secret", f"hjb-cred-{uid}", "-n", "hoss-backend")
-        obs["owned_labels_exact"] = seed_owned_ok(sa, crb, sec, st, marker, uid, sa_name)
+        obs["owned_labels_exact"] = seed_owned_ok(sa, crb, sec, st, marker, uid, sa_name, self._fileval(os.path.join(state, "ledger.id")))
         obs["credential_secret_present"] = sorted(sec["data"]) == ["authorized_keys", "ca.crt", "hostkey", "relay.pub", "token"]   # key names only
         pod_name = f"hjb-{n}-{uid}"
         self.until("seed backend Pod ready", lambda: seed_pod_ready(self.pods("hoss-backend", f"hoss.dev/uid={uid}"), pod_name), 240)
@@ -2977,7 +3035,7 @@ class TopologyRuntime(unittest.TestCase):
         self.assertEqual((self._fileval(os.path.join(alice_dir, "uid")), self._fileval(os.path.join(alice_dir, "gen"))), (alice_uid, alice_gen))
         front_ok = ok                              # the unrelated login just succeeded through the same pinned healthy front
         rc, _o, err = self.ssh(n, "true")
-        seed["removed_key_refused"] = judge_ssh_denial(rc, err, front_ok) == "auth_denied"   # explicit denial only; fixed label, no raw error
+        seed["removed_key_refused"] = judge_seed_key_refused(rc, err, front_ok, n) == "auth_denied"   # strict remote denial; fixed label, no raw error
         self.assertTrue(seed["removed_key_refused"])
         seed["removal_unrelated_identity_preserved"] = True
         # 5. replay: re-stage the consumed seed with a DIFFERENT valid key; nothing may be created
@@ -3008,7 +3066,7 @@ class TopologyRuntime(unittest.TestCase):
         self.assertTrue(ok, f"unrelated operator service broken by the replay (attempts={attempts}, last_category={cat})")
         for who in (n, n + "-replay"):                                               # neither the old nor the replayed key admits the name
             rc, _o, err = self.ssh(who, "true", user=n)
-            self.assertEqual(judge_ssh_denial(rc, err, ok), "auth_denied")
+            self.assertEqual(judge_seed_key_refused(rc, err, ok, n), "auth_denied")
         seed["replay"]["old_and_replayed_keys_refused"] = True
         self.assertEqual(summarize_pods(self.pods("hoss-backend", "app=hoss-backend")).keys(), alice_pods.keys())
         seed["replay"]["unrelated_operator_service_intact"] = True
@@ -3025,6 +3083,8 @@ class TopologyRuntime(unittest.TestCase):
         for rc_, err_ in ((124, ""), (255, "Connection refused"), (255, "Connection timed out")):      # inconclusive outcomes never prove denial
             with self.assertRaises(AssertionError):
                 judge_ssh_denial(rc_, err_, True)
+            with self.assertRaises(AssertionError):
+                judge_seed_key_refused(rc_, err_, True, n)
         seed["scope"] = ("component only, disposable fixture cluster: seed onboarding via public reconcile, unchanged-reconcile no-op measured by Pod/container/"
                          "server-object identities, plain remove judged by the production bound removal receipt, replay of the consumed seed. The home slot "
                          "is mounted by the fixture (installed home provisioning unproven). No independent post-removal API authentication probe; no "
