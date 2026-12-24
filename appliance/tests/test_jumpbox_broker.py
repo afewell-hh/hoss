@@ -852,12 +852,44 @@ class FrontImagePlumbing(unittest.TestCase):
         # + the sshd privsep uid (<= 8 pre-auth children)
         # Front pod tasks per identity are STRUCTURALLY <= FRONT_TASKS_PER_IDENTITY (the uid limit OP_NPROC is shared with the backend
         # and is not a pod budget); the pod pids limit bounds the sum.
+        # This is the budget of ADMITTED relays only (a steady-state model, NOT an enforced bound): see the worst-case tests below.
         total = (B.MAX_IDENTITIES * B.FRONT_TASKS_PER_IDENTITY + B.TRANSPORT_NPROC
                  + (1 + 1 + 8 + B.MAX_IDENTITIES * B.MAX_PER_PEER) + 8)
         self.assertEqual(total, 186)
         self.assertEqual((B.BACKEND_NPROC, B.FRONT_TASKS_PER_IDENTITY, B.OP_NPROC), (64, 12, 80))
         self.assertGreaterEqual(B.TRANSPORT_NPROC, B.MAX_IDENTITIES * B.MAX_PER_PEER)       # 32 live transports fit
-        self.assertLessEqual(total, 256 - 32, total)                                         # >= 32 pids of headroom (70 here)
+        self.assertLessEqual(total, B.FRONT_POD_PIDS - B.FRONT_PIDS_HEADROOM, total)         # steady state only
+
+    def test_per_uid_limits_alone_do_not_establish_pod_headroom(self):
+        # Enforcement points: kernel RLIMIT_NPROC per uid (OP_NPROC - backend tasks) and the pod pids cgroup. sshd MaxSessions is per
+        # connection and MaxStartups is pre-auth only, so neither bounds authenticated-but-not-admitted connections of one uid.
+        cfg = open(os.path.join(JB, "image", "sshd_config.front")).read()
+        self.assertIn("MaxSessions 4", cfg)
+        self.assertIn("MaxStartups 4:30:8", cfg)
+        for idle in (0, 16, 52, 64):
+            self.assertEqual(B.front_tasks_bound_per_uid(idle), 80 - idle)
+        self.assertEqual(B.front_tasks_bound_per_uid(200), 0)
+        worst, per_uid = B.front_pod_worst_case()            # backends idle: each uid may hold up to 80 front tasks
+        self.assertEqual(per_uid, [80] * 8)
+        # Documented CONFLICT (reported to lead, not asserted away): per-uid limits alone allow far more than pod pids - headroom, so the
+        # >= 32 spare pids are guaranteed only by the pod cgroup limit itself (a flood fails closed on the front pod, never overruns it).
+        self.assertGreater(worst, B.FRONT_POD_PIDS - B.FRONT_PIDS_HEADROOM)
+        # with every backend at its own full limit the per-uid front ceiling shrinks to the 16 slack tasks
+        worst_busy, per_uid_busy = B.front_pod_worst_case({i: 64 for i in range(8)})
+        self.assertEqual(per_uid_busy, [16] * 8)
+        self.assertLess(worst_busy, worst)
+
+    def test_pending_connections_are_part_of_the_model(self):
+        # four admitted relays + one pending connection: the kernel cap still admits it at an idle backend, but a backend at 64 cannot
+        ok_idle, _ = B.nproc_accounting(0, 4, pending=1)
+        self.assertFalse(ok_idle)   # broker cap (4 relays) refuses a fifth regardless of the counter
+        for pending in range(0, 6):
+            ok, headroom = B.nproc_accounting(0, 3, pending=pending)
+            self.assertEqual(headroom, 64 - 3 * (3 + pending), pending)
+        # boundary transitions of the shared counter for one admitted relay set: 64 backend + 12 front = 76 <= 80, one more relay's
+        # tasks (3) would make 79 -> allowed only while the broker cap allows it
+        self.assertTrue(B.nproc_accounting(64, 3)[0])        # 64 + 9 + 3 = 76 <= 80
+        self.assertFalse(B.nproc_accounting(64, 3, pending=2)[0])   # 64 + 15 + 3 = 82 > 80: kernel would refuse the fork
 
     def test_backend_limit_constant_matches_backend_entry(self):
         s = open(os.path.join(JB, "image", "hoss-backend-entry")).read()
@@ -884,7 +916,24 @@ class FrontImagePlumbing(unittest.TestCase):
         loads = {20001 + i: 40 + i for i in range(8)}
         for uid, t in loads.items():
             self.assertTrue(B.nproc_accounting(t, 0)[0], uid)
-        self.assertEqual(B.nproc_accounting(60, 0), B.nproc_accounting(60, 0))
+        # separate counters: the result for one uid depends only on THAT uid's own tasks, not on the others' load
+        import inspect
+        self.assertEqual(list(inspect.signature(B.nproc_accounting).parameters)[:2], ["backend_tasks", "front_sessions"])   # one uid's counter only
+        self.assertEqual(B.Admission(per_peer=4, identities=8).try_admit(20001, object()), None)
+        adm = B.Admission(per_peer=4, identities=8)
+        for _ in range(4):
+            self.assertIsNone(adm.try_admit(20001, object()))
+        self.assertEqual(adm.try_admit(20001, object()), "busy")           # identity A at its cap...
+        self.assertIsNone(adm.try_admit(20002, object()))                  # ...never affects identity B's admission
+        tok = object(); adm.release(20002, tok)                              # releasing an unknown token changes nothing
+        self.assertEqual(adm.count(20001), 4)
+        self.assertNotEqual(B.nproc_accounting(0, 0), B.nproc_accounting(64, 0))      # a uid's own load does change its own result
+        # boundary: exactly at the front limit the next relay is refused, one task below it is admitted
+        self.assertTrue(B.nproc_accounting(B.OP_NPROC - 3, 0)[0])
+        self.assertFalse(B.nproc_accounting(B.OP_NPROC - 2, 0)[0])
+        # parameters tie to the real settings: operator limits applied to sshd/backend, relay cap from the broker
+        self.assertEqual(B.FRONT_TASKS_PER_RELAY, 3)
+        self.assertEqual(B.OP_NPROC, 80)
         # the nominal limit is not simply "raised": each part is justified and the front pod budget is unchanged in kind
         self.assertEqual(B.OP_NPROC, B.BACKEND_NPROC + B.FRONT_TASKS_PER_IDENTITY + B.FRONT_NPROC_SLACK)
 

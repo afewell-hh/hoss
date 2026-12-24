@@ -259,3 +259,31 @@ Probes run every 2 seconds with a 1-second timeout; three failed probes remove r
 the backend entry's initialization deadline. The host's default 120-second readiness wait leaves time for initialization and probe
 detection. Front replicas remain zero. Manifest contract checks cover the named port, bounded timing and absence of a liveness restart
 policy; actual kubelet readiness and coordinated publication still require the pending real-cluster integration proof.
+
+## Front process budget: what is enforced (corrects the earlier "structurally <= 12" claim)
+
+Status: UNINSTALLED development checkpoint; authored without execution (agent job denies python/bash/make/docker). Lead CI runs everything.
+
+Enforcement points, and what each does NOT bound:
+
+| Point | Bounds | Does not bound |
+|---|---|---|
+| Kernel `RLIMIT_NPROC` (per REAL uid, system-wide) | total tasks of an operator uid: front fork needs total <= 80 (`OP_NPROC`); backend fork needs total < 64 (`BACKEND_NPROC`) | which pod the tasks live in |
+| Broker admission (`MAX_PER_PEER` = 4) | live ADMITTED relays per uid (3 tasks each = 12) | connections that are authenticated but not yet admitted, being refused, or being reaped (admission happens after sshd forked the session tasks) |
+| sshd `MaxSessions 4` | channels per network connection | connections per uid |
+| sshd `MaxStartups 4:30:8` | UNAUTHENTICATED connections | authenticated connections |
+| Pod pids cgroup (256) | the whole front pod | any single identity |
+
+Consequences (honest bounds):
+* Per identity, front tasks <= `OP_NPROC - backend tasks` (kernel), i.e. up to 80 with an idle backend, 16 with a backend at its 64 limit. The figure 12 holds for admitted relays only.
+* Front pod: per-uid limits alone allow `8 x 80 + transports + control`, far above `256 - 32`. The >= 32 spare pids are therefore guaranteed only by the pod cgroup limit itself (a connection flood makes the front fail closed; it cannot exceed 256), NOT by the per-uid limits. The earlier 186/256 (70 spare) figure is a steady-state model of admitted relays only.
+* Backend direction: front tasks of a uid shrink what its backend may fork (64 - front tasks); a flood by an operator can only starve that operator's own backend (own uid), never another identity.
+* The front pod's headroom for control tasks (broker spawning transports) is not reserved under a flood. Unresolved with the narrow same-UID contract.
+
+Smallest concrete alternatives for lead review (none implemented; each changes a stated contract):
+1. Distinct frontend account uid per identity (e.g. front uid = backend uid + fixed offset, route-bound): restores a small per-uid front cap (16) and a real `8 x 16` pod bound. Changes the admitted UID range / route binding.
+2. Accept the pod cgroup as the only front-pod bound and document fail-closed flood behaviour (no source change; headroom not guaranteed).
+3. Raise the front pod pids limit to cover `8 x 80 + ~60` (~700): breaks the 256-pid constraint.
+4. Per-user connection cap in the authentication layer (needs PAM `pam_limits`/`maxlogins` or a patched sshd; PAM is disabled in the front and not assumed available).
+
+Measurement (fixture, not product): `test_05b` reads, for descendants of the front's PID 1 only, the uid and the two limit lines per task while admitted sessions are held, and the backend shell's own `ulimit -S/-H`. `test_05c` holds one 20-task backend workload, opens further sessions, checks the four-session contract, a prompt fifth refusal, slot reuse after reap and an unaffected second identity.

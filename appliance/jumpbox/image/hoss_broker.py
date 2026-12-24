@@ -67,25 +67,55 @@ FRONT_ETC = CONTROL_ROOT + "/etc"
 # RLIMIT_NPROC counts ALL processes of a REAL uid system-wide (every pod/container on the node), not per container. The frontend operator
 # uid is the SAME uid as that identity's backend operator, so backend work (hard limit BACKEND_NPROC) shares one counter with the
 # frontend session tasks. The frontend limit must therefore cover backend tasks + frontend tasks, otherwise ordinary backend work blocks
-# new SSH sessions. Frontend tasks stay structurally bounded (sshd MaxSessions 4, fixed ForceCommand client, broker cap MAX_PER_PEER, pod
-# pids limit 256), so the larger uid limit does not let the front consume more than FRONT_TASKS_PER_IDENTITY per identity.
+# new SSH sessions. NOTE: the larger uid limit also raises the per-uid ceiling of frontend tasks to OP_NPROC - backend tasks; only
+# ADMITTED relays are capped at FRONT_TASKS_PER_IDENTITY (see below). This limit is the shared-counter correction, not a pod budget.
 BACKEND_NPROC = 64                             # equals hoss-backend-entry's default HOSS_OP_NPROC (checked by test)
-FRONT_TASKS_PER_IDENTITY = MAX_PER_PEER * 3    # 4 relays x (sshd session + sh + hoss-front client) = 12
+FRONT_TASKS_PER_RELAY = 3                      # sshd post-auth session (operator uid) + sh (ForceCommand) + hoss-front client
+FRONT_TASKS_PER_IDENTITY = MAX_PER_PEER * FRONT_TASKS_PER_RELAY   # 12: ADMITTED relays only (see "what is NOT bounded" below)
 FRONT_NPROC_SLACK = 4
 OP_NPROC = BACKEND_NPROC + FRONT_TASKS_PER_IDENTITY + FRONT_NPROC_SLACK   # 80, shared counter with the backend
 OP_NOFILE = 64
 TRANSPORT_NPROC = 40   # uid 19001, shared by all relays: 8 identities x 4 relays = 32 transports, +8 headroom
 TRANSPORT_NOFILE = 64
+FRONT_POD_PIDS = 256       # pod pids limit (cgroup), the only bound on the whole front pod
+FRONT_PIDS_HEADROOM = 32   # required spare pids for control (broker, listener, [priv] children, transports starting)
+# What is enforced, honestly (see docs/appliance/JUMPBOX-ARCHITECTURE-CHECKPOINT.md "front process budget"):
+#  * kernel RLIMIT_NPROC, per REAL uid, system-wide: total tasks of an operator uid (front + backend) can never exceed OP_NPROC for a
+#    front fork and BACKEND_NPROC for a backend fork. This is the ONLY per-identity bound on front tasks: OP_NPROC - backend tasks.
+#  * broker admission: <= MAX_PER_PEER live RELAYS per uid. It runs AFTER sshd has authenticated and forked the session tasks, so it
+#    bounds admitted relays (12 tasks), not authenticated-but-not-yet-admitted, rejecting or reaping connections.
+#  * sshd MaxSessions is per NETWORK CONNECTION and MaxStartups covers UNAUTHENTICATED connections only; neither bounds the number of
+#    authenticated connections of one uid.
+# So the "<= 12 front tasks per identity" figure holds for admitted relays only; transient authenticated connections are bounded per
+# uid only by the kernel cap and for the pod only by FRONT_POD_PIDS. The pod headroom is therefore NOT established by per-uid limits.
 
 
-def nproc_accounting(backend_tasks, front_sessions, front_limit=None, backend_limit=None):
+def nproc_accounting(backend_tasks, front_sessions, front_limit=None, backend_limit=None, pending=0):
     """Pure accounting of the shared per-uid counter: (can_open_one_more_session, backend_headroom_left).
-    The kernel admits a front fork only while the uid's total task count (backend + front) is below the front limit."""
+    front_sessions = admitted relays; pending = authenticated connections not (yet) admitted/being rejected or reaped, each holding up to
+    FRONT_TASKS_PER_RELAY tasks. The kernel admits a front fork only while the uid's total task count stays within the front limit;
+    a backend fork needs the total below the backend limit (so front tasks shrink what the backend may fork)."""
     fl = OP_NPROC if front_limit is None else front_limit
     bl = BACKEND_NPROC if backend_limit is None else backend_limit
-    front_now = front_sessions * 3
-    can_open = front_sessions < MAX_PER_PEER and backend_tasks + front_now + 3 <= fl
+    front_now = (front_sessions + pending) * FRONT_TASKS_PER_RELAY
+    can_open = front_sessions < MAX_PER_PEER and backend_tasks + front_now + FRONT_TASKS_PER_RELAY <= fl
     return can_open, bl - (backend_tasks + front_now)
+
+
+def front_tasks_bound_per_uid(backend_tasks, limit=None):
+    """Kernel-enforced upper bound on FRONT tasks of one operator uid given its current backend tasks (the real per-identity bound)."""
+    return max(0, (OP_NPROC if limit is None else limit) - backend_tasks)
+
+
+def front_pod_worst_case(backend_by_uid=None, identities=MAX_IDENTITIES):
+    """Worst-case front pod task count that the PER-UID limits alone allow (not what the pod cgroup allows): every identity's front
+    tasks up to its kernel bound + transports (uid 19001) + root control (broker, listener, <= 8 pre-auth [priv]+privsep pairs, one
+    [priv] per authenticated connection that the per-uid bound lets exist). Returns (total, per_uid_front_bound)."""
+    backend_by_uid = backend_by_uid or {}
+    per_uid = [front_tasks_bound_per_uid(backend_by_uid.get(i, 0)) for i in range(identities)]
+    # one root [priv] per authenticated connection; a connection costs >= 2 operator-uid tasks (sshd session + client), so <= per_uid // 2
+    priv = sum(b // 2 for b in per_uid)
+    return sum(per_uid) + TRANSPORT_NPROC + 2 + 16 + priv, per_uid
 
 
 def limits_pre(nproc, nofile):

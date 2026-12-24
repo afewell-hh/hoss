@@ -61,7 +61,8 @@ FRONT_CAPEFF = "00000000000400e1"     # CHOWN SETUID SETGID SYS_CHROOT KILL
 BACKEND_CAPEFF = "00000000000400c1"   # CHOWN SETUID SETGID SYS_CHROOT
 RUNTIME_TESTS = ("test_01_add_two_identities_publish_whole_bundle", "test_02_reconcile_is_idempotent",
                  "test_03_enable_front_and_route_ssh_to_distinct_backends", "test_04_isolation_configured_and_actual",
-                 "test_05_pid_namespaces_per_identity", "test_06_remove_replaces_all_pods_and_retires_uid",
+                 "test_05_pid_namespaces_per_identity", "test_05b_operator_limits_measured_in_admitted_contexts",
+                 "test_05c_positive_backend_workload_with_extra_session", "test_06_remove_replaces_all_pods_and_retires_uid",
                  "test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete",
                  "test_06c_seed_lifecycle_and_replay_real_cluster",
                  "test_07_invalid_credential_never_ready_nothing_published", "test_99_all_runtime_checks_ran")
@@ -85,7 +86,7 @@ RUN_ID_RE = re.compile(r"[0-9a-f]{10}")
 EVIDENCE_KEYS = frozenset({"schema", "installed", "run", "base", "k3s_image", "k3s_image_id", "kubectl_sha256", "hhfctl_sha256", "hashes",
                            "tests", "created_container_ids", "limits", "source", "setup", "setup_complete", "outcome", "cleanup",
                            "bundle_sha256", "backend_pods_ready", "ssh_identities", "isolation", "pid_namespaces", "front_ssh_wait", "lifecycle",
-                           "invalid_credential", "producer", "seed"})
+                           "invalid_credential", "producer", "seed", "operator_limits", "workload"})
 
 
 def resolve_run_id(env=None):
@@ -370,6 +371,104 @@ def session_argv(key, kh, ip, user, secs=SESSION_SECS):
     """Benign, self-expiring session: prints a marker line then sleeps at most `secs`. Keepalives make a dropped front visible quickly."""
     a = ssh_argv(key, kh, ip, user, f"echo SESSION-UP; exec sleep {int(secs)}")
     return a[:1] + ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"] + a[1:]
+
+
+# ---- operator limit measurement + positive workload (component evidence; NOT installed/offline acceptance) -------------------------------
+# Expected per-context limits (soft == hard), tied by TopologyFixtureWiring to hoss_broker.py / hoss-backend-entry.
+FRONT_OP_LIMITS = {"nproc": "80", "nofile": "64"}          # frontend operator uid (sshd post-auth session, sh, hoss-front client)
+FRONT_TRANSPORT_LIMITS = {"nproc": "40", "nofile": "64"}   # transport uid 19001
+BACKEND_OP_LIMITS = {"nproc": "64", "nofile": "256"}       # backend operator (the SSH session's own shell)
+TRANSPORT_UID = 19001
+WORKLOAD_TASKS = 20       # legitimate backend workload: >= 16 (the old frontend limit) and far below 64
+WORKLOAD_SECS = 120       # every workload/session process self-expires; teardown kills the owned ssh clients anyway
+# Runs INSIDE the front container (PID 1 = broker). Walks ONLY the descendants of PID 1 through /proc/<pid>/task/*/children and reads, per
+# task, the Uid line of /proc/<pid>/status and the two "Max processes"/"Max open files" lines of /proc/<pid>/limits. It never reads
+# cmdline, environ, fd, maps or any other field, and prints only (uid, soft, hard) numbers. It is a fixture-only read by the owner of the
+# fixture; there is no endpoint in the product for it.
+LIMITS_PROBE = (
+    "import os,re,json\n"
+    "def kids(p):\n"
+    "    o=[]\n"
+    "    try:\n"
+    "        for t in os.listdir('/proc/%d/task'%p):\n"
+    "            o+=open('/proc/%d/task/%s/children'%(p,t)).read().split()\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    return [int(x) for x in o]\n"
+    "seen=[];st=kids(1)\n"
+    "while st and len(seen)<512:\n"
+    "    p=st.pop();seen.append(p);st+=kids(p)\n"
+    "rows=[]\n"
+    "for p in seen:\n"
+    "    try:\n"
+    "        u=int(re.search(r'^Uid:\\s+(\\d+)',open('/proc/%d/status'%p).read(),re.M).group(1))\n"
+    "        l=open('/proc/%d/limits'%p).read()\n"
+    "        a=re.search(r'^Max processes\\s+(\\S+)\\s+(\\S+)',l,re.M);b=re.search(r'^Max open files\\s+(\\S+)\\s+(\\S+)',l,re.M)\n"
+    "        rows.append([u,a.group(1),a.group(2),b.group(1),b.group(2)])\n"
+    "    except (OSError,AttributeError):\n"
+    "        pass\n"
+    "print(json.dumps(rows))\n")
+
+
+def parse_limit_rows(text):
+    """Strict parse of the probe output: one JSON list of [uid(int), nproc_soft, nproc_hard, nofile_soft, nofile_hard] (strings for limits)."""
+    try:
+        rows = json.loads(text.strip())
+    except ValueError:
+        raise AssertionError("limits probe output is not JSON")
+    if not isinstance(rows, list) or not rows:
+        raise AssertionError("limits probe returned no tasks (children interface unavailable?)")
+    for r in rows:
+        if not (isinstance(r, list) and len(r) == 5 and type(r[0]) is int and all(isinstance(x, str) and re.fullmatch(r"\d+|unlimited", x) for x in r[1:])):
+            raise AssertionError("limits probe row malformed")
+    return rows
+
+
+def judge_front_limits(rows, operator_uids, min_rows=2):
+    """Pure. Every observed task of each admitted operator uid must carry BOTH soft and hard frontend limits, and every transport task
+    its own; at least `min_rows` operator tasks per uid must have been observed (a missing context is a failure, never a pass).
+    Returns allowlisted {uid: {"tasks": n, "nproc": [soft, hard], "nofile": [soft, hard]}}."""
+    out = {}
+    for uid, exp in [(u, FRONT_OP_LIMITS) for u in operator_uids] + [(TRANSPORT_UID, FRONT_TRANSPORT_LIMITS)]:
+        mine = [r for r in rows if r[0] == uid]
+        if len(mine) < (min_rows if uid != TRANSPORT_UID else 1):
+            raise AssertionError(f"too few observed tasks for uid {uid}: {len(mine)}")
+        for r in mine:
+            if (r[1], r[2], r[3], r[4]) != (exp["nproc"], exp["nproc"], exp["nofile"], exp["nofile"]):
+                raise AssertionError(f"uid {uid}: limits {r[1:]} differ from expected soft/hard {exp}")
+        out[str(uid)] = {"tasks": len(mine), "nproc": [mine[0][1], mine[0][2]], "nofile": [mine[0][3], mine[0][4]]}
+    return out
+
+
+def judge_backend_limits(out):
+    """Pure. `ulimit -Su/-Hu/-Sn/-Hn` printed by the admitted backend shell as k=v lines -> soft and hard must both match."""
+    a = kv(out)
+    want = {"su": BACKEND_OP_LIMITS["nproc"], "hu": BACKEND_OP_LIMITS["nproc"], "sn": BACKEND_OP_LIMITS["nofile"], "hn": BACKEND_OP_LIMITS["nofile"]}
+    if {k: a.get(k) for k in want} != want:
+        raise AssertionError("backend operator limits differ from expected soft/hard values")
+    return {"nproc": [a["su"], a["hu"]], "nofile": [a["sn"], a["hn"]]}
+
+
+def workload_argv(key, kh, ip, user, tasks=WORKLOAD_TASKS, secs=WORKLOAD_SECS):
+    """One benign, self-expiring backend workload: `tasks` bounded sleeps, then a marker and a held foreground sleep (SESSION-UP)."""
+    tasks, secs = int(tasks), int(secs)
+    if not 16 <= tasks <= 40 or not 10 <= secs <= 300:
+        raise ValueError("workload outside the benign envelope")
+    cmd = (f"i=0; while [ $i -lt {tasks} ]; do sleep {secs} & i=$((i+1)); done; echo SESSION-UP; exec sleep {secs}")
+    a = ssh_argv(key, kh, ip, user, cmd)
+    return a[:1] + ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"] + a[1:]
+
+
+def judge_fifth_refused(rc, err, seconds):
+    """A fifth concurrent session must be refused promptly by the broker contract: non-zero, not an auth/host-key failure, bounded time."""
+    low = (err or "").lower()
+    if rc == 0 or rc == 124:
+        raise AssertionError("fifth session was not refused promptly")
+    if "permission denied" in low or "host key" in low:
+        raise AssertionError("fifth session refusal is an authentication/host-key failure, not an admission refusal")
+    if seconds > 30:
+        raise AssertionError("fifth session refusal was not prompt")
+    return True
 
 
 def wait_session_up(proc, secs, select_mod=None):
@@ -2300,6 +2399,91 @@ class TopologyFixtureWiring(unittest.TestCase):
             observe_audit(lambda: (n.append(1), [self.aud_ev(), self.aud_ev()])[1], self.AUD_USER, self.SINCE, timeout=50, sleep=sleep, clock=clock)
         self.assertEqual(len(n), 1)                                      # ambiguous evidence is never retried
 
+    # ---- operator limit measurement and positive workload (Docker-free)
+    def test_expected_limits_match_the_shipped_settings(self):
+        import importlib.util
+        s = importlib.util.spec_from_file_location("hoss_broker_for_limits", os.path.join(IMG, "hoss_broker.py"))
+        B = importlib.util.module_from_spec(s)
+        s.loader.exec_module(B)
+        self.assertEqual((FRONT_OP_LIMITS["nproc"], FRONT_OP_LIMITS["nofile"]), (str(B.OP_NPROC), str(B.OP_NOFILE)))
+        self.assertEqual((FRONT_TRANSPORT_LIMITS["nproc"], FRONT_TRANSPORT_LIMITS["nofile"]), (str(B.TRANSPORT_NPROC), str(B.TRANSPORT_NOFILE)))
+        self.assertEqual(TRANSPORT_UID, B.TRANSPORT_UID)
+        be = open(os.path.join(IMG, "hoss-backend-entry")).read()
+        self.assertIn("${HOSS_OP_NPROC:-%s}" % BACKEND_OP_LIMITS["nproc"], be)
+        self.assertIn("${HOSS_OP_NOFILE:-%s}" % BACKEND_OP_LIMITS["nofile"], be)
+        self.assertGreaterEqual(WORKLOAD_TASKS, 16)
+        self.assertLess(WORKLOAD_TASKS, int(BACKEND_OP_LIMITS["nproc"]) - 12)
+
+    def test_limits_probe_is_self_scoped_and_reads_only_uid_and_limits(self):
+        compile(LIMITS_PROBE, "probe", "exec")
+        for banned in ("cmdline", "environ", "/fd", "maps", "mem", "listdir('/proc')", 'listdir("/proc")'):
+            self.assertNotIn(banned, LIMITS_PROBE, banned)
+        self.assertIn("kids(1)", LIMITS_PROBE)                               # descendants of the front's PID 1 only
+        self.assertIn("/status", LIMITS_PROBE); self.assertIn("/limits", LIMITS_PROBE)
+
+    def test_parse_limit_rows_is_strict(self):
+        self.assertEqual(parse_limit_rows('[[20001,"80","80","64","64"]]'), [[20001, "80", "80", "64", "64"]])
+        for bad in ("", "[]", "{}", "not json", '[[1,2,3]]', '[["20001","80","80","64","64"]]', '[[20001,"80","80","64","x;id"]]'):
+            with self.assertRaises(AssertionError, msg=bad):
+                parse_limit_rows(bad)
+
+    def test_front_limit_judge_requires_soft_and_hard_for_every_observed_task_and_present_contexts(self):
+        def rows():
+            base = [[20001, "80", "80", "64", "64"], [20001, "80", "80", "64", "64"], [20002, "80", "80", "64", "64"],
+                    [20002, "80", "80", "64", "64"], [19001, "40", "40", "64", "64"], [0, "80", "80", "64", "64"]]
+            return base
+        ok = judge_front_limits(rows(), [20001, 20002])
+        self.assertEqual(ok["20001"], {"tasks": 2, "nproc": ["80", "80"], "nofile": ["64", "64"]})
+        self.assertEqual(sorted(ok), ["19001", "20001", "20002"])
+        for idx, repl in ((0, [20001, "16", "80", "64", "64"]),        # soft lower than hard is not the contract
+                          (1, [20001, "80", "16", "64", "64"]),
+                          (2, [20002, "80", "80", "1024", "1024"]),
+                          (4, [19001, "unlimited", "unlimited", "64", "64"])):
+            r = rows(); r[idx] = repl
+            with self.assertRaises(AssertionError, msg=repl):
+                judge_front_limits(r, [20001, 20002])
+        with self.assertRaises(AssertionError):                       # a missing operator context is a failure, not a pass
+            judge_front_limits([r for r in rows() if r[0] != 20002], [20001, 20002])
+        with self.assertRaises(AssertionError):                       # only the root listener observed
+            judge_front_limits([[0, "80", "80", "64", "64"]], [20001])
+
+    def test_backend_limit_judge_checks_soft_and_hard(self):
+        good = "su=64\nhu=64\nsn=256\nhn=256\n"
+        self.assertEqual(judge_backend_limits(good), {"nproc": ["64", "64"], "nofile": ["256", "256"]})
+        for bad in ("su=16\nhu=64\nsn=256\nhn=256\n", "su=64\nhu=64\nsn=256\n", "su=64\nhu=unlimited\nsn=256\nhn=256\n", ""):
+            with self.assertRaises(AssertionError, msg=bad):
+                judge_backend_limits(bad)
+
+    def test_workload_envelope_and_fifth_refusal_judge(self):
+        a = workload_argv("k", "kh", "10.0.0.1", "alice")
+        self.assertIn("SESSION-UP", a[-1]); self.assertIn(f"-lt {WORKLOAD_TASKS}", a[-1])
+        for t in (0, 15, 41, 500):
+            with self.assertRaises(ValueError):
+                workload_argv("k", "kh", "10.0.0.1", "alice", tasks=t)
+        with self.assertRaises(ValueError):
+            workload_argv("k", "kh", "10.0.0.1", "alice", secs=100000)
+        self.assertTrue(judge_fifth_refused(1, "", 3.0))
+        self.assertTrue(judge_fifth_refused(255, "Connection closed by remote host", 3.0))
+        for rc, err, secs in ((0, "", 1), (124, "", 1), (255, "Permission denied (publickey)", 1), (255, "Host key verification failed", 1), (1, "", 31)):
+            with self.assertRaises(AssertionError):
+                judge_fifth_refused(rc, err, secs)
+
+    def test_limit_and_workload_tests_wiring(self):
+        import inspect
+        self.assertLess(RUNTIME_TESTS.index("test_05_pid_namespaces_per_identity"), RUNTIME_TESTS.index("test_05b_operator_limits_measured_in_admitted_contexts"))
+        self.assertLess(RUNTIME_TESTS.index("test_05c_positive_backend_workload_with_extra_session"), RUNTIME_TESTS.index("test_06_remove_replaces_all_pods_and_retires_uid"))
+        b = inspect.getsource(TopologyRuntime.test_05b_operator_limits_measured_in_admitted_contexts)
+        self.assertIn("judge_front_limits(", b); self.assertIn("judge_backend_limits(", b)
+        self.assertNotIn("docker", b)                                          # no unrelated docker-exec shell stands in for the SSH worker
+        c = inspect.getsource(TopologyRuntime.test_05c_positive_backend_workload_with_extra_session)
+        self.assertLess(c.index("workload_argv"), c.index("range(3)"))        # the workload exists BEFORE the extra sessions open
+        self.assertLess(c.index("judge_fifth_refused("), c.index("slot_reusable_after_reap"))
+        self.assertIn("finally:", c); self.assertIn("kill_sessions(held)", c)
+        for banned in ("range(100", "while True", "stress", "yes >", "xargs"):
+            self.assertNotIn(banned, c)
+        for k in ("operator_limits", "workload"):
+            self.assertIn(k, EVIDENCE_KEYS)
+
     def test_runtime_test_list_matches_methods(self):
         names = sorted(n for n in dir(TopologyRuntime) if n.startswith("test_"))
         self.assertEqual(names, sorted(RUNTIME_TESTS))
@@ -2822,6 +3006,77 @@ class TopologyRuntime(unittest.TestCase):
             self.assertEqual(rc, 0, f"{n} namespace probe failed: " + err[-300:])
             observed[n] = (f"hjb-{n}-{u}", parse_pidns(out))
         self.ev["pid_namespaces"] = check_pidns_boundary(front, bes, control, observed)
+
+    def _open(self, n, argv_fn=session_argv):
+        cls = type(self)
+        p = subprocess.Popen(argv_fn(os.path.join(cls.fx, "keys", n), os.path.join(cls.fx, "known_hosts"), cls.ip, n),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        cls.session_procs.append(p)        # always killed by _cleanup, whatever happens next
+        return p
+
+    def _front_rows(self):
+        fname = list(self.pods("hoss-front", "app=hoss-front"))[0]
+        r = self.kc("exec", "-n", "hoss-front", fname, "--", "python3", "-I", "-c", LIMITS_PROBE, timeout=60)
+        self.assertEqual(r.returncode, 0, "limits probe failed")
+        return parse_limit_rows(r.stdout.decode())
+
+    def test_05b_operator_limits_measured_in_admitted_contexts(self):
+        """MEASURES (does not infer) soft AND hard NPROC/NOFILE of the frontend operator context while real admitted sessions are held:
+        the tasks measured are the sshd post-auth session/sh/client of each operator uid and the broker's transports (uid 19001), found as
+        descendants of the front's PID 1 (read-only fixture probe: uid + two limit lines per task, nothing else). The backend limits are
+        measured by the admitted session's own shell (`ulimit`). No separately started exec shell stands in for the SSH worker."""
+        procs = []
+        try:
+            for n, _u in IDENTITIES:
+                p = self._open(n)
+                procs.append(p)
+                self.assertTrue(wait_session_up(p, 30), f"{n} benign session did not come up")
+            front = judge_front_limits(self._front_rows(), [u for _n, u in IDENTITIES])
+            backend = {}
+            for n, _u in IDENTITIES:
+                rc, out, err = self.ssh(n, "echo su=$(ulimit -Su); echo hu=$(ulimit -Hu); echo sn=$(ulimit -Sn); echo hn=$(ulimit -Hn)")
+                self.assertEqual(rc, 0, f"{n} backend limit probe failed")
+                backend[n] = judge_backend_limits(out)
+        finally:
+            kill_sessions(procs)
+        self.ev["operator_limits"] = {"method": "front: descendants of PID 1, uid+limits lines only; backend: the session's own ulimit",
+                                      "front": front, "backend": backend}
+
+    def test_05c_positive_backend_workload_with_extra_session(self):
+        """One legitimate fixture-owned backend workload (WORKLOAD_TASKS benign bounded sleeps, >= the old front limit 16, far below the
+        backend limit 64) is held while MORE supported sessions are opened: alice reaches exactly four admitted sessions, the fifth is
+        refused promptly, a freed slot is reusable after the old session was reaped, and bob is unaffected. No saturation, no fork storm."""
+        cls = type(self)
+        wl = {"tasks": WORKLOAD_TASKS}
+        held = []
+        try:
+            p0 = self._open("alice", workload_argv)
+            held.append(p0)
+            self.assertTrue(wait_session_up(p0, 60), "workload session did not come up")
+            for i in range(3):                                       # sessions 2..4 are opened AFTER the workload exists
+                p = self._open("alice")
+                held.append(p)
+                self.assertTrue(wait_session_up(p, 30), f"alice session {i + 2} (with workload held) did not come up")
+            wl["admitted_sessions"] = len(held)
+            rows = [r for r in self._front_rows() if r[0] == IDENTITIES[0][1]]
+            wl["front_tasks_alice"] = len(rows)                       # count only (observed, not asserted as a structural bound)
+            self.assertLessEqual(len(rows), 80 - WORKLOAD_TASKS)
+            t0 = time.monotonic()
+            rc, out, err = self.ssh("alice", "true", timeout=40)
+            judge_fifth_refused(rc, err, time.monotonic() - t0)
+            wl["fifth_refused"] = True
+            rc, out, err = self.ssh("bob", "echo uid=$(id -u)")       # a different identity is unaffected by alice's load/cap
+            self.assertEqual((rc, out.strip()), (0, f"uid={IDENTITIES[1][1]}"))
+            wl["other_identity_unaffected"] = True
+            held[1].kill()                                            # end one admitted session; its slot frees only after the reap
+            held[1].wait(10)
+            ok, attempts, _rc, _cat = poll_ssh(lambda: self.ssh("alice", "true"), 60, 2)
+            self.assertTrue(ok, "freed admission slot was not reusable after the session ended")
+            wl["slot_reusable_after_reap"] = True
+            wl["slot_retry_attempts"] = attempts
+        finally:
+            kill_sessions(held)
+        self.ev["workload"] = wl
 
     def test_06_remove_replaces_all_pods_and_retires_uid(self):
         """Removal lifecycle through the supported helper. Prerequisites: tests 01-05 (alice+bob admitted, front enabled and routing)."""
