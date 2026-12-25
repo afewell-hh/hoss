@@ -1341,15 +1341,30 @@ class DualReceiptObserver:
         self.B = broker_module
         self.codes = {broker_module.SUP_OK: "ok", broker_module.SUP_WORKER_FAILED: "failed"}
         self.by_pid, self.s, self.rejected = {}, {}, []
+        self.ambiguous = set()     # pids ever registered more than once: unusable for the rest of this one-shot observation window
 
     def register(self, key, sup_pid):
+        """One-shot: a pid or key may be registered ONCE. A second registration of either (a recycled pid, a re-used key) makes every
+        reservation touching that pid/key invalid for good and the pid binds nothing, so a delayed event of an earlier reservation
+        can never be credited to a later one."""
+        dup_key = key in self.s
+        if sup_pid in self.by_pid or sup_pid in self.ambiguous:
+            for k in ([self.by_pid[sup_pid]] if sup_pid in self.by_pid else []) + [key]:
+                self.s.setdefault(k, {"frame": None, "status": None, "invalid": None})["invalid"] = "ambiguous_pid"
+            self.ambiguous.add(sup_pid)
+            self.by_pid.pop(sup_pid, None)
+            return
+        if dup_key:
+            self.s[key]["invalid"] = "duplicate_key"
+            self.ambiguous.add(sup_pid)
+            return
         self.by_pid[sup_pid] = key
         self.s[key] = {"frame": None, "status": None, "invalid": None}
 
     def feed_frame(self, peer_pid, data, eof):
         key = self.by_pid.get(peer_pid)
         if key is None:
-            self.rejected.append(("unbound_frame", peer_pid))      # a writer that is not an owned supervisor binds to nothing
+            self.rejected.append(("ambiguous_frame" if peer_pid in self.ambiguous else "unbound_frame", peer_pid))
             return
         s = self.s[key]
         if s["frame"] is not None:
@@ -1360,7 +1375,7 @@ class DualReceiptObserver:
     def feed_status(self, sup_pid, wstatus):
         key = self.by_pid.get(sup_pid)
         if key is None:
-            self.rejected.append(("unbound_status", sup_pid))
+            self.rejected.append(("ambiguous_status" if sup_pid in self.ambiguous else "unbound_status", sup_pid))
             return
         s = self.s[key]
         if s["status"] is not None:
@@ -1551,6 +1566,20 @@ class DualResultReceiptPrototype(LibrarySupervisorHandoff):
     def test_lost_supervisor_status_never_completes(self):
         # the owned supervisor is killed while the descendant lives: abnormal status, and no frame was ever written
         res, sup, g, p, ev = self.start("exact")
+
+        def gone():                                                  # absent or an unreaped zombie: no longer running
+            try:
+                return open(f"/proc/{g}/stat").read().rsplit(")", 1)[1].split()[0] == "Z"
+            except (OSError, IndexError):
+                return True
+
+        def force_stop():                                            # failure-path cleanup of ONLY the owned fixture descendant
+            if not gone():
+                try:
+                    os.kill(g, signal.SIGKILL)
+                except OSError:
+                    pass
+        self.addCleanup(force_stop)
         os.kill(sup, signal.SIGKILL)                                 # only the supervisor this broker's collector owns
         self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0), "killed supervisor was not collected")
         st = [e[3] for e in ev if e[0] == "exit"]
@@ -1561,6 +1590,52 @@ class DualResultReceiptPrototype(LibrarySupervisorHandoff):
         self.assertIsNone(self.obs.receipt(res))
         self.assertEqual(self.table.held(), 1)
         p.sendall(b"release\n")                                      # the orphaned descendant exits (alarm lifetime is the backstop)
+        end = time.monotonic() + STEP
+        while not gone() and time.monotonic() < end:
+            self.b.poll(0.02)
+        self.assertTrue(gone(), "owned descendant survived release after supervisor loss")
+
+    def test_duplicate_pid_registration_never_credits_a_later_reservation(self):
+        # synthetic events only: no real PID churn. A's delayed exact frame (peer pid 7) must never complete B (also pid 7).
+        B, mk = self.B, (lambda c: c << 8)
+        a, b = object(), object()
+        o = DualReceiptObserver(B)
+        o.register(a, 7)
+        o.feed_status(7, mk(B.SUP_WORKER_FAILED))
+        o.register(b, 7)                                             # recycled/ambiguous pid
+        o.feed_frame(7, B.SUPERVISOR_FRAME, True)                    # A's delayed frame
+        o.feed_status(7, mk(B.SUP_WORKER_FAILED))                    # B's status
+        self.assertIsNone(o.receipt(b))
+        self.assertIsNone(o.receipt(a))                              # ambiguous for the whole window
+        self.assertTrue(all(r[0] == "ambiguous_frame" or r[0] == "ambiguous_status" for r in o.rejected), o.rejected)
+        # reverse control: A's delayed status after B registered, then frames
+        o = DualReceiptObserver(B)
+        o.register(a, 7)
+        o.feed_frame(7, B.SUPERVISOR_FRAME, True)
+        o.register(b, 7)
+        o.feed_status(7, mk(B.SUP_WORKER_FAILED))                    # A's delayed status
+        o.feed_frame(7, B.SUPERVISOR_FRAME, True)                    # B's frame
+        self.assertIsNone(o.receipt(a))
+        self.assertIsNone(o.receipt(b))
+        # a third registration of the same pid stays ambiguous
+        o.register(object(), 7)
+        o.feed_status(7, mk(B.SUP_OK))
+        o.feed_frame(7, B.SUPERVISOR_FRAME, True)
+        self.assertIsNone(o.receipt(a)); self.assertIsNone(o.receipt(b))
+        # duplicate KEY with a different pid also invalidates, and does not disturb an unrelated reservation
+        o = DualReceiptObserver(B)
+        c = object()
+        o.register(a, 7); o.register(a, 8); o.register(c, 9)
+        for pid in (7, 8, 9):
+            o.feed_frame(pid, B.SUPERVISOR_FRAME, True); o.feed_status(pid, mk(B.SUP_WORKER_FAILED))
+        self.assertIsNone(o.receipt(a))
+        self.assertEqual(o.receipt(c), {"cleanup": "complete", "worker": "failed"})   # legitimate distinct reservation unaffected
+        # legitimate single registrations still work in both orders (also covered by test_frame_then_status/test_status_then_frame)
+        for first in ("frame", "status"):
+            o = DualReceiptObserver(B); o.register(a, 7)
+            fs = {"frame": lambda: o.feed_frame(7, B.SUPERVISOR_FRAME, True), "status": lambda: o.feed_status(7, mk(B.SUP_WORKER_FAILED))}
+            fs[first](); fs["status" if first == "frame" else "frame"]()
+            self.assertEqual(o.receipt(a), {"cleanup": "complete", "worker": "failed"})
 
     def test_mismatched_writer_or_reservation_never_binds(self):
         res, sup, g, p, ev = self.start("exact")
