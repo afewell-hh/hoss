@@ -857,9 +857,12 @@ class _Child:
 
 class Broker:
     def __init__(self, sock_path, argv_for, allowed, getpeer=peer_uid, min_uid=MIN_UID, grace=GRACE, confine=None,
-                 reap_orphans=False, per_peer=MAX_PER_PEER, identities=MAX_IDENTITIES, listener=None, collector=None):
+                 reap_orphans=False, per_peer=MAX_PER_PEER, identities=MAX_IDENTITIES, listener=None, collector=None,
+                 stream_listener=None, stream_starter=None):
         """argv_for(uid, cmd, tty) -> fixed transport argv; allowed(uid) -> bool (the control-owned route table);
-        confine=(uid, gid) drops to the dedicated transport identity before exec (None in library tests)."""
+        confine=(uid, gid) drops to the dedicated transport identity before exec (None in library tests).
+        stream_listener / stream_starter: OPTIONAL, DISABLED by default, no production caller. See _stream_attach."""
+        self._stream, self._stream_starter, self._stream_prev = None, None, None   # set first: every later path tolerates a partial build
         self.argv_for, self.allowed, self.getpeer, self.min_uid, self.grace = argv_for, allowed, getpeer, min_uid, grace
         self.confine, self.reap_orphans = confine, reap_orphans
         if collector is not None and type(collector) is not SupervisorCollector:
@@ -872,11 +875,94 @@ class Broker:
         self._stop = False
         self.aux = None                 # optional supervised trusted child (the frontend authentication sshd)
         self.pid = os.getpid()
-        if listener is None:
+        made = listener is None
+        if made:
             listener = self._listen(sock_path)
         self.listener = listener
-        self.listener.setblocking(False)
-        self.sel.register(self.listener, selectors.EVENT_READ, ("accept", None))
+        try:
+            self.listener.setblocking(False)
+            self.sel.register(self.listener, selectors.EVENT_READ, ("accept", None))
+            if stream_listener is not None or stream_starter is not None:
+                self._stream_attach(stream_listener, stream_starter)
+        except BaseException:
+            # construction failed: leave NO registration behind; close only what this constructor created (the caller keeps its sockets)
+            try:
+                self.sel.close()
+            except Exception:
+                pass
+            if made:
+                try:
+                    listener.close()
+                except OSError:
+                    pass
+            raise
+
+    def _stream_attach(self, s, starter):
+        """Connect an OPTIONAL, already-listening, private AF_UNIX stream socket to poll(). The library never binds or listens, never
+        closes the socket (the CALLER owns it, also on stop/shutdown/errors/construction failure) and never queues: at most ONE accept per
+        poll() goes straight to handoff_connection(conn, starter). Requires an explicit SupervisorCollector. The relay listener is a
+        different socket (same object or same underlying descriptor/inode is refused) and is unchanged."""
+        if self.collector is None:
+            raise ValueError("a stream listener requires an explicit SupervisorCollector")
+        if not callable(starter):
+            raise TypeError("stream_starter must be callable: starter(res, conn, report)")
+        if not isinstance(s, socket.socket) or s.family != socket.AF_UNIX or s.type != socket.SOCK_STREAM:
+            raise TypeError("stream_listener must be an AF_UNIX SOCK_STREAM socket")
+        if s.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1:
+            raise ValueError("stream_listener must already be listening (the library never binds or listens)")
+        if s is self.listener or s.fileno() == self.listener.fileno():
+            raise ValueError("stream_listener must be distinct from the relay listener")
+        a, b = os.fstat(s.fileno()), os.fstat(self.listener.fileno())
+        if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+            raise ValueError("stream_listener must not be a duplicate descriptor of the relay listener")
+        prev = s.gettimeout()
+        try:
+            s.setblocking(False)
+            self.sel.register(s, selectors.EVENT_READ, ("stream", None))
+        except BaseException:
+            try:
+                self.sel.unregister(s)
+            except (KeyError, ValueError, OSError):
+                pass
+            try:
+                s.settimeout(prev)
+            except OSError:
+                pass
+            raise
+        self._stream, self._stream_starter, self._stream_prev = s, starter, prev
+
+    def _stream_detach(self):
+        """Stop watching the stream listener (idempotent). Never closes it; restores its previous blocking mode when still possible."""
+        s = self._stream
+        if s is None:
+            return
+        self._stream = None
+        try:
+            self.sel.unregister(s)
+        except (KeyError, ValueError, OSError):
+            pass
+        try:
+            s.settimeout(self._stream_prev)
+        except OSError:
+            pass
+
+    def _stream_accept(self):
+        """At most one accept per poll. Transient conditions return; any other accept error detaches the stream intake (level-triggered
+        readiness would otherwise spin) while relay and report collection continue."""
+        s = self._stream
+        if s is None or self._stop or getattr(self, "_shut", False):
+            self._stream_detach()
+            return
+        try:
+            conn, _ = s.accept()
+        except (BlockingIOError, InterruptedError, ConnectionAbortedError):
+            return
+        except OSError:
+            sys.stderr.write("hoss-broker: stream accept failed; stream intake detached\n")
+            self._stream_detach()
+            return
+        # reservation happens inside handoff_connection BEFORE the starter; it closes `conn` on every outcome
+        self.handoff_connection(conn, self._stream_starter)
 
     @staticmethod
     def _listen(path):
@@ -1228,10 +1314,14 @@ class Broker:
                     self._stop = True
 
     def poll(self, timeout=0.1):
+        if self._stream is not None and (self._stop or getattr(self, "_shut", False)):
+            self._stream_detach()       # stop is a plain flag (signal-safe); it is observed here, before any blocking select
         for key, _ in self.sel.select(timeout):
             kind, rec = key.data
             if kind == "accept":
                 self._accept()
+            elif kind == "stream":
+                self._stream_accept()
             elif kind == "pending":
                 self._request(key.fileobj)
             elif kind == "report":
@@ -1262,6 +1352,7 @@ class Broker:
     def shutdown(self, deadline=None):
         """Stop accepting, terminate ONLY owned process groups, escalate, wait for every owned child, then forget them."""
         self._shut = True               # no further handoff_connection may start a supervisor
+        self._stream_detach()           # optional stream intake: unregistered, never closed (caller-owned)
         conflicts = self._conflicts()
         if conflicts:
             sys.stderr.write("hoss-broker: ambiguous child ownership; not signalling or waiting on it\n")

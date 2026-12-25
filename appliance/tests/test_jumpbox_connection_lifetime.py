@@ -1326,6 +1326,267 @@ class LibrarySupervisorHandoff(unittest.TestCase):
         self.assertIsNotNone(res.poisoned)
 
 
+class _ScriptedAccept(socket.socket):
+    """Scoped test listener: accept() first raises the scripted errors (one per call), then behaves normally."""
+
+    script = ()
+
+    def accept(self):
+        if self.script:
+            e, self.script = self.script[0], self.script[1:]
+            raise e
+        return super().accept()
+
+
+@unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER and /proc/self/fd are Linux primitives")
+class StreamIntakeThroughPoll(unittest.TestCase):
+    """OPTIONAL stream intake (disabled library feature, no production caller): an explicitly injected, already-listening private AF_UNIX
+    socket + trusted starter wired into the REAL Broker.poll(). The test (never the library) binds/listens private sockets in a temporary
+    directory. Benign workers only; capacity is an explicit small test value; every wait is bounded. FIXTURE proof, not runtime acceptance."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.B = _load_broker()
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp(prefix="hossst-")
+        self.socks, self.peers, self.brokers, self.calls = [], [], [], []
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        import shutil
+        for b in self.brokers:
+            b._stream_detach()                      # close stream intake BEFORE draining: nothing new may start during teardown
+        for p in self.peers:
+            p.close()                               # EOF releases every grandchild; their alarm lifetime is the backstop
+        left = 0
+        for b in self.brokers:
+            end = time.monotonic() + STEP
+            while b.collector.pending() and time.monotonic() < end:
+                b.poll(0.02)
+            for pid in b.collector.pids():
+                try:
+                    os.kill(pid, signal.SIGKILL)    # only supervisors this broker's collector still owns
+                except ProcessLookupError:
+                    pass
+            end = time.monotonic() + STEP
+            while b.collector.pending() and time.monotonic() < end:
+                b.poll(0.02)
+            left += b.collector.pending()
+            b._report_close_all()
+        for s in self.socks:
+            s.close()
+        for b in self.brokers:
+            b.sel.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+        self.assertEqual(left, 0, "a supervisor was not collected")
+
+    def lsock(self, name, cls=socket.socket):
+        s = cls(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socks.append(s)
+        s.bind(os.path.join(self.dir, name))
+        s.listen(8)
+        return s
+
+    def starter(self, mode="ok"):
+        inner = self.B.make_supervisor_spawn(_lib_worker(mode))
+
+        def spawn(res, conn, report):
+            self.calls.append(self.table.held())    # held count AT starter time: the reservation must already exist
+            return inner(res, conn, report)
+        return spawn
+
+    def mk(self, cap, mode="ok", stream=None, **kw):
+        self.table = self.B.ConnectionReservations(cap)
+        self.relay = self.lsock("relay")
+        self.stream = stream if stream is not None else self.lsock("stream")
+        self.b = self.B.Broker("unused", None, None, listener=self.relay, collector=self.B.SupervisorCollector(self.table),
+                               stream_listener=self.stream, stream_starter=self.starter(mode), **kw)
+        self.brokers.append(self.b)
+        return self.b
+
+    def connect(self, name="stream"):
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.connect(os.path.join(self.dir, name))
+        self.peers.append(c)
+        return c
+
+    def pump(self, cond, timeout=2 * STEP):
+        end = time.monotonic() + timeout
+        while not cond():
+            if time.monotonic() >= end:
+                return False
+            self.b.poll(0.02)
+        return True
+
+    # -- construction -----------------------------------------------------------------------------------------------------------------
+    def test_invalid_arguments_are_refused_and_leave_caller_sockets_untouched(self):
+        t = self.B.ConnectionReservations(1)
+        relay, stream = self.lsock("relay"), self.lsock("stream")
+        col = self.B.SupervisorCollector(t)
+        st = lambda *a: None
+        plain = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socks.append(plain)
+        dup = socket.socket(fileno=os.dup(relay.fileno()))
+        self.socks.append(dup)
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socks.append(tcp)
+        cases = [
+            (dict(collector=None, stream_listener=stream, stream_starter=st), ValueError),        # collector is required
+            (dict(collector=col, stream_listener=stream, stream_starter=None), TypeError),
+            (dict(collector=col, stream_listener=stream, stream_starter="x"), TypeError),
+            (dict(collector=col, stream_listener=None, stream_starter=st), TypeError),
+            (dict(collector=col, stream_listener=plain, stream_starter=st), ValueError),          # not listening: the library never listens
+            (dict(collector=col, stream_listener=tcp, stream_starter=st), TypeError),
+            (dict(collector=col, stream_listener=relay, stream_starter=st), ValueError),          # same object as the relay listener
+            (dict(collector=col, stream_listener=dup, stream_starter=st), ValueError),            # duplicate descriptor of the relay listener
+        ]
+        for kw, exc in cases:
+            with self.subTest(kw=sorted(k for k, v in kw.items() if v is not None)):
+                before = relay.fileno()
+                with self.assertRaises(exc):
+                    self.B.Broker("unused", None, None, listener=relay, **kw)
+                self.assertEqual(relay.fileno(), before)         # caller ownership: never closed
+                self.assertNotEqual(stream.fileno(), -1)
+        self.assertIsNone(plain.getsockname() or None)           # never bound by the library
+
+    def test_registration_failure_leaves_no_registration_and_keeps_caller_sockets_open(self):
+        import selectors
+        t = self.B.ConnectionReservations(1)
+        relay, stream = self.lsock("relay"), self.lsock("stream")
+        stream.settimeout(3.0)
+        orig, n = selectors.DefaultSelector.register, [0]
+
+        def second_fails(self_, fileobj, *a, **k):
+            n[0] += 1
+            if n[0] == 2:
+                raise OSError(errno.ENOMEM, "register")
+            return orig(self_, fileobj, *a, **k)
+        closed = []
+        orig_close = selectors.DefaultSelector.close
+
+        def spy_close(self_):
+            closed.append(1)
+            return orig_close(self_)
+        with mock.patch.object(selectors.DefaultSelector, "register", second_fails), \
+                mock.patch.object(selectors.DefaultSelector, "close", spy_close):
+            with self.assertRaises(OSError):
+                self.B.Broker("unused", None, None, listener=relay, collector=self.B.SupervisorCollector(t),
+                              stream_listener=stream, stream_starter=lambda *a: None)
+        self.assertEqual(closed, [1])                            # the half-built selector is gone: no stale events
+        self.assertNotEqual(stream.fileno(), -1)
+        self.assertNotEqual(relay.fileno(), -1)
+        self.assertEqual(stream.gettimeout(), 3.0)               # caller's blocking mode restored
+
+    # -- admission, capacity, progress ------------------------------------------------------------------------------------------------
+    def test_admission_before_starter_refusal_without_starter_and_reuse_after_full_evidence(self):
+        self.mk(1)
+        c1 = self.connect()
+        ln1 = Lines(c1.fileno())
+        self.assertTrue(self.pump(lambda: len(self.calls) == 1), "no handoff")
+        self.assertEqual(self.calls, [1])                        # the reservation was already held when the starter ran
+        m1, m2 = ln1.get(STEP), ln1.get(STEP)
+        self.assertIsInstance(m1, dict, m1)
+        self.assertIsInstance(m2, dict, m2)
+        sup, g = self.b.collector.pids()[0], m2["gpid"]
+        # at capacity while the descendant lives: refused WITHOUT starting anything; peer sees EOF
+        c2 = self.connect()
+        self.assertTrue(self.pump(lambda: Lines(c2.fileno()).get(0.05) == "eof", 2 * STEP))
+        self.assertEqual(self.calls, [1])
+        # relay activity continues through the same poll() while the stream slot is held
+        rc = self.connect("relay")
+        rc.sendall(b"x")
+        rc.shutdown(socket.SHUT_WR)
+        self.assertTrue(self.pump(lambda: len(self.b.pending) == 1), "relay connection was not accepted during stream processing")
+        self.assertTrue(self.pump(lambda: len(self.b.pending) == 0), "relay request was not resolved")
+        self.assertEqual(self.calls, [1])
+        self.assertEqual(self.table.held(), 1)
+        self.assertEqual(self.b.collector.pending(), 1)          # the supervisor is still running: live descendant
+        # reuse only after the complete evidence (clean frame + exact reap) once the descendant ends
+        c1.sendall(b"release\n")
+        self.assertTrue(self.pump(lambda: self.table.held() == 0), "slot never freed")
+        self.assertEqual(self.b.collector.pending(), 0)
+        c3 = self.connect()
+        self.assertTrue(self.pump(lambda: len(self.calls) == 2), "reuse after evidence failed")
+        self.assertEqual(self.calls, [1, 1])
+
+    def test_at_most_one_accept_per_poll(self):
+        self.mk(2)
+        self.connect(), self.connect()
+        time.sleep(0)                                            # connections are queued synchronously by connect(); no wait needed
+        self.b.poll(STEP)
+        self.assertEqual(len(self.calls), 1)
+        self.b.poll(STEP)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_transient_accept_errors_keep_the_intake_attached(self):
+        s = self.lsock("stream", _ScriptedAccept)
+        s.script = (BlockingIOError(), InterruptedError(), ConnectionAbortedError())
+        self.mk(1, stream=s)
+        self.connect()
+        for _ in range(3):
+            self.b.poll(STEP)
+            self.assertIs(self.b._stream, s)
+            self.assertEqual(self.calls, [])
+        self.assertTrue(self.pump(lambda: len(self.calls) == 1))
+
+    def test_fatal_accept_error_detaches_only_the_stream_and_relay_continues(self):
+        s = self.lsock("stream", _ScriptedAccept)
+        s.script = (OSError(errno.EBADF, "accept"),)
+        self.mk(1, stream=s)
+        self.connect()
+        self.b.poll(STEP)
+        self.assertIsNone(self.b._stream)
+        self.assertNotIn(s, [k.fileobj for k in self.b.sel.get_map().values()])    # no stale registration: no busy loop
+        self.assertNotEqual(s.fileno(), -1)                      # caller-owned: not closed
+        t0 = time.monotonic()
+        self.b.poll(0.05)
+        self.assertEqual(self.calls, [])
+        rc = self.connect("relay")
+        rc.sendall(b"x")
+        rc.shutdown(socket.SHUT_WR)
+        self.assertTrue(self.pump(lambda: len(self.b.pending) == 1))
+        self.assertTrue(self.pump(lambda: len(self.b.pending) == 0))
+
+    # -- stop / shutdown --------------------------------------------------------------------------------------------------------------
+    def test_stop_with_idle_listener_is_observed_before_any_accept(self):
+        self.mk(1)
+        self.b.stop()
+        self.b.poll(0)
+        self.assertIsNone(self.b._stream)
+        self.connect()
+        self.b.poll(0.05)
+        self.assertEqual(self.calls, [])                         # no worker is ever started after stop
+        self.assertNotEqual(self.stream.fileno(), -1)
+
+    def test_stop_set_while_connection_is_ready_starts_nothing(self):
+        self.mk(1)
+        self.connect()
+        self.b.stop()                                            # flag only; the ready stream event must not start a worker
+        self.b.poll(STEP)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.table.held(), 0)
+
+    def test_shutdown_detaches_without_closing_and_starts_nothing(self):
+        self.mk(1)
+        self.b.shutdown(deadline=0.5)
+        self.assertIsNone(self.b._stream)
+        self.assertNotEqual(self.stream.fileno(), -1)            # relay listener is closed by shutdown, the caller's stream socket is not
+        self.connect()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.table.held(), 0)
+
+    def test_default_broker_is_unchanged(self):
+        t = self.B.ConnectionReservations(1)
+        relay = self.lsock("relay")
+        b = self.B.Broker("unused", None, None, listener=relay, collector=self.B.SupervisorCollector(t))
+        self.brokers.append(b)
+        self.assertIsNone(b._stream)
+        self.assertEqual([k.data[0] for k in b.sel.get_map().values()], ["accept"])
+        b.poll(0)
+
+
 class SupervisorDeadlineIsolated(unittest.TestCase):
     """Pure-double tests of the supervisor's deadline logic: no real children, signals, descriptors or subreaper are touched."""
 
