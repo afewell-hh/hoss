@@ -728,8 +728,8 @@ class InetdFixtureLogic(unittest.TestCase):
         import signal
         I, wsf, inst, prod = self._ws_env()
         inst._DG_N = 3
-        cases = [("zero", 0), ("one", 1 << 8), ("exit255", 255 << 8), ("other_nonzero", 7 << 8), ("sig_pipe", signal.SIGPIPE),
-                 ("sig_term", signal.SIGTERM), ("sig_other", signal.SIGKILL), ("sig_pipe", signal.SIGPIPE | 0x80),   # core-dump flag set
+        cases = [("zero", 0), ("one", 1 << 8), ("exit255", 255 << 8), ("other_nonzero", 7 << 8), ("sig_pipe", int(signal.SIGPIPE)),
+                 ("sig_term", int(signal.SIGTERM)), ("sig_other", int(signal.SIGKILL)), ("sig_pipe", signal.SIGPIPE | 0x80),   # core-dump flag set
                  ("invalid", 0x137f)]                                                                                  # stopped, neither exited nor signaled
         self.assertEqual(sorted({b for b, _ in cases}), sorted(set(I.WS_BINS) - {"missing"}))
         for want, st in cases:
