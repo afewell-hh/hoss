@@ -844,13 +844,36 @@ declare -F uc >/dev/null || uc() { env -u KUBECONFIG timeout -k 5 "${HOSS_KC_TIM
 # ---- local ELAPSED validation cap (plan §4.5). One window of VALIDATE_WAIT seconds per gate: every call is clamped to the time left (a
 # wedged call is stopped by the timeout that owns it), every retry sleep is clamped, and a call that finishes AFTER the deadline is rejected
 # even if it succeeded. VALIDATE_WAIT=0 keeps the fixture semantics: exactly one unclamped attempt. This is NOT the global pass watchdog.
-vnow_ms() { local e=${EPOCHREALTIME:-}; if [ -n "$e" ]; then e=${e/[.,]/}; echo $((e / 1000)); else echo $(($(date +%s%N) / 1000000)); fi; }
-vcap_begin() {   # private_dir : output scratch (may hold credential JSON; created 0600 by umask 077, always removed)
-  V_DIR=$1; V_CAP=$VALIDATE_WAIT; V_END=$(($(vnow_ms) + VALIDATE_WAIT * 1000))
+VCLK_BAD=9000000000000000   # sentinel printed when the clock cannot be read (far beyond any real ms epoch)
+vnow_ms() {   # never fails the caller: an unreadable/non-numeric clock yields the sentinel, which every user treats as "deadline passed"
+  local e=${EPOCHREALTIME:-}
+  if [ -n "$e" ]; then e=${e/[.,]/}; [[ $e =~ ^[0-9]+$ ]] && { echo $((10#$e / 1000)); return 0; }; fi
+  e=$(date +%s%N 2>/dev/null) || e=
+  if [[ $e =~ ^[0-9]{10,}$ ]]; then echo $((10#$e / 1000000)); else echo "$VCLK_BAD"; fi
 }
-vcap_more() { [ "$V_CAP" -gt 0 ] && [ "$(vnow_ms)" -lt "$V_END" ]; }   # another attempt is allowed (never with a zero wait)
-vcap_sleep() {   # <= 1 s, never past the deadline
-  local l=$((V_END - $(vnow_ms))); [ "$l" -gt 0 ] || return 0; [ "$l" -le 1000 ] || l=1000
+# A failed clock read LATCHES the window as expired in a file under V_DIR (a plain variable would be lost inside command substitutions such
+# as vcap_call's), so the clock coming back later can never revive the original deadline and permit another attempt. Fail closed.
+vclk_latch() { : > "$V_DIR/.clockbad" 2>/dev/null; return 0; }
+vclk_bad() { [ -e "$V_DIR/.clockbad" ]; }
+vcap_now() {   # prints a valid ms time; returns 1 (and latches) when the clock is unreadable
+  local n; n=$(vnow_ms)
+  if [ "$n" -ge "$VCLK_BAD" ]; then vclk_latch; return 1; fi
+  echo "$n"
+}
+vcap_begin() {   # private_dir : output scratch (may hold credential JSON; created 0600 by umask 077, always removed)
+  local n
+  V_DIR=$1; V_CAP=$VALIDATE_WAIT; rm -f "$V_DIR/.clockbad" 2>/dev/null
+  if [ "$V_CAP" -gt 0 ]; then
+    if n=$(vcap_now); then V_END=$((n + VALIDATE_WAIT * 1000)); else V_END=0; vclk_latch; fi   # unreadable clock: window already expired
+  else V_END=0; fi
+}
+vcap_more() {   # another attempt is allowed (never with a zero wait, never after a clock failure)
+  local n; [ "$V_CAP" -gt 0 ] || return 1; vclk_bad && return 1
+  n=$(vcap_now) || return 1; [ "$n" -lt "$V_END" ]
+}
+vcap_sleep() {   # <= 1 s, never past the deadline; no sleep once the clock has failed
+  local n l; vclk_bad && return 0; n=$(vcap_now) || return 0
+  l=$((V_END - n)); [ "$l" -gt 0 ] || return 0; [ "$l" -le 1000 ] || l=1000
   sleep "$(printf '%d.%03d' $((l / 1000)) $((l % 1000)))"
 }
 # Run a command with stdout captured; 124 = cap hit (or finished late: output discarded). stdout is re-emitted only for an in-time result.
@@ -867,12 +890,14 @@ vcap_call() {   # cmd...
     fr=${BASH_REMATCH[3]}000; kms=$((10#${BASH_REMATCH[1]} * 1000 + 10#${fr:0:3}))
   else kms=0; fi
   [ "$kms" -gt 0 ] || { tlog "HOSS_KC_TIMEOUT='$k' is not a positive number of seconds; refusing (no silent default)"; return 1; }
-  left=$((V_END - $(vnow_ms))); [ "$left" -gt 0 ] || return 124
+  vclk_bad && return 124
+  left=$(vcap_now) || return 124
+  left=$((V_END - left)); [ "$left" -gt 0 ] || return 124
   [ "$left" -lt "$kms" ] || left=$kms           # min(remaining window, K) in ms; never exceeds K, fractional values preserved
   t=$(printf '%d.%03d' $((left / 1000)) $((left % 1000)))
   f=$(mktemp "$V_DIR/.v-XXXXXX") || return 1
   HOSS_KC_TIMEOUT=$t "$@" >"$f" 2>/dev/null 9>&-; rc=$?
-  if [ "$(vnow_ms)" -gt "$V_END" ]; then rm -f "$f"; return 124; fi
+  if vclk_bad || ! fr=$(vcap_now) || [ "$fr" -gt "$V_END" ]; then rm -f "$f"; return 124; fi
   cat "$f"; rm -f "$f"; return $rc
 }
 

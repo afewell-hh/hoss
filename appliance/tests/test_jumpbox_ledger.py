@@ -3360,6 +3360,50 @@ class ValidationCapProduction(unittest.TestCase):
             time.sleep(0.1)
         return False
 
+    CLOCK = ('eval "$(declare -f vnow_ms | sed "1s/^vnow_ms/real_vnow_ms/")"\n'
+             'vnow_ms() { if [ -e "$FAKE/down" ]; then echo "$VCLK_BAD"; else real_vnow_ms; fi; }\n')
+
+    def test_transient_clock_loss_latches_expiry_and_cannot_permit_a_retry(self):
+        # local fixture only: the clock function is made unreadable via a flag file; system time is never touched
+        body = (self.CLOCK +
+                'vcap_more; echo "more0=$?"\n'
+                'touch "$FAKE/down"; vcap_more; echo "more_down=$?"\n'
+                'rm -f "$FAKE/down"\n'                                   # clock recovers: the window must stay expired
+                'vcap_more; echo "more_after=$?"\n'
+                'vcap_sleep; echo "sleep_rc=$?"\n'
+                'o=$(vcap_call kc get x); echo "call_rc=$?"\n')
+        r, dt = self.run_v(body, wait="30")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("more0=0", r.stdout)
+        self.assertIn("more_down=1", r.stdout)
+        self.assertIn("more_after=1", r.stdout)                         # recovery did not revive the deadline
+        self.assertIn("call_rc=124", r.stdout)
+        self.assertLess(dt, 5)                                          # no sleep through the original 30 s window
+        self.assertEqual(self.pids("stub.pids"), [])                    # no attempt reached the production client after the loss
+        # loss inside a command substitution (vcap_call) must also latch: variables would be lost there, the file latch is not
+        for f in os.listdir(self.scr):
+            os.unlink(os.path.join(self.scr, f))
+        body = (self.CLOCK +
+                'o=$(touch "$FAKE/down"; vcap_call kc get x; echo "in_rc=$?")\n'
+                'rm -f "$FAKE/down"\n'
+                'vcap_more; echo "more_after=$?"\n'
+                'o=$(vcap_call kc get x); echo "call_after=$?"\n')
+        r, dt = self.run_v(body, wait="30")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("more_after=1", r.stdout)
+        self.assertIn("call_after=124", r.stdout)
+        self.assertEqual(self.pids("stub.pids"), [])
+
+    def test_clock_unreadable_at_begin_is_an_expired_window(self):
+        os.makedirs(os.path.join(self.fake), exist_ok=True)
+        open(os.path.join(self.fake, "down"), "w").close()
+        body = (self.CLOCK + 'vcap_begin "' + self.scr + '"; vcap_more; echo "more=$?"\n'
+                'rm -f "$FAKE/down"; vcap_more; echo "more_after=$?"\n')
+        r, dt = self.run_v(body, wait="30")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("more=1", r.stdout)
+        self.assertIn("more_after=1", r.stdout)
+
     def test_slow_call_is_bounded_owned_work_gone_bystander_untouched_no_leftovers(self):
         for fn in ("kc get x", "uc get nodes"):
             with self.subTest(fn):
