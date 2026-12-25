@@ -789,6 +789,7 @@ class InetdFixtureLogic(unittest.TestCase):
                 self.assertLess(_t.monotonic() - t0, 12)
 
     def test_bounded_tail_kills_and_reaps_and_survives_stream_failure(self):
+        import types
         from unittest import mock
         I = self.rt()
         made = []
@@ -798,10 +799,14 @@ class InetdFixtureLogic(unittest.TestCase):
             p = real(*a, **k)
             made.append(p)
             return p
+        bad = mock.Mock(side_effect=OSError("SECRETKEY /var/run/x"))
         with mock.patch.object(I.subprocess, "Popen", spy):
             self.assertIsNone(I.bounded_log_tail(self.child("import time; time.sleep(60)"), deadline=1.0))
-            with mock.patch.object(I.os, "read", side_effect=OSError("SECRETKEY /var/run/x")):
-                self.assertIsNone(I.bounded_log_tail(self.child("import time; time.sleep(60)"), deadline=5.0))
+            # Patch only the module's `os` name with a namespace whose read() fails, and only around the second call, so
+            # subprocess's own startup (which uses the real os) is untouched. The child emits output so the collector read really fires.
+            with mock.patch.object(I, "os", types.SimpleNamespace(read=bad)):
+                self.assertIsNone(I.bounded_log_tail(self.child("import time; print(1, flush=True); time.sleep(10)"), deadline=5.0))
+        bad.assert_called_once()
         self.assertEqual(len(made), 2)
         for p in made:
             self.assertIsNotNone(p.returncode)                               # reaped, not left running
