@@ -1976,6 +1976,102 @@ for _n in dir(StreamIntakeThroughPoll):                              # only this
         setattr(StdioAdapterThroughPoll, _n, None)
 
 
+@unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER and /proc/self/fd are Linux primitives")
+class CandidateInetdStarterThroughPoll(StreamIntakeThroughPoll):
+    """The ACTUAL object returned by B._candidate_inetd_starter() (default limits, fixed sshd argv/env) behind the real Broker.poll(),
+    stream intake, reservation, supervisor, worker setup, report channel and collector. No sshd is ever executed: a fail-closed test-only
+    os.execve recorder is installed BEFORE the factory is constructed and never delegates to any real exec. FIXTURE proof only: no
+    inetd compatibility, idle policy, UID or 8x4<=224 claim."""
+
+    def install_recorder(self, mode):
+        """Patch os.execve (before factory construction) with a recorder. In the forked worker it writes an atomic receipt of what the
+        worker is about to exec plus its CURRENT NPROC/NOFILE/CORE pairs, then either _exit(0) ('ok') or raises ENOENT ('enoent').
+        In the parent it must never run; any call there fails closed."""
+        import resource
+        B, receipt, parent = self.B, os.path.join(self.dir, "exec.receipt.json"), os.getpid()
+        self.receipt = receipt
+        kinds = (resource.RLIMIT_NPROC, resource.RLIMIT_NOFILE, resource.RLIMIT_CORE)
+
+        def recorder(path, argv, env):
+            if os.getpid() == parent:
+                raise AssertionError("execve recorder reached in the parent process")
+            body = {"path": path, "argv": list(argv), "env": dict(env), "rl": [list(resource.getrlimit(k)) for k in kinds]}
+            tmp = receipt + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(body, f)
+            os.replace(tmp, receipt)                         # atomic: the parent never sees a partial receipt
+            if mode == "ok":
+                os._exit(0)                                  # simulated success: never a real exec
+            raise OSError(errno.ENOENT, "synthetic exec failure")
+        self.real_execve = os.execve
+        self.recorder = recorder
+        patcher = mock.patch.object(B.os, "execve", recorder)
+        patcher.start()                                      # the caller's try/finally restores it (stopped exactly once)
+        return patcher
+
+    def run_candidate(self, mode):
+        B = self.B
+        patcher = self.install_recorder(mode)
+        try:
+            self.assertIs(B.os.execve, self.recorder)        # guard is in place before the factory is built and before any start
+            self._inner = B._candidate_inetd_starter()       # the actual returned object, not a hand-built worker
+            self.mk(1)
+            peer = self.connect()
+            self.assertTrue(self.pump(lambda: len(self.calls) == 1), "no handoff")
+            self.assertEqual(self.calls, [1])                # reservation already held when the starter ran
+            self.assertTrue(self.pump(lambda: os.path.exists(self.receipt)), "worker never reached the exec recorder")
+        finally:
+            patcher.stop()
+        self.assertIs(os.execve, self.real_execve)           # restored in the parent
+        with open(self.receipt) as f:
+            got = json.load(f)
+        B = self.B
+        self.assertEqual(got["path"], "/usr/sbin/sshd")
+        self.assertEqual(got["argv"], ["/usr/sbin/sshd", "-i", "-e", "-f", B.FRONT_SSHD_CONFIG])
+        self.assertEqual(got["env"], {"PATH": "/usr/bin:/bin", "LANG": "C"})
+        n, f_ = B.OP_NPROC, B.OP_NOFILE
+        self.assertEqual(got["rl"], [[n, n], [f_, f_], [0, 0]])   # default pairs, observed in the disposable worker only
+        return peer
+
+    def settle(self):
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0), "supervisor was not collected")
+        self.b._stream_detach()
+        self.b._report_close_all()
+        for _ in range(5):
+            self.b.poll(0.02)
+        return self.table.held()
+
+    def starter(self, mode="ok"):
+        inner = self._inner
+
+        def spawn(res, conn, report):
+            self.calls.append(self.table.held())
+            return inner(res, conn, report)
+        return spawn
+
+    def test_actual_candidate_success_releases_only_after_clean_terminal_report_and_reap(self):
+        import resource
+        kinds = (resource.RLIMIT_NPROC, resource.RLIMIT_NOFILE, resource.RLIMIT_CORE)
+        before = [resource.getrlimit(r) for r in kinds]
+        peer = self.run_candidate("ok")
+        self.assertTrue(self.pump(lambda: self.table.held() == 0), "slot not released after clean terminal report + reap")
+        self.assertEqual(self.b.collector.pending(), 0)      # released only once the supervisor was collected
+        peer.settimeout(STEP)
+        self.assertEqual(peer.recv(64), b"")                 # worker exited: EOF, nothing else on the stream
+        self.assertEqual([resource.getrlimit(r) for r in kinds], before)   # parent limit pairs untouched
+
+    def test_actual_candidate_exec_enoent_keeps_slot_held_after_collection_and_cleanup(self):
+        peer = self.run_candidate("enoent")                  # receipt proves the worker really reached exec before failing
+        self.assertEqual(self.settle(), 1)                   # reaped and cleaned up, failed worker: capacity stays held
+        peer.settimeout(STEP)
+        self.assertEqual(peer.recv(64), b"")
+
+
+for _n in dir(StreamIntakeThroughPoll):                              # only this class's own tests: do not re-run the inherited intake suite
+    if _n.startswith("test") and _n not in CandidateInetdStarterThroughPoll.__dict__:
+        setattr(CandidateInetdStarterThroughPoll, _n, None)
+
+
 class SupervisorDeadlineIsolated(unittest.TestCase):
     """Pure-double tests of the supervisor's deadline logic: no real children, signals, descriptors or subreaper are touched."""
 
