@@ -1725,7 +1725,8 @@ def _pipe_fds(ident):
 
 def _is_zombie(pid):
     try:
-        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z"
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
     except (OSError, IndexError):
         return False
 
@@ -1769,6 +1770,18 @@ class FailedWorkerObservation(LibrarySupervisorHandoff):
         st = os.fstat(ch.rfd)
         ident = (st.st_dev, st.st_ino)
         ev = self.watch()
+        # watch() does not record channel_eof, which is how an EMPTY stream is judged: instrument the real method locally, delegating
+        # exactly once and recording its result and the held count right after it (same event list, same shape as the others).
+        o_eof, eof_calls = self.table.channel_eof, []
+
+        def eof(*a):
+            eof_calls.append(a)
+            r = o_eof(*a)
+            ev.append(("eof", r, self.table.held(), None))
+            return r
+        self.table.channel_eof = eof
+        self.addCleanup(setattr, self.table, "channel_eof", o_eof)
+        judged = "eof" if data == b"" else "report"         # the event that judges the original stream: EOF alone, or the frame
         g = ln.get(STEP)["gpid"]
         self.assertTrue(self.pump(lambda: self.ppid(g) == sup), "descendant was not adopted by the supervisor")
         self.assertEqual((res.outcome, res.cleanup, ev), (None, None, []))
@@ -1781,7 +1794,7 @@ class FailedWorkerObservation(LibrarySupervisorHandoff):
         self.assertEqual((res.outcome, res.poisoned, self.b.collector.pending()), (None, None, 1))
         if order == "frame_first":
             self.b.poll(0)
-            self.assertEqual([e[0] for e in ev], ["report", "exit"], ev)
+            self.assertEqual([e[0] for e in ev], [judged, "exit"], ev)
         else:
             self.b._reap()
             self.b._report_sweep()                                           # the exact tail of a poll that collected the status
@@ -1793,7 +1806,9 @@ class FailedWorkerObservation(LibrarySupervisorHandoff):
             self.assertFalse(self.table.failed_worker_cleanup_observed(res))
             self.held(res)
             self.b.poll(0)
-            self.assertEqual([e[0] for e in ev], ["exit", "report"], ev)
+            self.assertEqual([e[0] for e in ev], ["exit", judged], ev)
+        self.assertEqual(len(eof_calls), 1 if judged == "eof" else 0)     # delegated exactly once for an empty stream, never otherwise
+        self.assertTrue(all(c[0] is res and c[1] is res.supervisor for c in eof_calls))
         self.assertTrue(self.pump(lambda: res not in self.b._rmap()), "channel was never disposed")
         self.assertIsNone(self.ppid(g))
         # held for good, never credited, whatever was observed

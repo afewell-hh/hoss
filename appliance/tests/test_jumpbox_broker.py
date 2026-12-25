@@ -1644,10 +1644,18 @@ class ConnectionReservationTests(unittest.TestCase):
     def test_no_token_only_release(self):
         rs = self.mk(1)
         public = sorted(n for n in dir(rs) if not n.startswith("_"))
-        self.assertEqual(public, ["capacity", "channel_eof", "held", "is_live", "reserve", "supervisor_exit", "supervisor_lost",
-                                  "terminal_report"])
+        self.assertEqual(public, ["capacity", "channel_eof", "failed_worker_cleanup_observed", "held", "is_live", "reserve",
+                                  "supervisor_exit", "supervisor_lost", "terminal_report"])
         # neither extra public method can release a slot, including with invalid ownership
         res, _, sup = self.start(rs)
+        self.assertTrue(rs.is_live(res))
+        # the pure observer: False for invalid inputs and for a live incomplete reservation, and it changes nothing
+        before = (res.terminal, res.exit_ok, res.poisoned, res.outcome, res.cleanup, rs.held(), len(rs._live))
+        for bad in (None, [], {}, object(), "x", 1, True):
+            self.assertIs(rs.failed_worker_cleanup_observed(bad), False, repr(bad))
+        self.assertIs(rs.failed_worker_cleanup_observed(res), False)
+        self.assertEqual((res.terminal, res.exit_ok, res.poisoned, res.outcome, res.cleanup, rs.held(), len(rs._live)), before)
+        self.assertEqual(rs.held(), 1)
         self.assertTrue(rs.is_live(res))
         for bad in (None, [], {}, object(), "x", 1):
             self.assertFalse(rs.is_live(bad), repr(bad))
