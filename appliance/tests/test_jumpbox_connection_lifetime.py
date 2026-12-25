@@ -1744,16 +1744,65 @@ class StdioAdapterThroughPoll(StreamIntakeThroughPoll):
         self.assertTrue(os.path.exists(self.marker))                 # entry control: the callback really ran after the limits
 
     def test_worker_limit_setup_failure_never_enters_callback_and_slot_stays_held(self):
+        reached = os.path.join(self.dir, "limits.hook.reached")
+
         def boom():
+            open(reached, "a").close()                               # observable proof the injected hook itself was reached (worker only)
             raise OSError(errno.EPERM, "synthetic limit failure")
         self.arm(1, record_raise=True, _limits=boom)                 # entry control: the same callback is entered in test_positive_control_*
         peer = self.connect()
         self.assertTrue(self.pump(lambda: len(self.calls) == 1), "no handoff")
         self.assertEqual(self.settle(), 1)                           # failed worker: capacity held after reap and cleanup
+        self.assertTrue(os.path.exists(reached), "limits hook never reached: an earlier setup step failed, so this is not limit coverage")
         self.assertFalse(os.path.exists(self.entered), "callback entered despite a limit failure")
         self.assertFalse(os.path.exists(self.marker))
         peer.settimeout(STEP)
         self.assertEqual(peer.recv(64), b"")
+
+    def test_default_limits_partial_setup_failure_at_nofile_never_enters_callback(self):
+        """Default limits_pre path. In the disposable worker ONLY, the real NPROC pair is applied, then the NOFILE call is intercepted:
+        the observed NPROC pair and the requested NOFILE pair go to a fixture-owned receipt and a synthetic exception is raised."""
+        import resource
+        kinds = (resource.RLIMIT_NPROC, resource.RLIMIT_NOFILE, resource.RLIMIT_CORE)
+        before = [resource.getrlimit(r) for r in kinds]
+        receipt = os.path.join(self.dir, "limits.receipt.json")
+        real_set = resource.setrlimit
+        nofile = resource.RLIMIT_NOFILE
+        nproc = resource.RLIMIT_NPROC
+
+        def intercept(kind, pair):
+            if kind == nofile:
+                with open(receipt, "w") as f:                      # worker process only: observed NPROC (applied for real) + requested NOFILE
+                    json.dump({"nproc": list(resource.getrlimit(nproc)), "nofile_requested": list(pair)}, f)
+                raise OSError(errno.EPERM, "synthetic NOFILE setup failure")
+            return real_set(kind, pair)
+
+        entered = self.entered
+
+        def run_record_raise():                                     # same failure-case callback shape as arm(record_raise=True)
+            open(entered, "a").close()
+            raise RuntimeError("failure-case callback entered")
+        adapter_worker = self.B.make_stdio_worker(run_record_raise)  # default _limits: exactly limits_pre(OP_NPROC, OP_NOFILE)
+
+        def worker(conn):
+            resource.setrlimit = intercept                          # runs only in the forked worker: parent's attribute is never touched
+            return adapter_worker(conn)
+        self._inner = self.B.make_supervisor_spawn(worker)
+        self.mk(1)
+        peer = self.connect()
+        self.assertTrue(self.pump(lambda: len(self.calls) == 1), "no handoff")
+        self.assertEqual(self.settle(), 1)                           # reaped + cleaned up, slot still held after the failed worker
+        self.assertIs(resource.setrlimit, real_set)                  # injection never leaked into the parent
+        self.assertTrue(os.path.exists(receipt), "NOFILE step never reached")
+        with open(receipt) as f:
+            got = json.load(f)
+        n, fl = self.B.OP_NPROC, self.B.OP_NOFILE
+        self.assertEqual(got, {"nproc": [n, n], "nofile_requested": [fl, fl]})
+        self.assertFalse(os.path.exists(self.entered), "callback entered despite a NOFILE setup failure")
+        self.assertFalse(os.path.exists(self.marker))
+        peer.settimeout(STEP)
+        self.assertEqual(peer.recv(64), b"")                         # EOF, no stream data
+        self.assertEqual([resource.getrlimit(r) for r in kinds], before)   # parent limit pairs unchanged
 
     def dup2_failing_at(self, n):
         """Injected _dup2: logs each target, uses the real dup2 until call number n, which raises."""
