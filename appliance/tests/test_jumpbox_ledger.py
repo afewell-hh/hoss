@@ -3563,6 +3563,60 @@ class ValidationCapProduction(unittest.TestCase):
         self.assertIn("more=1", r.stdout)
         self.assertEqual(self.tlog()[0][self.tlog()[0].index("-k") + 2], "60")     # configured K untouched
 
+    # --- one 10 ms tick reserved (uptime has 10 ms resolution): V_END = begin + wait - 10 ms; completion check stays inclusive ----------
+    def _clear_fake(self):
+        for f in os.listdir(self.fake):
+            if f not in ("uptime", "up.pos"):
+                os.unlink(os.path.join(self.fake, f))
+
+    def test_boundary_finishes_100_99_accepted_101_00_and_101_01_rejected_with_limit_0990(self):
+        for fin, rc, out in (("100.99", "0", "OUT"), ("101.00", "124", ""), ("101.01", "124", "")):
+            with self.subTest(fin):
+                self._clear_fake()
+                for f in os.listdir(self.scr):
+                    os.unlink(os.path.join(self.scr, f))
+                # begin 100.00, pre-call 100.00, finish <fin>; synchronous stub; VALIDATE_WAIT=1
+                self.uptime("100.00 1.00", "100.00 1.00", fin + " 1.00")
+                r, _ = self.run_v(self.UP + 'vcap_begin "' + self.scr + '"\nout=$(vcap_call kc get x); echo "rc=$? out=[$out]"\n', wait="1")
+                self.assertIn(f"rc={rc} out=[{out}]", r.stdout, (fin, r.stdout, r.stderr))
+                lim = [c[c.index("-k") + 2] for c in self.tlog()]
+                self.assertEqual(lim, ["0.990"], lim)                    # maximum initial limit is wait - one tick, never 1.000
+                self.assertEqual(self.left(), [])                         # scratch removed on accept and on reject
+
+    def test_last_tick_refuses_retry_and_sleep_and_call_while_one_tick_left_is_still_bounded(self):
+        # begin 100.00; more@100.98 ok (10 ms left); sleep@100.98 (<=10 ms); call pre/finish @100.98 -> limit 0.010, in time;
+        # more@100.99 refused; sleep@100.99 does not sleep; call@100.99 is refused before the production client runs
+        self.uptime("100.00 1.00", "100.98 1.00", "100.98 1.00", "100.98 1.00", "100.98 1.00", "100.99 1.00", "100.99 1.00", "100.99 1.00")
+        body = (self.UP + 'vcap_begin "' + self.scr + '"\n'
+                'vcap_more; echo "m1=$?"\n'
+                'vcap_sleep; echo "s1=$?"\n'
+                'out=$(vcap_call kc get x); echo "c1=$? out=[$out]"\n'
+                'vcap_more; echo "m2=$?"\n'
+                's=$SECONDS; vcap_sleep; echo "s2=$? slept=$((SECONDS - s))"\n'
+                'out=$(vcap_call kc get x); echo "c2=$? out=[$out]"\n')
+        r, dt = self.run_v(body, wait="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for want in ("m1=0", "s1=0", "c1=0 out=[OUT]", "m2=1", "s2=0 slept=0", "c2=124 out=[]"):
+            self.assertIn(want, r.stdout, (want, r.stdout))
+        self.assertEqual([c[c.index("-k") + 2] for c in self.tlog()], ["0.010"])
+        self.assertEqual(len(self.pids("stub.pids")), 1)                  # the refused call never started the client
+        self.assertLess(dt, 5)
+
+    def test_zero_wait_window_is_empty_not_negative_and_refuses_retry(self):
+        self.uptime("100.00 1.00", "100.00 1.00", "100.00 1.00")
+        r, _ = self.run_v(self.UP + 'vcap_begin "' + self.scr + '"\necho "end=$V_END cap=$V_CAP"\nvcap_more; echo "more=$?"\nvcap_sleep; echo "s=$?"\n', wait="0")
+        self.assertIn("end=0 cap=0", r.stdout, r.stderr)
+        self.assertIn("more=1", r.stdout)
+        self.assertIn("s=0", r.stdout)
+
+    def test_window_end_is_begin_plus_wait_minus_one_tick(self):
+        self.uptime("100.00 1.00")
+        r, _ = self.run_v(self.UP + 'vcap_begin "' + self.scr + '"\necho "end=$V_END"\n', wait="1")
+        self.assertIn("end=100990", r.stdout, r.stderr)
+        self.uptime("12345.67 1.00")
+        r, _ = self.run_v(self.UP + 'vcap_begin "' + self.scr + '"\necho "end=$V_END"\n', wait="60")
+        self.assertIn("end=12405660", r.stdout, r.stderr)
+
     def test_no_pid_walking_or_numeric_signals_in_the_cap_helpers(self):
         s = open(TOPO).read()
         blk = s[s.index("declare -F vup_read"):s.index("# 0 = absent or exactly ours")]

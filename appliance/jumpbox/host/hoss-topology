@@ -878,7 +878,7 @@ vcap_begin() {   # private_dir : output scratch (may hold credential JSON; creat
   V_DIR=$1; V_CAP=$VALIDATE_WAIT; rm -f "$V_DIR/.clockbad" "$V_DIR/.clkstate" "$V_DIR/.clkstate.new" 2>/dev/null
   if [ "$V_CAP" -gt 0 ]; then
     n=$(vnow_ms)
-    if [ "$n" -lt "$VCLK_BAD" ] && printf '%s\n' "$n" > "$V_DIR/.clkstate" 2>/dev/null; then V_END=$((n + VALIDATE_WAIT * 1000))
+    if [ "$n" -lt "$VCLK_BAD" ] && printf '%s\n' "$n" > "$V_DIR/.clkstate" 2>/dev/null; then V_END=$((n + VALIDATE_WAIT * 1000 - 10))   # one 10 ms tick reserved: a reading is only +-1 tick, so a finish at the nominal deadline is ambiguous and rejected
     else V_END=0; vclk_latch; fi   # unreadable clock / no state: window already expired
   else V_END=0; fi
 }
