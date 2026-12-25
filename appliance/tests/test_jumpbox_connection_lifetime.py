@@ -1709,98 +1709,6 @@ for _n in dir(LibrarySupervisorHandoff):                              # inherit 
         setattr(DualResultReceiptPrototype, _n, None)
 
 
-class RetainedReportCapture:
-    """TEST-ONLY. SOLE reader of the ORIGINAL per-reservation report pipe, bound to (reservation, bound supervisor handle).
-
-    The fixture takes ownership of one more descriptor of the SAME pipe (os.dup of the broker's own read end, taken in the parent right
-    after the real spawn returned, so no forked supervisor or worker ever inherits it) and the test then removes the broker's copy from the
-    selector, so exactly ONE reader ever consumes the stream: no second writer, no duplicate report, no peer-pid matching, no mirror
-    channel. The stream is parsed with the production parse_report. Everything is bounded: at most REPORT_MAX+1 bytes are ever read, and
-    the descriptor is closed exactly once at EOF, on overflow, on an I/O error, or by close() (idempotent)."""
-
-    def __init__(self, broker_module):
-        self.B = broker_module
-        self.fd, self.ident = -1, None
-        self.res = self.handle = None
-        self.buf, self.eof, self.over, self.io = b"", False, False, False
-
-    def retain(self, read_fd):
-        self.fd = os.dup(read_fd)
-        st = os.fstat(self.fd)
-        self.ident = (st.st_dev, st.st_ino)
-
-    def bind(self, res):
-        self.res, self.handle = res, res.supervisor
-
-    def close(self):
-        fd, self.fd = self.fd, -1
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-    def step(self):
-        """One nonblocking read of at most the remaining bounded budget."""
-        if self.fd < 0 or self.eof or self.over or self.io:
-            return
-        try:
-            d = os.read(self.fd, self.B.REPORT_MAX + 1 - len(self.buf))
-        except (BlockingIOError, InterruptedError):
-            return
-        except OSError:
-            self.io = True
-            return self.close()
-        if not d:
-            self.eof = True
-            return self.close()
-        self.buf += d
-        if len(self.buf) > self.B.REPORT_MAX:
-            self.over = True
-            self.close()
-
-    def read_to_end(self, timeout):
-        """Bounded wait for the stream to finish (EOF, overflow or error). Never reads past the bound; False if it did not finish in time."""
-        end = time.monotonic() + timeout
-        while self.fd >= 0 and time.monotonic() < end:
-            select.select([self.fd], [], [], 0.05)
-            self.step()
-        return self.fd < 0
-
-    def frame(self):
-        """(report, None) only for ONE exact clean frame read THROUGH EOF; otherwise (None, reason). Uses the production parser."""
-        if self.io:
-            return None, "io"
-        if self.over:
-            return None, "too_large"
-        if not self.eof:
-            return None, "no_eof"
-        rep, why = self.B.parse_report(self.buf)
-        if why is not None:
-            return None, why
-        ok = (set(rep) == {"terminal", "clean", "remaining_children"} and rep["terminal"] is True and rep["clean"] is True
-              and type(rep["remaining_children"]) is int and rep["remaining_children"] == 0)
-        return (rep, None) if ok else (None, "not_clean")
-
-
-def bound_receipt(B, cap, res, exits):
-    """TEST-ONLY verdict (never touches a table, never releases or credits). `exits` is what the REAL collector delivered to the table:
-    (reservation, supervisor handle, wait status). A receipt needs: the capture bound to this very reservation and handle, EXACTLY ONE
-    delivered exit for this reservation whose handle IS that bound handle (object identity, never a pid), a normal exit with code
-    SUP_OK or SUP_WORKER_FAILED, and a complete exact frame through EOF. The worker outcome is kept separately from cleanup completeness."""
-    if cap.res is not res or res.supervisor is not cap.handle:
-        return None
-    mine = [e for e in exits if e[0] is res]
-    if len(mine) != 1 or mine[0][1] is not cap.handle:
-        return None
-    st = mine[0][2]
-    if type(st) is not int or not os.WIFEXITED(st) or os.WEXITSTATUS(st) not in (B.SUP_OK, B.SUP_WORKER_FAILED):
-        return None
-    if cap.frame()[1] is not None:
-        return None
-    return {"cleanup": "complete", "worker": "ok" if os.WEXITSTATUS(st) == B.SUP_OK else "failed"}
-
-
 def _pipe_fds(ident):
     """Every descriptor of THIS process that refers to the pipe identified by ident (independent of descriptor-number reuse)."""
     import stat
@@ -1815,36 +1723,23 @@ def _pipe_fds(ident):
     return out
 
 
+def _is_zombie(pid):
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z"
+    except (OSError, IndexError):
+        return False
+
+
 @unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER and /proc/self/fd are Linux primitives")
-class OriginalReportPipeCapture(LibrarySupervisorHandoff):
-    """FIXTURE-ONLY bridge for the dual-result prototype: bounded capture from the ORIGINAL report pipe, with no mirror socket.
-
-    Real pieces: the real reservation table, the real isolated supervisor (subreaper, exact waits, terminal collection) running a benign
-    worker that exits 255 while an adopted descendant is held, the real handoff_connection binding, the real exact-pid collector delivering
-    the real wait status with the bound handle, the supervisor's real frame write through the real pipe, and the real _report_sweep.
-    The ONLY fixture substitution: for the scenario the capture object (not the broker) is the sole reader of that one pipe. The order of
-    the two pieces of evidence is controlled by when the fixture reads the stream and when the test lets the broker poll (the collector only
-    waits during poll): frame-first reads the stream to EOF BEFORE any poll (the supervisor is an uncollected zombie); status-first lets
-    the collector deliver the status and the broker sweep drop ITS descriptor BEFORE the stream is read at all.
-    Malformed frames use the existing _collect_and_report `write` seam on the supervisor side (no extra process or writer)."""
-
-    def setUp(self):
-        self.caps = []
-        self.addCleanup(self.close_caps)          # registered FIRST => runs LAST, after the broker cleanup has collected the supervisor
-        super().setUp()
-
-    def close_caps(self):
-        for c in self.caps:
-            c.close()
-
-    def record_exits(self):
-        out, orig = [], self.table.supervisor_exit
-
-        def e(*a):
-            out.append((a[0], a[1], a[2]))
-            return orig(*a)
-        self.table.supervisor_exit = e
-        return out
+class FailedWorkerObservation(LibrarySupervisorHandoff):
+    """The ACTUAL broker path (Broker.handoff_connection, its own selector reader of the original report pipe, the exact-pid collector,
+    the real table and the real _report_sweep; no substituted reader, no extra writer, no peer-pid matching) records, for a worker that
+    failed, the cleanup result (the one exact clean frame judged THROUGH EOF) separately from the worker outcome (the supervisor's real
+    collected status SUP_WORKER_FAILED), in either order. The reservation stays poisoned and held throughout: nothing is ever freed,
+    credited or un-poisoned. Benign children only; every wait is bounded.
+    Order control: a supervisor that has written its frame and exited is a ZOMBIE (its pipe end is closed, so EOF is already readable) until
+    the collector waits for it, and the collector only waits inside the broker's reap step. frame_first = one real poll() (selector read
+    first, then the reap); status_first = the real reap step and sweep run BEFORE the selector gets to read (the tail of a poll)."""
 
     def frame_writer(self, data):
         import contextlib
@@ -1861,90 +1756,68 @@ class OriginalReportPipeCapture(LibrarySupervisorHandoff):
             return orig(wp, rfd, end, **kw)
         return mock.patch.object(self.B, "_collect_and_report", wrapper)
 
-    def capturing_start(self, data=None):
-        cap = RetainedReportCapture(self.B)
-        self.caps.append(cap)
-        inner = self.B.make_supervisor_spawn(_worker_255_with_held_descendant)
-
-        def spawn(res, conn, report):
-            pid = inner(res, conn, report)
-            cap.retain(report.parent_read_fd)         # parent side, after the real fork: no child can inherit this descriptor
-            return pid
-        a, p = socket.socketpair()
-        self.peers.append(p)
-        with self.frame_writer(data):
-            res, why = self.b.handoff_connection(a, spawn)
-        self.assertIsNone(why)
-        cap.bind(res)
-        ch = self.b._rmap()[res]
-        st = os.fstat(ch.rfd)
-        self.assertEqual((st.st_dev, st.st_ino), cap.ident)           # the ORIGINAL pipe, not a copy of its content
-        self.assertNotEqual(ch.rfd, cap.fd)
-        self.assertEqual(len(_pipe_fds(cap.ident)), 2)                 # broker's read end + the retained one; no write end in this process
-        self.b.sel.unregister(ch.rfd)                                  # the capture becomes the ONLY reader of this pipe
-        self.assertNotIn(ch.rfd, self.b.sel.get_map())
-        return res, ch, cap, Lines(p.fileno()), p
-
     def held(self, res):
         self.assertEqual(self.table.held(), 1)
         self.assertTrue(self.table.is_live(res))
 
     def run_real(self, order, data=None):
-        res, ch, cap, ln, p = self.capturing_start(data)
+        with self.frame_writer(data):
+            res, why, ln, p = self.hand(_worker_255_with_held_descendant)
+        self.assertIsNone(why)
         sup = res.supervisor.pid
-        exits = self.record_exits()
+        ch = self.b._rmap()[res]
+        st = os.fstat(ch.rfd)
+        ident = (st.st_dev, st.st_ino)
+        ev = self.watch()
         g = ln.get(STEP)["gpid"]
         self.assertTrue(self.pump(lambda: self.ppid(g) == sup), "descendant was not adopted by the supervisor")
-        cap.step()                                                     # live tree: no bytes, no EOF, no status
-        self.assertEqual((cap.buf, cap.eof, exits), (b"", False, []))
-        self.assertIsNone(bound_receipt(self.B, cap, res, exits))
+        self.assertEqual((res.outcome, res.cleanup, ev), (None, None, []))
         self.held(res)
         p.sendall(b"release\n")
+        end = time.monotonic() + STEP
+        while not _is_zombie(sup) and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertTrue(_is_zombie(sup), "supervisor did not finish")        # frame written + EOF ready, status NOT collected yet
+        self.assertEqual((res.outcome, res.poisoned, self.b.collector.pending()), (None, None, 1))
         if order == "frame_first":
-            self.assertTrue(cap.read_to_end(STEP), "the report stream did not finish")
-            # no broker poll has run: the supervisor is an uncollected zombie, the broker's own descriptor is untouched
-            self.assertEqual((exits, self.b.collector.pending(), res.poisoned), ([], 1, None))
-            self.assertGreaterEqual(ch.rfd, 0)
-            self.assertIsNone(bound_receipt(self.B, cap, res, exits), "the frame alone completed a receipt")
-            self.held(res)
-            self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0), "supervisor was never collected")
+            self.b.poll(0)
+            self.assertEqual([e[0] for e in ev], ["report", "exit"], ev)
         else:
-            self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0), "supervisor was never collected")
-            # the real status poisoned the reservation and the real sweep already dropped the BROKER's descriptor ...
-            self.assertEqual(len(exits), 1)
+            self.b._reap()
+            self.b._report_sweep()                                           # the exact tail of a poll that collected the status
+            self.assertEqual([e[0] for e in ev], ["exit"], ev)
+            self.assertEqual((res.outcome, res.cleanup), ("worker_failed", None))
             self.assertIsNotNone(res.poisoned)
-            self.assertEqual((ch.rfd, res in self.b._rmap()), (-1, False))
-            # ... while the retained stream was never touched and still holds the whole frame
-            self.assertEqual((cap.buf, cap.eof), (b"", False))
-            self.assertGreaterEqual(cap.fd, 0)
-            self.assertIsNone(bound_receipt(self.B, cap, res, exits), "the status alone completed a receipt")
+            self.assertIn(res, self.b._rmap())                               # the ORIGINAL channel is still owned and registered
+            self.assertGreaterEqual(ch.rfd, 0)
+            self.assertFalse(self.table.failed_worker_cleanup_observed(res))
             self.held(res)
-            self.assertTrue(cap.read_to_end(STEP), "the report stream did not finish")
+            self.b.poll(0)
+            self.assertEqual([e[0] for e in ev], ["exit", "report"], ev)
+        self.assertTrue(self.pump(lambda: res not in self.b._rmap()), "channel was never disposed")
         self.assertIsNone(self.ppid(g))
-        self.assertEqual(len(exits), 1)
-        st = exits[0][2]
-        self.assertTrue(os.WIFEXITED(st) and os.WEXITSTATUS(st) == self.B.SUP_WORKER_FAILED, st)
-        self.assertIs(exits[0][1], res.supervisor)                     # delivered with the bound handle
-        self.assertIsNotNone(res.poisoned)                             # the broker still poisons: worker failure holds the slot
-        self.assertEqual((ch.rfd, res in self.b._rmap()), (-1, False))
-        self.assertEqual(_pipe_fds(cap.ident), [])                     # every descriptor of the pipe in this process is closed
-        self.assertEqual(cap.fd, -1)
+        # held for good, never credited, whatever was observed
+        self.assertIsNotNone(res.poisoned)
+        self.assertTrue([e for e in ev if e[0] == "exit"][0][3] == self.B.SUP_WORKER_FAILED << 8, ev)
+        self.assertEqual([e[1] for e in ev], [False] * len(ev), ev)          # no event ever completed (freed) the reservation
         self.held(res)
+        self.assertEqual((ch.rfd, self.b._rmap()), (-1, {}))
+        self.assertEqual(_pipe_fds(ident), [])                               # every descriptor of the pipe is closed
         a, p2 = socket.socketpair()
         self.peers.append(p2)
         self.assertEqual(self.b.handoff_connection(a, lambda *x: self.fail("started while held")), (None, "full"))
-        return res, cap, exits
+        return res
 
-    def test_exact_frame_and_status_in_either_order_complete_with_failure_retained(self):
+    def test_exact_frame_and_failed_status_either_order_observed_and_still_held(self):
         for order in ("frame_first", "status_first"):
             with self.subTest(order):
                 self.new_broker(1)
-                res, cap, exits = self.run_real(order)
-                self.assertEqual(cap.buf, self.B.SUPERVISOR_FRAME)
-                self.assertEqual(bound_receipt(self.B, cap, res, exits), {"cleanup": "complete", "worker": "failed"})
-                self.held(res)                                         # the receipt never released anything
+                res = self.run_real(order)
+                self.assertEqual((res.outcome, res.cleanup), ("worker_failed", "clean"))
+                self.assertTrue(self.table.failed_worker_cleanup_observed(res))
+                self.assertIsNone(res.exit_ok)                               # the worker never succeeded: no success is manufactured
 
-    def test_malformed_missing_or_oversized_real_frames_never_complete(self):
+    def test_malformed_missing_or_oversized_frames_are_never_observed_as_complete(self):
         F = self.B.SUPERVISOR_FRAME
         cases = {"truncated": F[:-5], "duplicate": F * 2, "wrong": b'{"terminal": true, "clean": true, "remaining_children": 1}\n',
                  "oversize": b" " * (self.B.REPORT_MAX + 40) + b"\n", "nothing": b""}
@@ -1952,107 +1825,122 @@ class OriginalReportPipeCapture(LibrarySupervisorHandoff):
             for order in ("frame_first", "status_first"):
                 with self.subTest(name=name, order=order):
                     self.new_broker(1)
-                    res, cap, exits = self.run_real(order, data)
-                    self.assertIsNotNone(cap.frame()[1], name)
-                    self.assertIsNone(bound_receipt(self.B, cap, res, exits), name)
+                    res = self.run_real(order, data)
+                    self.assertFalse(self.table.failed_worker_cleanup_observed(res))
+                    self.assertNotEqual(res.cleanup, "clean")
+                    if order == "status_first":
+                        self.assertIn(res.cleanup, ("invalid", "missing"))
 
-    def test_no_eof_or_unfinished_stream_never_completes_and_is_bounded(self):
+    def new_synthetic(self):
+        """A live reservation bound to a real ReportChannel through the broker's own binding (no process): the real selector reader,
+        the real table and the real sweep; the writer end stays open until the test closes it."""
+        h = self.B.SupervisorHandle(4242)
+        res, why = self.table.reserve(lambda r: h)
+        self.assertIsNone(why)
+        ch = self.B.ReportChannel()
+        self.addCleanup(ch.close)
+        os.set_blocking(ch.writer.fd, False)
+        self.b._bind_report(res, ch)
+        return res, h, ch
+
+    def test_status_matching_is_exactly_the_supervisor_worker_failed_exit(self):
         B = self.B
-        h = B.SupervisorHandle(4242)
-        res = B.ConnectionReservations(1).reserve(lambda r: h)[0]
-        ok_status = [(res, h, B.SUP_WORKER_FAILED << 8)]
-        r, w = os.pipe()
-        os.set_blocking(r, False)                                      # the retained descriptor shares this description: never blocks
-        self.addCleanup(lambda: [os.close(x) for x in (w,) if x >= 0])
-        cap = RetainedReportCapture(B)
-        self.caps.append(cap)
-        cap.retain(r)
-        os.close(r)
-        cap.bind(res)
-        os.write(w, B.SUPERVISOR_FRAME)                                # the exact frame, but the writer is still open: no EOF
-        self.assertFalse(cap.read_to_end(0.3))                         # bounded wait, returns False instead of hanging
-        self.assertEqual(cap.frame(), (None, "no_eof"))
-        self.assertIsNone(bound_receipt(B, cap, res, ok_status))
-        self.assertEqual(len(_pipe_fds(cap.ident)), 2)                 # still open (w + retained): cleanup below
-        os.close(w)
-        w = -1
-        self.assertTrue(cap.read_to_end(STEP))                         # EOF: now complete
-        self.assertEqual(bound_receipt(B, cap, res, ok_status), {"cleanup": "complete", "worker": "failed"})
-        self.assertEqual(_pipe_fds(cap.ident), [])
-        # an endless stream is cut at the bound and never completes
-        r, w2 = os.pipe()
-        os.set_blocking(r, False)
-        cap2 = RetainedReportCapture(B)
-        self.caps.append(cap2)
-        cap2.retain(r)
-        os.close(r)
-        cap2.bind(res)
+        for code in (B.SUP_WORKER_SIGNALED, B.SUP_SETUP, B.SUP_REPORT, B.SUP_DEADLINE, B.SUP_EVIDENCE, 255, 1):
+            for first in ("frame", "status"):
+                with self.subTest(code=code, first=first):
+                    self.new_broker(1)
+                    res, h, ch = self.new_synthetic()
+                    if first == "status":
+                        self.table.supervisor_exit(res, h, code << 8)
+                    os.write(ch.writer.fd, B.SUPERVISOR_FRAME)
+                    ch.writer.close()
+                    self.b.poll(0)
+                    if first == "frame":
+                        self.table.supervisor_exit(res, h, code << 8)
+                    self.assertEqual((res.outcome, res.poisoned is not None), (None, True))
+                    self.assertFalse(self.table.failed_worker_cleanup_observed(res))
+                    self.held(res)
+        self.new_broker(1)
+        res, h, ch = self.new_synthetic()
+        self.table.supervisor_exit(res, h, int(signal.SIGKILL))                 # signalled supervisor: not a SUP_WORKER_FAILED exit
+        self.assertEqual(res.outcome, None)
+        self.new_broker(1)
+        res, h, ch = self.new_synthetic()
+        with self.assertRaises(ValueError):
+            self.table.terminal_report(res, B.SupervisorHandle(4242), {"terminal": True, "clean": True, "remaining_children": 0})
+        self.table.supervisor_exit(res, h, B.SUP_WORKER_FAILED << 8)           # a foreign source recorded nothing
+        self.assertEqual((res.outcome, res.cleanup), ("worker_failed", None))
+
+    def test_synthetic_orders_and_clean_success_unchanged(self):
+        B = self.B
+        for first in ("frame", "status"):
+            with self.subTest(first=first):
+                self.new_broker(1)
+                res, h, ch = self.new_synthetic()
+                if first == "status":
+                    self.table.supervisor_exit(res, h, B.SUP_WORKER_FAILED << 8)
+                    self.b._report_sweep()
+                    self.assertIn(res, self.b._rmap())
+                os.write(ch.writer.fd, B.SUPERVISOR_FRAME)
+                ch.writer.close()
+                self.b.poll(0)
+                if first == "frame":
+                    self.table.supervisor_exit(res, h, B.SUP_WORKER_FAILED << 8)
+                self.assertTrue(self.table.failed_worker_cleanup_observed(res))
+                self.assertEqual((self.b._rmap(), ch.rfd), ({}, -1))
+                self.held(res)
+        # a clean worker is unchanged: frame + exit 0 frees the slot, nothing is observed as a failure
+        self.new_broker(1)
+        res, h, ch = self.new_synthetic()
+        os.write(ch.writer.fd, B.SUPERVISOR_FRAME)
+        ch.writer.close()
+        self.b.poll(0)
+        self.assertTrue(self.table.supervisor_exit(res, h, 0))
+        self.assertEqual((self.table.held(), res.outcome, self.b._rmap()), (0, None, {}))
+
+    def test_no_eof_overflow_expiry_and_shutdown_dispose_every_descriptor(self):
+        B = self.B
+        # (1) exact frame but the writer stays open: no EOF => never complete; stays registered only inside the bounded window
+        self.new_broker(1)
+        res, h, ch = self.new_synthetic()
+        self.table.supervisor_exit(res, h, B.SUP_WORKER_FAILED << 8)
+        os.write(ch.writer.fd, B.SUPERVISOR_FRAME)
+        self.b.poll(0)
+        self.assertEqual((res.cleanup, self.table.failed_worker_cleanup_observed(res), res in self.b._rmap()), (None, False, True))
+        self.held(res)
+        ch.obs_end = time.monotonic() - 1                                       # the bounded window expires without EOF
+        self.b.poll(0)
+        self.assertEqual((res.cleanup, self.b._rmap(), ch.rfd, ch.writer.fd), (None, {}, -1, -1))
+        self.assertFalse(self.table.failed_worker_cleanup_observed(res))
+        self.held(res)
+        # (2) endless data: cut at the bound, judged invalid, descriptors closed
+        self.new_broker(1)
+        res, h, ch = self.new_synthetic()
+        self.table.supervisor_exit(res, h, B.SUP_WORKER_FAILED << 8)
         try:
-            os.set_blocking(w2, False)
-            os.write(w2, b"x" * 4096)
-            self.assertTrue(cap2.read_to_end(STEP))
-        finally:
-            os.close(w2)
-        self.assertEqual((cap2.over, len(cap2.buf)), (True, B.REPORT_MAX + 1))
-        self.assertEqual(cap2.frame(), (None, "too_large"))
-        self.assertIsNone(bound_receipt(B, cap2, res, ok_status))
-        self.assertEqual(_pipe_fds(cap2.ident), [])
-
-    def test_mismatched_handle_or_reservation_or_status_never_completes(self):
-        B = self.B
-        table = B.ConnectionReservations(2)
-        h1, h2 = B.SupervisorHandle(101), B.SupervisorHandle(102)
-        res1 = table.reserve(lambda r: h1)[0]
-        res2 = table.reserve(lambda r: h2)[0]
-        r, w = os.pipe()
-        os.set_blocking(r, False)
-        os.write(w, B.SUPERVISOR_FRAME)
-        os.close(w)
-        cap = RetainedReportCapture(B)
-        self.caps.append(cap)
-        cap.retain(r)
-        os.close(r)
-        cap.bind(res1)
-        self.assertTrue(cap.read_to_end(STEP))
-        st = B.SUP_WORKER_FAILED << 8
-        self.assertEqual(bound_receipt(B, cap, res1, [(res1, h1, st)]), {"cleanup": "complete", "worker": "failed"})   # control
-        self.assertIsNone(bound_receipt(B, cap, res1, [(res1, B.SupervisorHandle(101), st)]))   # same pid, different handle object
-        self.assertIsNone(bound_receipt(B, cap, res1, [(res1, h2, st)]))                        # another reservation's handle
-        self.assertIsNone(bound_receipt(B, cap, res1, [(res2, h2, st)]))                        # status of another reservation only
-        self.assertIsNone(bound_receipt(B, cap, res1, []))
-        self.assertIsNone(bound_receipt(B, cap, res1, [(res1, h1, st), (res1, h1, st)]))        # duplicated status
-        self.assertIsNone(bound_receipt(B, cap, res2, [(res2, h2, st)]))                        # capture is bound to res1, not res2
-        for bad in (B.SUP_OK << 8 | 1, B.SUP_SETUP << 8, B.SUP_REPORT << 8, B.SUP_DEADLINE << 8, B.SUP_EVIDENCE << 8, B.SUP_WORKER_SIGNALED << 8,
-                    255 << 8, int(signal.SIGKILL), "x", None):
-            self.assertIsNone(bound_receipt(B, cap, res1, [(res1, h1, bad)]), bad)
-        self.assertEqual(bound_receipt(B, cap, res1, [(res1, h1, B.SUP_OK << 8)]), {"cleanup": "complete", "worker": "ok"})
-
-    def test_early_teardown_closes_every_descriptor_without_a_receipt(self):
-        res, ch, cap, ln, p = self.capturing_start()
-        sup = res.supervisor.pid
-        exits = self.record_exits()
-        g = ln.get(STEP)["gpid"]
-        self.assertTrue(self.pump(lambda: self.ppid(g) == sup), "descendant was not adopted by the supervisor")
-        self.assertEqual(len(_pipe_fds(cap.ident)), 2)
-        self.b.shutdown(deadline=0.5)                                  # the live supervisor is neither signalled nor collected
-        self.assertEqual((ch.rfd, self.b._rmap()), (-1, {}))           # the broker closed ITS descriptor
-        self.assertEqual(_pipe_fds(cap.ident), [cap.fd])               # only the fixture's retained one is left
-        cap.step()
-        self.assertEqual((cap.buf, cap.eof), (b"", False))
-        self.assertIsNone(bound_receipt(self.B, cap, res, exits))
+            os.write(ch.writer.fd, b"x" * 4096)
+        except BlockingIOError:
+            pass
+        self.b.poll(0)
+        self.assertEqual((res.cleanup, self.b._rmap(), ch.rfd), ("invalid", {}, -1))
+        self.assertFalse(self.table.failed_worker_cleanup_observed(res))
         self.held(res)
-        cap.close()
-        cap.close()                                                    # idempotent
-        self.assertEqual((_pipe_fds(cap.ident), cap.fd), ([], -1))
-        cap.step()                                                     # a closed capture reads nothing
-        self.assertEqual(cap.buf, b"")
+        # (3) shutdown while still observing: every report descriptor is closed and unregistered, nothing is credited
+        self.new_broker(1)
+        res, h, ch = self.new_synthetic()
+        self.table.supervisor_exit(res, h, B.SUP_WORKER_FAILED << 8)
+        self.assertIn(res, self.b._rmap())
+        fd = ch.rfd
+        self.b.shutdown(deadline=0.3)
+        self.assertEqual((self.b._rmap(), ch.rfd, ch.writer.fd), ({}, -1, -1))
+        self.assertNotIn(fd, self.b.sel.get_map() or {})
+        self.assertFalse(self.table.failed_worker_cleanup_observed(res))
         self.held(res)
-        self.assertEqual(exits, [])                                    # nothing was collected or credited by the teardown
 
 
 for _n in dir(LibrarySupervisorHandoff):
-    if _n.startswith("test") and _n not in OriginalReportPipeCapture.__dict__:
-        setattr(OriginalReportPipeCapture, _n, None)                    # inherited scenarios are not re-run here
+    if _n.startswith("test") and _n not in FailedWorkerObservation.__dict__:
+        setattr(FailedWorkerObservation, _n, None)                      # inherited scenarios are not re-run here
 
 
 class _ScriptedAccept(socket.socket):

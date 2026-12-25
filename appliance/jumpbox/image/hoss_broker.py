@@ -190,10 +190,13 @@ class StartFailedNoChild(Exception):
 
 class ConnectionReservation:
     """One reservation: a fresh identity bound to (at most) one owned supervisor. Identity is object identity, never a reusable number."""
-    __slots__ = ("generation", "supervisor", "state", "terminal", "exit_ok", "poisoned")
+    __slots__ = ("generation", "supervisor", "state", "terminal", "exit_ok", "poisoned", "outcome", "cleanup")
 
     def __init__(self, generation):
         self.generation = generation
+        self.outcome = None       # OBSERVATION ONLY: "worker_failed" iff the bound supervisor's collected status was exactly a normal exit
+        self.cleanup = None       # SUP_WORKER_FAILED; cleanup: None | "clean" | "invalid" | "missing" (the one frame judged through EOF).
+        #                           Neither value ever frees, credits or un-poisons anything: a failed worker stays poisoned and held.
         self.supervisor = None
         self.state = "starting"   # starting | running | ambiguous
         self.terminal = None      # None (no report yet) | "clean"
@@ -277,10 +280,12 @@ class ConnectionReservations:
         reservation identity; a foreign source raises ValueError and changes nothing). Only {"terminal": True, "clean": True,
         "remaining_children": 0} counts; anything else poisons. Returns True iff this event completed the reservation (slot freed)."""
         self._check(res, source, need_owner=True)
-        if res.poisoned is not None:
-            return False
         good = (isinstance(report, dict) and set(report) == {"terminal", "clean", "remaining_children"} and report["terminal"] is True
                 and report["clean"] is True and type(report["remaining_children"]) is int and report["remaining_children"] == 0)
+        if res.poisoned is not None:
+            if res.outcome == "worker_failed" and res.cleanup is None:
+                res.cleanup = "clean" if good else "invalid"     # observation only; the reservation stays poisoned and held
+            return False
         if not good:
             return self._poison(res, "failed or malformed terminal report")
         res.terminal = "clean"            # an identical duplicate is idempotent
@@ -292,6 +297,9 @@ class ConnectionReservations:
         if res.poisoned is not None:
             return False
         if type(status) is not int or not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+            if type(status) is int and os.WIFEXITED(status) and os.WEXITSTATUS(status) == SUP_WORKER_FAILED and res.outcome is None:
+                res.outcome = "worker_failed"                    # the supervisor's own code only; no other status is ever recorded
+                res.cleanup = "clean" if res.terminal == "clean" else None   # a clean frame already judged before this status
             return self._poison(res, "abnormal or unproven supervisor exit")
         res.exit_ok = True
         return self._try_free(res)
@@ -309,9 +317,16 @@ class ConnectionReservations:
         """EOF on the report channel of `source`, which must own `res` (else ValueError, no change). Without a clean terminal report already
         recorded this is a missing-evidence failure (held for good)."""
         self._check(res, source, need_owner=True)
+        if res.poisoned is not None and res.outcome == "worker_failed" and res.cleanup is None:
+            res.cleanup = "missing"                              # observation only: EOF with no frame
         if res.terminal != "clean":
             self._poison(res, "EOF without a terminal report")
         return False
+
+    def failed_worker_cleanup_observed(self, res):
+        """True iff, for this reservation, the bound supervisor exited with SUP_WORKER_FAILED AND the exact clean frame was judged through EOF
+        (either order). Pure observation: the reservation is still poisoned and held; nothing was freed or credited."""
+        return type(res) is ConnectionReservation and res.outcome == "worker_failed" and res.cleanup == "clean" and res.poisoned is not None
 
 
 def validate_message(data):
@@ -518,6 +533,7 @@ class SupervisorCollector:
             pass                             # ownership already lost: nothing more to do, and never wait again
 
 
+REPORT_OBSERVE = 2.0   # seconds a channel of a SUP_WORKER_FAILED reservation may stay open for observation after the status (then dropped)
 REPORT_MAX = 256   # bytes of the ONE accepted report frame, newline included (well under PIPE_BUF: a single write is atomic)
 
 
@@ -583,10 +599,10 @@ class ReportChannel:
     """Private one-way bounded report pipe for exactly one reservation, created only AFTER the reservation was taken. The parent holds the
     nonblocking read end (buffer <= REPORT_MAX+1 bytes); the write end exists in the broker only while the starter runs. Never a listener,
     never a path, never a number sent in a message."""
-    __slots__ = ("rfd", "writer", "buf")
+    __slots__ = ("rfd", "writer", "buf", "obs_end")
 
     def __init__(self):
-        self.rfd, self.writer, self.buf = -1, None, b""
+        self.rfd, self.writer, self.buf, self.obs_end = -1, None, b"", None
         r, w = os.pipe()                 # non-inheritable (close-on-exec) by default
         try:
             self.rfd = r                 # from allocation onwards every owned end is closed exactly once on any failure
@@ -1503,8 +1519,21 @@ class Broker:
         """Close channels whose reservation is gone (freed) or can never be credited (poisoned): no descriptor outlives its purpose."""
         table = self.collector.table if self.collector is not None else None
         for res in list(self._rmap()):
-            if table is None or not table.is_live(res) or res.poisoned is not None:
+            if table is None or not table.is_live(res):
                 self._report_drop(res)
+            elif res.poisoned is not None and not self._observing(res, self._rmap()[res]):
+                self._report_drop(res)
+
+    def _observing(self, res, ch):
+        """A reservation poisoned ONLY by a SUP_WORKER_FAILED status keeps its (sole, original) channel for a bounded window so the one
+        clean frame can still be judged through EOF. Poison and hold are untouched. Every other poisoned reservation, a finished judgment
+        or an expired window means the channel is dropped (closed and unregistered) as before."""
+        if res.outcome != "worker_failed" or res.cleanup is not None:
+            return False
+        now = time.monotonic()
+        if ch.obs_end is None:
+            ch.obs_end = now + REPORT_OBSERVE
+        return now < ch.obs_end
 
     def _report_drain(self):
         for res in list(self._rmap()):
@@ -1518,7 +1547,7 @@ class Broker:
         if ch is None or self.collector is None:
             return
         table = self.collector.table
-        if not table.is_live(res) or res.poisoned is not None:
+        if not table.is_live(res) or (res.poisoned is not None and not self._observing(res, ch)):
             return self._report_drop(res)
         sup = res.supervisor
         for _ in range(8):                   # bounded work per event; level-triggered readiness resumes the rest
