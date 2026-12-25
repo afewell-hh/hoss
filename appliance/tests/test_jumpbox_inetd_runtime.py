@@ -609,6 +609,99 @@ def log_summary(blob):
         return {"status": "collect_error"}
 
 
+# ---- sanitized ORDER of fixed lifecycle markers from the SAME bounded log read (temporal evidence only) --------------------------------------
+ORDER_MAX = 12
+ORDER_PRE_CAP = 9
+# Priority-ordered, one fixed token per line (first match wins). Tokens are constants; no captured text is ever kept.
+ORDER_TOKENS = (
+    ("fatal", re.compile(r"(^|[\s:])fatal:")),
+    ("error", re.compile(r"(^|[\s:])error:")),
+    ("authfail", re.compile(r"\b(Failed (publickey|password|none)|Connection closed by (authenticating|invalid) user|Invalid user |"
+                            r"Timeout before authentication)")),
+    ("accepted", re.compile(r"\bAccepted (publickey|key|password) for ")),
+    ("sstart", re.compile(r"\b(Starting session|session opened for user)\b")),
+    ("sclose", re.compile(r"\b(session closed for user|Close session)\b")),
+    ("recv", re.compile(r"\bReceived disconnect from\b")),
+    ("disc", re.compile(r"\bDisconnected from\b")),
+    ("closed", re.compile(r"\bConnection closed by\b")),
+    ("reset", re.compile(r"\bConnection reset by\b")),
+)
+ORDER_KINDS = tuple(k for k, _ in ORDER_TOKENS)
+DISC_KINDS = ("recv", "disc", "closed", "reset")
+PREAUTH_RX = re.compile(r"\[preauth\]")
+ORDER_PATTERNS = ("none", "recv_disc_pair", "single_recv", "single_disc", "single_closed", "single_reset", "reset_involved", "other")
+
+
+def order_tokens(blob):
+    """(tokens, truncated) from the bounded blob or None when unusable. Tokens are fixed strings only; preauth disconnects get a `_pre` suffix."""
+    if not isinstance(blob, (bytes, bytearray)):
+        return None
+    truncated = len(blob) > LOG_MAX_BYTES
+    data = bytes(blob[-LOG_MAX_BYTES:]) if truncated else bytes(blob)
+    lines = [ln for ln in data.decode("utf-8", "replace").splitlines() if ln.strip()]
+    if len(lines) >= LOG_TAIL_LINES:
+        truncated = True
+    toks = []
+    for ln in lines:
+        for k, rx in ORDER_TOKENS:
+            if rx.search(ln):
+                toks.append(k + "_pre" if k in DISC_KINDS and PREAUTH_RX.search(ln) else k)
+                break
+    return toks, truncated
+
+
+def log_order(blob):
+    """Sanitized temporal order of fixed markers around a single accepted auth. Pure; never raises; keeps no text from the input.
+    Not attribution and not a cause: it only reports what was observed in order. Missing markers mean NOT OBSERVED."""
+    if blob is None:
+        return {"status": "unavailable"}
+    try:
+        r = order_tokens(blob)
+        if r is None:
+            return {"status": "collect_error"}
+        toks, truncated = r
+        if not toks:
+            return {"status": "no_markers", "truncated": truncated}
+        acc = [i for i, t in enumerate(toks) if t == "accepted"]
+        sstart, sclose = toks.count("sstart"), toks.count("sclose")
+        fault = ("both" if "fatal" in toks and "error" in toks else "fatal" if "fatal" in toks else "error" if "error" in toks else "none")
+        if len(acc) == 1 and sstart <= 1 and sclose <= 1:
+            sessions = "single"
+        elif not acc:
+            sessions = "none"
+        else:
+            sessions = "multiple"
+        out = {"status": "ok", "truncated": truncated, "sessions": sessions, "fault": fault}
+        start = acc[0] if len(acc) == 1 else max(0, len(toks) - ORDER_MAX)
+        before = min(start, ORDER_PRE_CAP) if len(acc) == 1 else 0
+        seq = toks[start:]
+        out["before_auth"] = before
+        out["seq_truncated"] = len(seq) > ORDER_MAX
+        out["seq"] = seq[:ORDER_MAX]
+        pattern, close_first = "none", "not_observed"
+        if sessions == "single":
+            post = toks[acc[0] + 1:]
+            disc = [t for t in post if t in DISC_KINDS]
+            first_d = next((i for i, t in enumerate(post) if t in DISC_KINDS), None)
+            if "sclose" in post:
+                close_first = "yes" if first_d is None or post.index("sclose") < first_d else "no"
+            if len(disc) == 2 and disc == ["recv", "disc"]:
+                pattern = "recv_disc_pair"
+            elif "reset" in disc:
+                pattern = "reset_involved" if len(disc) > 1 else "single_reset"
+            elif len(disc) == 1:
+                pattern = "single_" + disc[0]
+            elif disc:
+                pattern = "other"
+        elif sessions == "multiple":
+            pattern = "other"
+        out["pattern"], out["close_first"] = pattern, close_first
+        out["preauth_disconnects"] = min(sum(1 for t in toks if t.endswith("_pre")), LOG_COUNT_CAP)
+        return out
+    except Exception:
+        return {"status": "collect_error"}
+
+
 def categorize(r):
     """One strict diagnostic record (the last state of one connection) -> ONE fixed category. Pure; priority is top to bottom."""
     pz = r["pz"]
@@ -767,9 +860,30 @@ class InetdRuntime(L.LimitsRuntime):
         except Exception:
             return {"status": "collect_error"}
 
+    def _log_both(self):
+        """ONE bounded log read -> (existing aggregate summary, ordered summary). Never raises; no raw text kept."""
+        try:
+            blob = self._log_blob()
+        except Exception:
+            return {"status": "collect_error"}, {"status": "collect_error"}
+        try:
+            a = log_summary(blob)
+        except Exception:
+            a = {"status": "collect_error"}
+        try:
+            o = log_order(blob)
+        except Exception:
+            o = {"status": "collect_error"}
+        return a, o
+
+    def _record_log(self):
+        a, o = self._log_both()
+        type(self).ev["front_log"] = a
+        type(self).ev["front_log_order"] = o
+
     def _fail(self, reason, msg):
         type(self).ev["inetd"] = {"ok": False, "reason": reason, "diag": self._diag()}
-        type(self).ev["front_log"] = self._log()                   # sibling key: existing inetd evidence shape is unchanged
+        self._record_log()                                          # sibling keys: existing inetd evidence shape is unchanged
         self.fail(msg)                                              # fixed text only
 
     def test_inetd_compatibility(self):
@@ -780,7 +894,7 @@ class InetdRuntime(L.LimitsRuntime):
             if isinstance(e, dict) and "diag" not in e:             # failure that did not go through _fail: still keep the observation
                 e["diag"] = self._diag()
             if "front_log" not in type(self).ev:
-                type(self).ev["front_log"] = self._log()
+                self._record_log()
             raise
 
     def _case(self):
@@ -820,7 +934,7 @@ class InetdRuntime(L.LimitsRuntime):
         cls.ev["inetd"] = {"ok": True, "sessions": {"readiness": "op2", "second": "op1"}, "cycles": done,
                            "reservation_held_at_starter": True, "clean_release_and_collection": True, "restart": False,
                            "diag": self._diag()}
-        cls.ev["front_log"] = self._log()
+        self._record_log()
 
 
 # Only the compatibility test belongs to this class: disable every inherited case here (parents are untouched).

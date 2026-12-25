@@ -753,6 +753,123 @@ class InetdFixtureLogic(unittest.TestCase):
             inst.test_inetd_compatibility()
         self.assertEqual(T.ev["front_log"]["disconnect"], 1)
 
+    # ---- ordered front-log summary (same blob, temporal evidence only; synthetic inputs) ------------------------------------------------------
+    ACC = b"Accepted publickey for op2 from 10.9.8.7 port 4242 ssh2: ED25519 SHA256:abcdef\n"
+    RECV = b"Received disconnect from 10.9.8.7 port 4242:11: disconnected by user\n"
+    DISC = b"Disconnected from user op2 10.9.8.7 port 4242\n"
+    CLOSED = b"Connection closed by 10.9.8.7 port 4242\n"
+    RESET = b"Connection reset by 10.9.8.7 port 4242\n"
+    SCLOSE = b"pam_unix(sshd:session): session closed for user op2\n"
+    SSTART = b"Starting session: shell on pts/0 for op2 from 10.9.8.7 port 4242\n"
+
+    def assertOrderSanitized(self, o):
+        import json
+        blob = json.dumps(o)
+        for x in self.SECRETISH + ("4242", "disconnected by user", "ED25519"):
+            self.assertNotIn(x, blob)
+        allowed = set(self.rt().ORDER_KINDS) | {k + "_pre" for k in self.rt().DISC_KINDS}
+        for t in o.get("seq", []):
+            self.assertIn(t, allowed)
+
+    def test_order_recv_disc_pair_after_close(self):
+        I = self.rt()
+        o = I.log_order(b"noise earlier SECRETKEY\n" + self.ACC + self.SSTART + self.SCLOSE + self.RECV + self.DISC)
+        self.assertEqual((o["status"], o["sessions"], o["pattern"], o["close_first"], o["fault"]), ("ok", "single", "recv_disc_pair", "yes", "none"))
+        self.assertEqual(o["seq"], ["accepted", "sstart", "sclose", "recv", "disc"])
+        self.assertEqual(o["before_auth"], 0)                       # unmatched noise is not a token
+        self.assertOrderSanitized(o)
+
+    def test_order_pair_without_observed_close_and_earlier_events_bucketed(self):
+        I = self.rt()
+        o = I.log_order(self.RESET + self.DISC + self.ACC + self.RECV + self.DISC)
+        self.assertEqual((o["pattern"], o["close_first"], o["before_auth"], o["seq"]), ("recv_disc_pair", "not_observed", 2, ["accepted", "recv", "disc"]))
+        self.assertOrderSanitized(o)
+
+    def test_order_reset_and_early_disconnect_and_close_ordering(self):
+        I = self.rt()
+        o = I.log_order(self.ACC + self.RESET)
+        self.assertEqual((o["pattern"], o["seq"]), ("single_reset", ["accepted", "reset"]))
+        o = I.log_order(self.ACC + self.SSTART + self.RECV + self.SCLOSE + self.DISC)
+        self.assertEqual((o["pattern"], o["close_first"]), ("recv_disc_pair", "no"))
+        o = I.log_order(self.ACC + self.CLOSED)
+        self.assertEqual(o["pattern"], "single_closed")
+        o = I.log_order(self.ACC + self.RECV + self.RESET)
+        self.assertEqual(o["pattern"], "reset_involved")
+        o = I.log_order(self.ACC + self.DISC + self.RECV)
+        self.assertEqual(o["pattern"], "other")
+        o = I.log_order(self.ACC)
+        self.assertEqual(o["pattern"], "none")
+
+    def test_order_preauth_and_authenticating_close_are_distinct(self):
+        I = self.rt()
+        o = I.log_order(b"Disconnected from authenticating user op2 10.9.8.7 port 1 [preauth]\n"
+                        b"Connection closed by authenticating user op2 10.9.8.7 port 2 [preauth]\n" + self.ACC + self.RECV)
+        self.assertEqual(o["preauth_disconnects"], 1)
+        self.assertEqual(o["before_auth"], 2)
+        self.assertEqual(o["pattern"], "single_recv")
+
+    def test_order_ambiguous_multiple_sessions_missing_truncated_error(self):
+        I = self.rt()
+        m = I.log_order(self.ACC + self.RECV + self.DISC + self.ACC + self.RECV + self.DISC)
+        self.assertEqual((m["sessions"], m["pattern"], m["before_auth"]), ("multiple", "other", 0))
+        self.assertEqual(I.log_order(self.RECV + self.DISC)["sessions"], "none")
+        self.assertEqual(I.log_order(self.ACC + self.SSTART + self.SSTART)["sessions"], "multiple")
+        self.assertEqual(I.log_order(None), {"status": "unavailable"})
+        self.assertEqual(I.log_order("text"), {"status": "collect_error"})
+        self.assertEqual(I.log_order(b"\n \n"), {"status": "no_markers", "truncated": False})
+        self.assertEqual(I.log_order(b"unknown SECRETKEY\n")["status"], "no_markers")
+        big = b"Accepted publickey for x from y\n" + b"Disconnected from a\n" * (I.LOG_TAIL_LINES + 5)
+        t = I.log_order(big)
+        self.assertIs(t["truncated"], True)
+        self.assertLessEqual(len(t["seq"]), I.ORDER_MAX)
+        self.assertEqual(I.log_order(self.ACC + b"sshd: error: kex x\n" + self.RECV)["fault"], "error")
+        self.assertEqual(I.log_order(self.ACC + b"fatal: y\nerror: z\n")["fault"], "both")
+        self.assertEqual(I.log_order(self.ACC + b"fatal: y\n")["fault"], "fatal")
+        n = I.log_order(b"\xff\xfe\x00" + self.ACC + self.RECV)
+        self.assertEqual(n["pattern"], "single_recv")
+        self.assertOrderSanitized(n)
+
+    def test_order_seq_is_bounded(self):
+        I = self.rt()
+        o = I.log_order(self.ACC + self.DISC * 30)
+        self.assertEqual(len(o["seq"]), I.ORDER_MAX)
+        self.assertIs(o["seq_truncated"], True)
+        o = I.log_order(self.RESET * 40)
+        self.assertLessEqual(len(o["seq"]), I.ORDER_MAX)
+
+    def test_failure_receipt_wiring_uses_one_read_and_keeps_existing_evidence(self):
+        from unittest import mock
+        I = self.rt()
+        reads = []
+        blob = self.ACC + self.RECV + self.DISC
+        s1, s2 = self.rec("starter", 1, 1), self.rec("starter", 2, 1)
+        with mock.patch.object(I.InetdRuntime, "_log_blob", lambda self_: reads.append(1) or blob):
+            T, err = self.drive_case(I, [s1], (0, b"op1\n", b"", [s2]), started=("running A", "running A"))
+        self.assertIsNotNone(err)
+        self.assertEqual(T.ev["inetd"]["reason"], "no_release_after_readiness")
+        self.assertEqual(len(reads), 1)                                              # the SAME single bounded read feeds both summaries
+        self.assertEqual((T.ev["front_log"]["auth_accepted"], T.ev["front_log"]["disconnect"]), (1, 2))
+        self.assertEqual(T.ev["front_log_order"]["pattern"], "recv_disc_pair")
+        self.assertOrderSanitized(T.ev["front_log_order"])
+        self.assertNotIn("10.9.8.7", repr(T.ev))
+
+    def test_order_collection_errors_and_unavailable_do_not_change_outcome(self):
+        I = self.rt()
+        T = type("T", (I.InetdRuntime,), {})
+        T.ev = {}
+        inst = T("test_inetd_compatibility")
+        inst._log_blob = lambda: (_ for _ in ()).throw(OSError("SECRETKEY"))
+        self.assertEqual(inst._log_both(), ({"status": "collect_error"}, {"status": "collect_error"}))
+        inst._log_blob = lambda: None
+        self.assertEqual(inst._log_both(), ({"status": "unavailable"}, {"status": "unavailable"}))
+        inst._diag_blob = lambda: None
+        inst._ws_blob = lambda: None
+        inst._started_at = lambda: None
+        with self.assertRaises(AssertionError):
+            inst.test_inetd_compatibility()
+        self.assertEqual(T.ev["front_log_order"], {"status": "unavailable"})
+        self.assertEqual(T.ev["inetd"]["reason"], "front_not_running")
+
     # ---- bounded_log_tail: offline synthetic children only (no docker, no live probe) ----------------------------------------------------
     def child(self, code):
         import sys
