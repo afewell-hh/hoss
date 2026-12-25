@@ -42,6 +42,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import subprocess
 import time
 import unittest
@@ -499,6 +500,62 @@ LOG_MARKERS = (
     ("fatal_seen", re.compile(r"(^|[\s:])fatal:")),
 )
 LOG_KEYS = tuple(k for k, _ in LOG_MARKERS)
+LOG_DEADLINE = 30.0
+LOG_CHUNK = 4096
+
+
+def bounded_log_tail(argv, deadline=LOG_DEADLINE, keep=LOG_MAX_BYTES):
+    """Newest keep+1 bytes of argv's merged stdout/stderr (the extra byte is the truncation sentinel: len > keep means cut), or None.
+    One monotonic total deadline covers silence, busy output and the wait after EOF. The child is killed if needed, the pipe closed and
+    the child reaped on every path. Never raises, never keeps or returns anything but the bounded bytes, never writes a file."""
+    p = None
+    try:
+        end = time.monotonic() + deadline
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        fd = p.stdout.fileno()
+        buf = bytearray()
+        eof = False
+        while not eof:
+            left = end - time.monotonic()
+            if left <= 0:
+                return None
+            ready, _, _ = select.select([fd], [], [], min(left, 1.0))
+            if not ready:
+                continue
+            chunk = os.read(fd, LOG_CHUNK)
+            if not chunk:
+                eof = True
+                break
+            buf += chunk
+            if len(buf) > keep + 1:
+                del buf[:len(buf) - (keep + 1)]
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return None
+            try:
+                rc = p.wait(timeout=min(left, 1.0))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        return bytes(buf) if rc == 0 else None
+    except Exception:
+        return None
+    finally:
+        if p is not None:
+            try:
+                if p.poll() is None:
+                    p.kill()
+            except Exception:
+                pass
+            try:
+                p.stdout.close()
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                pass
 
 
 def log_summary(blob):
@@ -687,8 +744,7 @@ class InetdRuntime(L.LimitsRuntime):
 
     def _log_blob(self):
         """Bounded tail of the front's docker log (the worker inherits stderr; sshd -e). Raw bytes stay in memory: only log_summary output is kept."""
-        r = F.sh("docker", "logs", "--tail", str(LOG_TAIL_LINES), type(self).front, timeout=30)
-        return (r.stderr + r.stdout)[-(LOG_MAX_BYTES + 1):] if r.returncode == 0 else None
+        return bounded_log_tail(["docker", "logs", "--tail", str(LOG_TAIL_LINES), type(self).front])
 
     def _log(self):
         """Sanitized lifecycle summary for the receipt; never raises, never contains raw log text."""

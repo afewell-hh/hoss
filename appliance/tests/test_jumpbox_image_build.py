@@ -752,12 +752,81 @@ class InetdFixtureLogic(unittest.TestCase):
             inst.test_inetd_compatibility()
         self.assertEqual(T.ev["front_log"]["disconnect"], 1)
 
-    def test_front_log_collection_source_is_bounded_and_read_only(self):
-        s = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_jumpbox_inetd_runtime.py")).read()
-        body = s[s.index("def _log_blob"):s.index("def _log(self)")]
-        self.assertIn('"docker", "logs", "--tail"', body)
-        self.assertIn("timeout=30", body)
-        self.assertIn("LOG_MAX_BYTES", body)
+    # ---- bounded_log_tail: offline synthetic children only (no docker, no live probe) ----------------------------------------------------
+    def child(self, code):
+        import sys
+        return [sys.executable, "-I", "-c", code]
+
+    def test_bounded_tail_oversized_single_line_keeps_newest_with_sentinel(self):
+        I = self.rt()
+        b = I.bounded_log_tail(self.child("import sys; sys.stdout.write('x' * 300000 + 'NEWEST\\n')"))
+        self.assertEqual(len(b), I.LOG_MAX_BYTES + 1)                        # newest 65536 + 1 sentinel byte
+        self.assertTrue(b.endswith(b"NEWEST\n"))
+        self.assertIs(I.log_summary(b)["truncated"], True)
+
+    def test_bounded_tail_merges_both_streams_and_small_output_is_whole(self):
+        I = self.rt()
+        b = I.bounded_log_tail(self.child("import sys; print('out'); sys.stdout.flush(); print('err', file=sys.stderr)"))
+        self.assertEqual(sorted(b.split()), [b"err", b"out"])
+        self.assertLessEqual(len(b), I.LOG_MAX_BYTES)
+        self.assertEqual(I.bounded_log_tail(self.child("pass")), b"")
+
+    def test_bounded_tail_failures_are_none(self):
+        I = self.rt()
+        self.assertIsNone(I.bounded_log_tail(self.child("print('x'); raise SystemExit(3)")))
+        self.assertIsNone(I.bounded_log_tail(["/nonexistent/hoss-no-such-binary"]))
+
+    def test_bounded_tail_silent_busy_and_post_eof_hang_hit_the_total_deadline(self):
+        import time as _t
+        I = self.rt()
+        cases = ("import time; time.sleep(60)",
+                 "import sys\nwhile True: sys.stdout.write('y' * 4096); sys.stdout.flush()",
+                 "import os, time; os.close(1); os.close(2); time.sleep(60)")   # EOF reached, process never exits
+        for code in cases:
+            with self.subTest(code=code[:30]):
+                t0 = _t.monotonic()
+                self.assertIsNone(I.bounded_log_tail(self.child(code), deadline=2.0))
+                self.assertLess(_t.monotonic() - t0, 12)
+
+    def test_bounded_tail_kills_and_reaps_and_survives_stream_failure(self):
+        from unittest import mock
+        I = self.rt()
+        made = []
+        real = I.subprocess.Popen
+
+        def spy(*a, **k):
+            p = real(*a, **k)
+            made.append(p)
+            return p
+        with mock.patch.object(I.subprocess, "Popen", spy):
+            self.assertIsNone(I.bounded_log_tail(self.child("import time; time.sleep(60)"), deadline=1.0))
+            with mock.patch.object(I.os, "read", side_effect=OSError("SECRETKEY /var/run/x")):
+                self.assertIsNone(I.bounded_log_tail(self.child("import time; time.sleep(60)"), deadline=5.0))
+        self.assertEqual(len(made), 2)
+        for p in made:
+            self.assertIsNotNone(p.returncode)                               # reaped, not left running
+            self.assertTrue(p.stdout.closed)
+
+    def test_log_blob_uses_bounded_tail_and_outcome_and_redaction_unchanged(self):
+        from unittest import mock
+        I = self.rt()
+        T = type("T", (I.InetdRuntime,), {})
+        T.ev, T.front = {}, "front-x"
+        inst = T("test_inetd_compatibility")
+        seen = []
+        with mock.patch.object(I, "bounded_log_tail", lambda argv: seen.append(argv) or None):
+            self.assertIsNone(inst._log_blob())
+            self.assertEqual(inst._log(), {"status": "unavailable"})
+        self.assertEqual(seen[0], ["docker", "logs", "--tail", str(I.LOG_TAIL_LINES), "front-x"])
+        inst._diag_blob = lambda: None
+        inst._ws_blob = lambda: None
+        inst._started_at = lambda: None
+        with mock.patch.object(I, "bounded_log_tail", lambda argv: None):
+            with self.assertRaises(AssertionError):
+                inst.test_inetd_compatibility()
+        self.assertEqual(T.ev["inetd"]["reason"], "front_not_running")
+        self.assertEqual(T.ev["front_log"], {"status": "unavailable"})
+        self.assertNotIn("front-x", repr(T.ev))
 
     # ---- direct-worker wait-status observation (fourth guarded edit; Docker-free, no real child) -----------------------------------------------
     @staticmethod
