@@ -1326,6 +1326,311 @@ class LibrarySupervisorHandoff(unittest.TestCase):
         self.assertIsNotNone(res.poisoned)
 
 
+class DualReceiptObserver:
+    """TEST-ONLY prototype of a dual-result receipt, for evaluating a future protocol. It is NOT production code, holds no reference to any
+    ConnectionReservations table and can never release, poison or credit anything: it only computes a verdict from two independent pieces
+    of evidence bound to the SAME reservation:
+      (1) the supervisor's ONE exact cleanup frame, read through END OF STREAM from a fixture channel whose peer is identified by the kernel
+          (SO_PEERCRED pid == the owned supervisor's pid, never anything the bytes say);
+      (2) that same owned supervisor's actual collected wait status (a normal exit with code SUP_OK or SUP_WORKER_FAILED only).
+    The worker outcome is retained SEPARATELY from cleanup completeness: code 0 -> worker "ok", code SUP_WORKER_FAILED -> worker "failed".
+    Any other status (signalled, setup/report/deadline/evidence codes, anything else incl. 255) or any missing, truncated, duplicated,
+    non-EOF, mismatched or unbound evidence yields NO receipt. A duplicate of either piece invalidates the reservation for good."""
+
+    def __init__(self, broker_module):
+        self.B = broker_module
+        self.codes = {broker_module.SUP_OK: "ok", broker_module.SUP_WORKER_FAILED: "failed"}
+        self.by_pid, self.s, self.rejected = {}, {}, []
+
+    def register(self, key, sup_pid):
+        self.by_pid[sup_pid] = key
+        self.s[key] = {"frame": None, "status": None, "invalid": None}
+
+    def feed_frame(self, peer_pid, data, eof):
+        key = self.by_pid.get(peer_pid)
+        if key is None:
+            self.rejected.append(("unbound_frame", peer_pid))      # a writer that is not an owned supervisor binds to nothing
+            return
+        s = self.s[key]
+        if s["frame"] is not None:
+            s["invalid"] = "duplicate_frame"
+            return
+        s["frame"] = "good" if (eof and data == self.B.SUPERVISOR_FRAME) else "bad"
+
+    def feed_status(self, sup_pid, wstatus):
+        key = self.by_pid.get(sup_pid)
+        if key is None:
+            self.rejected.append(("unbound_status", sup_pid))
+            return
+        s = self.s[key]
+        if s["status"] is not None:
+            s["invalid"] = "duplicate_status"
+            return
+        ok = os.WIFEXITED(wstatus) and os.WEXITSTATUS(wstatus) in self.codes
+        s["status"] = os.WEXITSTATUS(wstatus) if ok else "bad"
+
+    def receipt(self, key):
+        s = self.s.get(key)
+        if s is None or s["invalid"] or s["frame"] != "good" or s["status"] not in self.codes:
+            return None
+        return {"cleanup": "complete", "worker": self.codes[s["status"]]}
+
+
+def _worker_255_with_held_descendant(conn):
+    """Benign worker: starts ONE descendant that blocks on `conn` (alarm lifetime backstop), then exits 255 (the direct worker failure)."""
+    conn.settimeout(None)
+    g = os.fork()
+    if g == 0:
+        try:
+            signal.alarm(GRAND_LIFETIME)
+            conn.sendall((json.dumps({"gpid": os.getpid()}) + "\n").encode())
+            conn.recv(16)
+            os._exit(0)
+        finally:
+            os._exit(98)
+    return 255
+
+
+@unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER and SO_PEERCRED are Linux primitives")
+class DualResultReceiptPrototype(LibrarySupervisorHandoff):
+    """FIXTURE-ONLY evaluation of a future dual-result protocol. The REAL isolated supervisor (make_supervisor_spawn, real subreaper, real
+    exact waits, real terminal collection) supervises a worker that exits 255 while a held descendant is adopted. Because the current
+    broker may discard the report (a poisoned reservation's channel is swept), a SECOND copy of the supervisor's frame is sent over an
+    independent AF_UNIX fixture channel (the test replaces only the `write` callable handed to the real _collect_and_report, after the real
+    frame was written). The test-side observer never touches the broker table: the real broker keeps its held/poison semantics, never
+    releases, and no successful supervisor exit is synthesized. Benign processes only; every wait is bounded; teardown is registered first.
+
+    Assumptions: the supervisor is the only writer of the extra channel (identified by SO_PEERCRED pid, kernel-supplied); the frame content
+    is only the clean-cleanup claim; a normal supervisor exit code 10 means 'worker exited non-zero' (the direct status 255 itself is NOT in
+    the frame or the supervisor exit code, so the prototype retains the worker failure as a class only). REMAINING PROTOCOL GAP: production
+    would need (a) one broker-owned report stream that survives a poisoning exit status (today the sweep may drop it), (b) a status-aware
+    credit rule that frees a slot ONLY for 'cleanup complete' while explicitly never for worker failure unless policy says so, and (c) an
+    exact worker status field in the frame if 255 attribution is ever required. None of that is implemented or proposed as accepted here."""
+
+    def setUp(self):
+        import tempfile
+        import shutil
+        self.d = tempfile.mkdtemp(prefix="hossdr-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        super().setUp()
+        self.path = os.path.join(self.d, "obs")
+        self.obs_ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.obs_ls.bind(self.path)
+        self.obs_ls.listen(8)
+        self.obs_ls.setblocking(False)
+        self.addCleanup(self.obs_ls.close)
+        self.obs = DualReceiptObserver(self.B)
+
+    def patched_writer(self, mode):
+        """Context for the forked supervisor: real frame first (unchanged), then an independent copy per `mode` to the fixture channel."""
+        orig, B, path = self.B._collect_and_report, self.B, self.path
+
+        def both(fd):
+            B._write_report_frame(fd)
+            try:
+                if mode == "none":
+                    return
+                c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                c.connect(path)
+                data = {"exact": B.SUPERVISOR_FRAME, "duplicate": B.SUPERVISOR_FRAME * 2, "truncated": B.SUPERVISOR_FRAME[:-5],
+                        "wrong": b'{"terminal": true, "clean": true, "remaining_children": 1}\n'}[mode]
+                c.sendall(data)
+                c.close()
+            except OSError:
+                pass                                   # a failed extra copy is simply missing evidence; the real frame is unaffected
+
+        def wrapper(w, rfd, end, **kw):
+            kw["write"] = both
+            return orig(w, rfd, end, **kw)
+        return mock.patch.object(self.B, "_collect_and_report", wrapper)
+
+    def drain(self, timeout=STEP):
+        """Accept every pending fixture connection and read each through EOF (bounded). Returns [(kernel peer pid, bytes, saw_eof)]."""
+        import struct
+        out = []
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                c, _ = self.obs_ls.accept()
+            except (BlockingIOError, InterruptedError):
+                return out
+            pid = struct.unpack("3i", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+            c.settimeout(0.5)
+            buf, eof = b"", False
+            while time.monotonic() < end and len(buf) < 4096:
+                try:
+                    d = c.recv(1024)
+                except (socket.timeout, OSError):
+                    break
+                if not d:
+                    eof = True
+                    break
+                buf += d
+            c.close()
+            out.append((pid, buf, eof))
+
+    def start(self, mode):
+        with self.patched_writer(mode):
+            res, why, ln, p = self.hand(_worker_255_with_held_descendant)
+        self.assertIsNone(why)
+        sup = res.supervisor.pid
+        self.obs.register(res, sup)
+        ev = self.watch()
+        g = ln.get(STEP)["gpid"]
+        self.assertTrue(self.pump(lambda: self.ppid(g) == sup), "descendant was not adopted by the supervisor")
+        return res, sup, g, p, ev
+
+    def finish_collection(self, p, ev, g):
+        p.sendall(b"release\n")
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0), "supervisor was never collected")
+        self.assertIsNone(self.ppid(g))                              # the adopted descendant was really collected
+        st = [e[3] for e in ev if e[0] == "exit"]
+        self.assertEqual(len(st), 1, ev)
+        return st[0]
+
+    def assert_broker_unchanged(self, res):
+        self.assertEqual(self.table.held(), 1)                       # the real broker NEVER released (worker failed)
+        self.pump(lambda: res.poisoned is not None, 2.0)
+        self.assertIsNotNone(res.poisoned)
+        a, p = socket.socketpair()
+        self.peers.append(p)
+        self.assertEqual(self.b.handoff_connection(a, lambda *x: self.fail("started while held")), (None, "full"))
+
+    def run_order(self, order):
+        res, sup, g, p, ev = self.start("exact")
+        # live adopted descendant: no status and no frame exist; nothing is complete, whatever the observer is asked
+        self.pump(lambda: False, 0.5)
+        self.assertEqual(self.b.collector.pending(), 1)
+        self.assertEqual(self.drain(1.0), [])
+        self.assertEqual([e for e in ev if e[0] == "exit"], [])
+        self.assertIsNone(self.obs.receipt(res))
+        st = self.finish_collection(p, ev, g)
+        self.assertTrue(os.WIFEXITED(st) and os.WEXITSTATUS(st) == self.B.SUP_WORKER_FAILED, st)   # real exact-pid wait status (never 0)
+        frames = self.drain()
+        self.assertEqual(len(frames), 1, frames)
+        fpid, data, eof = frames[0]
+        self.assertEqual((fpid, data, eof), (sup, self.B.SUPERVISOR_FRAME, True))
+        feeds = {"frame": lambda: self.obs.feed_frame(fpid, data, eof), "status": lambda: self.obs.feed_status(sup, st)}
+        first, second = (("frame", "status") if order == "frame_first" else ("status", "frame"))
+        feeds[first]()
+        self.assertIsNone(self.obs.receipt(res), "one piece of evidence alone completed the receipt")
+        feeds[second]()
+        self.assertEqual(self.obs.receipt(res), {"cleanup": "complete", "worker": "failed"})   # complete AND failed, kept separate
+        self.assert_broker_unchanged(res)
+        # a replayed copy of either piece revokes the receipt for good
+        self.obs.feed_status(sup, st)
+        self.assertIsNone(self.obs.receipt(res))
+
+    def test_frame_then_status(self):
+        self.run_order("frame_first")
+
+    def test_status_then_frame(self):
+        self.run_order("status_first")
+
+    def test_bad_real_frames_never_complete(self):
+        for mode in ("truncated", "duplicate", "wrong"):
+            with self.subTest(mode):
+                self.setUp_again()
+                res, sup, g, p, ev = self.start(mode)
+                st = self.finish_collection(p, ev, g)
+                frames = self.drain()
+                self.assertEqual(len(frames), 1, frames)
+                self.obs.feed_status(sup, st)
+                self.obs.feed_frame(*frames[0])
+                self.assertIsNone(self.obs.receipt(res), mode)
+                self.assert_broker_unchanged(res)
+
+    def test_missing_frame_never_completes(self):
+        res, sup, g, p, ev = self.start("none")
+        st = self.finish_collection(p, ev, g)
+        self.assertEqual(self.drain(), [])
+        self.obs.feed_status(sup, st)
+        self.assertIsNone(self.obs.receipt(res))
+        self.assert_broker_unchanged(res)
+
+    def test_lost_supervisor_status_never_completes(self):
+        # the owned supervisor is killed while the descendant lives: abnormal status, and no frame was ever written
+        res, sup, g, p, ev = self.start("exact")
+        os.kill(sup, signal.SIGKILL)                                 # only the supervisor this broker's collector owns
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0), "killed supervisor was not collected")
+        st = [e[3] for e in ev if e[0] == "exit"]
+        self.assertEqual(len(st), 1)
+        self.assertTrue(os.WIFSIGNALED(st[0]), st)
+        self.assertEqual(self.drain(), [])
+        self.obs.feed_status(sup, st[0])
+        self.assertIsNone(self.obs.receipt(res))
+        self.assertEqual(self.table.held(), 1)
+        p.sendall(b"release\n")                                      # the orphaned descendant exits (alarm lifetime is the backstop)
+
+    def test_mismatched_writer_or_reservation_never_binds(self):
+        res, sup, g, p, ev = self.start("exact")
+        st = self.finish_collection(p, ev, g)
+        frames = self.drain()
+        # a foreign writer (this test process) sends the exact frame on the fixture channel: its kernel pid is not an owned supervisor
+        self.obs.feed_frame(os.getpid(), self.B.SUPERVISOR_FRAME, True)
+        self.obs.feed_status(sup, st)
+        self.assertIsNone(self.obs.receipt(res))
+        self.assertEqual(self.obs.rejected, [("unbound_frame", os.getpid())])
+        # the frame/status of ANOTHER reservation never completes this one
+        other = object()
+        self.obs.register(other, sup + 100000)
+        self.obs.feed_frame(sup + 100000, self.B.SUPERVISOR_FRAME, True)
+        self.assertIsNone(self.obs.receipt(other))
+        self.assertIsNone(self.obs.receipt(res))
+        self.obs.feed_frame(*frames[0])
+        self.assertEqual(self.obs.receipt(res), {"cleanup": "complete", "worker": "failed"})
+        self.assertIsNone(self.obs.receipt(other))
+
+    def setUp_again(self):
+        """Fresh observer, listener and broker for a subTest (the previous broker is drained by the registered cleanups)."""
+        self.obs_ls.close()
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+        self.obs_ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.obs_ls.bind(self.path)
+        self.obs_ls.listen(8)
+        self.obs_ls.setblocking(False)
+        self.addCleanup(self.obs_ls.close)
+        self.obs = DualReceiptObserver(self.B)
+        self.new_broker(1)
+
+    def test_observer_rules_without_processes(self):
+        B = self.B
+        mk = lambda code: code << 8
+        sig = signal.SIGKILL
+        key = object()
+        # (frame, eof, status) -> receipt only for the exact frame through EOF and a normal exit 0 or 10
+        for code, worker in ((B.SUP_OK, "ok"), (B.SUP_WORKER_FAILED, "failed")):
+            o = DualReceiptObserver(B); o.register(key, 7)
+            o.feed_status(7, mk(code)); o.feed_frame(7, B.SUPERVISOR_FRAME, True)
+            self.assertEqual(o.receipt(key), {"cleanup": "complete", "worker": worker})
+        for code in (B.SUP_WORKER_SIGNALED, B.SUP_SETUP, B.SUP_REPORT, B.SUP_DEADLINE, B.SUP_EVIDENCE, 255, 1):
+            o = DualReceiptObserver(B); o.register(key, 7)
+            o.feed_frame(7, B.SUPERVISOR_FRAME, True); o.feed_status(7, mk(code))
+            self.assertIsNone(o.receipt(key), code)                  # 255 is never whitelisted
+        o = DualReceiptObserver(B); o.register(key, 7)
+        o.feed_frame(7, B.SUPERVISOR_FRAME, True); o.feed_status(7, sig)
+        self.assertIsNone(o.receipt(key))
+        for data, eof in ((B.SUPERVISOR_FRAME, False), (B.SUPERVISOR_FRAME[:-1], True), (B.SUPERVISOR_FRAME * 2, True), (b"", True),
+                          (B.SUPERVISOR_FRAME + b"x", True)):
+            o = DualReceiptObserver(B); o.register(key, 7)
+            o.feed_status(7, mk(B.SUP_OK)); o.feed_frame(7, data, eof)
+            self.assertIsNone(o.receipt(key), (data, eof))
+        o = DualReceiptObserver(B); o.register(key, 7)
+        o.feed_frame(7, B.SUPERVISOR_FRAME, True); o.feed_frame(7, B.SUPERVISOR_FRAME, True); o.feed_status(7, mk(B.SUP_OK))
+        self.assertIsNone(o.receipt(key))                            # duplicate frame, even identical
+        o = DualReceiptObserver(B); o.register(key, 7)
+        o.feed_frame(7, B.SUPERVISOR_FRAME, True); o.feed_status(7, mk(B.SUP_OK)); o.feed_status(7, mk(B.SUP_OK))
+        self.assertIsNone(o.receipt(key))                            # duplicate status
+
+
+for _n in dir(LibrarySupervisorHandoff):                              # inherit only the fixture plumbing, not the base tests
+    if _n.startswith("test") and _n not in DualResultReceiptPrototype.__dict__:
+        setattr(DualResultReceiptPrototype, _n, None)
+
+
 class _ScriptedAccept(socket.socket):
     """Scoped test listener: accept() first raises the scripted errors (one per call), then behaves normally."""
 
