@@ -59,7 +59,7 @@ EVIDENCE_PATH = "/run/hoss/inetd-evidence"
 DIAG_PATH = "/run/hoss/inetd-diag"
 WS_PATH = "/run/hoss/inetd-wstatus"
 VERSION = 1
-DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz", "sx"}
+DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz", "sx", "fc"}
 WS_KEYS = {"v", "event", "n", "bin"}
 # fixed supervisor exit meaning (SUP_OK / SUP_WORKER_FAILED / SUP_WORKER_SIGNALED / SUP_REPORT / anything else)
 DIAG_SX = ("none", "ok", "worker_failed", "worker_signaled", "report", "other")
@@ -68,7 +68,8 @@ WS_BINS = ("zero", "one", "exit255", "other_nonzero", "sig_pipe", "sig_term", "s
 MAX_WS_RECORD = 96
 MAX_WS_RECORDS = 64
 MAX_WS_BLOB = MAX_WS_RECORD * MAX_WS_RECORDS
-DIAG_BOOLS = ("pl", "rd", "drop", "tr", "trc", "eof", "lost")
+# "fc": 1 iff the BROKER's own failed_worker_cleanup_observed(res) was True for THIS connection's exact reservation after the real callback
+DIAG_BOOLS = ("pl", "rd", "drop", "tr", "trc", "eof", "lost", "fc")
 DIAG_TAGS = ("started", "poll", "report_event", "terminal_report", "channel_eof", "exit", "lost")
 DIAG_EX = ("none", "zero", "nonzero", "signaled", "other")
 DIAG_PZ = ("none", "ambiguous_start", "bad_report", "abnormal_exit", "status_lost", "eof_no_report", "other")
@@ -136,7 +137,7 @@ _AUX_LINES = (
     "        pass",
     "def _dg_reset():",
     "    _cn.clear()",
-    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none', 'sx': 'none'})",
+    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none', 'sx': 'none', 'fc': 0})",
     "_dg_reset()",
     "_re0 = b._report_event",
     "def _re(res):",
@@ -152,6 +153,14 @@ _AUX_LINES = (
     "b._report_event = _re",
     "_tb = b.collector.table",
     "_tr0, _eof0, _ex0, _lost0 = _tb.terminal_report, _tb.channel_eof, _tb.supervisor_exit, _tb.supervisor_lost",
+    # fc: the broker's own pure observation on the EXACT reservation of the current connection (identity-checked), refreshed after
+    # each real callback; a callback for any other/stale reservation never touches the current connection's field.
+    "def _fc(res):",
+    "    try:",
+    "        if res is _st.get('res'):",
+    "            _cn['fc'] = 1 if _tb.failed_worker_cleanup_observed(res) is True else 0",
+    "    except Exception:",
+    "        pass",
     "def _tr(res, source, report):",
     "    _cn['tr'] = 1",
     "    _cn['trc'] = 1 if (isinstance(report, dict) and set(report) == {'terminal', 'clean', 'remaining_children'} and report['terminal'] is True "
@@ -160,6 +169,7 @@ _AUX_LINES = (
     "        return _tr0(res, source, report)",
     "    finally:",
     "        _cn['pz'] = _pz(res)",
+    "        _fc(res)",
     "        _snap('terminal_report')",
     "def _eof(res, source):",
     "    _cn['eof'] = 1",
@@ -167,6 +177,7 @@ _AUX_LINES = (
     "        return _eof0(res, source)",
     "    finally:",
     "        _cn['pz'] = _pz(res)",
+    "        _fc(res)",
     "        _snap('channel_eof')",
     "def _ex(res, supervisor, status):",
     "    if type(status) is int and os.WIFEXITED(status):",
@@ -184,6 +195,7 @@ _AUX_LINES = (
     "        return _ex0(res, supervisor, status)",
     "    finally:",
     "        _cn['pz'] = _pz(res)",
+    "        _fc(res)",
     "        _snap('exit')",
     "def _lost(res, supervisor):",
     "    _cn['lost'] = 1",
@@ -191,12 +203,14 @@ _AUX_LINES = (
     "        return _lost0(res, supervisor)",
     "    finally:",
     "        _cn['pz'] = _pz(res)",
+    "        _fc(res)",
     "        _snap('lost')",
     "_tb.terminal_report, _tb.channel_eof, _tb.supervisor_exit, _tb.supervisor_lost = _tr, _eof, _ex, _lost",
     "def _starter(res, conn, report):",
     "    _st['n'] += 1",
     "    globals()['_DG_N'] = _st['n']   # inherited by the forked supervisor: the per-connection key of its worker-status record",
     "    _st['open'] = True",
+    "    _st['res'] = res   # the exact reservation of THIS connection (fc is attributed only to it)",
     "    _dg_reset()",
     "    _ev('starter')",
     "    try:",

@@ -531,7 +531,7 @@ class InetdFixtureLogic(unittest.TestCase):
     def drec(n=1, tag="poll", held=1, pending=0, rmap=1, **kw):
         import json
         d = {"v": 1, "event": "diag", "n": n, "tag": tag, "held": held, "pending": pending, "rmap": rmap,
-             "pl": 1, "rd": 0, "drop": 0, "tr": 0, "trc": 0, "eof": 0, "ex": "none", "lost": 0, "pz": "none", "sx": "none"}
+             "pl": 1, "rd": 0, "drop": 0, "tr": 0, "trc": 0, "eof": 0, "ex": "none", "lost": 0, "pz": "none", "sx": "none", "fc": 0}
         d.update(kw)
         return json.dumps(d)
 
@@ -586,7 +586,7 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(s["status"], "ok")
         self.assertEqual([(c["n"], c["category"]) for c in s["connections"]], [(1, "clean_release"), (2, "event_reads_missing")])
         for c in s["connections"]:
-            self.assertEqual(set(c), {"n", "category", "held", "pending", "rmap", "ex", "pz", "pl", "rd", "drop", "tr", "trc", "eof", "lost", "sx", "worker"})
+            self.assertEqual(set(c), {"n", "category", "held", "pending", "rmap", "ex", "pz", "pl", "rd", "drop", "tr", "trc", "eof", "lost", "sx", "fc", "worker"})
             self.assertTrue(all(type(c[k]) is bool for k in I.DIAG_BOOLS))
         many = self.dblob(*[self.drec(n, "started") for n in range(1, 13)])
         s = I.diag_summary(many)
@@ -1028,6 +1028,186 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertIs(T.ev["inetd"]["ok"], True)
         self.assertEqual([(c["category"], c["worker"], c["sx"]) for c in T.ev["inetd"]["diag"]["connections"]],
                          [("clean_release", "zero", "ok")] * 2)
+
+    # ---- fc: the broker's own failed_worker_cleanup_observed(res), recorded after the REAL callbacks (offline, no process, no Docker) -------
+    FRAME = {"terminal": True, "clean": True, "remaining_children": 0}
+
+    def _fc_env(self):
+        """The instrumented callback block (executed verbatim from AUX_REPLACEMENT's lines) wrapped around the REAL production table."""
+        import importlib.util
+        import json
+        import types
+        I = self.rt()
+        d = tempfile.mkdtemp(prefix="hossjb-inetd-fc-")
+        self.addCleanup(shutil.rmtree, d, True)
+        spec = importlib.util.spec_from_file_location("inetd_fc_prod", os.path.join(I.JB, "hoss_broker.py"))
+        B = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(B)
+        lines = list(I._AUX_LINES)
+        i = next(k for k, l in enumerate(lines) if l.startswith("_dg_fd = ")) + 1
+        j = next(k for k, l in enumerate(lines) if l.startswith("_poll0 = "))
+        path = os.path.join(d, "diag")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        self.addCleanup(os.close, fd)
+        table = B.ConnectionReservations(2)
+        b = types.SimpleNamespace(collector=types.SimpleNamespace(table=table, pending=lambda: 0), _rmap=lambda: {}, _report_event=lambda res: None)
+        ns = {"os": os, "json": json, "b": b, "_st": {"n": 0, "open": False}, "_dg_fd": fd, "_ev": lambda e: None,
+              "_inner": lambda res, conn, report: None}
+        for name in ("SUP_OK", "SUP_WORKER_FAILED", "SUP_WORKER_SIGNALED", "SUP_REPORT"):
+            ns[name] = getattr(B, name)
+        exec(compile("\n".join(lines[i:j]) + "\n", "aux_callbacks", "exec"), ns)
+        return I, B, table, ns, path
+
+    def _conn(self, B, table, ns, pid):
+        h = B.SupervisorHandle(pid)
+        res, why = table.reserve(lambda r: h)
+        self.assertIsNone(why)
+        ns["_starter"](res, None, None)
+        return res, h
+
+    @staticmethod
+    def _last(I, path):
+        last = {}
+        for r in I.parse_diag(open(path, "rb").read()):
+            last[r["n"]] = r
+        return last
+
+    def test_fc_is_set_from_the_broker_observation_in_either_order(self):
+        for order in ("frame_first", "status_first"):
+            with self.subTest(order):
+                I, B, t, ns, path = self._fc_env()
+                res, h = self._conn(B, t, ns, 4242)
+                self.assertEqual(self._last(I, path)[1]["fc"], 0)                       # fresh reservation: nothing observed yet
+                if order == "frame_first":
+                    self.assertFalse(t.terminal_report(res, h, self.FRAME))
+                    self.assertFalse(t.channel_eof(res, h))
+                    self.assertEqual(self._last(I, path)[1]["fc"], 0)                   # no failed status yet
+                    self.assertFalse(t.supervisor_exit(res, h, B.SUP_WORKER_FAILED << 8))
+                else:
+                    self.assertFalse(t.supervisor_exit(res, h, B.SUP_WORKER_FAILED << 8))
+                    self.assertEqual(self._last(I, path)[1]["fc"], 0)                   # failed status but no frame yet
+                    self.assertFalse(t.terminal_report(res, h, self.FRAME))
+                r = self._last(I, path)[1]
+                self.assertEqual((r["fc"], r["held"], r["sx"], r["ex"], r["pz"]), (1, 1, "worker_failed", "nonzero", "abnormal_exit"))
+                self.assertIs(t.failed_worker_cleanup_observed(res), True)              # the same exact observation, sourced from the broker
+                self.assertEqual(I.categorize(r), "abnormal_exit")                      # category unchanged by the new field
+                self.assertEqual(t.held(), 1)                                            # still held, nothing credited or freed
+
+    def test_fc_stays_zero_for_incomplete_or_non_matching_evidence(self):
+        cases = {
+            "frame_only": lambda B, t, res, h: t.terminal_report(res, h, self.FRAME),
+            "status_only": lambda B, t, res, h: t.supervisor_exit(res, h, B.SUP_WORKER_FAILED << 8),
+            "status_then_eof_without_frame": lambda B, t, res, h: (t.supervisor_exit(res, h, B.SUP_WORKER_FAILED << 8), t.channel_eof(res, h)),
+            "status_then_bad_frame": lambda B, t, res, h: (t.supervisor_exit(res, h, B.SUP_WORKER_FAILED << 8),
+                                                            t.terminal_report(res, h, {"terminal": True, "clean": True, "remaining_children": 1})),
+            "frame_then_other_exit_code": lambda B, t, res, h: (t.terminal_report(res, h, self.FRAME), t.supervisor_exit(res, h, B.SUP_REPORT << 8)),
+            "frame_then_signalled_exit": lambda B, t, res, h: (t.terminal_report(res, h, self.FRAME), t.supervisor_exit(res, h, 9)),
+            "supervisor_lost": lambda B, t, res, h: (t.terminal_report(res, h, self.FRAME), t.supervisor_lost(res, h)),
+        }
+        for name, drive in cases.items():
+            with self.subTest(name):
+                I, B, t, ns, path = self._fc_env()
+                res, h = self._conn(B, t, ns, 4242)
+                drive(B, t, res, h)
+                self.assertEqual(self._last(I, path)[1]["fc"], 0)
+                self.assertFalse(t.failed_worker_cleanup_observed(res))
+
+    def test_fc_is_not_attributed_across_reservations_and_resets_between_them(self):
+        I, B, t, ns, path = self._fc_env()
+        res1, h1 = self._conn(B, t, ns, 4242)
+        t.supervisor_exit(res1, h1, B.SUP_WORKER_FAILED << 8)
+        t.terminal_report(res1, h1, self.FRAME)
+        self.assertEqual(self._last(I, path)[1]["fc"], 1)
+        res2, h2 = self._conn(B, t, ns, 4343)                                           # new connection: the field is reset
+        self.assertEqual(self._last(I, path)[2]["fc"], 0)
+        # late events for the OLD (still held, poisoned) reservation, and a foreign-source event, must never touch the current record
+        for ev in (lambda: t.channel_eof(res1, h1), lambda: t.terminal_report(res1, h1, self.FRAME), lambda: t.supervisor_lost(res1, h1)):
+            ev()
+            self.assertEqual(self._last(I, path)[2]["fc"], 0)
+        with self.assertRaises(ValueError):
+            t.terminal_report(res2, h1, self.FRAME)
+        self.assertEqual(self._last(I, path)[2]["fc"], 0)
+        self.assertTrue(t.failed_worker_cleanup_observed(res1))                         # the old one is observed, the new one is not
+        self.assertFalse(t.failed_worker_cleanup_observed(res2))
+        t.terminal_report(res2, h2, self.FRAME)
+        t.supervisor_exit(res2, h2, B.SUP_WORKER_FAILED << 8)
+        last = self._last(I, path)
+        self.assertEqual((last[1]["fc"], last[2]["fc"]), (1, 1))
+        # an old reservation completing AFTER the next connection started is attributed to neither
+        I, B, t, ns, path = self._fc_env()
+        res1, h1 = self._conn(B, t, ns, 4242)
+        res2, h2 = self._conn(B, t, ns, 4343)
+        t.terminal_report(res1, h1, self.FRAME)
+        t.supervisor_exit(res1, h1, B.SUP_WORKER_FAILED << 8)
+        self.assertTrue(t.failed_worker_cleanup_observed(res1))
+        self.assertEqual(self._last(I, path)[2]["fc"], 0)
+        self.assertEqual([r for r in I.parse_diag(open(path, "rb").read()) if r["fc"] == 1], [])
+
+    def test_fc_observation_defects_are_swallowed_and_never_truthy_by_accident(self):
+        I, B, t, ns, path = self._fc_env()
+        res, h = self._conn(B, t, ns, 4242)
+        for bad in (1, "yes", object(), None):
+            t.failed_worker_cleanup_observed = lambda r, v=bad: v
+            t.channel_eof(res, h)
+            self.assertEqual(self._last(I, path)[1]["fc"], 0, repr(bad))                # only the exact value True counts
+
+        def boom(r):
+            raise RuntimeError("secret-looking detail")
+        t.failed_worker_cleanup_observed = boom
+        t.supervisor_lost(res, h)                                                       # the real callback still ran and returned normally
+        self.assertEqual(self._last(I, path)[1]["fc"], 0)
+        self.assertNotIn(b"secret", open(path, "rb").read())
+
+    def test_clean_success_path_is_unchanged_and_fc_zero(self):
+        I, B, t, ns, path = self._fc_env()
+        res, h = self._conn(B, t, ns, 4242)
+        self.assertFalse(t.terminal_report(res, h, self.FRAME))
+        self.assertTrue(t.supervisor_exit(res, h, 0))                                   # same return value as production: slot freed
+        self.assertEqual((t.held(), res.outcome, res.cleanup), (0, None, None))
+        r = self._last(I, path)[1]
+        self.assertEqual((r["fc"], r["ex"], r["sx"], r["held"], r["trc"]), (0, "zero", "ok", 0, 1))
+        self.assertEqual(I.categorize(r), "clean_release")
+
+    def test_fc_parser_summary_and_failure_reporting(self):
+        I = self.rt()
+        for v in (0, 1):
+            self.assertEqual(I.parse_diag_record(self.drec(1, "exit", fc=v))["fc"], v)
+        for bad in ('2', '-1', 'true', '"1"', 'null', '1.0', '[1]'):
+            with self.subTest(bad):
+                line = self.drec(1, "exit").replace('"fc": 0', '"fc": ' + bad)
+                self.assertEqual(I.diag_summary((line + "\n").encode()), {"status": "refused", "reason": "diag_record_schema"})
+        import json
+        d = json.loads(self.drec(1, "exit"))
+        del d["fc"]
+        self.assertEqual(I.diag_summary((json.dumps(d) + "\n").encode())["reason"], "diag_record_schema")      # missing field: strict refusal
+        self.assertEqual(I.diag_summary((self.drec(1, "exit")[:-1] + ', "fc": 1}\n').encode())["status"], "refused")   # duplicate key
+        # the worst-case record stays within the bound
+        worst = self.drec(1000, "terminal_report", held=1000, pending=1000, rmap=1000, pl=1, rd=1, drop=1, tr=1, trc=1, eof=1, lost=1,
+                          ex="nonzero", pz="abnormal_exit", sx="worker_signaled", fc=1)
+        self.assertLessEqual(len(worst), I.MAX_DIAG_RECORD)
+        self.assertEqual(I.parse_diag_record(worst)["fc"], 1)
+        # reported as a plain bool in the sanitized summary; the failure reason and category are unchanged by it
+        blob = self.dblob(self.drec(1, "exit", held=1, ex="nonzero", pz="abnormal_exit", sx="worker_failed", rd=1, drop=1, rmap=0, fc=1))
+        s1 = self.rec("starter", 1, 1)
+        T, err = self.drive_case(I, [s1], (0, b"op1\n", b"", []), diag=blob)
+        self.assertIsNotNone(err)
+        ev = T.ev["inetd"]
+        self.assertEqual((ev["ok"], ev["reason"]), (False, "no_release_after_readiness"))
+        c = ev["diag"]["connections"][0]
+        self.assertIs(c["fc"], True)
+        self.assertEqual((c["category"], c["sx"]), ("abnormal_exit", "worker_failed"))
+        blob0 = self.dblob(self.drec(1, "exit", held=1, ex="nonzero", pz="abnormal_exit", sx="worker_failed", rd=1, drop=1, rmap=0))
+        T, err = self.drive_case(I, [s1], (0, b"op1\n", b"", []), diag=blob0)
+        self.assertIs(T.ev["inetd"]["diag"]["connections"][0]["fc"], False)
+        self.assertEqual(T.ev["inetd"]["reason"], "no_release_after_readiness")
+
+    def test_fc_edit_is_observation_only(self):
+        I = self.rt()
+        s = I.AUX_REPLACEMENT
+        self.assertEqual(s.count("failed_worker_cleanup_observed"), 1)
+        self.assertEqual(s.count("_fc(res)"), 4)                                        # exactly the four wrapped callbacks, not _re
+        self.assertIn("_st['res'] = res", s)
+        compile(I.instrumented_broker_text(), "hoss_broker.py", "exec")
 
 
 if __name__ == "__main__":
