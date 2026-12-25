@@ -3134,6 +3134,7 @@ class DeliveredGate(unittest.TestCase):
         t0 = time.monotonic()
         r = self.run_topo(body, pre=pre, HOSS_TOPO_VALIDATE_WAIT=wait)
         dt = time.monotonic() - t0
+        self.end_boot = time.clock_gettime(time.CLOCK_BOOTTIME)   # same monotonic clock family as /proc/uptime (used by GATE_MARK)
         self.boundary = self.snapshot(p)                  # captured immediately after the helper returns, before any later step
         self.boundary_bystander = self.bystander.poll() is None
         return r, dt
@@ -3178,11 +3179,24 @@ class DeliveredGate(unittest.TestCase):
         self.assertIn("unrelated process was affected", self.judge(self.snapshot(path), False))
         self.assertIsNone(by.poll())                        # bystander demonstrably alive throughout
 
+    # Real monotonic (boottime, /proc/uptime) timestamp at ENTRY of the production gate function; the gate is otherwise untouched.
+    # The whole-invocation time also contains un-slowed, gate-independent work (bash start, sourcing the helper, two ssh-keygen runs,
+    # intent/staging writes) that varies with runner load; the elapsed cap under test is the gate's own shared window, so the strict bound
+    # is measured from gate entry (its readiness reads + the whole 1 s window + failure rollback) to helper return.
+    GATE_MARK = ('eval "orig_$(declare -f topo_gate)"\n'
+                 'topo_gate() { read -r __u _ < /proc/uptime; echo "$__u" > "$FAKE/gate.start"; orig_topo_gate "$@"; }\n')
+
     def test_mint_gate_enforces_elapsed_cap_and_rejects_late_success(self):
-        r, dt = self.timed(self.add("alice"), self.SLOW_WHOAMI)            # whoami would succeed, but only after 30 s > 1 s cap
+        gs = os.path.join(self.fake, "gate.start")
+        if os.path.exists(gs):
+            os.unlink(gs)
+        r, total = self.timed(self.add("alice"), self.GATE_MARK + self.SLOW_WHOAMI)   # whoami would succeed, but only after 30 s > 1 s cap
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("validation failed within 1s", r.stderr)
-        self.assertLess(dt, 2.8, r.stderr)
+        self.assertTrue(os.path.exists(gs), "the production gate was never entered: not cap coverage\n" + r.stderr)
+        dt = self.end_boot - float(open(gs).read().strip())
+        self.assertGreaterEqual(dt, 1.0, r.stderr)                            # the full shared one-second window really elapsed
+        self.assertLess(dt, 2.8, f"gate-entry-to-return {dt:.3f}s (whole invocation {total:.3f}s)\n" + r.stderr)
         self.assertEqual(self.routes(), [])
         self.assertNotIn(TOKEN_MARK, r.stderr + r.stdout)
         self.no_slow_left()
