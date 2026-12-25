@@ -172,9 +172,9 @@ class InetdFixtureLogic(unittest.TestCase):
         I = self.rt()
         with open(os.path.join(I.JB, "hoss_broker.py"), encoding="utf-8") as fh:
             text = fh.read()
-        for a in (I.ANCHOR_STREAM, I.ANCHOR_AUX, I.ANCHOR_RUN):
+        for a in (I.ANCHOR_STREAM, I.ANCHOR_AUX, I.ANCHOR_RUN, I.ANCHOR_WS):
             self.assertEqual(text.count(a), 1, a)
-        for a in (I.ANCHOR_STREAM, I.ANCHOR_AUX, I.ANCHOR_RUN):
+        for a in (I.ANCHOR_STREAM, I.ANCHOR_AUX, I.ANCHOR_RUN, I.ANCHOR_WS):
             with self.assertRaises(I.PatchError) as cm:
                 I.instrument(text.replace(a, "# drifted"), I.broker_edits())
             self.assertEqual(str(cm.exception), "anchor_not_unique")
@@ -212,14 +212,14 @@ class InetdFixtureLogic(unittest.TestCase):
             orig = fh.read()
         new = I.instrumented_broker_text()
         compile(new, "hoss_broker.py", "exec")
-        back = new.replace(I.RUN_REPLACEMENT, I.ANCHOR_RUN).replace(I.AUX_REPLACEMENT, I.ANCHOR_AUX).replace(I.STREAM_REPLACEMENT, I.ANCHOR_STREAM)
+        back = new.replace(I.RUN_REPLACEMENT, I.ANCHOR_RUN).replace(I.WS_REPLACEMENT, I.ANCHOR_WS).replace(I.AUX_REPLACEMENT, I.ANCHOR_AUX).replace(I.STREAM_REPLACEMENT, I.ANCHOR_STREAM)
         self.assertEqual(back, orig)                                         # nothing else changed: staging, checks, limits, config, relay
         self.assertEqual(new.count("b.start_aux("), 0)                       # the authentication sshd is not started in the copy
         self.assertEqual(orig.count("b.start_aux("), 1)
         for needle in ("_candidate_inetd_starter()", "ConnectionReservations(1)", "SupervisorCollector(", "('0.0.0.0', 2200)",
                        "b._stream_attach(_lsn, _starter)", "_lsn.close()"):
             self.assertEqual(new.count(needle), orig.count(needle) + 1, needle)      # added exactly once by the instrumentation
-        self.assertEqual(new.count("os.O_NOFOLLOW"), orig.count("os.O_NOFOLLOW") + 2)    # the two root-only evidence files
+        self.assertEqual(new.count("os.O_NOFOLLOW"), orig.count("os.O_NOFOLLOW") + 3)    # the two root-only evidence files
         self.assertNotIn("FRONT_SSHD, pre=", new)
 
     def _adapt_env(self):
@@ -474,13 +474,14 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(T2.ev["context"], {"ok": False, "reason": "context_file_set"})
 
     # ---- the compatibility case itself, driven with fakes (no Docker/SSH) -----------------------------------------------------------------
-    def drive_case(self, I, recs, second, started=("running A", "running A"), settle=0, diag=None):
+    def drive_case(self, I, recs, second, started=("running A", "running A"), settle=0, diag=None, ws=None):
         import subprocess as sp
         from unittest import mock
         T = type("T", (I.InetdRuntime,), {})
         T.ev = {}
         inst = T("test_inetd_compatibility")
         inst._diag_blob = lambda: diag                    # never Docker: the observation file is supplied (None = absent)
+        inst._ws_blob = lambda: ws                        # likewise the worker-status observation (None = absent)
         state = list(recs)
         starts = list(started)
         inst._started_at = lambda: starts.pop(0) if len(starts) > 1 else starts[0]
@@ -530,7 +531,7 @@ class InetdFixtureLogic(unittest.TestCase):
     def drec(n=1, tag="poll", held=1, pending=0, rmap=1, **kw):
         import json
         d = {"v": 1, "event": "diag", "n": n, "tag": tag, "held": held, "pending": pending, "rmap": rmap,
-             "pl": 1, "rd": 0, "drop": 0, "tr": 0, "trc": 0, "eof": 0, "ex": "none", "lost": 0, "pz": "none"}
+             "pl": 1, "rd": 0, "drop": 0, "tr": 0, "trc": 0, "eof": 0, "ex": "none", "lost": 0, "pz": "none", "sx": "none"}
         d.update(kw)
         return json.dumps(d)
 
@@ -585,7 +586,7 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(s["status"], "ok")
         self.assertEqual([(c["n"], c["category"]) for c in s["connections"]], [(1, "clean_release"), (2, "event_reads_missing")])
         for c in s["connections"]:
-            self.assertEqual(set(c), {"n", "category", "held", "pending", "rmap", "ex", "pz", "pl", "rd", "drop", "tr", "trc", "eof", "lost"})
+            self.assertEqual(set(c), {"n", "category", "held", "pending", "rmap", "ex", "pz", "pl", "rd", "drop", "tr", "trc", "eof", "lost", "sx", "worker"})
             self.assertTrue(all(type(c[k]) is bool for k in I.DIAG_BOOLS))
         many = self.dblob(*[self.drec(n, "started") for n in range(1, 13)])
         s = I.diag_summary(many)
@@ -651,6 +652,7 @@ class InetdFixtureLogic(unittest.TestCase):
         T.ev = {}
         inst = T("test_inetd_compatibility")
         inst._diag_blob = lambda: self.dblob(self.drec(1, "started"))
+        inst._ws_blob = lambda: None
         inst._started_at = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
         with self.assertRaises(RuntimeError):
             inst.test_inetd_compatibility()
@@ -658,6 +660,202 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(T.ev["inetd"]["diag"]["connections"][0]["category"], "held_no_supervisor_evidence")
         inst._diag_blob = lambda: (_ for _ in ()).throw(OSError("x"))
         self.assertEqual(inst._diag(), {"status": "collect_error"})
+
+    # ---- direct-worker wait-status observation (fourth guarded edit; Docker-free, no real child) -----------------------------------------------
+    @staticmethod
+    def wrec(n=1, bin="one", **kw):
+        import json
+        d = {"v": 1, "event": "ws", "n": n, "bin": bin}
+        d.update(kw)
+        return json.dumps(d)
+
+    def test_ws_anchor_is_exact_single_and_the_block_is_observation_only(self):
+        I = self.rt()
+        with open(os.path.join(I.JB, "hoss_broker.py"), encoding="utf-8") as fh:
+            orig = fh.read()
+        self.assertEqual(orig.count(I.ANCHOR_WS), 1)
+        new = I.instrumented_broker_text()
+        self.assertEqual(new.count(I.ANCHOR_WS), 1)                           # the original check is kept verbatim, exactly once
+        self.assertEqual(new.count(I.WS_REPLACEMENT), 1)
+        i = new.index(I.WS_REPLACEMENT)
+        self.assertTrue(new.index("def _collect_and_report") < i < new.index("def _supervise"))
+        self.assertTrue(new[i + len(I.WS_REPLACEMENT) - len(I.ANCHOR_WS):].startswith(I.ANCHOR_WS))
+        block = I.WS_REPLACEMENT[:-len(I.ANCHOR_WS)]
+        for forbidden in ("waitpid", "os.kill", "killpg", "sleep", "return", "raise", "wstatus =", "end =", "write(rfd)", "close(rfd)", "global "):
+            self.assertNotIn(forbidden, block, forbidden)
+        self.assertEqual(block.count("os.open("), 1)
+        self.assertIn("O_NOFOLLOW", block)
+        self.assertIn("0o600", block)
+        self.assertIn("except Exception:", block)
+        # the supervisor-exit meaning uses the production constants, and the connection key is set by the wrapped starter only
+        for name in ("SUP_OK", "SUP_WORKER_FAILED", "SUP_WORKER_SIGNALED", "SUP_REPORT"):
+            self.assertIn(name, I.AUX_REPLACEMENT)
+            self.assertIn("\n" + name + " = ", new)
+        self.assertEqual(I.AUX_REPLACEMENT.count("_DG_N"), 1)
+
+    def _ws_env(self, path_override=None):
+        """Instrumented copy (evidence path re-pointed to a temp file, test copy only) and the production module, both loaded."""
+        import importlib.util
+        I = self.rt()
+        d = tempfile.mkdtemp(prefix="hossjb-inetd-ws-")
+        self.addCleanup(shutil.rmtree, d, True)
+        wsf = path_override or os.path.join(d, "ws")
+        text = I.instrumented_broker_text()
+        self.assertEqual(text.count(repr(I.WS_PATH)), 1)
+        text = text.replace(repr(I.WS_PATH), repr(wsf))
+        p = os.path.join(d, "inst_ws.py")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+        def load(name, path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            return m
+        return I, wsf, load("inetd_ws_inst", p), load("inetd_ws_prod", os.path.join(I.JB, "hoss_broker.py"))
+
+    @staticmethod
+    def collect(m, status, end=100.0, skip=False):
+        seq = [] if skip else [(77, status)]
+
+        def wp(pid, flags):
+            if seq:
+                return seq.pop(0)
+            raise ChildProcessError
+        return m._collect_and_report(77, 5, end, waitpid=wp, now=lambda: 0.0, sleep=lambda s: None, write=lambda fd: None, close=lambda fd: None)
+
+    def test_ws_bins_every_status_and_never_changes_the_outcome(self):
+        import signal
+        I, wsf, inst, prod = self._ws_env()
+        inst._DG_N = 3
+        cases = [("zero", 0), ("one", 1 << 8), ("exit255", 255 << 8), ("other_nonzero", 7 << 8), ("sig_pipe", signal.SIGPIPE),
+                 ("sig_term", signal.SIGTERM), ("sig_other", signal.SIGKILL), ("sig_pipe", signal.SIGPIPE | 0x80),   # core-dump flag set
+                 ("invalid", 0x137f)]                                                                                  # stopped, neither exited nor signaled
+        self.assertEqual(sorted({b for b, _ in cases}), sorted(set(I.WS_BINS) - {"missing"}))
+        for want, st in cases:
+            with self.subTest(want=want, st=st):
+                if os.path.exists(wsf):
+                    os.unlink(wsf)
+                got, ref = self.collect(inst, st), self.collect(prod, st)
+                self.assertEqual(got, ref)                                    # identical return value to production
+                if want == "zero":
+                    self.assertEqual(got, prod.SUP_OK)
+                else:
+                    self.assertNotEqual(got, prod.SUP_OK)                    # a nonzero/signaled worker is never success
+                with open(wsf, "rb") as fh:
+                    blob = fh.read()
+                self.assertEqual(I.parse_ws(blob), {3: want})
+                self.assertEqual(len(blob.splitlines()), 1)
+                self.assertNotIn(str(st).encode(), blob.replace(b'"n": 3', b""))   # the raw status number never appears
+                self.assertEqual(oct(os.stat(wsf).st_mode & 0o777), "0o600")
+
+    def test_ws_missing_invalid_and_early_returns(self):
+        I, wsf, inst, prod = self._ws_env()
+        # no direct status ever collected (terminal ECHILD only): production reports incomplete evidence; the record says "missing"
+        self.assertEqual(self.collect(inst, None, skip=True), self.collect(prod, None, skip=True))
+        self.assertEqual(I.parse_ws(open(wsf, "rb").read()), {0: "missing"})      # no starter ran: the default key is 0
+        os.unlink(wsf)
+        # a non-integer status: both raise the same way afterwards, the record says "invalid"
+        with self.assertRaises(TypeError):
+            self.collect(prod, "x")
+        with self.assertRaises(TypeError):
+            self.collect(inst, "x")
+        self.assertEqual(I.parse_ws(open(wsf, "rb").read()), {0: "invalid"})
+        os.unlink(wsf)
+        # a deadline that has already passed returns BEFORE the observation point: no record at all
+        self.assertEqual(self.collect(inst, 0, end=0.0), self.collect(prod, 0, end=0.0))
+        self.assertFalse(os.path.exists(wsf))
+
+    def test_ws_observation_failure_is_swallowed_and_changes_nothing(self):
+        d = tempfile.mkdtemp(prefix="hossjb-inetd-wsdir-")
+        self.addCleanup(shutil.rmtree, d, True)
+        I, wsf, inst, prod = self._ws_env(path_override=d)                       # the evidence "file" is a directory: os.open fails
+        for st in (0, 1 << 8, 13):
+            self.assertEqual(self.collect(inst, st), self.collect(prod, st))
+        self.assertEqual(os.listdir(d), [])
+
+    def test_ws_parser_is_strict_and_summary_joins_by_connection(self):
+        I = self.rt()
+        self.assertEqual(I.parse_ws(b""), {})
+        self.assertEqual(I.parse_ws((self.wrec(1, "one") + "\n" + self.wrec(2, "sig_pipe") + "\n").encode()), {1: "one", 2: "sig_pipe"})
+        for b in I.WS_BINS:
+            self.assertEqual(I.parse_ws((self.wrec(1, b) + "\n").encode()), {1: b})
+        good = self.wrec(1, "one")
+        bad = {
+            "ws_truncated": good.encode(),
+            "ws_malformed": b"\xff\xfe\n",
+            "ws_record_malformed": b"not json\n",
+            "ws_record_schema": (self.wrec(1, "256") + "\n").encode(),
+            "ws_record_version": (good.replace('"v": 1', '"v": 2') + "\n").encode(),
+            "ws_record_too_large": (good + " " * 200 + "\n").encode(),
+            "ws_too_large": b"x" * (I.MAX_WS_BLOB + 1),
+            "ws_too_many_records": "".join(self.wrec(i % 5 + 1) + "\n" for i in range(I.MAX_WS_RECORDS + 1)).encode(),
+            "ws_duplicate_connection": (good + "\n" + self.wrec(1, "zero") + "\n").encode(),
+        }
+        for code, blob in bad.items():
+            with self.subTest(code):
+                with self.assertRaises(I.EvidenceError) as cm:
+                    I.parse_ws(blob)
+                self.assertEqual(str(cm.exception), code)
+                self.assertEqual(I.ws_summary(blob), ({"status": "refused", "reason": code}, {}))
+        for line in ('{"v": 1, "event": "ws", "n": 1}', '[1]', good[:-1] + ', "status": 256}', good.replace('"n": 1', '"n": true'),
+                     good.replace('"n": 1', '"n": -1'), good.replace('"event": "ws"', '"event": "diag"'), good.replace('"n": 1', '"n": 1, "n": 2')):
+            with self.subTest(line):
+                self.assertEqual(I.ws_summary((line + "\n").encode())[0]["status"], "refused")
+        with self.assertRaises(I.EvidenceError):
+            I.parse_ws(None)
+        self.assertEqual(I.ws_summary(None), ({"status": "absent"}, {}))
+        self.assertEqual(I.ws_summary(b""), ({"status": "ok"}, {}))
+
+    def test_summary_reports_worker_bin_and_supervisor_exit_without_inferring_a_cause(self):
+        I = self.rt()
+        held = dict(held=1, ex="nonzero", pz="abnormal_exit", sx="worker_failed", rd=1, tr=0, drop=1, rmap=0)
+        blob = self.dblob(self.drec(1, "exit", **held))
+        s = I.diag_summary(blob, (self.wrec(1, "one") + "\n").encode())
+        c = s["connections"][0]
+        self.assertEqual((c["category"], c["sx"], c["worker"], c["ex"], c["pz"]), ("abnormal_exit", "worker_failed", "one", "nonzero", "abnormal_exit"))
+        self.assertEqual(s["worker_status"], {"status": "ok"})
+        # a different bin on the same observed supervisor exit is reported as-is; the category does not depend on it
+        for b in ("exit255", "other_nonzero", "sig_pipe", "sig_term", "sig_other"):
+            s2 = I.diag_summary(blob, (self.wrec(1, b) + "\n").encode())
+            self.assertEqual((s2["connections"][0]["worker"], s2["connections"][0]["category"]), (b, "abnormal_exit"))
+        for sx in I.DIAG_SX:
+            self.assertEqual(I.parse_diag_record(self.drec(1, "exit", sx=sx))["sx"], sx)
+        with self.assertRaises(I.EvidenceError):
+            I.parse_diag_record(self.drec(1, "exit", sx="10"))
+        # record for another connection, absent, empty and refused observation -> fixed "no_record"/status, diag itself unaffected
+        self.assertEqual(I.diag_summary(blob, (self.wrec(2, "zero") + "\n").encode())["connections"][0]["worker"], "no_record")
+        for w, st in ((None, {"status": "absent"}), (b"", {"status": "ok"}), (b"garbage\n", {"status": "refused", "reason": "ws_record_malformed"})):
+            s3 = I.diag_summary(blob, w)
+            self.assertEqual((s3["connections"][0]["worker"], s3["worker_status"], s3["connections"][0]["category"]), ("no_record", st, "abnormal_exit"))
+        self.assertEqual(I.diag_summary(blob)["worker_status"], {"status": "absent"})
+        self.assertEqual(I.diag_summary(None, b"x"), {"status": "absent"})
+
+    def test_failed_case_keeps_the_worker_bin_in_evidence_and_clean_control_stays_clean(self):
+        I = self.rt()
+        import json
+        s1 = self.rec("starter", 1, 1)
+        blob = self.dblob(self.drec(1, "exit", held=1, ex="nonzero", pz="abnormal_exit", sx="worker_failed", rd=1, drop=1, rmap=0))
+        T, err = self.drive_case(I, [s1], (0, b"op1\n", b"", []), diag=blob, ws=(self.wrec(1, "sig_pipe") + "\n").encode())
+        self.assertIsNotNone(err)
+        ev = T.ev["inetd"]
+        self.assertEqual((ev["ok"], ev["reason"]), (False, "no_release_after_readiness"))
+        c = ev["diag"]["connections"][0]
+        self.assertEqual((c["category"], c["worker"], c["sx"]), ("abnormal_exit", "sig_pipe", "worker_failed"))
+        self.assertNotIn("256", json.dumps(ev["diag"]))
+        # malformed observation does not hide the failure or the rest of the diagnostics
+        T, err = self.drive_case(I, [s1], (0, b"op1\n", b"", []), diag=blob, ws=b"{bad\n")
+        self.assertEqual(T.ev["inetd"]["diag"]["worker_status"], {"status": "refused", "reason": "ws_record_malformed"})
+        self.assertEqual(T.ev["inetd"]["diag"]["connections"][0]["worker"], "no_record")
+        # clean control: zero worker, ok supervisor, clean release -> success unchanged
+        r1, s2, r2 = self.rec("released", 1, 0), self.rec("starter", 2, 1), self.rec("released", 2, 0)
+        clean = dict(held=0, ex="zero", tr=1, trc=1, drop=1, rd=1, rmap=0, sx="ok")
+        cb = self.dblob(self.drec(1, "terminal_report", **clean), self.drec(2, "terminal_report", **clean))
+        T, err = self.drive_case(I, [s1, r1], (0, b"op1\n", b"", [s2, r2]), diag=cb, ws=(self.wrec(1, "zero") + "\n" + self.wrec(2, "zero") + "\n").encode())
+        self.assertIsNone(err)
+        self.assertIs(T.ev["inetd"]["ok"], True)
+        self.assertEqual([(c["category"], c["worker"], c["sx"]) for c in T.ev["inetd"]["diag"]["connections"]],
+                         [("clean_release", "zero", "ok")] * 2)
 
 
 if __name__ == "__main__":

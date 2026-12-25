@@ -32,6 +32,10 @@ seen, supervisor status lost), a fixed exit kind (none|zero|nonzero|signaled|oth
 The test summarizes it into inetd.json ("diag", on success AND failure) as ONE fixed category per connection: clean_release, event_reads_missing,
 collection_outstanding, report_stream_open, report_missing, report_failed, abnormal_exit, start_ambiguous, held_no_supervisor_evidence,
 released_without_full_evidence. Absent/empty/malformed observation becomes a fixed status; raw data, identifiers and logs never enter it.
+A THIRD root-only file (/run/hoss/inetd-wstatus) is written by the supervisor from a fourth guarded edit placed just before the
+`if wstatus is None:` check of _collect_and_report: one record per connection (keyed by the test's connection sequence) with the already
+collected direct-worker wait status binned to zero|one|exit255|other_nonzero|sig_pipe|sig_term|sig_other|missing|invalid. The supervisor exit
+meaning is binned in the diag record ("sx": ok|worker_failed|worker_signaled|report|other). No cause is inferred from either.
 Not claimed: capacity, recovery, UID/idle policy, negative behaviour, an unchanged (production-bytes) image, installed behaviour, Flatcar/k3s.
 """
 import hashlib
@@ -52,8 +56,17 @@ RUN_ID_ENV = "HOSS_INETD_RUN_ID"
 EVIDENCE_ENV = "HOSS_INETD_EVIDENCE"
 EVIDENCE_PATH = "/run/hoss/inetd-evidence"
 DIAG_PATH = "/run/hoss/inetd-diag"
+WS_PATH = "/run/hoss/inetd-wstatus"
 VERSION = 1
-DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz"}
+DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz", "sx"}
+WS_KEYS = {"v", "event", "n", "bin"}
+# fixed supervisor exit meaning (SUP_OK / SUP_WORKER_FAILED / SUP_WORKER_SIGNALED / SUP_REPORT / anything else)
+DIAG_SX = ("none", "ok", "worker_failed", "worker_signaled", "report", "other")
+# fixed bins of the direct candidate worker's already-collected wait status (observed in the supervisor; never the raw number)
+WS_BINS = ("zero", "one", "exit255", "other_nonzero", "sig_pipe", "sig_term", "sig_other", "missing", "invalid")
+MAX_WS_RECORD = 96
+MAX_WS_RECORDS = 64
+MAX_WS_BLOB = MAX_WS_RECORD * MAX_WS_RECORDS
 DIAG_BOOLS = ("pl", "rd", "drop", "tr", "trc", "eof", "lost")
 DIAG_TAGS = ("started", "poll", "report_event", "terminal_report", "channel_eof", "exit", "lost")
 DIAG_EX = ("none", "zero", "nonzero", "signaled", "other")
@@ -77,6 +90,7 @@ SECOND_TIMEOUT = 40   # one benign op1 session
 ANCHOR_STREAM = "s.family != socket.AF_UNIX or s.type != socket.SOCK_STREAM"
 ANCHOR_AUX = "b.start_aux(FRONT_SSHD, pre=limits_pre(OP_NPROC, OP_NOFILE))"
 ANCHOR_RUN = "    b.run()\n    return 70\n"
+ANCHOR_WS = "    if wstatus is None:\n        return SUP_EVIDENCE\n"
 
 STREAM_REPLACEMENT = "s.family not in (socket.AF_UNIX, socket.AF_INET) or s.type != socket.SOCK_STREAM"
 _AUX_LINES = (
@@ -121,7 +135,7 @@ _AUX_LINES = (
     "        pass",
     "def _dg_reset():",
     "    _cn.clear()",
-    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none'})",
+    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none', 'sx': 'none'})",
     "_dg_reset()",
     "_re0 = b._report_event",
     "def _re(res):",
@@ -156,10 +170,15 @@ _AUX_LINES = (
     "def _ex(res, supervisor, status):",
     "    if type(status) is int and os.WIFEXITED(status):",
     "        _cn['ex'] = 'zero' if os.WEXITSTATUS(status) == 0 else 'nonzero'",
+    "        _c = os.WEXITSTATUS(status)",
+    "        _cn['sx'] = 'ok' if _c == SUP_OK else 'worker_failed' if _c == SUP_WORKER_FAILED else 'worker_signaled' "
+    "if _c == SUP_WORKER_SIGNALED else 'report' if _c == SUP_REPORT else 'other'",
     "    elif type(status) is int and os.WIFSIGNALED(status):",
     "        _cn['ex'] = 'signaled'",
+    "        _cn['sx'] = 'other'",
     "    else:",
     "        _cn['ex'] = 'other'",
+    "        _cn['sx'] = 'other'",
     "    try:",
     "        return _ex0(res, supervisor, status)",
     "    finally:",
@@ -175,6 +194,7 @@ _AUX_LINES = (
     "_tb.terminal_report, _tb.channel_eof, _tb.supervisor_exit, _tb.supervisor_lost = _tr, _eof, _ex, _lost",
     "def _starter(res, conn, report):",
     "    _st['n'] += 1",
+    "    globals()['_DG_N'] = _st['n']   # inherited by the forked supervisor: the per-connection key of its worker-status record",
     "    _st['open'] = True",
     "    _dg_reset()",
     "    _ev('starter')",
@@ -195,6 +215,30 @@ _AUX_LINES = (
     "b._stream_attach(_lsn, _starter)",
 )
 AUX_REPLACEMENT = ("\n" + " " * 8).join(_AUX_LINES)
+# Observation only, inserted BEFORE the original `if wstatus is None:` check of _collect_and_report (the anchor text is kept verbatim after it):
+# bins the already-collected direct wstatus into a fixed name and appends one record to a second root-only file. No wait, no reap, no change to
+# any value or return; any failure of the observation itself is swallowed (the record is then simply missing).
+_WS_LINES = (
+    "    try:   # DIAGNOSTIC observation only",
+    "        _b = 'missing' if wstatus is None else ('invalid' if type(wstatus) is not int else None)",
+    "        if _b is None:",
+    "            if os.WIFEXITED(wstatus):",
+    "                _c = os.WEXITSTATUS(wstatus)",
+    "                _b = 'zero' if _c == 0 else 'one' if _c == 1 else 'exit255' if _c == 255 else 'other_nonzero'",
+    "            elif os.WIFSIGNALED(wstatus):",
+    "                _g = os.WTERMSIG(wstatus)",
+    "                _b = 'sig_pipe' if _g == signal.SIGPIPE else 'sig_term' if _g == signal.SIGTERM else 'sig_other'",
+    "            else:",
+    "                _b = 'invalid'",
+    "        _f = os.open(%r, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)" % WS_PATH,
+    "        try:",
+    "            os.write(_f, (json.dumps({'v': 1, 'event': 'ws', 'n': globals().get('_DG_N', 0), 'bin': _b}) + '\\n').encode())",
+    "        finally:",
+    "            os.close(_f)",
+    "    except Exception:",
+    "        pass",
+)
+WS_REPLACEMENT = "\n".join(_WS_LINES) + "\n" + ANCHOR_WS
 RUN_REPLACEMENT = "    try:\n        b.run()\n    finally:\n        _lsn.close()   # DIAGNOSTIC: the fixture listener never outlives the run loop\n    return 70\n"
 
 
@@ -222,7 +266,7 @@ def instrument(text, edits):
 
 
 def broker_edits():
-    return [(ANCHOR_STREAM, STREAM_REPLACEMENT), (ANCHOR_AUX, AUX_REPLACEMENT), (ANCHOR_RUN, RUN_REPLACEMENT)]
+    return [(ANCHOR_STREAM, STREAM_REPLACEMENT), (ANCHOR_AUX, AUX_REPLACEMENT), (ANCHOR_WS, WS_REPLACEMENT), (ANCHOR_RUN, RUN_REPLACEMENT)]
 
 
 def instrumented_broker_text():
@@ -352,7 +396,7 @@ def parse_diag_record(line):
     if bad:
         raise EvidenceError("diag_record_malformed")
     if not isinstance(r, dict) or set(r) != DIAG_KEYS or r["event"] != "diag" or r["tag"] not in DIAG_TAGS \
-            or r["ex"] not in DIAG_EX or r["pz"] not in DIAG_PZ \
+            or r["ex"] not in DIAG_EX or r["pz"] not in DIAG_PZ or r["sx"] not in DIAG_SX \
             or any(type(r[k]) is not int or not 0 <= r[k] <= 1000 for k in ("n", "held", "pending", "rmap")) \
             or any(type(r[k]) is not int or r[k] not in (0, 1) for k in DIAG_BOOLS):
         raise EvidenceError("diag_record_schema")
@@ -383,6 +427,62 @@ def parse_diag(blob):
     return [parse_diag_record(l) for l in lines]
 
 
+def parse_ws_record(line):
+    if len(line) > MAX_WS_RECORD:
+        raise EvidenceError("ws_record_too_large")
+    r, bad = None, False
+    try:
+        r = json.loads(line, object_pairs_hook=_no_dups)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        bad = True
+    if bad:
+        raise EvidenceError("ws_record_malformed")
+    if not isinstance(r, dict) or set(r) != WS_KEYS or r["event"] != "ws" or r["bin"] not in WS_BINS \
+            or type(r["n"]) is not int or not 0 <= r["n"] <= 1000:
+        raise EvidenceError("ws_record_schema")
+    if type(r["v"]) is not int or r["v"] != VERSION:
+        raise EvidenceError("ws_record_version")
+    return r
+
+
+def parse_ws(blob):
+    """Whole worker-status file -> {connection n: bin}. At most ONE record per connection (a duplicate is refused). Fixed codes only."""
+    if not isinstance(blob, bytes):
+        raise EvidenceError("ws_missing")
+    if len(blob) > MAX_WS_BLOB:
+        raise EvidenceError("ws_too_large")
+    if not blob:
+        return {}
+    try:
+        text = blob.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is None:
+        raise EvidenceError("ws_malformed")
+    if not text.endswith("\n"):
+        raise EvidenceError("ws_truncated")
+    lines = text.split("\n")[:-1]
+    if len(lines) > MAX_WS_RECORDS:
+        raise EvidenceError("ws_too_many_records")
+    out = {}
+    for l in lines:
+        r = parse_ws_record(l)
+        if r["n"] in out:
+            raise EvidenceError("ws_duplicate_connection")
+        out[r["n"]] = r["bin"]
+    return out
+
+
+def ws_summary(blob):
+    """(status dict, {n: bin}). Never raises; absent/empty/malformed is a fixed status with no per-connection bins."""
+    try:
+        return {"status": "ok"}, parse_ws(blob)
+    except EvidenceError as e:
+        if str(e) == "ws_missing":
+            return {"status": "absent"}, {}
+        return {"status": "refused", "reason": str(e)}, {}
+
+
 def categorize(r):
     """One strict diagnostic record (the last state of one connection) -> ONE fixed category. Pure; priority is top to bottom."""
     pz = r["pz"]
@@ -408,7 +508,7 @@ def categorize(r):
     return "report_failed" if (pz != "none" or r["tr"] == 1) else "report_missing"
 
 
-def diag_summary(blob):
+def diag_summary(blob, wblob=None):
     """Bounded, sanitized summary (fixed names, small integers and booleans only). Never raises; absent/malformed evidence is a fixed status."""
     try:
         recs = parse_diag(blob)
@@ -421,13 +521,15 @@ def diag_summary(blob):
         if r["n"] not in last:
             order.append(r["n"])
         last[r["n"]] = r
+    wst, wmap = ws_summary(wblob)
     conns = []
     for n in order[:MAX_DIAG_CONNECTIONS]:
         r = last[n]
-        c = {"n": n, "category": categorize(r), "held": r["held"], "pending": r["pending"], "rmap": r["rmap"], "ex": r["ex"], "pz": r["pz"]}
+        c = {"n": n, "category": categorize(r), "held": r["held"], "pending": r["pending"], "rmap": r["rmap"], "ex": r["ex"], "pz": r["pz"],
+             "sx": r["sx"], "worker": wmap.get(n, "no_record")}
         c.update({k: bool(r[k]) for k in DIAG_BOOLS})
         conns.append(c)
-    return {"status": "ok", "connections": conns, "truncated": len(order) > MAX_DIAG_CONNECTIONS}
+    return {"status": "ok", "connections": conns, "truncated": len(order) > MAX_DIAG_CONNECTIONS, "worker_status": wst}
 
 
 @unittest.skipUnless(ON, "set HOSS_INETD_RUNTIME=1 (needs docker, ssh-keygen)")
@@ -516,10 +618,15 @@ class InetdRuntime(L.LimitsRuntime):
         r = F.sh("docker", "exec", type(self).front, "cat", DIAG_PATH, timeout=30)
         return r.stdout if r.returncode == 0 else None
 
+    def _ws_blob(self):
+        """Raw bytes of the worker-status observation file, or None when it cannot be read. Parsed only by ws_summary (strict)."""
+        r = F.sh("docker", "exec", type(self).front, "cat", WS_PATH, timeout=30)
+        return r.stdout if r.returncode == 0 else None
+
     def _diag(self):
         """Sanitized observation summary for inetd.json; never raises, never contains raw data."""
         try:
-            return diag_summary(self._diag_blob())
+            return diag_summary(self._diag_blob(), self._ws_blob())
         except Exception:
             return {"status": "collect_error"}
 
