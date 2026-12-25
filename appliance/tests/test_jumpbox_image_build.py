@@ -2,6 +2,7 @@
 PATH-shimmed `docker` that records its arguments and the build-context file lists. This is NOT build or runtime proof (no real Docker)."""
 import hashlib
 import os
+import pathlib
 import shutil
 import stat
 import subprocess
@@ -1068,7 +1069,7 @@ class InetdFixtureLogic(unittest.TestCase):
     @staticmethod
     def _last(I, path):
         last = {}
-        for r in I.parse_diag(open(path, "rb").read()):
+        for r in I.parse_diag(pathlib.Path(path).read_bytes()):
             last[r["n"]] = r
         return last
 
@@ -1141,7 +1142,7 @@ class InetdFixtureLogic(unittest.TestCase):
         t.supervisor_exit(res1, h1, B.SUP_WORKER_FAILED << 8)
         self.assertTrue(t.failed_worker_cleanup_observed(res1))
         self.assertEqual(self._last(I, path)[2]["fc"], 0)
-        self.assertEqual([r for r in I.parse_diag(open(path, "rb").read()) if r["fc"] == 1], [])
+        self.assertEqual([r for r in I.parse_diag(pathlib.Path(path).read_bytes()) if r["fc"] == 1], [])
 
     def test_fc_observation_defects_are_swallowed_and_never_truthy_by_accident(self):
         I, B, t, ns, path = self._fc_env()
@@ -1156,7 +1157,7 @@ class InetdFixtureLogic(unittest.TestCase):
         t.failed_worker_cleanup_observed = boom
         t.supervisor_lost(res, h)                                                       # the real callback still ran and returned normally
         self.assertEqual(self._last(I, path)[1]["fc"], 0)
-        self.assertNotIn(b"secret", open(path, "rb").read())
+        self.assertNotIn(b"secret", pathlib.Path(path).read_bytes())
 
     def test_clean_success_path_is_unchanged_and_fc_zero(self):
         I, B, t, ns, path = self._fc_env()
@@ -1205,7 +1206,16 @@ class InetdFixtureLogic(unittest.TestCase):
         I = self.rt()
         s = I.AUX_REPLACEMENT
         self.assertEqual(s.count("failed_worker_cleanup_observed"), 1)
-        self.assertEqual(s.count("_fc(res)"), 4)                                        # exactly the four wrapped callbacks, not _re
+        import ast
+        tree = ast.parse("\n".join(I._AUX_LINES))
+        calls = []                                                                       # (enclosing function, argument names) of every _fc(...) call
+        for fn in ast.walk(tree):
+            if isinstance(fn, ast.FunctionDef):
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_fc":
+                        calls.append((fn.name, [a.id if isinstance(a, ast.Name) else None for a in n.args], len(n.keywords)))
+        # the helper's own `def _fc` is a definition, not a call; exactly one call in each of the four wrapped callbacks, never _re
+        self.assertEqual(sorted(calls), [("_eof", ["res"], 0), ("_ex", ["res"], 0), ("_lost", ["res"], 0), ("_tr", ["res"], 0)])
         self.assertIn("_st['res'] = res", s)
         compile(I.instrumented_broker_text(), "hoss_broker.py", "exec")
 
