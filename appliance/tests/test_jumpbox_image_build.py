@@ -217,8 +217,9 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(new.count("b.start_aux("), 0)                       # the authentication sshd is not started in the copy
         self.assertEqual(orig.count("b.start_aux("), 1)
         for needle in ("_candidate_inetd_starter()", "ConnectionReservations(1)", "SupervisorCollector(", "('0.0.0.0', 2200)",
-                       "b._stream_attach(_lsn, _starter)", "_lsn.close()", "os.O_NOFOLLOW"):
+                       "b._stream_attach(_lsn, _starter)", "_lsn.close()"):
             self.assertEqual(new.count(needle), orig.count(needle) + 1, needle)      # added exactly once by the instrumentation
+        self.assertEqual(new.count("os.O_NOFOLLOW"), orig.count("os.O_NOFOLLOW") + 2)    # the two root-only evidence files
         self.assertNotIn("FRONT_SSHD, pre=", new)
 
     def _adapt_env(self):
@@ -473,12 +474,13 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(T2.ev["context"], {"ok": False, "reason": "context_file_set"})
 
     # ---- the compatibility case itself, driven with fakes (no Docker/SSH) -----------------------------------------------------------------
-    def drive_case(self, I, recs, second, started=("running A", "running A"), settle=0):
+    def drive_case(self, I, recs, second, started=("running A", "running A"), settle=0, diag=None):
         import subprocess as sp
         from unittest import mock
         T = type("T", (I.InetdRuntime,), {})
         T.ev = {}
         inst = T("test_inetd_compatibility")
+        inst._diag_blob = lambda: diag                    # never Docker: the observation file is supplied (None = absent)
         state = list(recs)
         starts = list(started)
         inst._started_at = lambda: starts.pop(0) if len(starts) > 1 else starts[0]
@@ -504,7 +506,8 @@ class InetdFixtureLogic(unittest.TestCase):
         T, err = self.drive_case(I, [s1, r1], (0, b"op1\n", b"", [s2, r2]))
         self.assertIsNone(err)
         self.assertEqual(T.ev["inetd"], {"ok": True, "sessions": {"readiness": "op2", "second": "op1"}, "cycles": 2,
-                                         "reservation_held_at_starter": True, "clean_release_and_collection": True, "restart": False})
+                                         "reservation_held_at_starter": True, "clean_release_and_collection": True, "restart": False,
+                                         "diag": {"status": "absent"}})
         fails = {
             "no_release_after_readiness": ([s1], (0, b"op1\n", b"", [s2, r2]), ("running A", "running A")),
             "second_refused_busy": ([s1, r1], (255, b"", b"hoss-front: refused (busy)\n", []), ("running A", "running A")),
@@ -519,8 +522,142 @@ class InetdFixtureLogic(unittest.TestCase):
             with self.subTest(code):
                 T, err = self.drive_case(I, recs, second, started=started)
                 self.assertIsNotNone(err)
-                self.assertEqual(T.ev["inetd"], {"ok": False, "reason": code})
+                self.assertEqual(T.ev["inetd"], {"ok": False, "reason": code, "diag": {"status": "absent"}})
                 self.assertNotIn("secret", err)
+
+    # ---- diagnostic observation of the instrumented copy -----------------------------------------------------------------------------------
+    @staticmethod
+    def drec(n=1, tag="poll", held=1, pending=0, rmap=1, **kw):
+        import json
+        d = {"v": 1, "event": "diag", "n": n, "tag": tag, "held": held, "pending": pending, "rmap": rmap,
+             "pl": 1, "rd": 0, "drop": 0, "tr": 0, "trc": 0, "eof": 0, "ex": "none", "lost": 0, "pz": "none"}
+        d.update(kw)
+        return json.dumps(d)
+
+    def dblob(self, *lines):
+        return ("".join(l + "\n" for l in lines)).encode()
+
+    def test_diag_wrappers_observe_only_and_call_the_originals(self):
+        I = self.rt()
+        s = I.AUX_REPLACEMENT
+        for orig_call in ("_re0(res)", "_tr0(res, source, report)", "_eof0(res, source)", "_ex0(res, supervisor, status)",
+                          "_lost0(res, supervisor)", "_inner(res, conn, report)", "_poll0(timeout)"):
+            self.assertIn("return " + orig_call if not orig_call.startswith("_poll0") else orig_call, s, orig_call)
+        # nothing in the observation may signal, wait, reap, release, retry or sleep
+        for forbidden in ("waitpid", "os.kill", "killpg", "_reap(", "_report_drop", "_try_free", "time.sleep", "settimeout", "setblocking",
+                          "table.reserve(", "_live", "poisoned ="):
+            self.assertNotIn(forbidden, s, forbidden)
+        # the release/reap code of the production broker is the same bytes in the instrumented copy (only the three guarded edits differ)
+        new = I.instrumented_broker_text()
+        self.assertEqual(new.count("def _try_free"), 1)
+        self.assertEqual(new.count("def _reap_owned"), 1)
+        compile(new, "hoss_broker.py", "exec")
+
+    def test_every_category_is_reachable_from_a_fixed_record(self):
+        I = self.rt()
+        P = lambda **k: I.parse_diag_record(self.drec(**k))
+        cases = {
+            "clean_release": P(held=0, ex="zero", tr=1, trc=1, drop=1, rd=1, rmap=0),
+            "released_without_full_evidence": P(held=0, ex="zero", rmap=0),
+            "start_ambiguous": P(pz="ambiguous_start"),
+            "report_failed": P(ex="zero", tr=1, trc=0, pz="bad_report", rd=1, drop=1),
+            "abnormal_exit": P(ex="nonzero", rd=1),
+            "collection_outstanding": P(pending=1),
+            "held_no_supervisor_evidence": P(pending=0),
+            "event_reads_missing": P(ex="zero", rd=0, rmap=1),
+            "report_stream_open": P(ex="zero", rd=1, drop=0, rmap=1),
+            "report_missing": P(ex="zero", rd=1, drop=1, rmap=0),
+        }
+        self.assertEqual(sorted(cases), sorted(I.DIAG_CATEGORIES))
+        for want, rec in cases.items():
+            with self.subTest(want):
+                self.assertEqual(I.categorize(rec), want)
+        self.assertEqual(I.categorize(P(ex="signaled")), "abnormal_exit")
+        self.assertEqual(I.categorize(P(ex="zero", lost=1, rd=1)), "abnormal_exit")
+        self.assertEqual(I.categorize(P(pz="status_lost")), "abnormal_exit")
+        self.assertEqual(I.categorize(P(pz="eof_no_report", eof=1)), "report_failed")
+
+    def test_summary_is_bounded_sanitized_and_per_connection(self):
+        I = self.rt()
+        blob = self.dblob(self.drec(1, "started"), self.drec(1, "exit", ex="zero", rd=1), self.drec(1, "terminal_report", held=0, ex="zero",
+                          tr=1, trc=1, drop=1, rd=1, rmap=0), self.drec(2, "started"), self.drec(2, "exit", ex="zero", rd=0))
+        s = I.diag_summary(blob)
+        self.assertEqual(s["status"], "ok")
+        self.assertEqual([(c["n"], c["category"]) for c in s["connections"]], [(1, "clean_release"), (2, "event_reads_missing")])
+        for c in s["connections"]:
+            self.assertEqual(set(c), {"n", "category", "held", "pending", "rmap", "ex", "pz", "pl", "rd", "drop", "tr", "trc", "eof", "lost"})
+            self.assertTrue(all(type(c[k]) is bool for k in I.DIAG_BOOLS))
+        many = self.dblob(*[self.drec(n, "started") for n in range(1, 13)])
+        s = I.diag_summary(many)
+        self.assertEqual((len(s["connections"]), s["truncated"]), (I.MAX_DIAG_CONNECTIONS, True))
+        self.assertLess(len(repr(s)), 4000)
+
+    def test_absent_empty_and_malformed_diag_are_fixed_statuses(self):
+        I = self.rt()
+        self.assertEqual(I.diag_summary(None), {"status": "absent"})
+        self.assertEqual(I.diag_summary(b""), {"status": "empty"})
+        good = self.drec(1, "started")
+        bad = {
+            "diag_truncated": good.encode(),
+            "diag_malformed": b"\xff\xfe\n",
+            "diag_record_malformed": b"not json\n",
+            "diag_record_schema": (good.replace('"pz": "none"', '"pz": "secret-looking"') + "\n").encode(),
+            "diag_record_version": (good.replace('"v": 1', '"v": 2') + "\n").encode(),
+            "diag_record_too_large": (good + " " * 300 + "\n").encode(),
+            "diag_too_large": b"x" * (I.MAX_DIAG_BLOB + 1),
+            "diag_too_many_records": (good + "\n").encode() * (I.MAX_DIAG_RECORDS + 1),
+        }
+        for code, blob in bad.items():
+            with self.subTest(code):
+                s = I.diag_summary(blob)
+                self.assertEqual(s, {"status": "refused", "reason": code})
+        for line in ('{"v": 1, "event": "diag"}', '[1]', good.replace('"pl": 1', '"pl": true'), good.replace('"pl": 1', '"pl": 2'),
+                     good.replace('"tag": "started"', '"tag": "other"'), good.replace('"n": 1', '"n": -1'), good[:-1] + ', "extra": 1}',
+                     good.replace('"n": 1', '"n": 1, "n": 2')):
+            with self.subTest(line):
+                self.assertEqual(I.diag_summary((line + "\n").encode())["status"], "refused")
+
+    def test_failed_case_keeps_the_sanitized_observation_in_evidence(self):
+        I = self.rt()
+        s1 = self.rec("starter", 1, 1)
+        blob = self.dblob(self.drec(1, "started"), self.drec(1, "exit", ex="zero", rd=1, drop=1, rmap=0))
+        T, err = self.drive_case(I, [s1], (0, b"op1\n", b"", []), diag=blob)
+        self.assertIsNotNone(err)
+        ev = T.ev["inetd"]
+        self.assertEqual((ev["ok"], ev["reason"]), (False, "no_release_after_readiness"))
+        self.assertEqual(ev["diag"]["status"], "ok")
+        self.assertEqual(ev["diag"]["connections"][0]["category"], "report_missing")
+        import json
+        self.assertNotIn("secret", json.dumps(ev))
+        # malformed observation: fixed refusal, the failure itself is unchanged
+        T, err = self.drive_case(I, [s1], (0, b"op1\n", b"", []), diag=b"garbage\n")
+        self.assertEqual(T.ev["inetd"], {"ok": False, "reason": "no_release_after_readiness",
+                                          "diag": {"status": "refused", "reason": "diag_record_malformed"}})
+
+    def test_clean_control_records_clean_release_and_succeeds(self):
+        I = self.rt()
+        s1, r1 = self.rec("starter", 1, 1), self.rec("released", 1, 0)
+        s2, r2 = self.rec("starter", 2, 1), self.rec("released", 2, 0)
+        clean = dict(held=0, ex="zero", tr=1, trc=1, drop=1, rd=1, rmap=0)
+        blob = self.dblob(self.drec(1, "terminal_report", **clean), self.drec(2, "terminal_report", **clean))
+        T, err = self.drive_case(I, [s1, r1], (0, b"op1\n", b"", [s2, r2]), diag=blob)
+        self.assertIsNone(err)
+        self.assertIs(T.ev["inetd"]["ok"], True)
+        self.assertEqual([c["category"] for c in T.ev["inetd"]["diag"]["connections"]], ["clean_release", "clean_release"])
+
+    def test_unexpected_exception_still_attaches_the_observation(self):
+        I = self.rt()
+        T = type("T", (I.InetdRuntime,), {})
+        T.ev = {}
+        inst = T("test_inetd_compatibility")
+        inst._diag_blob = lambda: self.dblob(self.drec(1, "started"))
+        inst._started_at = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        with self.assertRaises(RuntimeError):
+            inst.test_inetd_compatibility()
+        self.assertEqual(T.ev["inetd"]["reason"], "not_completed")
+        self.assertEqual(T.ev["inetd"]["diag"]["connections"][0]["category"], "held_no_supervisor_evidence")
+        inst._diag_blob = lambda: (_ for _ in ()).throw(OSError("x"))
+        self.assertEqual(inst._diag(), {"status": "collect_error"})
 
 
 if __name__ == "__main__":

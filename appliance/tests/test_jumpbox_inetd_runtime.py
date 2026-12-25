@@ -25,6 +25,13 @@ Evidence recorded by the broker (root-only 0600 file on the control volume), pla
   {"v":1,"event":"starter"|"released","n":<connection number>,"held":<reservations held>,"pending":<supervisors not yet collected>}.
 A starter record must show held==1 (the reservation was taken BEFORE the starter) and pending==0; the matching released record must show held==0
 and pending==0 (clean terminal report + reap done). Raw output, logs, keys, peer data and arbitrary commands never enter evidence or errors.
+Diagnostic observation (does not change any wait/reap/release/success rule): the same instrumented copy also wraps, call-through only, the
+broker's _report_event and the table's terminal_report / channel_eof / supervisor_exit / supervisor_lost and writes a SECOND root-only file
+(/run/hoss/inetd-diag): per-connection booleans (poll ran, report channel read, channel dropped after EOF, terminal report seen/clean, EOF
+seen, supervisor status lost), a fixed exit kind (none|zero|nonzero|signaled|other), a fixed poison name, held/pending/open-channel counts.
+The test summarizes it into inetd.json ("diag", on success AND failure) as ONE fixed category per connection: clean_release, event_reads_missing,
+collection_outstanding, report_stream_open, report_missing, report_failed, abnormal_exit, start_ambiguous, held_no_supervisor_evidence,
+released_without_full_evidence. Absent/empty/malformed observation becomes a fixed status; raw data, identifiers and logs never enter it.
 Not claimed: capacity, recovery, UID/idle policy, negative behaviour, an unchanged (production-bytes) image, installed behaviour, Flatcar/k3s.
 """
 import hashlib
@@ -44,7 +51,19 @@ ON = os.environ.get("HOSS_INETD_RUNTIME") == "1"
 RUN_ID_ENV = "HOSS_INETD_RUN_ID"
 EVIDENCE_ENV = "HOSS_INETD_EVIDENCE"
 EVIDENCE_PATH = "/run/hoss/inetd-evidence"
+DIAG_PATH = "/run/hoss/inetd-diag"
 VERSION = 1
+DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz"}
+DIAG_BOOLS = ("pl", "rd", "drop", "tr", "trc", "eof", "lost")
+DIAG_TAGS = ("started", "poll", "report_event", "terminal_report", "channel_eof", "exit", "lost")
+DIAG_EX = ("none", "zero", "nonzero", "signaled", "other")
+DIAG_PZ = ("none", "ambiguous_start", "bad_report", "abnormal_exit", "status_lost", "eof_no_report", "other")
+MAX_DIAG_RECORD = 256
+MAX_DIAG_RECORDS = 300
+MAX_DIAG_BLOB = MAX_DIAG_RECORD * MAX_DIAG_RECORDS
+MAX_DIAG_CONNECTIONS = 8
+DIAG_CATEGORIES = ("clean_release", "start_ambiguous", "report_failed", "abnormal_exit", "released_without_full_evidence",
+                   "collection_outstanding", "event_reads_missing", "report_stream_open", "report_missing", "held_no_supervisor_evidence")
 KEYS = {"v", "event", "n", "held", "pending"}
 EVENTS = ("starter", "released")
 MAX_RECORD = 128
@@ -72,14 +91,103 @@ _AUX_LINES = (
     "def _ev(event):",
     "    os.write(_ev_fd, (json.dumps({'v': 1, 'event': event, 'n': _st['n'], 'held': b.collector.table.held(), "
     "'pending': b.collector.pending()}) + '\\n').encode())",
+    # DIAGNOSTIC observation of the real path (second root-only file; the starter/released evidence above is unchanged). Wrappers only
+    # record booleans / fixed names and then call the ORIGINAL method with the same arguments, result and exceptions.
+    "_dg_fd = os.open(%r, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)" % DIAG_PATH,
+    "_dg = {'w': 0, 'last': None}",
+    "_cn = {}",
+    "_PZ = {'ambiguous start': 'ambiguous_start', 'starter returned no supervisor': 'ambiguous_start', "
+    "'starter returned an already-bound supervisor': 'ambiguous_start', 'failed or malformed terminal report': 'bad_report', "
+    "'abnormal or unproven supervisor exit': 'abnormal_exit', 'supervisor status lost': 'status_lost', "
+    "'EOF without a terminal report': 'eof_no_report'}",
+    "def _pz(res):",
+    "    p = getattr(res, 'poisoned', None)",
+    "    return 'none' if p is None else _PZ.get(p, 'other')",
+    "def _snap(tag):",
+    "    try:",
+    "        if _dg['w'] >= 300:",
+    "            return",
+    "        _t = b.collector.table",
+    "        rec = {'v': 1, 'event': 'diag', 'n': _st['n'], 'held': _t.held(), 'pending': b.collector.pending(), 'rmap': len(b._rmap())}",
+    "        rec.update(_cn)",
+    "        key = json.dumps(rec, sort_keys=True)",
+    "        if key == _dg['last']:",
+    "            return",
+    "        _dg['last'] = key",
+    "        rec['tag'] = tag",
+    "        os.write(_dg_fd, (json.dumps(rec) + '\\n').encode())",
+    "        _dg['w'] += 1",
+    "    except Exception:",
+    "        pass",
+    "def _dg_reset():",
+    "    _cn.clear()",
+    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none'})",
+    "_dg_reset()",
+    "_re0 = b._report_event",
+    "def _re(res):",
+    "    had = res in b._rmap()",
+    "    if had:",
+    "        _cn['rd'] = 1",
+    "    try:",
+    "        return _re0(res)",
+    "    finally:",
+    "        if had and res not in b._rmap():",
+    "            _cn['drop'] = 1",
+    "        _snap('report_event')",
+    "b._report_event = _re",
+    "_tb = b.collector.table",
+    "_tr0, _eof0, _ex0, _lost0 = _tb.terminal_report, _tb.channel_eof, _tb.supervisor_exit, _tb.supervisor_lost",
+    "def _tr(res, source, report):",
+    "    _cn['tr'] = 1",
+    "    _cn['trc'] = 1 if (isinstance(report, dict) and set(report) == {'terminal', 'clean', 'remaining_children'} and report['terminal'] is True "
+    "and report['clean'] is True and type(report['remaining_children']) is int and report['remaining_children'] == 0) else 0",
+    "    try:",
+    "        return _tr0(res, source, report)",
+    "    finally:",
+    "        _cn['pz'] = _pz(res)",
+    "        _snap('terminal_report')",
+    "def _eof(res, source):",
+    "    _cn['eof'] = 1",
+    "    try:",
+    "        return _eof0(res, source)",
+    "    finally:",
+    "        _cn['pz'] = _pz(res)",
+    "        _snap('channel_eof')",
+    "def _ex(res, supervisor, status):",
+    "    if type(status) is int and os.WIFEXITED(status):",
+    "        _cn['ex'] = 'zero' if os.WEXITSTATUS(status) == 0 else 'nonzero'",
+    "    elif type(status) is int and os.WIFSIGNALED(status):",
+    "        _cn['ex'] = 'signaled'",
+    "    else:",
+    "        _cn['ex'] = 'other'",
+    "    try:",
+    "        return _ex0(res, supervisor, status)",
+    "    finally:",
+    "        _cn['pz'] = _pz(res)",
+    "        _snap('exit')",
+    "def _lost(res, supervisor):",
+    "    _cn['lost'] = 1",
+    "    try:",
+    "        return _lost0(res, supervisor)",
+    "    finally:",
+    "        _cn['pz'] = _pz(res)",
+    "        _snap('lost')",
+    "_tb.terminal_report, _tb.channel_eof, _tb.supervisor_exit, _tb.supervisor_lost = _tr, _eof, _ex, _lost",
     "def _starter(res, conn, report):",
     "    _st['n'] += 1",
     "    _st['open'] = True",
+    "    _dg_reset()",
     "    _ev('starter')",
-    "    return _inner(res, conn, report)",
+    "    try:",
+    "        return _inner(res, conn, report)",
+    "    finally:",
+    "        _snap('started')",
     "_poll0 = b.poll",
     "def _poll(timeout=0.1):",
     "    _poll0(timeout)",
+    "    if _st['open']:",
+    "        _cn['pl'] = 1",
+    "        _snap('poll')",
     "    if _st['open'] and b.collector.table.held() == 0:",
     "        _st['open'] = False",
     "        _ev('released')",
@@ -232,6 +340,96 @@ def classify_second(rc, out, err):
     return L.classify_attempt(rc, out, err)[0]
 
 
+# ---------------------------------------------------------------------------------------------------- diagnostic observation evidence
+def parse_diag_record(line):
+    if len(line) > MAX_DIAG_RECORD:
+        raise EvidenceError("diag_record_too_large")
+    r, bad = None, False
+    try:
+        r = json.loads(line, object_pairs_hook=_no_dups)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        bad = True
+    if bad:
+        raise EvidenceError("diag_record_malformed")
+    if not isinstance(r, dict) or set(r) != DIAG_KEYS or r["event"] != "diag" or r["tag"] not in DIAG_TAGS \
+            or r["ex"] not in DIAG_EX or r["pz"] not in DIAG_PZ \
+            or any(type(r[k]) is not int or not 0 <= r[k] <= 1000 for k in ("n", "held", "pending", "rmap")) \
+            or any(type(r[k]) is not int or r[k] not in (0, 1) for k in DIAG_BOOLS):
+        raise EvidenceError("diag_record_schema")
+    if type(r["v"]) is not int or r["v"] != VERSION:
+        raise EvidenceError("diag_record_version")
+    return r
+
+
+def parse_diag(blob):
+    """Whole diagnostic file -> list of strict records (possibly empty). Fixed refusal codes only."""
+    if not isinstance(blob, bytes):
+        raise EvidenceError("diag_missing")
+    if len(blob) > MAX_DIAG_BLOB:
+        raise EvidenceError("diag_too_large")
+    if not blob:
+        return []
+    try:
+        text = blob.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is None:
+        raise EvidenceError("diag_malformed")
+    if not text.endswith("\n"):
+        raise EvidenceError("diag_truncated")
+    lines = text.split("\n")[:-1]
+    if len(lines) > MAX_DIAG_RECORDS:
+        raise EvidenceError("diag_too_many_records")
+    return [parse_diag_record(l) for l in lines]
+
+
+def categorize(r):
+    """One strict diagnostic record (the last state of one connection) -> ONE fixed category. Pure; priority is top to bottom."""
+    pz = r["pz"]
+    if r["held"] == 0:
+        if r["pending"] == 0 and r["ex"] == "zero" and r["trc"] == 1 and pz == "none":
+            return "clean_release"
+        return "released_without_full_evidence"
+    if pz == "ambiguous_start":
+        return "start_ambiguous"
+    if pz in ("bad_report", "eof_no_report"):
+        return "report_failed"
+    if pz in ("abnormal_exit", "status_lost") or r["lost"] or r["ex"] in ("nonzero", "signaled", "other"):
+        return "abnormal_exit"
+    if r["ex"] == "none":
+        return "collection_outstanding" if r["pending"] > 0 else "held_no_supervisor_evidence"
+    # a zero exit was collected but the slot is still held
+    if r["tr"] == 0 and r["eof"] == 0:
+        if r["rmap"] and not r["rd"]:
+            return "event_reads_missing"
+        if r["rmap"] and not r["drop"]:
+            return "report_stream_open"
+        return "report_missing"
+    return "report_failed" if (pz != "none" or r["tr"] == 1) else "report_missing"
+
+
+def diag_summary(blob):
+    """Bounded, sanitized summary (fixed names, small integers and booleans only). Never raises; absent/malformed evidence is a fixed status."""
+    try:
+        recs = parse_diag(blob)
+    except EvidenceError as e:
+        return {"status": "absent"} if str(e) == "diag_missing" else {"status": "refused", "reason": str(e)}
+    if not recs:
+        return {"status": "empty"}
+    last, order = {}, []
+    for r in recs:
+        if r["n"] not in last:
+            order.append(r["n"])
+        last[r["n"]] = r
+    conns = []
+    for n in order[:MAX_DIAG_CONNECTIONS]:
+        r = last[n]
+        c = {"n": n, "category": categorize(r), "held": r["held"], "pending": r["pending"], "rmap": r["rmap"], "ex": r["ex"], "pz": r["pz"]}
+        c.update({k: bool(r[k]) for k in DIAG_BOOLS})
+        conns.append(c)
+    return {"status": "ok", "connections": conns, "truncated": len(order) > MAX_DIAG_CONNECTIONS}
+
+
 @unittest.skipUnless(ON, "set HOSS_INETD_RUNTIME=1 (needs docker, ssh-keygen)")
 class InetdRuntime(L.LimitsRuntime):
     """Reuses the owned limits/front fixture (ownership preflight, strict evidence, bounded cleanup). Only the compatibility test runs."""
@@ -313,11 +511,32 @@ class InetdRuntime(L.LimitsRuntime):
                 return None
             time.sleep(0.5)
 
+    def _diag_blob(self):
+        """Raw bytes of the broker-side observation file, or None when it cannot be read. Parsed only by diag_summary (strict)."""
+        r = F.sh("docker", "exec", type(self).front, "cat", DIAG_PATH, timeout=30)
+        return r.stdout if r.returncode == 0 else None
+
+    def _diag(self):
+        """Sanitized observation summary for inetd.json; never raises, never contains raw data."""
+        try:
+            return diag_summary(self._diag_blob())
+        except Exception:
+            return {"status": "collect_error"}
+
     def _fail(self, reason, msg):
-        type(self).ev["inetd"] = {"ok": False, "reason": reason}
+        type(self).ev["inetd"] = {"ok": False, "reason": reason, "diag": self._diag()}
         self.fail(msg)                                              # fixed text only
 
     def test_inetd_compatibility(self):
+        try:
+            self._case()
+        except Exception:
+            e = type(self).ev.get("inetd")
+            if isinstance(e, dict) and "diag" not in e:             # failure that did not go through _fail: still keep the observation
+                e["diag"] = self._diag()
+            raise
+
+    def _case(self):
         cls = type(self)
         cls.ev["inetd"] = {"ok": False, "reason": "not_completed"}
         cls.ev["source_files"] = {f: F.sha(os.path.join(JB, f)) for f in F.SRC_FILES}
@@ -352,7 +571,8 @@ class InetdRuntime(L.LimitsRuntime):
         if self._started_at() != started:
             self._fail("front_restarted", "the front restarted during the run")
         cls.ev["inetd"] = {"ok": True, "sessions": {"readiness": "op2", "second": "op1"}, "cycles": done,
-                           "reservation_held_at_starter": True, "clean_release_and_collection": True, "restart": False}
+                           "reservation_held_at_starter": True, "clean_release_and_collection": True, "restart": False,
+                           "diag": self._diag()}
 
 
 # Only the compatibility test belongs to this class: disable every inherited case here (parents are untouched).
