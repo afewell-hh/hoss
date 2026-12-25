@@ -848,6 +848,55 @@ def make_supervisor_spawn(worker, deadline=None):
     return spawn
 
 
+WORKER_STDIO_SETUP = 95     # worker exit codes (all non-zero => the supervisor reports SUP_WORKER_FAILED => the slot stays held)
+WORKER_STDIO_RETURNED = 96
+
+
+def exec_fixed(argv, env=None):
+    """Trusted, construction-time-validated exec target for make_stdio_worker (DISABLED: no production caller, no production target).
+    Returns run() which execs exactly this argv: no shell, no PATH search, nothing client-controlled. Returns only if exec failed."""
+    if type(argv) not in (tuple, list) or not argv or any(type(a) is not str or "\0" in a for a in argv) or not os.path.isabs(argv[0]):
+        raise ValueError("argv must be a non-empty sequence of strings with an absolute program path")
+    argv, env = tuple(argv), dict(env or {"PATH": "/usr/bin:/bin", "LANG": "C"})
+
+    def run():
+        os.execve(argv[0], list(argv), env)
+    return run
+
+
+def make_stdio_worker(run, _dup2=os.dup2):
+    """Trusted worker body for make_supervisor_spawn(worker): DISABLED, private trusted injection only (nothing selects `run` from the
+    client; no default). It runs ONLY inside the worker forked by the supervisor (after the reservation), where the only descriptors are
+    0/1/2 and `conn`. Order: (1) validate; (2) reject `conn` sitting on 0/1/2 (dup2 onto itself would not give a clean separate
+    stderr and closing it would close stdio) and require stderr (2) to exist; (3) make the stream blocking; (4) dup2 it onto 0 and 1
+    (inheritable, so they survive exec); stderr is NOT touched; (5) close the original descriptor and verify it is closed; (6) call
+    run(), which must exec. ANY failure before step 6 returns non-zero WITHOUT calling `run`; if `run` returns or raises (exec failed)
+    the worker exits non-zero. Non-zero worker exits keep the slot held (existing supervisor semantics); no fork happens here."""
+    if not callable(run):
+        raise TypeError("run must be callable")
+
+    def worker(conn):
+        try:
+            cfd = conn.fileno()
+            if type(cfd) is not int or cfd < 3:
+                return WORKER_STDIO_SETUP          # closed, or colliding with a standard descriptor: rejected, nothing touched
+            os.fstat(2)
+            conn.settimeout(None)
+            _dup2(cfd, 0)
+            _dup2(cfd, 1)
+            conn.close()
+            if not _fd_is_closed(cfd):
+                return WORKER_STDIO_SETUP
+        except BaseException:
+            return WORKER_STDIO_SETUP
+        try:
+            run()
+        except BaseException:
+            pass
+        return WORKER_STDIO_RETURNED
+    return worker
+
+
 class _Child:
     def __init__(self, proc, uid, conn):
         self.proc, self.pid, self.uid, self.conn = proc, proc.pid, uid, conn

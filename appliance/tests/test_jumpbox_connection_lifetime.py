@@ -1587,6 +1587,179 @@ class StreamIntakeThroughPoll(unittest.TestCase):
         b.poll(0)
 
 
+# Fixed, benign, TEST-ONLY child for the stdio adapter. It reports its descriptors, writes one marker to stderr, echoes one line
+# upper-cased on stdout and exits with argv[1]. Nothing client-controlled reaches it.
+_STDIO_CHILD = r'''
+import json, os, stat, sys
+live = []
+for n in os.listdir("/proc/self/fd"):
+    try:
+        os.fstat(int(n)); live.append(int(n))
+    except OSError:
+        pass
+a, b = os.fstat(0), os.fstat(1)
+sys.stderr.write("ERR-MARK\n"); sys.stderr.flush()
+rep = {"fds": sorted(live), "sock": stat.S_ISSOCK(a.st_mode) and stat.S_ISSOCK(b.st_mode),
+       "same": (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino), "blocking": os.get_blocking(0) and os.get_blocking(1)}
+os.write(1, (json.dumps(rep) + "\n").encode())
+line = sys.stdin.buffer.readline()
+os.write(1, b"ECHO:" + line.upper())
+sys.exit(int(sys.argv[1]))
+'''
+
+
+class _FakeConn:
+    def __init__(self, fd):
+        self.fd, self.closed = fd, False
+
+    def fileno(self):
+        return self.fd
+
+    def settimeout(self, t):
+        raise AssertionError("must be rejected before touching the stream")
+
+    def close(self):
+        self.closed = True
+
+
+@unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER and /proc/self/fd are Linux primitives")
+class StdioAdapterThroughPoll(StreamIntakeThroughPoll):
+    """DISABLED worker-side socket->stdio adapter (make_stdio_worker/exec_fixed) behind the REAL Broker.poll(), the real stream intake, the
+    real supervisor and collector, with a fixed benign test-only child. Fixture proof, not runtime acceptance; no SSH, no external socket."""
+
+    def setUp(self):
+        super().setUp()
+        self.err = os.path.join(self.dir, "stderr.log")
+        self.marker = os.path.join(self.dir, "callback.called")
+        self._inner = None
+
+    def starter(self, mode="ok"):
+        inner = self._inner
+
+        def spawn(res, conn, report):
+            self.calls.append(self.table.held())
+            return inner(res, conn, report)
+        return spawn
+
+    def arm(self, cap=1, code=0, target=None, **kw):
+        """Build the broker whose trusted starter = make_supervisor_spawn(make_stdio_worker(run)); run is invoked only in the worker."""
+        errpath, marker = self.err, self.marker
+        ex = self.B.exec_fixed(target or (sys.executable, "-I", "-c", _STDIO_CHILD, str(code)))
+
+        def run():
+            open(marker, "a").close()                       # proves the callback ran (in the worker process only)
+            fd = os.open(errpath, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.dup2(fd, 2)                                  # worker-private stderr: separate from the stream
+            if fd != 2:
+                os.close(fd)
+            ex()
+        self._inner = self.B.make_supervisor_spawn(self.B.make_stdio_worker(run, **kw))
+        return self.mk(cap)
+
+    def readline(self, peer):
+        peer.settimeout(STEP)
+        buf = b""
+        end = time.monotonic() + STEP
+        while not buf.endswith(b"\n") and time.monotonic() < end:
+            self.b.poll(0.02)
+            try:
+                c = peer.recv(1)
+            except (BlockingIOError, socket.timeout):
+                continue
+            if not c:
+                break
+            buf += c
+        return buf
+
+    def settle(self):
+        """Supervisor collected + cleanup of fixture-owned resources; returns the table's held count afterwards."""
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0), "supervisor was not collected")
+        self.b._stream_detach()
+        self.b._report_close_all()
+        for _ in range(5):
+            self.b.poll(0.02)
+        return self.table.held()
+
+    def test_real_round_trip_through_exec_separate_stderr_closed_descriptor_and_release(self):
+        self.arm(1)
+        peer = self.connect()
+        self.assertTrue(self.pump(lambda: len(self.calls) == 1), "no handoff")
+        self.assertEqual(self.calls, [1])                           # reservation already held when the starter ran
+        peer.settimeout(STEP)
+        rep = json.loads(self.readline(peer).decode())
+        self.assertEqual(rep["fds"], [0, 1, 2], rep)                # original stream fd closed; no report/broker/listener descriptor
+        self.assertTrue(rep["sock"] and rep["same"] and rep["blocking"], rep)
+        self.assertEqual(self.table.held(), 1)                      # still held while the worker runs
+        peer.sendall(b"hello\n")
+        self.assertEqual(self.readline(peer), b"ECHO:HELLO\n")      # real bidirectional exchange via the exec'd child's stdin/stdout
+        self.assertTrue(self.pump(lambda: self.table.held() == 0), "slot not released after clean terminal report + reap")
+        self.assertEqual(self.b.collector.pending(), 0)
+        peer.settimeout(STEP)
+        self.assertEqual(peer.recv(64), b"")                        # EOF and nothing else: stderr never travelled on the stream
+        self.assertEqual(open(self.err).read(), "ERR-MARK\n")        # stderr stayed separate
+        self.assertTrue(os.path.exists(self.marker))
+
+    def test_setup_failure_never_invokes_callback_and_slot_stays_held_after_cleanup(self):
+        def bad_dup2(*a, **k):
+            raise OSError(errno.EBADF, "injected setup failure")
+        self.arm(1, _dup2=bad_dup2)
+        peer = self.connect()
+        self.assertTrue(self.pump(lambda: len(self.calls) == 1), "no handoff")
+        self.assertEqual(self.settle(), 1)
+        self.assertFalse(os.path.exists(self.marker), "callback ran despite a setup failure")
+        self.assertFalse(os.path.exists(self.err))
+        peer.settimeout(STEP)
+        self.assertEqual(peer.recv(64), b"")                        # worker gone, nothing exec'd, nothing written
+
+    def test_nonzero_worker_exit_keeps_slot_held_after_reap_and_cleanup(self):
+        self.arm(1, code=3)
+        peer = self.connect()
+        self.assertTrue(self.pump(lambda: len(self.calls) == 1))
+        self.readline(peer)
+        peer.sendall(b"x\n")
+        self.assertEqual(self.readline(peer), b"ECHO:X\n")
+        self.assertEqual(self.settle(), 1)                          # clean cleanup + successful reap, but the worker failed
+        self.assertTrue(os.path.exists(self.marker))
+
+    def test_exec_failure_returns_nonzero_and_keeps_slot_held(self):
+        self.arm(1, target=("/nonexistent/hoss-test-target",))
+        self.connect()
+        self.assertTrue(self.pump(lambda: len(self.calls) == 1))
+        self.assertEqual(self.settle(), 1)
+        self.assertTrue(os.path.exists(self.marker))                # callback ran, exec failed, worker did not claim success
+
+    def test_standard_descriptor_collisions_and_bad_streams_rejected_before_any_action(self):
+        called = []
+        dup_calls = []
+        w = self.B.make_stdio_worker(lambda: called.append(1), _dup2=lambda *a: dup_calls.append(a))
+        for fd in (0, 1, 2, -1, None):
+            with self.subTest(fd=fd):
+                c = _FakeConn(fd)
+                self.assertEqual(w(c), self.B.WORKER_STDIO_SETUP)
+                self.assertFalse(c.closed)                          # nothing was closed or duplicated
+        self.assertEqual((called, dup_calls), ([], []))
+
+    def test_trusted_injection_is_validated_and_exec_target_is_fixed(self):
+        with self.assertRaises(TypeError):
+            self.B.make_stdio_worker("not callable")
+        for bad in ((), [], "ls", ("ls",), ("/bin/ls", 1), ("/bin/ls\0x",), None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.B.exec_fixed(bad)
+        self.assertEqual(self.B.make_stdio_worker.__code__.co_varnames[:1], ("run",))   # the only caller-visible knob is the trusted callback
+
+    def test_adapter_is_disabled_by_default_and_not_wired(self):
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "jumpbox", "image", "hoss_broker.py")).read()
+        main = src[src.index("def main_front("):]
+        self.assertNotIn("make_stdio_worker", main)
+        self.assertNotIn("exec_fixed", main)
+        self.assertEqual(src.count("make_stdio_worker("), 1)        # defined only; no production caller
+
+
+for _n in dir(StreamIntakeThroughPoll):                              # only this class's own tests: do not re-run the inherited intake suite
+    if _n.startswith("test") and _n not in StdioAdapterThroughPoll.__dict__:
+        setattr(StdioAdapterThroughPoll, _n, None)
+
+
 class SupervisorDeadlineIsolated(unittest.TestCase):
     """Pure-double tests of the supervisor's deadline logic: no real children, signals, descriptors or subreaper are touched."""
 
