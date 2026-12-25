@@ -676,15 +676,16 @@ def log_order(blob):
         before = min(start, ORDER_PRE_CAP) if len(acc) == 1 else 0
         seq = toks[start:]
         out["before_auth"] = before
-        out["seq_truncated"] = len(seq) > ORDER_MAX
+        # actual clipping: judged on the full candidate sequence BEFORE the tail is taken (non-single cases take the newest ORDER_MAX)
+        out["seq_truncated"] = (len(toks) - start if len(acc) == 1 else len(toks)) > ORDER_MAX
         out["seq"] = seq[:ORDER_MAX]
         pattern, close_first = "none", "not_observed"
         if sessions == "single":
             post = toks[acc[0] + 1:]
             disc = [t for t in post if t in DISC_KINDS]
             first_d = next((i for i, t in enumerate(post) if t in DISC_KINDS), None)
-            if "sclose" in post:
-                close_first = "yes" if first_d is None or post.index("sclose") < first_d else "no"
+            if "sclose" in post and first_d is not None:   # both sides must be observed; otherwise not_observed
+                close_first = "yes" if post.index("sclose") < first_d else "no"
             if len(disc) == 2 and disc == ["recv", "disc"]:
                 pattern = "recv_disc_pair"
             elif "reset" in disc:

@@ -837,6 +837,33 @@ class InetdFixtureLogic(unittest.TestCase):
         o = I.log_order(self.RESET * 40)
         self.assertLessEqual(len(o["seq"]), I.ORDER_MAX)
 
+    def test_order_seq_truncation_flag_without_single_auth(self):
+        I = self.rt()
+        n = I.ORDER_MAX
+        o = I.log_order(self.RESET * (n + 1))                       # 13 resets alone: newest 12 kept, clipping flagged
+        self.assertEqual((len(o["seq"]), o["seq_truncated"], o["before_auth"]), (n, True, 0))
+        o = I.log_order(self.ACC * 2 + self.RESET * n)              # two accepted + 12 resets = 14 tokens
+        self.assertEqual((o["sessions"], len(o["seq"]), o["seq_truncated"], o["before_auth"]), ("multiple", n, True, 0))
+        o = I.log_order(self.RESET * n)                             # exact boundary: nothing clipped
+        self.assertEqual((len(o["seq"]), o["seq_truncated"]), (n, False))
+        o = I.log_order(self.ACC + self.RESET * (n - 1))            # single auth, exactly ORDER_MAX tokens from accepted
+        self.assertEqual((len(o["seq"]), o["seq_truncated"]), (n, False))
+        o = I.log_order(self.ACC + self.RESET * n)                  # one over
+        self.assertEqual((len(o["seq"]), o["seq_truncated"]), (n, True))
+
+    def test_order_close_first_needs_both_markers(self):
+        I = self.rt()
+        o = I.log_order(self.ACC + self.SSTART + self.SCLOSE)       # close but no disconnect marker after it
+        self.assertEqual((o["pattern"], o["close_first"]), ("none", "not_observed"))
+        o = I.log_order(self.ACC + self.SSTART + self.RECV + self.DISC)   # disconnect but no close marker
+        self.assertEqual(o["close_first"], "not_observed")
+        o = I.log_order(self.SCLOSE + self.ACC + self.RECV + self.DISC)   # close only BEFORE auth does not count
+        self.assertEqual(o["close_first"], "not_observed")
+        o = I.log_order(self.ACC + self.RECV + self.DISC + self.SCLOSE)   # both observed, disconnect first
+        self.assertEqual(o["close_first"], "no")
+        o = I.log_order(self.ACC + self.SCLOSE + self.RECV + self.DISC)
+        self.assertEqual(o["close_first"], "yes")
+
     def test_failure_receipt_wiring_uses_one_read_and_keeps_existing_evidence(self):
         from unittest import mock
         I = self.rt()
