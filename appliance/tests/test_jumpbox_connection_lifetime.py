@@ -1886,11 +1886,89 @@ class StdioAdapterThroughPoll(StreamIntakeThroughPoll):
         self.assertEqual(self.B.make_stdio_worker.__code__.co_varnames[:1], ("run",))   # the only caller-visible knob is the trusted callback
 
     def test_adapter_is_disabled_by_default_and_not_wired(self):
-        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "jumpbox", "image", "hoss_broker.py")).read()
+        import ast
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "jumpbox", "image", "hoss_broker.py")
+        with open(path) as f:
+            src = f.read()
         main = src[src.index("def main_front("):]
         self.assertNotIn("make_stdio_worker", main)
         self.assertNotIn("exec_fixed", main)
-        self.assertEqual(src.count("make_stdio_worker("), 1)        # defined only; no production caller
+        self.assertNotIn("_candidate_inetd_starter", main)
+        calls = {}                                                   # function name -> set of names of the functions that call it
+        for fn in [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef)]:
+            for c in [n for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]:
+                calls.setdefault(c.func.id, set()).add(fn.name)
+        self.assertEqual(calls.get("make_stdio_worker", set()), {"_candidate_inetd_starter"})
+        self.assertEqual(calls.get("exec_fixed", set()), {"_candidate_inetd_starter"})
+        self.assertNotIn("_candidate_inetd_starter", calls)          # nothing calls the factory
+        refs = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Name) and n.id == "_candidate_inetd_starter"]
+        self.assertEqual(len(refs), 0)                               # and nothing even references it (defined only)
+
+
+class CandidateInetdStarter(unittest.TestCase):
+    """Composition of the disabled candidate starter. No sshd is ever executed: os.execve is replaced by a recorder that never execs."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.B = _load_broker()
+
+    def capture(self):
+        B, seen = self.B, {}
+        real_w, real_s = B.make_stdio_worker, B.make_supervisor_spawn
+
+        def w(run, *a, **k):
+            seen["run"], seen["wargs"] = run, (a, k)
+            return real_w(run, *a, **k)
+
+        def s(worker, *a, **k):
+            seen["worker"], seen["sargs"] = worker, (a, k)
+            return real_s(worker, *a, **k)
+        return seen, w, s
+
+    def test_construction_has_no_side_effects_and_composes_the_three_pieces(self):
+        B = self.B
+        seen, w, s = self.capture()
+        with mock.patch.object(B, "make_stdio_worker", w), mock.patch.object(B, "make_supervisor_spawn", s), \
+                mock.patch.object(B.os, "fork", side_effect=AssertionError("fork")), \
+                mock.patch.object(B.os, "execve", side_effect=AssertionError("exec")):
+            spawn = B._candidate_inetd_starter()
+        self.assertTrue(callable(spawn))
+        self.assertEqual(seen["wargs"], ((), {}))                    # default limits, default dup2
+        self.assertEqual(seen["sargs"], ((), {}))                    # no deadline override
+        self.assertEqual(seen["worker"].__name__, "worker")
+
+    def test_exec_intent_is_fixed_argv_and_minimal_env_despite_ambient_variables(self):
+        B = self.B
+        seen, w, s = self.capture()
+        with mock.patch.object(B, "make_stdio_worker", w), mock.patch.object(B, "make_supervisor_spawn", s):
+            B._candidate_inetd_starter()
+        calls = []
+        ambient = {"LD_PRELOAD": "/tmp/x", "SSH_AUTH_SOCK": "/tmp/a", "PATH": "/tmp/evil", "HOSS_X": "1"}
+        with mock.patch.dict(os.environ, ambient), mock.patch.object(B.os, "execve", lambda *a: calls.append(a)):
+            seen["run"]()
+        self.assertEqual(len(calls), 1)
+        path, argv, env = calls[0]
+        self.assertEqual(path, "/usr/sbin/sshd")
+        self.assertEqual(argv, ["/usr/sbin/sshd", "-i", "-e", "-f", B.FRONT_SSHD_CONFIG])
+        self.assertEqual(env, {"PATH": "/usr/bin:/bin", "LANG": "C"})
+        self.assertEqual(B.FRONT_SSHD[:2], ["/usr/sbin/sshd", "-D"])  # the mutable auxiliary list is untouched
+
+    def test_exec_failure_is_fail_closed(self):
+        B = self.B
+        seen, w, s = self.capture()
+        with mock.patch.object(B, "make_stdio_worker", w), mock.patch.object(B, "make_supervisor_spawn", s):
+            B._candidate_inetd_starter()
+        for exc in (OSError(errno.ENOENT, "no such file"), RuntimeError("boom")):
+            with mock.patch.object(B.os, "execve", side_effect=exc):
+                # same trusted worker body with only the fd plumbing neutralised (no dup2 onto this process's stdio, no limits)
+                run = seen["run"]
+                worker = B.make_stdio_worker(run, _dup2=lambda *x: None, _limits=lambda: None)
+                c, d = socket.socketpair()
+                try:
+                    self.assertEqual(worker(c), B.WORKER_STDIO_RETURNED)   # returns non-zero: the supervisor keeps the slot held
+                finally:
+                    c.close()
+                    d.close()
 
 
 for _n in dir(StreamIntakeThroughPoll):                              # only this class's own tests: do not re-run the inherited intake suite

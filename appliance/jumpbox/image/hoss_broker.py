@@ -901,6 +901,14 @@ def make_stdio_worker(run, _dup2=os.dup2, _limits=None):
     return worker
 
 
+def _candidate_inetd_starter():
+    """DISABLED composition only (nothing calls it: not main_front, not any listener/default/config). Returns a supervisor starter
+    spawn(res, conn, report) = make_supervisor_spawn(make_stdio_worker(exec_fixed(<fixed candidate inetd argv>))) with default limits.
+    Construction has no side effects (no fork, exec, descriptor or filesystem access). The argv is a literal, not FRONT_SSHD; the
+    environment is exec_fixed's existing minimal fixed one. Makes NO claim of inetd compatibility or any resource guarantee."""
+    return make_supervisor_spawn(make_stdio_worker(exec_fixed(("/usr/sbin/sshd", "-i", "-e", "-f", FRONT_SSHD_CONFIG))))
+
+
 class _Child:
     def __init__(self, proc, uid, conn):
         self.proc, self.pid, self.uid, self.conn = proc, proc.pid, uid, conn
