@@ -2516,9 +2516,8 @@ class BrokerCollectorIntegration(unittest.TestCase):
         self.assertLessEqual(b3.collector.pending(), 3)
 
     def test_reap_source_has_no_wildcard_wait_or_signal_to_supervisors(self):
-        with open(SRC) as fh:
-            src = fh.read()
-        seg = src[src.index("    def _reap(self):"):src.index("    def poll(self, timeout")]
+        import inspect
+        seg = inspect.getsource(B.Broker._reap)   # the actual method, independent of its signature
         for forbidden in ("waitpid(-1", "os.wait(", "os.kill(", "collector.kill", "sup.kill"):
             self.assertNotIn(forbidden, seg, forbidden)
         self.assertIn("collector.collect_exact(pid)", seg)
