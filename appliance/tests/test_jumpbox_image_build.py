@@ -141,5 +141,370 @@ class ImageBuild(unittest.TestCase):
         self.assertEqual(self.leftovers(), [])
 
 
+
+
+class InetdFixtureLogic(unittest.TestCase):
+    """Docker-free guards of the opt-in inetd compatibility fixture (test_jumpbox_inetd_runtime). The runtime module is imported LOCALLY so
+    its opt-in class is never collected from this module. Fixture-level only: no Docker, no SSH, no sshd, nothing executed from the image."""
+
+    @staticmethod
+    def rt():
+        import test_jumpbox_inetd_runtime as I
+        return I
+
+    def ctx(self, I):
+        d = tempfile.mkdtemp(prefix="hossjb-inetd-ctx-")
+        self.addCleanup(shutil.rmtree, d, True)
+        for f in I.F.SRC_FILES:
+            shutil.copy(os.path.join(I.JB, f), os.path.join(d, I.L.ctx_name(f)))
+        return d
+
+    @staticmethod
+    def rec(event, n, held, pending=0, **kw):
+        import json
+        d = {"v": 1, "event": event, "n": n, "held": held, "pending": pending}
+        d.update(kw)
+        return json.dumps(d)
+
+    # ---- anchors / copy isolation ----------------------------------------------------------------------------------------------------
+    def test_anchors_occur_exactly_once_and_drift_is_refused(self):
+        I = self.rt()
+        text = open(os.path.join(I.JB, "hoss_broker.py"), encoding="utf-8").read()
+        for a in (I.ANCHOR_STREAM, I.ANCHOR_AUX, I.ANCHOR_RUN):
+            self.assertEqual(text.count(a), 1, a)
+        for a in (I.ANCHOR_STREAM, I.ANCHOR_AUX, I.ANCHOR_RUN):
+            with self.assertRaises(I.PatchError) as cm:
+                I.instrument(text.replace(a, "# drifted"), I.broker_edits())
+            self.assertEqual(str(cm.exception), "anchor_not_unique")
+            with self.assertRaises(I.PatchError):
+                I.instrument(text + "\n" + a, I.broker_edits())              # duplicated anchor
+
+    def test_only_the_copied_broker_changes_and_the_repository_is_untouched(self):
+        I = self.rt()
+        prod = {f: I.F.sha(os.path.join(I.JB, f)) for f in I.F.SRC_FILES}
+        d = self.ctx(I)
+        r = I.patch_context_dir(d)
+        self.assertEqual(r["changed"], ["hoss_broker.py"])
+        self.assertEqual({f: I.F.sha(os.path.join(I.JB, f)) for f in I.F.SRC_FILES}, prod)
+        for n, h in r["original"].items():
+            if n != "hoss_broker.py":
+                self.assertEqual(r["instrumented"][n], h, n)
+        self.assertNotEqual(r["instrumented"]["hoss_broker.py"], r["original"]["hoss_broker.py"])
+        with open(os.path.join(d, "Dockerfile"), "a") as fh:
+            fh.write("# drift\n")
+        d2 = self.ctx(I)
+        with open(os.path.join(d2, "Dockerfile"), "a") as fh:
+            fh.write("# drift\n")
+        with self.assertRaises(I.PatchError) as cm:
+            I.patch_context_dir(d2)
+        self.assertEqual(str(cm.exception), "context_not_production_copy")
+        d3 = self.ctx(I)
+        os.unlink(os.path.join(d3, "sshd_config.front"))
+        with self.assertRaises(I.PatchError) as cm:
+            I.patch_context_dir(d3)
+        self.assertEqual(str(cm.exception), "context_file_set")
+
+    def test_instrumented_copy_differs_only_by_the_three_guarded_edits(self):
+        I = self.rt()
+        orig = open(os.path.join(I.JB, "hoss_broker.py"), encoding="utf-8").read()
+        new = I.instrumented_broker_text()
+        compile(new, "hoss_broker.py", "exec")
+        back = new.replace(I.RUN_REPLACEMENT, I.ANCHOR_RUN).replace(I.AUX_REPLACEMENT, I.ANCHOR_AUX).replace(I.STREAM_REPLACEMENT, I.ANCHOR_STREAM)
+        self.assertEqual(back, orig)                                         # nothing else changed: staging, checks, limits, config, relay
+        self.assertEqual(new.count("b.start_aux("), 0)                       # the authentication sshd is not started in the copy
+        self.assertEqual(orig.count("b.start_aux("), 1)
+        for needle in ("_candidate_inetd_starter()", "ConnectionReservations(1)", "SupervisorCollector(", "('0.0.0.0', 2200)",
+                       "b._stream_attach(_lsn, _starter)", "_lsn.close()", "os.O_NOFOLLOW"):
+            self.assertEqual(new.count(needle), orig.count(needle) + 1, needle)      # added exactly once by the instrumentation
+        self.assertNotIn("FRONT_SSHD, pre=", new)
+
+    def test_stream_check_is_adapted_in_the_copy_only(self):
+        import importlib.util
+        import socket
+        I = self.rt()
+        d = tempfile.mkdtemp(prefix="hossjb-inetd-mod-")
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "inst_broker.py")
+        open(p, "w", encoding="utf-8").write(I.instrumented_broker_text())
+
+        def load(name, path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            return m
+        inst, prod = load("inetd_inst_broker", p), load("inetd_prod_broker", os.path.join(I.JB, "hoss_broker.py"))
+        socks = []
+
+        def sk(*a):
+            s = socket.socket(*a)
+            socks.append(s)
+            self.addCleanup(s.close)
+            return s
+
+        def build(m, stream):
+            lst = sk(socket.AF_UNIX, socket.SOCK_STREAM)
+            lst.bind(os.path.join(d, "relay-%s.sock" % m.__name__))
+            lst.listen(1)
+            b = m.Broker(None, lambda *a: [], lambda u: True, listener=lst, collector=m.SupervisorCollector(m.ConnectionReservations(1)),
+                         stream_listener=stream, stream_starter=lambda *a: None)
+            self.addCleanup(b.sel.close)
+            return b
+
+        tcp = sk(socket.AF_INET, socket.SOCK_STREAM)
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen(1)
+        build(inst, tcp)                                                       # accepted by the instrumented copy
+        tcp2 = sk(socket.AF_INET, socket.SOCK_STREAM)
+        tcp2.bind(("127.0.0.1", 0))
+        tcp2.listen(1)
+        with self.assertRaises(TypeError):
+            build(prod, tcp2)                                                  # the production module still refuses it
+        udp = sk(socket.AF_INET, socket.SOCK_DGRAM)
+        with self.assertRaises(TypeError):
+            build(inst, udp)                                                   # still stream-only
+        # the explicit-collector rule is intact in the copy
+        lst = sk(socket.AF_UNIX, socket.SOCK_STREAM)
+        lst.bind(os.path.join(d, "nocol.sock"))
+        lst.listen(1)
+        tcp3 = sk(socket.AF_INET, socket.SOCK_STREAM)
+        tcp3.bind(("127.0.0.1", 0))
+        tcp3.listen(1)
+        with self.assertRaises(ValueError):
+            inst.Broker(None, lambda *a: [], lambda u: True, listener=lst, stream_listener=tcp3, stream_starter=lambda *a: None)
+
+    # ---- strict broker-side evidence -------------------------------------------------------------------------------------------------
+    def test_evidence_parser_is_strict(self):
+        I = self.rt()
+        ok = (self.rec("starter", 1, 1) + "\n" + self.rec("released", 1, 0) + "\n").encode()
+        self.assertEqual([r["event"] for r in I.parse_events(ok)], ["starter", "released"])
+        self.assertEqual(I.parse_events(b""), [])
+        bad = {
+            "evidence_missing": None,
+            "evidence_truncated": self.rec("starter", 1, 1).encode(),
+            "evidence_malformed": b"\xff\xfe\n",
+            "record_malformed": b"not json\n",
+            "record_schema": (self.rec("starter", 1, 1, extra=1) + "\n").encode(),
+            "record_version": (self.rec("starter", 1, 1).replace('"v": 1', '"v": 2') + "\n").encode(),
+            "record_too_large": (self.rec("starter", 1, 1) + " " * 200 + "\n").encode(),
+            "evidence_too_large": b"x" * (I.MAX_BLOB + 1),
+        }
+        for code, blob in bad.items():
+            with self.subTest(code):
+                with self.assertRaises(I.EvidenceError) as cm:
+                    I.parse_events(blob)
+                self.assertEqual(str(cm.exception), code)
+        for line in ('{"v": 1, "event": "starter", "n": 1, "held": 1, "pending": 0, "n": 2}',   # duplicate key
+                     '{"v": 1, "event": "other", "n": 1, "held": 1, "pending": 0}',
+                     '{"v": 1, "event": "starter", "n": true, "held": 1, "pending": 0}',          # bool is not an int here
+                     '{"v": 1, "event": "starter", "n": 1, "held": -1, "pending": 0}',
+                     '{"v": 1, "event": "starter", "n": 1, "held": "1", "pending": 0}',
+                     '[1, 2]'):
+            with self.subTest(line):
+                with self.assertRaises(I.EvidenceError):
+                    I.parse_events((line + "\n").encode())
+
+    def test_cycle_analysis_requires_reservation_held_and_clean_release(self):
+        I = self.rt()
+        R = lambda *a, **k: I.parse_record(self.rec(*a, **k))
+        good = [R("starter", 1, 1), R("released", 1, 0), R("starter", 2, 1), R("released", 2, 0)]
+        self.assertEqual(I.analyze(good), (2, False))
+        self.assertEqual(I.analyze(good[:3]), (1, True))
+        self.assertEqual(I.analyze([]), (0, False))
+        cases = {
+            "starter_without_reservation_held": [R("starter", 1, 0)],
+            "starter_pending_not_zero": [R("starter", 1, 1, 1)],
+            "release_without_starter": [R("released", 1, 0)],
+            "release_not_clean": [R("starter", 1, 1), R("released", 1, 1)],
+            "release_not_clean ": [R("starter", 1, 1), R("released", 1, 0, 1)],
+            "starter_while_slot_unreleased": [R("starter", 1, 1), R("starter", 2, 1)],
+            "sequence_gap": [R("starter", 2, 1)],
+            "release_without_starter ": [R("starter", 1, 1), R("released", 2, 0)],
+        }
+        for code, recs in cases.items():
+            with self.subTest(code):
+                with self.assertRaises(I.EvidenceError) as cm:
+                    I.analyze(recs)
+                self.assertEqual(str(cm.exception), code.strip())
+
+    def test_second_session_classification_is_fixed_codes_only(self):
+        I = self.rt()
+        self.assertEqual(I.classify_second(0, b"op1\n", b""), "ok")
+        self.assertEqual(I.classify_second(0, b"op2\n", b""), "unexpected_output")
+        self.assertEqual(I.classify_second(255, b"", b"hoss-front: refused (busy)\n"), "refused_busy")
+        self.assertEqual(I.classify_second(255, b"", b"secret-looking text"), "ssh_error_unclassified")
+        self.assertEqual(I.classify_second(3, b"", b"x"), "nonzero_exit")
+
+    # ---- class wiring / opt-in / ownership --------------------------------------------------------------------------------------------
+    def test_wiring_opt_in_and_only_the_compatibility_case(self):
+        I = self.rt()
+        C = I.InetdRuntime
+        self.assertEqual(sorted(n for n in dir(C) if n.startswith("test_") and callable(getattr(C, n))), ["test_inetd_compatibility"])
+        self.assertEqual((C.RUN_PREFIX, C.EVIDENCE_ENV, C.STRICT_EVIDENCE, C.SCOPE), ("inetd-", "HOSS_INETD_EVIDENCE", True, I.SCOPE))
+        self.assertEqual((I.RUN_ID_ENV, I.EVIDENCE_ENV), ("HOSS_INETD_RUN_ID", "HOSS_INETD_EVIDENCE"))
+        self.assertIs(C.CLEANUP_ARMED, False)
+        self.assertEqual(bool(C.__unittest_skip__), not I.ON)                  # opt-in only; parents' opt-ins do not leak
+        self.assertEqual(I.ON, os.environ.get("HOSS_INETD_RUNTIME") == "1")
+        self.assertIs(I.L.LimitsRuntime.CLEANUP_ARMED, False)
+        self.assertEqual(I.F.FrontRuntime.RUN_PREFIX, "")                      # parents untouched
+        self.assertEqual(sorted(n for n in dir(I.L.LimitsRuntime) if n.startswith("test_") and callable(getattr(I.L.LimitsRuntime, n))),
+                         ["test_limits_measurement"])
+
+    def test_no_published_port_and_internal_network_only(self):
+        I = self.rt()
+        D = type("D", (I.InetdRuntime,), {})
+        D.run_id = "inetd-abcdef12"
+        D._set_names()
+        argv = D._front_run_argv()
+        for bad in ("-p", "-P", "--publish", "--publish-all", "--net=host"):
+            self.assertNotIn(bad, argv)
+        self.assertFalse([a for a in argv if a.startswith("--publish") or a.startswith("--network=host")])
+        self.assertEqual(argv[argv.index("--network") + 1], D.net)
+        self.assertIn("inetd-abcdef12", D.front)
+        self.assertIn("inetd-abcdef12", D.net)
+        self.assertTrue(D.lbl.endswith("=inetd-abcdef12"))
+
+    def test_run_id_source(self):
+        from unittest import mock
+        I = self.rt()
+        D = type("D", (I.InetdRuntime,), {})
+        with mock.patch.dict(os.environ, {"HOSS_INETD_RUN_ID": "inetd-fromenv-1"}):
+            self.assertEqual(D._new_run_id(), "inetd-fromenv-1")
+            self.assertEqual(D.run_id_source, "env")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HOSS_INETD_RUN_ID", None)
+            rid = D._new_run_id()
+            self.assertEqual(D.run_id_source, "generated")
+            self.assertTrue(I.L.RUN_ID_RE.fullmatch(rid), rid)
+
+    def mkcls(self, I, run_id):
+        T = type("T", (I.InetdRuntime,), {})
+        T.run_id, T.run_id_source = run_id, "env"
+        T._set_names()
+        T.ev = {"source": {"sha": "x", "sha_check": "unchecked"}}
+        T.created, T.procs = set(), []
+        T.tmp = tempfile.mkdtemp(prefix="inetd-fake-")
+        import time
+        T.t0 = time.monotonic()
+        self.addCleanup(shutil.rmtree, T.tmp, True)
+        return T
+
+    def drive_setup(self, I, T, fake_qc):
+        import json
+        from unittest import mock
+        shc, qcc = [], []
+        evp = tempfile.mktemp(prefix="inetd-ev-")
+        self.addCleanup(lambda: os.path.exists(evp) and os.unlink(evp))
+        with mock.patch.object(I.L, "qc", fake_qc), mock.patch.object(I.F, "sh", lambda *a, **k: shc.append(a)), \
+                mock.patch.object(I.F, "qc", lambda *a, **k: qcc.append(a) or []), mock.patch.dict(os.environ, {"HOSS_INETD_EVIDENCE": evp}):
+            try:
+                T._preflight()
+                refused = False
+            except AssertionError:
+                refused = True
+            T._cleanup()
+        return refused, shc, qcc, (json.load(open(evp)) if os.path.exists(evp) else None)
+
+    def test_refused_preflight_runs_no_docker_command_and_arms_nothing(self):
+        I = self.rt()
+        for label, fq, reason in (("name", lambda *a: ["FOREIGNID123456"] if "name=^/" in " ".join(a) else [], "name_collision"),
+                                  ("label", lambda *a: ["FOREIGNID123456"] if a[1] == "volume" and "label=" in " ".join(a) else [], "label_collision"),
+                                  ("query", lambda *a: (_ for _ in ()).throw(I.L.QueryFailed("x")), "query_failed")):
+            with self.subTest(label):
+                T = self.mkcls(I, "inetd-%s-abcdef12" % label)
+                refused, shc, qcc, ev = self.drive_setup(I, T, fq)
+                self.assertTrue(refused)
+                self.assertIs(T.CLEANUP_ARMED, False)
+                self.assertEqual((shc, qcc), ([], []))
+                self.assertEqual(ev["preflight"]["reason"], reason)
+                self.assertEqual(ev["cleanup"], {"armed": False, "docker_calls": 0})
+                self.assertEqual((ev["outcome"], ev["scope"]), ("fail", I.SCOPE))
+                self.assertNotIn("FOREIGNID", __import__("json").dumps(ev))
+        T = self.mkcls(I, "BAD id")
+        calls = []
+        refused, shc, qcc, ev = self.drive_setup(I, T, lambda *a: calls.append(a) or [])
+        self.assertTrue(refused)
+        self.assertEqual((calls, shc, qcc), ([], [], []))
+        self.assertEqual(ev["preflight"]["reason"], "invalid_run_id")
+
+    def test_clear_preflight_arms_this_class_only_and_records_diagnostic_hash(self):
+        I = self.rt()
+        T = self.mkcls(I, "inetd-clear-abcdef12")
+        refused, shc, qcc, ev = self.drive_setup(I, T, lambda *a: [])
+        self.assertFalse(refused)
+        self.assertIs(T.CLEANUP_ARMED, True)
+        self.assertIs(I.InetdRuntime.CLEANUP_ARMED, False)
+        self.assertIs(I.L.LimitsRuntime.CLEANUP_ARMED, False)
+        self.assertEqual(ev["preflight"]["ok"], True)
+        self.assertEqual(ev["diagnostic"]["inetd_runtime_sha256"], I.F.sha(I.__file__))
+        self.assertEqual(ev["containers_left"] if "containers_left" in ev else ev["cleanup"]["containers_left"], [])
+        self.assertEqual(ev["scope"], I.SCOPE)
+
+    def test_patch_hook_records_hashes_and_refuses_drift(self):
+        I = self.rt()
+        T = self.mkcls(I, "inetd-hook-abcdef12")
+        d = self.ctx(I)
+        T._patch_context(d)
+        self.assertTrue(T.ev["context"]["ok"])
+        self.assertEqual(set(T.ev["broker"]), {"original_sha256", "instrumented_sha256"})
+        self.assertNotEqual(T.ev["broker"]["original_sha256"], T.ev["broker"]["instrumented_sha256"])
+        self.assertEqual(T.ev["broker"]["original_sha256"], I.F.sha(os.path.join(I.JB, "hoss_broker.py")))
+        T2 = self.mkcls(I, "inetd-hook-abcdef13")
+        d2 = self.ctx(I)
+        os.unlink(os.path.join(d2, "hoss_front_client.py"))
+        with self.assertRaises(I.PatchError):
+            T2._patch_context(d2)
+        self.assertEqual(T2.ev["context"], {"ok": False, "reason": "context_file_set"})
+
+    # ---- the compatibility case itself, driven with fakes (no Docker/SSH) -----------------------------------------------------------------
+    def drive_case(self, I, recs, second, started=("running A", "running A"), settle=0):
+        import subprocess as sp
+        from unittest import mock
+        T = type("T", (I.InetdRuntime,), {})
+        T.ev = {}
+        inst = T("test_inetd_compatibility")
+        state = list(recs)
+        starts = list(started)
+        inst._started_at = lambda: starts.pop(0) if len(starts) > 1 else starts[0]
+        inst._events = lambda: I.parse_events(("\n".join(state) + "\n").encode() if state else b"")
+
+        def ssh(n, cmd=None, **kw):
+            self.assertEqual((n, cmd), (1, "id -un"))
+            rc, out, err, add = second
+            state.extend(add)
+            return sp.CompletedProcess([], rc, out, err)
+        inst.ssh = ssh
+        with mock.patch.object(I, "SETTLE", settle), mock.patch.object(I.time, "sleep", lambda *_: None):
+            try:
+                inst.test_inetd_compatibility()
+                return T, None
+            except AssertionError as e:
+                return T, str(e)
+
+    def test_case_success_and_sanitized_failure_categories(self):
+        I = self.rt()
+        s1, r1 = self.rec("starter", 1, 1), self.rec("released", 1, 0)
+        s2, r2 = self.rec("starter", 2, 1), self.rec("released", 2, 0)
+        T, err = self.drive_case(I, [s1, r1], (0, b"op1\n", b"", [s2, r2]))
+        self.assertIsNone(err)
+        self.assertEqual(T.ev["inetd"], {"ok": True, "sessions": {"readiness": "op2", "second": "op1"}, "cycles": 2,
+                                         "reservation_held_at_starter": True, "clean_release_and_collection": True, "restart": False})
+        fails = {
+            "no_release_after_readiness": ([s1], (0, b"op1\n", b"", [s2, r2]), ("running A", "running A")),
+            "second_refused_busy": ([s1, r1], (255, b"", b"hoss-front: refused (busy)\n", []), ("running A", "running A")),
+            "second_unexpected_output": ([s1, r1], (0, b"root\n", b"", [s2, r2]), ("running A", "running A")),
+            "no_release_after_second": ([s1, r1], (0, b"op1\n", b"", [s2]), ("running A", "running A")),
+            "front_restarted": ([s1, r1], (0, b"op1\n", b"", [s2, r2]), ("running A", "running B")),
+            "front_not_running": ([s1, r1], (0, b"op1\n", b"", [s2, r2]), (None,)),
+            "starter_without_reservation_held": ([self.rec("starter", 1, 0), r1], (0, b"op1\n", b"", [s2, r2]), ("running A",)),
+            "release_not_clean": ([s1, self.rec("released", 1, 1)], (0, b"op1\n", b"", [s2, r2]), ("running A",)),
+        }
+        for code, (recs, second, started) in fails.items():
+            with self.subTest(code):
+                T, err = self.drive_case(I, recs, second, started=started)
+                self.assertIsNotNone(err)
+                self.assertEqual(T.ev["inetd"], {"ok": False, "reason": code})
+                self.assertNotIn("secret", err)
+
+
 if __name__ == "__main__":
     unittest.main()
