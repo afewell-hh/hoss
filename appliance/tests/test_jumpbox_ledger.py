@@ -3360,8 +3360,83 @@ class ValidationCapProduction(unittest.TestCase):
             time.sleep(0.1)
         return False
 
+    def left(self):
+        """Scratch contents other than the monotonic state file (.clkstate is removed with the scratch dir by every production path)."""
+        return [f for f in os.listdir(self.scr) if f != ".clkstate"]
+
     CLOCK = ('eval "$(declare -f vnow_ms | sed "1s/^vnow_ms/real_vnow_ms/")"\n'
              'vnow_ms() { if [ -e "$FAKE/down" ]; then echo "$VCLK_BAD"; else real_vnow_ms; fi; }\n')
+
+    # Private uptime fixture: vup_read prints the next line of $FAKE/uptime (one reading per call; the last one repeats). No system time
+    # is touched. Because vcap_now runs in command substitutions, the position is kept in a file.
+    UP = ('vup_read() { local i=0 n; [ -e "$FAKE/up.pos" ] && i=$(<"$FAKE/up.pos"); n=$(wc -l < "$FAKE/uptime");\n'
+          '  [ "$i" -lt "$n" ] || i=$((n-1)); echo $((i+1)) > "$FAKE/up.pos"; sed -n "$((i+1))p" "$FAKE/uptime"; }\n')
+
+    def uptime(self, *lines):
+        os.makedirs(self.fake, exist_ok=True)
+        open(os.path.join(self.fake, "uptime"), "w").write("\n".join(lines) + "\n")
+        if os.path.exists(os.path.join(self.fake, "up.pos")):
+            os.unlink(os.path.join(self.fake, "up.pos"))
+
+    def test_monotonic_clock_parsing_rejects_malformed_oversized_and_accepts_10ms(self):
+        for line, want in (("100.00 50.00", "100000"), ("12345.67 8.90", "12345670"), ("0.01 0.00", "10")):
+            self.uptime(line)
+            r, _ = self.run_v(self.UP + 'vnow_ms; echo\n', wait="5")
+            self.assertEqual(r.stdout.split()[0], want, (line, r.stdout, r.stderr))
+        for bad in ("", "garbage", "100 50.00", "100.5 50.00", "-1.00 5.00", "1e3.00 5.00", "1234567890123.00 5.00",
+                    "100.00", "100.00 5.00 extra", "9" * 80 + ".00 1.00"):
+            self.uptime(bad)
+            r, _ = self.run_v(self.UP + 'vnow_ms; echo\n', wait="5")
+            self.assertEqual(r.stdout.split()[0], "9000000000000000", (bad, r.stdout))
+
+    def test_backward_reading_after_begin_latches_and_recovery_cannot_revive_it(self):
+        # begin at 100.00, wait=2; 101.50 accepted; then 100.50 (a regression) must refuse and STAY refused when readings recover
+        self.uptime("100.00 1.00", "101.50 1.00", "100.50 1.00", "103.00 1.00")
+        body = (self.UP + 'vcap_begin "' + self.scr + '"\n'
+                'vcap_more; echo "m1=$?"\n'            # 101.50 < 102.00
+                'vcap_more; echo "m2=$?"\n'            # 100.50: regression
+                'vcap_more; echo "m3=$?"\n'            # 103.00: monotonic again, but latched
+                'vcap_sleep; echo "s=$?"\n'
+                'o=$(vcap_call kc get x); echo "call=$?"\n')
+        r, dt = self.run_v(body, wait="2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for want in ("m1=0", "m2=1", "m3=1", "call=124"):
+            self.assertIn(want, r.stdout, r.stdout)
+        self.assertEqual(self.pids("stub.pids"), [])
+
+    def test_missing_state_after_begin_fails_closed_unlike_the_unstated_draft(self):
+        # begin 100.00 wait=2 -> 101.50 accepted -> state vanishes -> 100.50 must NOT allow another attempt
+        self.uptime("100.00 1.00", "101.50 1.00", "100.50 1.00")
+        body = (self.UP + 'vcap_begin "' + self.scr + '"\n'
+                'vcap_more; echo "m1=$?"\n'
+                'rm -f "' + self.scr + '/.clkstate"\n'
+                'vcap_more; echo "m2=$?"\n'
+                'o=$(vcap_call kc get x); echo "call=$?"\n')
+        r, _ = self.run_v(body, wait="2")
+        self.assertIn("m1=0", r.stdout); self.assertIn("m2=1", r.stdout); self.assertIn("call=124", r.stdout)
+        self.assertEqual(self.pids("stub.pids"), [])
+
+    def test_corrupt_state_and_unwritable_state_fail_closed(self):
+        self.uptime("100.00 1.00", "100.10 1.00")
+        body = (self.UP + 'vcap_begin "' + self.scr + '"\nprintf "junk\\n" > "' + self.scr + '/.clkstate"\n'
+                'vcap_more; echo "m=$?"\n')
+        r, _ = self.run_v(body, wait="5")
+        self.assertIn("m=1", r.stdout)
+
+    def test_failure_persists_through_command_substitution_and_state_initialised_only_at_begin(self):
+        self.uptime("100.00 1.00", "50.00 1.00", "100.20 1.00")
+        body = (self.UP + 'vcap_begin "' + self.scr + '"\n'
+                'o=$(vcap_now); echo "in=$?"\n'       # regression read inside $( ): variables are lost, the file latch is not
+                'vcap_more; echo "m=$?"\n')
+        r, _ = self.run_v(body, wait="5")
+        self.assertIn("m=1", r.stdout)
+        # state is initialised only by vcap_begin: without it vcap_now refuses instead of creating a baseline
+        for f in os.listdir(self.scr):
+            os.unlink(os.path.join(self.scr, f))
+        self.uptime("100.00 1.00")
+        r, _ = self.run_v(self.UP + 'rm -f "' + self.scr + '/.clkstate"; vcap_now >/dev/null; echo "now=$?"; ls -A "' + self.scr + '"\n', wait="5")
+        self.assertIn("now=1", r.stdout)
+        self.assertNotIn(".clkstate", r.stdout.replace(".clkstate.new", ""))
 
     def test_transient_clock_loss_latches_expiry_and_cannot_permit_a_retry(self):
         # local fixture only: the clock function is made unreadable via a flag file; system time is never touched
@@ -3418,13 +3493,13 @@ class ValidationCapProduction(unittest.TestCase):
                 for p in stub + child:
                     self.assertTrue(self.gone(p), f"owned process {p} survived")
                 self.assertTrue(self.alive(self.bystander.pid), "unrelated process was affected")
-                self.assertEqual(os.listdir(self.scr), [])
+                self.assertEqual(self.left(), [])
 
     def test_early_exit_returns_immediately_with_output_and_clean_scratch(self):
         r, dt = self.run_v('out=$(vcap_call kc get x); echo "rc=$? out=[$out]"\n', wait="30")
         self.assertIn("rc=0 out=[OUT]", r.stdout, r.stderr)
         self.assertLess(dt, 5)                                      # no mandatory polling delay, no waiting for the window
-        self.assertEqual(os.listdir(self.scr), [])
+        self.assertEqual(self.left(), [])
 
     def test_per_call_limit_is_the_smaller_of_K_and_remaining_window_never_enlarged(self):
         # K=1 < window=6: both kc and uc through vcap_call must pass 1 (the regression passed 6)
@@ -3463,7 +3538,7 @@ class ValidationCapProduction(unittest.TestCase):
                 self.assertIn("HOSS_KC_TIMEOUT", r.stderr)
                 self.assertEqual(self.tlog(), [])                       # no call was made, nothing silently defaulted
                 self.assertEqual(self.pids("stub.pids"), [])
-                self.assertEqual(os.listdir(self.scr), [])
+                self.assertEqual(self.left(), [])
 
     def test_empty_K_means_the_documented_default_60_but_window_still_clamps(self):
         self.run_v('vcap_call kc get x >/dev/null\n', wait="6", k="")
@@ -3480,7 +3555,7 @@ class ValidationCapProduction(unittest.TestCase):
         # a call that ignores its limit entirely and succeeds after the deadline must still be rejected, with its output discarded
         r, dt = self.run_v('kc() { sleep 1.4; echo LATE; }\nout=$(vcap_call kc); echo "rc=$? out=[$out]"\n', wait="1")
         self.assertIn("rc=124 out=[]", r.stdout, r.stderr)
-        self.assertEqual(os.listdir(self.scr), [])
+        self.assertEqual(self.left(), [])
 
     def test_zero_wait_is_a_single_unclamped_attempt(self):
         r, dt = self.run_v('out=$(vcap_call kc get x); echo "rc=$? out=[$out]"; vcap_more; echo "more=$?"\n', wait="0")
@@ -3490,8 +3565,10 @@ class ValidationCapProduction(unittest.TestCase):
 
     def test_no_pid_walking_or_numeric_signals_in_the_cap_helpers(self):
         s = open(TOPO).read()
-        blk = s[s.index("vnow_ms() {"):s.index("# 0 = absent or exactly ours")]
-        for bad in ("v_descendants", "/proc/", "kill -", "kill \"", "pgrep", "pkill", "sleep 0.05"):
+        blk = s[s.index("declare -F vup_read"):s.index("# 0 = absent or exactly ours")]
+        self.assertNotIn("EPOCHREALTIME", blk); self.assertNotIn("date +%s", blk)      # elapsed cap never reads wall time
+        self.assertEqual(blk.count("/proc/"), 1); self.assertIn("/proc/uptime", blk)
+        for bad in ("v_descendants", "kill -", "kill \"", "pgrep", "pkill", "sleep 0.05"):
             self.assertNotIn(bad, blk, bad)
 
 

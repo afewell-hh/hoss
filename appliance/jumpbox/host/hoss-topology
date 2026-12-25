@@ -845,26 +845,41 @@ declare -F uc >/dev/null || uc() { env -u KUBECONFIG timeout -k 5 "${HOSS_KC_TIM
 # wedged call is stopped by the timeout that owns it), every retry sleep is clamped, and a call that finishes AFTER the deadline is rejected
 # even if it succeeded. VALIDATE_WAIT=0 keeps the fixture semantics: exactly one unclamped attempt. This is NOT the global pass watchdog.
 VCLK_BAD=9000000000000000   # sentinel printed when the clock cannot be read (far beyond any real ms epoch)
-vnow_ms() {   # never fails the caller: an unreadable/non-numeric clock yields the sentinel, which every user treats as "deadline passed"
-  local e=${EPOCHREALTIME:-}
-  if [ -n "$e" ]; then e=${e/[.,]/}; [[ $e =~ ^[0-9]+$ ]] && { echo $((10#$e / 1000)); return 0; }; fi
-  e=$(date +%s%N 2>/dev/null) || e=
-  if [[ $e =~ ^[0-9]{10,}$ ]]; then echo $((10#$e / 1000000)); else echo "$VCLK_BAD"; fi
+# The cap measures ELAPSED time on the Linux MONOTONIC uptime clock (/proc/uptime, 10 ms resolution, treated conservatively as such), never
+# wall time: a wall-clock step cannot shorten or extend a window. Wall time (topo_now) is used for credential expiry only.
+declare -F vup_read >/dev/null || vup_read() { local l; IFS= read -r -n 64 l < /proc/uptime 2>/dev/null || [ -n "$l" ] || return 1; printf '%s' "$l"; }
+vnow_ms() {   # never fails the caller: an unreadable/malformed/oversized reading yields the sentinel, which every user treats as "deadline passed"
+  local l
+  l=$(vup_read 2>/dev/null) || l=
+  # "SECONDS.CC IDLE.CC": at most 12 integer digits, exactly two fractional digits, bounded length; anything else is rejected
+  if [[ $l =~ ^([0-9]{1,12})\.([0-9]{2})[[:space:]][0-9]{1,14}\.[0-9]{2}[[:space:]]*$ ]]; then
+    echo $((10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]} * 10))
+  else echo "$VCLK_BAD"; fi
 }
 # A failed clock read LATCHES the window as expired in a file under V_DIR (a plain variable would be lost inside command substitutions such
 # as vcap_call's), so the clock coming back later can never revive the original deadline and permit another attempt. Fail closed.
 vclk_latch() { : > "$V_DIR/.clockbad" 2>/dev/null; return 0; }
 vclk_bad() { [ -e "$V_DIR/.clockbad" ]; }
-vcap_now() {   # prints a valid ms time; returns 1 (and latches) when the clock is unreadable
-  local n; n=$(vnow_ms)
+# Monotonic state: the last accepted reading lives in $V_DIR/.clkstate (initialised ONLY by vcap_begin; a file because command
+# substitutions lose variables). A missing/corrupt state file after begin, or a reading below the last one, latches failure (fail closed).
+vcap_now() {   # prints a valid ms time; returns 1 (and latches) when the clock is unreadable, regressing or its state is gone
+  local n last
+  vclk_bad && return 1
+  n=$(vnow_ms)
   if [ "$n" -ge "$VCLK_BAD" ]; then vclk_latch; return 1; fi
+  IFS= read -r -n 20 last < "$V_DIR/.clkstate" 2>/dev/null || [ -n "${last:-}" ] || { vclk_latch; return 1; }
+  [[ $last =~ ^[0-9]{1,15}$ ]] || { vclk_latch; return 1; }
+  if [ "$n" -lt "$((10#$last))" ]; then vclk_latch; return 1; fi
+  printf '%s\n' "$n" > "$V_DIR/.clkstate.new" 2>/dev/null && mv -f "$V_DIR/.clkstate.new" "$V_DIR/.clkstate" 2>/dev/null || { vclk_latch; return 1; }
   echo "$n"
 }
 vcap_begin() {   # private_dir : output scratch (may hold credential JSON; created 0600 by umask 077, always removed)
   local n
-  V_DIR=$1; V_CAP=$VALIDATE_WAIT; rm -f "$V_DIR/.clockbad" 2>/dev/null
+  V_DIR=$1; V_CAP=$VALIDATE_WAIT; rm -f "$V_DIR/.clockbad" "$V_DIR/.clkstate" "$V_DIR/.clkstate.new" 2>/dev/null
   if [ "$V_CAP" -gt 0 ]; then
-    if n=$(vcap_now); then V_END=$((n + VALIDATE_WAIT * 1000)); else V_END=0; vclk_latch; fi   # unreadable clock: window already expired
+    n=$(vnow_ms)
+    if [ "$n" -lt "$VCLK_BAD" ] && printf '%s\n' "$n" > "$V_DIR/.clkstate" 2>/dev/null; then V_END=$((n + VALIDATE_WAIT * 1000))
+    else V_END=0; vclk_latch; fi   # unreadable clock / no state: window already expired
   else V_END=0; fi
 }
 vcap_more() {   # another attempt is allowed (never with a zero wait, never after a clock failure)
