@@ -1632,6 +1632,7 @@ class StdioAdapterThroughPoll(StreamIntakeThroughPoll):
         super().setUp()
         self.err = os.path.join(self.dir, "stderr.log")
         self.marker = os.path.join(self.dir, "callback.called")
+        self.entered = os.path.join(self.dir, "callback.entered")
         self._inner = None
 
     def starter(self, mode="ok"):
@@ -1642,14 +1643,21 @@ class StdioAdapterThroughPoll(StreamIntakeThroughPoll):
             return inner(res, conn, report)
         return spawn
 
-    def arm(self, cap=1, code=0, target=None, **kw):
-        """Build the broker whose trusted starter = make_supervisor_spawn(make_stdio_worker(run)); run is invoked only in the worker."""
-        errpath, marker = self.err, self.marker
+    def arm(self, cap=1, code=0, target=None, record_raise=False, **kw):
+        """Build the broker whose trusted starter = make_supervisor_spawn(make_stdio_worker(run)); run is invoked only in the worker.
+        record_raise=True installs a failure-case callback that records ATTEMPTED entry first and then raises, so entry is observable
+        even though no pre-exec check is run (a check exception can never be mistaken for 'never entered')."""
+        errpath, marker, entered = self.err, self.marker, self.entered
         ex = self.B.exec_fixed(target or (sys.executable, "-I", "-c", _STDIO_CHILD, str(code)))
 
         held = [None]                                       # the original stream fd, recorded in the worker BEFORE the adapter runs
 
+        def run_record_raise():
+            open(entered, "a").close()                      # attempted entry, recorded BEFORE anything that could raise
+            raise RuntimeError("failure-case callback entered")
+
         def run():
+            open(entered, "a").close()                      # attempted entry (worker only), before any check
             # Trusted callback (worker only). Verify the adapter's work BEFORE opening anything or exec'ing, so CLOEXEC cannot mask a failure.
             st, ref = os.fstat(2), os.stat(errpath)
             if (st.st_dev, st.st_ino) != (ref.st_dev, ref.st_ino):
@@ -1663,7 +1671,7 @@ class StdioAdapterThroughPoll(StreamIntakeThroughPoll):
                 raise RuntimeError("original stream fd is still open")
             open(marker, "a").close()                       # proves the callback ran AND the checks above passed (worker process only)
             ex()
-        adapter = self.B.make_stdio_worker(run, **kw)
+        adapter = self.B.make_stdio_worker(run_record_raise if record_raise else run, **kw)
 
         def worker(conn):
             held[0] = conn.fileno()
@@ -1734,16 +1742,27 @@ class StdioAdapterThroughPoll(StreamIntakeThroughPoll):
 
     def _setup_failure(self, n, expect_targets):
         inj, logp = self.dup2_failing_at(n)
-        self.arm(1, _dup2=inj)
+        self.arm(1, record_raise=True, _dup2=inj)
         peer = self.connect()
         self.assertTrue(self.pump(lambda: len(self.calls) == 1), "no handoff")
         self.assertEqual(self.settle(), 1)                          # slot retained through supervisor collection and cleanup
         with open(logp) as f:
             self.assertEqual(f.read().split(), expect_targets)
+        self.assertFalse(os.path.exists(self.entered), "callback entered despite a setup failure")
         self.assertFalse(os.path.exists(self.marker), "callback ran despite a setup failure")
         self.assertEqual(os.path.getsize(self.err), 0)              # stderr was precreated before the adapter; nothing wrote to it
         peer.settimeout(STEP)
         self.assertEqual(peer.recv(64), b"")                        # worker gone, nothing exec'd, no stream data
+
+    def test_positive_control_failure_callback_entry_survives_its_exception(self):
+        self.arm(1, record_raise=True)                              # no dup failure: the adapter really invokes the raising callback
+        peer = self.connect()
+        self.assertTrue(self.pump(lambda: len(self.calls) == 1), "no handoff")
+        self.assertEqual(self.settle(), 1)                          # failed worker: slot stays held after reap and cleanup
+        self.assertTrue(os.path.exists(self.entered), "entry record did not survive the callback exception")
+        self.assertFalse(os.path.exists(self.marker))               # failure-case callback never writes the success marker
+        peer.settimeout(STEP)
+        self.assertEqual(peer.recv(64), b"")
 
     def test_first_dup2_failure_never_invokes_callback_and_slot_stays_held(self):
         self._setup_failure(1, ["0"])
@@ -1766,7 +1785,8 @@ class StdioAdapterThroughPoll(StreamIntakeThroughPoll):
         self.connect()
         self.assertTrue(self.pump(lambda: len(self.calls) == 1))
         self.assertEqual(self.settle(), 1)
-        self.assertTrue(os.path.exists(self.marker))                # callback ran, exec failed, worker did not claim success
+        self.assertTrue(os.path.exists(self.entered))               # callback was entered
+        self.assertTrue(os.path.exists(self.marker))                # pre-exec checks passed (marker only after them); exec failed, worker did not claim success
 
     def test_standard_descriptor_collisions_and_bad_streams_rejected_before_any_action(self):
         called = []
