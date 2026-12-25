@@ -864,16 +864,19 @@ def exec_fixed(argv, env=None):
     return run
 
 
-def make_stdio_worker(run, _dup2=os.dup2):
+def make_stdio_worker(run, _dup2=os.dup2, _limits=None):
     """Trusted worker body for make_supervisor_spawn(worker): DISABLED, private trusted injection only (nothing selects `run` from the
     client; no default). It runs ONLY inside the worker forked by the supervisor (after the reservation), where the only descriptors are
     0/1/2 and `conn`. Order: (1) validate; (2) reject `conn` sitting on 0/1/2 (dup2 onto itself would not give a clean separate
     stderr and closing it would close stdio) and require stderr (2) to exist; (3) make the stream blocking; (4) dup2 it onto 0 and 1
-    (inheritable, so they survive exec); stderr is NOT touched; (5) close the original descriptor and verify it is closed; (6) call
-    run(), which must exec. ANY failure before step 6 returns non-zero WITHOUT calling `run`; if `run` returns or raises (exec failed)
+    (inheritable, so they survive exec); stderr is NOT touched; (5) close the original descriptor and verify it is closed; (6) apply
+    the SAME existing limits_pre(OP_NPROC, OP_NOFILE) soft+hard NPROC/NOFILE and zero CORE in this worker only (they survive exec; the
+    broker is never touched; `_limits` is a test-only injection, the default is exactly that helper); (7) call run(), which must exec.
+    ANY failure before step 7 (including a limit failure) returns non-zero WITHOUT calling `run`; if `run` returns or raises (exec failed)
     the worker exits non-zero. Non-zero worker exits keep the slot held (existing supervisor semantics); no fork happens here."""
     if not callable(run):
         raise TypeError("run must be callable")
+    limits = limits_pre(OP_NPROC, OP_NOFILE) if _limits is None else _limits
 
     def worker(conn):
         try:
@@ -887,6 +890,7 @@ def make_stdio_worker(run, _dup2=os.dup2):
             conn.close()
             if not _fd_is_closed(cfd):
                 return WORKER_STDIO_SETUP
+            limits()                               # worker only, after descriptor setup, before the trusted exec callback
         except BaseException:
             return WORKER_STDIO_SETUP
         try:

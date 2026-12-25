@@ -1590,7 +1590,7 @@ class StreamIntakeThroughPoll(unittest.TestCase):
 # Fixed, benign, TEST-ONLY child for the stdio adapter. It reports its descriptors, writes one marker to stderr, echoes one line
 # upper-cased on stdout and exits with argv[1]. Nothing client-controlled reaches it.
 _STDIO_CHILD = r'''
-import json, os, signal, stat, sys
+import json, os, resource, signal, stat, sys
 signal.alarm(30)                                   # bounds the benign child's lifetime even if its peer never writes or closes
 live = []
 for n in os.listdir("/proc/self/fd"):
@@ -1601,7 +1601,8 @@ for n in os.listdir("/proc/self/fd"):
 a, b = os.fstat(0), os.fstat(1)
 sys.stderr.write("ERR-MARK\n"); sys.stderr.flush()
 rep = {"fds": sorted(live), "sock": stat.S_ISSOCK(a.st_mode) and stat.S_ISSOCK(b.st_mode),
-       "same": (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino), "blocking": os.get_blocking(0) and os.get_blocking(1)}
+       "same": (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino), "blocking": os.get_blocking(0) and os.get_blocking(1),
+       "rl": [list(resource.getrlimit(r)) for r in (resource.RLIMIT_NPROC, resource.RLIMIT_NOFILE, resource.RLIMIT_CORE)]}
 os.write(1, (json.dumps(rep) + "\n").encode())
 line = sys.stdin.buffer.readline()
 os.write(1, b"ECHO:" + line.upper())
@@ -1725,6 +1726,34 @@ class StdioAdapterThroughPoll(StreamIntakeThroughPoll):
         self.assertEqual(peer.recv(64), b"")                        # EOF and nothing else: stderr never travelled on the stream
         self.assertEqual(open(self.err).read(), "ERR-MARK\n")        # stderr stayed separate
         self.assertTrue(os.path.exists(self.marker))
+
+    def test_limits_survive_exec_in_worker_only_and_broker_is_unchanged(self):
+        import resource
+        kinds = (resource.RLIMIT_NPROC, resource.RLIMIT_NOFILE, resource.RLIMIT_CORE)
+        before = [resource.getrlimit(r) for r in kinds]
+        self.arm(1)
+        peer = self.connect()
+        self.assertTrue(self.pump(lambda: len(self.calls) == 1), "no handoff")
+        rep = json.loads(self.readline(peer).decode())
+        n, f = self.B.OP_NPROC, self.B.OP_NOFILE
+        self.assertEqual(rep["rl"], [[n, n], [f, f], [0, 0]], rep)   # soft AND hard, observed after exec, from the same existing helper
+        peer.sendall(b"x\n")
+        self.assertEqual(self.readline(peer), b"ECHO:X\n")
+        self.assertTrue(self.pump(lambda: self.table.held() == 0), "slot not released after clean exit")
+        self.assertEqual([resource.getrlimit(r) for r in kinds], before)   # broker process limits untouched
+        self.assertTrue(os.path.exists(self.marker))                 # entry control: the callback really ran after the limits
+
+    def test_worker_limit_setup_failure_never_enters_callback_and_slot_stays_held(self):
+        def boom():
+            raise OSError(errno.EPERM, "synthetic limit failure")
+        self.arm(1, record_raise=True, _limits=boom)                 # entry control: the same callback is entered in test_positive_control_*
+        peer = self.connect()
+        self.assertTrue(self.pump(lambda: len(self.calls) == 1), "no handoff")
+        self.assertEqual(self.settle(), 1)                           # failed worker: capacity held after reap and cleanup
+        self.assertFalse(os.path.exists(self.entered), "callback entered despite a limit failure")
+        self.assertFalse(os.path.exists(self.marker))
+        peer.settimeout(STEP)
+        self.assertEqual(peer.recv(64), b"")
 
     def dup2_failing_at(self, n):
         """Injected _dup2: logs each target, uses the real dup2 until call number n, which raises."""
