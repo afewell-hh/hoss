@@ -1590,7 +1590,8 @@ class StreamIntakeThroughPoll(unittest.TestCase):
 # Fixed, benign, TEST-ONLY child for the stdio adapter. It reports its descriptors, writes one marker to stderr, echoes one line
 # upper-cased on stdout and exits with argv[1]. Nothing client-controlled reaches it.
 _STDIO_CHILD = r'''
-import json, os, stat, sys
+import json, os, signal, stat, sys
+signal.alarm(30)                                   # bounds the benign child's lifetime even if its peer never writes or closes
 live = []
 for n in os.listdir("/proc/self/fd"):
     try:
@@ -1646,14 +1647,32 @@ class StdioAdapterThroughPoll(StreamIntakeThroughPoll):
         errpath, marker = self.err, self.marker
         ex = self.B.exec_fixed(target or (sys.executable, "-I", "-c", _STDIO_CHILD, str(code)))
 
+        held = [None]                                       # the original stream fd, recorded in the worker BEFORE the adapter runs
+
         def run():
-            open(marker, "a").close()                       # proves the callback ran (in the worker process only)
+            # Trusted callback (worker only). Verify the adapter's work BEFORE opening anything or exec'ing, so CLOEXEC cannot mask a failure.
+            st, ref = os.fstat(2), os.stat(errpath)
+            if (st.st_dev, st.st_ino) != (ref.st_dev, ref.st_ino):
+                raise RuntimeError("fd 2 is not the worker-private stderr file")
+            try:
+                os.fstat(held[0])
+            except OSError as e:
+                if e.errno != errno.EBADF:
+                    raise
+            else:
+                raise RuntimeError("original stream fd is still open")
+            open(marker, "a").close()                       # proves the callback ran AND the checks above passed (worker process only)
+            ex()
+        adapter = self.B.make_stdio_worker(run, **kw)
+
+        def worker(conn):
+            held[0] = conn.fileno()
             fd = os.open(errpath, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            os.dup2(fd, 2)                                  # worker-private stderr: separate from the stream
+            os.dup2(fd, 2)                                  # worker-private stderr arranged BEFORE the adapter runs
             if fd != 2:
                 os.close(fd)
-            ex()
-        self._inner = self.B.make_supervisor_spawn(self.B.make_stdio_worker(run, **kw))
+            return adapter(conn)
+        self._inner = self.B.make_supervisor_spawn(worker)
         return self.mk(cap)
 
     def readline(self, peer):
@@ -1699,17 +1718,38 @@ class StdioAdapterThroughPoll(StreamIntakeThroughPoll):
         self.assertEqual(open(self.err).read(), "ERR-MARK\n")        # stderr stayed separate
         self.assertTrue(os.path.exists(self.marker))
 
-    def test_setup_failure_never_invokes_callback_and_slot_stays_held_after_cleanup(self):
-        def bad_dup2(*a, **k):
-            raise OSError(errno.EBADF, "injected setup failure")
-        self.arm(1, _dup2=bad_dup2)
+    def dup2_failing_at(self, n):
+        """Injected _dup2: logs each target, uses the real dup2 until call number n, which raises."""
+        logp = os.path.join(self.dir, "dup2.log")
+
+        def inj(src, dst):
+            with open(logp, "a") as f:
+                f.write("%d\n" % dst)
+            with open(logp) as f:
+                count = len(f.read().split())
+            if count == n:
+                raise OSError(errno.EBADF, "injected setup failure")
+            return os.dup2(src, dst)
+        return inj, logp
+
+    def _setup_failure(self, n, expect_targets):
+        inj, logp = self.dup2_failing_at(n)
+        self.arm(1, _dup2=inj)
         peer = self.connect()
         self.assertTrue(self.pump(lambda: len(self.calls) == 1), "no handoff")
-        self.assertEqual(self.settle(), 1)
+        self.assertEqual(self.settle(), 1)                          # slot retained through supervisor collection and cleanup
+        with open(logp) as f:
+            self.assertEqual(f.read().split(), expect_targets)
         self.assertFalse(os.path.exists(self.marker), "callback ran despite a setup failure")
-        self.assertFalse(os.path.exists(self.err))
+        self.assertEqual(os.path.getsize(self.err), 0)              # stderr was precreated before the adapter; nothing wrote to it
         peer.settimeout(STEP)
-        self.assertEqual(peer.recv(64), b"")                        # worker gone, nothing exec'd, nothing written
+        self.assertEqual(peer.recv(64), b"")                        # worker gone, nothing exec'd, no stream data
+
+    def test_first_dup2_failure_never_invokes_callback_and_slot_stays_held(self):
+        self._setup_failure(1, ["0"])
+
+    def test_second_dup2_failure_after_stdin_dup_never_invokes_callback_and_slot_stays_held(self):
+        self._setup_failure(2, ["0", "1"])                          # stdin duplication succeeded; failure is at stdout setup
 
     def test_nonzero_worker_exit_keeps_slot_held_after_reap_and_cleanup(self):
         self.arm(1, code=3)
