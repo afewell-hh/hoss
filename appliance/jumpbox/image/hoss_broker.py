@@ -517,6 +517,74 @@ class SupervisorCollector:
             pass                             # ownership already lost: nothing more to do, and never wait again
 
 
+REPORT_MAX = 256   # bytes of the ONE accepted report frame, newline included (well under PIPE_BUF: a single write is atomic)
+
+
+def parse_report(data):
+    """Wire parser for a COMPLETE report stream (everything read up to EOF): exactly ONE newline-terminated JSON-object frame of at most
+    REPORT_MAX bytes. Returns (report, None) or (None, reason). More than one frame is rejected even when identical (the in-memory
+    ConnectionReservations API alone tolerates an identical duplicate); a missing final newline is a truncation. Content is NOT judged here:
+    ConnectionReservations.terminal_report accepts only the exact clean zero-children shape."""
+    if len(data) > REPORT_MAX:
+        return None, "too_large"
+    if not data.endswith(b"\n"):
+        return None, "truncated"
+    if data.count(b"\n") != 1:
+        return None, "multiple_frames"
+    try:
+        r = json.loads(data[:-1].decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None, "bad_message"
+    if not isinstance(r, dict):
+        return None, "bad_schema"
+    return r, None
+
+
+class ReportWriter:
+    """Write end of ONE reservation's private report pipe, handed to the trusted starter. close() is idempotent, so the starter (or the
+    forked supervisor, for its own process copy) closing it can never make the broker close an unrelated reused descriptor."""
+    __slots__ = ("fd", "parent_read_fd")
+
+    def __init__(self, fd, parent_read_fd=-1):
+        self.fd = fd
+        self.parent_read_fd = parent_read_fd   # the broker's read end: a FORKED supervisor must close its inherited copy (never call in the parent)
+
+    def fileno(self):
+        return self.fd
+
+    def close(self):
+        fd, self.fd = self.fd, -1
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+class ReportChannel:
+    """Private one-way bounded report pipe for exactly one reservation, created only AFTER the reservation was taken. The parent holds the
+    nonblocking read end (buffer <= REPORT_MAX+1 bytes); the write end exists in the broker only while the starter runs. Never a listener,
+    never a path, never a number sent in a message."""
+    __slots__ = ("rfd", "writer", "buf")
+
+    def __init__(self):
+        r, w = os.pipe()                 # non-inheritable (close-on-exec) by default
+        os.set_blocking(r, False)
+        self.rfd, self.writer, self.buf = r, ReportWriter(w, r), b""
+
+    def close_reader(self):
+        fd, self.rfd = self.rfd, -1
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def close(self):
+        self.writer.close()
+        self.close_reader()
+
+
 class _Child:
     def __init__(self, proc, uid, conn):
         self.proc, self.pid, self.uid, self.conn = proc, proc.pid, uid, conn
@@ -536,6 +604,7 @@ class Broker:
         self.collector = collector      # optional, DISABLED by default: no supervisor starter is wired anywhere
         self.adm = Admission(per_peer, identities)
         self.children, self.pending, self._pst = {}, {}, {}   # pending: conn -> ORIGINAL deadline; _pst: conn -> PendingRequest
+        self._reports = {}              # reservation -> ReportChannel (handoff path only; <= collector capacity entries)
         self.sel = selectors.DefaultSelector()
         self._stop = False
         self.aux = None                 # optional supervised trusted child (the frontend authentication sshd)
@@ -739,19 +808,50 @@ class Broker:
         and success. Nothing is stored: no reservation, collector entry or table keeps the socket (state stays bounded by the collector).
         Result: same as reserve_supervisor: (res, None) started; (None, 'stopped'); (None, 'full'); (None, 'no_child'); (res, 'ambiguous').
         * stopped/shut down or at capacity: `spawn` is NEVER invoked and no worker-side resource is allocated (the peer sees EOF).
-        * `spawn(res, conn)` is a trusted starter called synchronously ONLY after the reservation was taken; it may inherit or duplicate
-          `conn` and returns its direct child pid (collected exactly like any supervisor). The child's copy is the only usable one after
-          return. A definite no-child failure is StartFailedNoChild (slot freed); any other failure is ambiguous: the slot stays held, no
-          retry, and an interrupt (BaseException) propagates AFTER the reservation was marked ambiguous and the socket closed.
-        * Release only follows matching clean terminal evidence plus the exact reap of the direct child; peer EOF alone never releases.
-        Shutdown: after shutdown()/stop() no new handoff starts; reservations already held are left for the collector (not forgotten)."""
+        * `spawn(res, conn, report)` is a trusted starter called synchronously ONLY after the reservation was taken; it may inherit or
+          duplicate `conn` and returns its direct child pid (collected exactly like any supervisor). The child's copy is the only usable one
+          after return. A definite no-child failure is StartFailedNoChild (slot freed); any other failure is ambiguous: the slot stays held,
+          no retry, and an interrupt (BaseException) propagates AFTER the reservation was marked ambiguous and the socket closed.
+        * `report` is a ReportWriter: the write end of a private one-way bounded pipe created after the reservation and bound by the broker to
+          THIS reservation and the returned supervisor handle (never to a pid or anything a message says). The starter must give it to the
+          trusted supervisor only (fork inheritance or pass_fds) and must not use it otherwise; the broker closes its own copy when the starter
+          returns (every outcome). The accepted-socket and report endpoints stay separate.
+        * Release needs BOTH the exact reap of the direct child (zero exit) AND exactly one complete clean terminal frame
+          ({"terminal":true,"clean":true,"remaining_children":0}\\n) followed by END OF THE REPORT STREAM (EOF), read nonblocking through
+          poll()/shutdown(). Missing/truncated/extra/conflicting/invalid data, EOF without a frame, abnormal exit, ambiguous start, a stale
+          handle, shutdown or a timeout alone never release; peer EOF on `conn` never releases.
+        * TRUST BOUNDARY: EOF is only meaningful if every write-end copy is closed. The supervisor must close the report write end in (and
+          never inherit it to) any untrusted worker it starts, and must close inherited copies of the accepted socket, of OTHER reservations'
+          report ends and of every unrelated descriptor before an untrusted worker runs. A leaked write end only keeps a slot HELD (no EOF, no
+          credit): it can never forge credit. The report is the supervisor's own claim about its tree; what proves that claim is production
+          supervisor code, not this library (fixture self-reports are only fixtures).
+        Shutdown: after shutdown()/stop() no new handoff starts. shutdown() reads available reports within its one budget (a complete clean
+        pair can still free a slot) and closes ALL remaining report descriptors before returning; unreported reservations then stay held."""
+        chans = []
+
+        def starter(res):
+            try:
+                ch = ReportChannel()
+            except OSError:
+                raise StartFailedNoChild("cannot create the report channel")   # nothing was started
+            chans.append(ch)
+            return spawn(res, conn, ch.writer)
+        bound = False
         try:
             if self.collector is None:
                 raise RuntimeError("no supervisor collector configured")
             if self._stop or getattr(self, "_shut", False):
                 return None, "stopped"
-            return self.reserve_supervisor(lambda res: spawn(res, conn))
+            out = self.reserve_supervisor(starter)
+            if out[1] is None and chans:
+                self._bind_report(out[0], chans[0])
+                bound = True
+            return out
         finally:
+            for ch in chans:
+                ch.writer.close()           # the broker keeps no write end: only the supervisor's copy can ever produce EOF
+                if not bound:
+                    ch.close()
             try:
                 conn.close()
             except OSError:
@@ -866,6 +966,8 @@ class Broker:
                 self._accept()
             elif kind == "pending":
                 self._request(key.fileobj)
+            elif kind == "report":
+                self._report_event(rec)
             elif kind == "active":
                 try:
                     d = key.fileobj.recv(64)   # anything the client sends is ignored: it is never proof of anything
@@ -882,6 +984,7 @@ class Broker:
         self._expire_pending()
         self._escalate()
         self._reap()
+        self._report_sweep()
 
     def run(self):
         while not self._stop:
@@ -911,14 +1014,21 @@ class Broker:
         end = time.monotonic() + (deadline if deadline is not None else self.grace + 5)
         # One monotonic budget for relays AND supervisors. Supervisors are only collected (exact-pid nonblocking wait via the collector),
         # never signalled; held-only slots (no live wait entry) are not work, so they never keep this loop spinning.
-        while time.monotonic() < end:
-            conflicts = self._conflicts()
-            relays = bool(self.children)
-            if not relays and not self._sup_eligible(conflicts):
-                break
-            self._escalate(conflicts)
-            self._reap(orphans=relays)       # supervisor-only drain never broadens orphan processing
-            time.sleep(0.02)
+        # Reports are drained (nonblocking reads, no waiting of their own) before the first check and after every reap pass, so a complete
+        # clean report+exit pair is credited in either order; report descriptors are all closed before the drain phase returns.
+        try:
+            self._report_drain()
+            while time.monotonic() < end:
+                conflicts = self._conflicts()
+                relays = bool(self.children)
+                if not relays and not self._sup_eligible(conflicts):
+                    break
+                self._escalate(conflicts)
+                self._reap(orphans=relays)       # supervisor-only drain never broadens orphan processing
+                self._report_drain()
+                time.sleep(0.02)
+        finally:
+            self._report_close_all()
         conflicts = self._conflicts()
         for rec in list(self.children.values()):    # last resort
             if rec.pid not in conflicts:
@@ -926,6 +1036,85 @@ class Broker:
         while self.children and time.monotonic() < end + 2:
             self._reap()
             time.sleep(0.02)
+
+    def _rmap(self):
+        return self.__dict__.setdefault("_reports", {})   # tolerant of partially built brokers in fixtures
+
+    # -- report channels (handoff path): bound to (reservation, supervisor handle); at most one per live reservation ----------------------
+    def _bind_report(self, res, ch):
+        """Bind the receiving end to exactly this reservation (its supervisor handle is res.supervisor). Called only for a started
+        reservation; the channel is then owned by the broker until it is dropped."""
+        self._rmap()[res] = ch
+        sel = getattr(self, "sel", None)
+        if sel is not None:
+            try:
+                sel.register(ch.rfd, selectors.EVENT_READ, ("report", res))
+            except (OSError, ValueError, KeyError):
+                pass                         # polling-less contexts still read via the sweep/drain paths
+
+    def _report_drop(self, res):
+        ch = self._rmap().pop(res, None)
+        if ch is None:
+            return
+        sel = getattr(self, "sel", None)
+        if sel is not None and ch.rfd >= 0:
+            try:
+                sel.unregister(ch.rfd)
+            except (KeyError, ValueError, OSError):
+                pass
+        ch.close()
+
+    def _report_close_all(self):
+        for res in list(self._rmap()):
+            self._report_drop(res)
+
+    def _report_sweep(self):
+        """Close channels whose reservation is gone (freed) or can never be credited (poisoned): no descriptor outlives its purpose."""
+        table = self.collector.table if self.collector is not None else None
+        for res in list(self._rmap()):
+            if table is None or not table.is_live(res) or res.poisoned is not None:
+                self._report_drop(res)
+
+    def _report_drain(self):
+        for res in list(self._rmap()):
+            self._report_event(res)
+        self._report_sweep()
+
+    def _report_event(self, res):
+        """Nonblocking, bounded read of ONE reservation's channel; judges only at EOF (the complete stream). Evidence is delivered to the
+        table with the broker-held supervisor handle (res.supervisor), never with anything the stream says."""
+        ch = self._rmap().get(res)
+        if ch is None or self.collector is None:
+            return
+        table = self.collector.table
+        if not table.is_live(res) or res.poisoned is not None:
+            return self._report_drop(res)
+        sup = res.supervisor
+        for _ in range(8):                   # bounded work per event; level-triggered readiness resumes the rest
+            try:
+                d = os.read(ch.rfd, REPORT_MAX + 1 - len(ch.buf))
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                d = None
+            try:
+                if d is None:
+                    table.terminal_report(res, sup, {"invalid": "io"})
+                    return self._report_drop(res)
+                if d:
+                    ch.buf += d
+                    if len(ch.buf) > REPORT_MAX:         # more than one bounded frame can ever be: invalid, stop reading
+                        table.terminal_report(res, sup, {"invalid": "too_large"})
+                        return self._report_drop(res)
+                    continue
+                if not ch.buf:                           # EOF with nothing: missing evidence (poisons, held)
+                    table.channel_eof(res, sup)
+                else:
+                    rep, why = parse_report(ch.buf)
+                    table.terminal_report(res, sup, rep if why is None else {"invalid": why})
+            except ValueError:
+                pass                                     # stale/foreign: nothing changed
+            return self._report_drop(res)                # EOF seen: the stream is complete either way
 
     def _sup_eligible(self, conflicts):
         """True while some indexed supervisor wait entry has no conflicting claim (a lookup only)."""

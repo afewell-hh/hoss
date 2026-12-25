@@ -2523,18 +2523,117 @@ class BrokerCollectorIntegration(unittest.TestCase):
         self.assertIn("collector.collect_exact(pid)", seg)
 
 
+FRAME = b'{"terminal": true, "clean": true, "remaining_children": 0}\n'
+
+
+def _handoff_child(conn, report, close_fds=(), close_socks=(), close_readers=()):
+    """Benign fixture child for Broker.handoff_connection. It inherits `conn` (its copy is the only usable one) and the ReportWriter, closes the
+    broker's read end of its own report pipe, its unused socket peers, other children's control writers and other reservations' report read ends,
+    then obeys one-byte commands from a private control pipe (parent side: the returned fd; EOF there = exit 0):
+        x  exchange on the inherited socket: recv up to 16 bytes, reply b"pong:" + data     c  exit 0      f  exit 3
+        R  write ONE clean frame, close the report end    r  write one clean frame only      q  close the report end
+        h  truncated frame (no newline)    d  the clean frame twice    e  clean frame + extra byte    b  frame with clean=false
+    The child's own reports are FIXTURE self-reports: they are not proof about a production supervisor tree. Returns (pid, control_wfd)."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            for fd in list(close_fds) + list(close_readers):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            os.close(w)
+            for s in close_socks:
+                if s is not conn:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            if report.parent_read_fd >= 0:
+                try:
+                    os.close(report.parent_read_fd)
+                except OSError:
+                    pass
+            wfd = report.fileno()
+            while True:
+                c = os.read(r, 1)
+                if not c or c == b"c":
+                    os._exit(0)
+                if c == b"f":
+                    os._exit(3)
+                if c == b"x":
+                    conn.settimeout(5)
+                    d = conn.recv(16)
+                    conn.sendall(b"pong:" + d)
+                elif c == b"R":
+                    os.write(wfd, FRAME)
+                    os.close(wfd)
+                elif c == b"r":
+                    os.write(wfd, FRAME)
+                elif c == b"q":
+                    os.close(wfd)
+                elif c == b"h":
+                    os.write(wfd, FRAME[:20])
+                elif c == b"d":
+                    os.write(wfd, FRAME + FRAME)
+                elif c == b"e":
+                    os.write(wfd, FRAME + b"x")
+                elif c == b"b":
+                    os.write(wfd, b'{"terminal": true, "clean": false, "remaining_children": 0}\n')
+        finally:
+            os._exit(9)
+    os.close(r)
+    return pid, w
+
+
+class ReportWireParser(unittest.TestCase):
+    """parse_report: exactly one bounded newline-terminated JSON-object frame; the in-memory table API alone tolerates identical duplicates."""
+
+    def test_exactly_one_frame_accepted(self):
+        rep, why = B.parse_report(FRAME)
+        self.assertIsNone(why)
+        self.assertEqual(rep, CLEAN)
+
+    def test_everything_else_rejected(self):
+        bad = {"empty": b"", "truncated": FRAME[:-1], "partial": FRAME[:20], "duplicate_identical": FRAME + FRAME,
+               "extra_byte": FRAME + b"x", "leading_newline": b"\n" + FRAME, "not_json": b"nope\n", "list": b"[1]\n",
+               "too_large": b'{"a": "' + b"x" * B.REPORT_MAX + b'"}\n', "bad_utf8": b"\xff\xfe\n"}
+        for label, data in bad.items():
+            with self.subTest(label):
+                rep, why = B.parse_report(data)
+                self.assertIsNone(rep)
+                self.assertTrue(why)
+
+    def test_in_memory_table_tolerates_identical_duplicate_but_wire_does_not(self):
+        rs = B.ConnectionReservations(1)
+        sup = object()
+        res, _ = rs.reserve(lambda r: sup)
+        rs.terminal_report(res, sup, dict(CLEAN))
+        self.assertFalse(rs.terminal_report(res, sup, dict(CLEAN)))       # idempotent in memory
+        self.assertEqual(rs.held(), 1)
+        self.assertEqual(B.parse_report(FRAME + FRAME)[1], "multiple_frames")   # but two frames on the wire are rejected
+
+
 class BrokerConnectionHandoff(unittest.TestCase):
-    """Broker.handoff_connection (DISABLED hook) on private socketpairs with benign fixture-owned direct children only. The real child
-    exit is collected by the real exact-pid collector; the terminal cleanup REPORT is a simulated event (terminal_report), clearly separate
-    from the real exit. Not SSH runtime, not idle enforcement, not UID attribution, not an overall resource budget."""
+    """Broker.handoff_connection (DISABLED hook) on private socketpairs with benign fixture-owned direct children only, driven through the
+    REAL Broker.poll() (selector for report channels, exact-pid collector for exits). Child exits are real and collected by the exact-pid
+    collector; report frames are written by the FIXTURE CHILD into the real private pipe (a test self-report, not proof about a production
+    supervisor tree). Not SSH runtime, not idle enforcement, not UID attribution, not an overall resource budget. UNRUN by the agent."""
 
     def setUp(self):
-        self.pids, self.writers, self.socks = [], [], []
+        self.pids, self.writers, self.socks, self.brokers, self.sels = [], [], [], [], []
         self.addCleanup(self.cleanup)
-        self.t = B.ConnectionReservations(2)
-        self.b = object.__new__(B.Broker)
-        self.b.collector = B.SupervisorCollector(self.t)
-        self.b.children, self.b.aux, self.b._stop = {}, None, False
+        self.new_broker(2)
+
+    def new_broker(self, cap):
+        self.t = B.ConnectionReservations(cap)
+        ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socks.append(ls)
+        b = B.Broker("unused", None, None, listener=ls, collector=B.SupervisorCollector(self.t))
+        self.brokers.append(b)
+        self.sels.append(b.sel)
+        self.b = b
 
     def cleanup(self):
         for w in self.writers:
@@ -2543,8 +2642,12 @@ class BrokerConnectionHandoff(unittest.TestCase):
             except OSError:
                 pass
         left = drain_owned_children(self.pids, os.waitpid, os.kill, time.monotonic, time.sleep, deadline=3.0, grace=3.0)
+        for b in self.brokers:
+            b._report_close_all()
         for s in self.socks:
             s.close()
+        for sel in self.sels:
+            sel.close()
         self.assertEqual(left, [], "fixture children not reaped")
 
     def pair(self):
@@ -2559,53 +2662,96 @@ class BrokerConnectionHandoff(unittest.TestCase):
         except socket.timeout:
             return False
 
-    def starter(self, log):
-        def spawn(res, conn):
+    def starter(self, log, sink=None):
+        def spawn(res, conn, report):
             log.append("spawn")
-            pid, w = _child_on_pipe(inherited=self.writers)   # the forked child inherits conn: its copy is the usable one
+            if sink is not None:
+                sink.append(report)
+            pid, w = _handoff_child(conn, report, close_fds=self.writers, close_socks=self.socks,
+                                    close_readers=[c.rfd for c in self.b._rmap().values()])
             self.pids.append(pid)
             self.writers.append(w)
             return pid
         return spawn
 
-    def boom(self, log, exc):
-        def spawn(res, conn):
+    def boom(self, log, exc, sink=None):
+        def spawn(res, conn, report):
             log.append("spawn")
+            if sink is not None:
+                sink.append(report)
             raise exc
         return spawn
 
+    def hand(self, sink=None):
+        a, p = self.pair()
+        res, why = self.b.handoff_connection(a, self.starter([], sink))
+        self.assertIsNone(why)
+        return res, p, len(self.writers) - 1
+
+    def cmd(self, i, data):
+        os.write(self.writers[i], data)
+
+    def exchange(self, i, p, data=b"ping"):
+        p.settimeout(5)
+        p.sendall(data)
+        self.cmd(i, b"x")
+        self.assertEqual(p.recv(32), b"pong:" + data)
+
+    def pump(self, cond, timeout=5.0):
+        """Drive the broker's own event loop (report channels AND exact-pid collection) until cond() or the hard deadline."""
+        end = time.monotonic() + timeout
+        while not cond():
+            if time.monotonic() >= end:
+                return False
+            self.b.poll(0.02)
+        return True
+
     def wait_pending_zero(self):
+        """Exit event source only (collector); fails at the deadline instead of silently continuing."""
         end = time.monotonic() + 5
         while self.b.collector.pending() and time.monotonic() < end:
             self.b.collector.poll()
             time.sleep(0.01)
+        self.assertEqual(self.b.collector.pending(), 0, "supervisor not collected before the deadline")
 
+    def wait_exited_unreaped(self, i):
+        """Bounded handshake: the fixture child has really exited (kernel peek, nothing reaped or consumed)."""
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            if os.waitid(os.P_PID, self.pids[i], os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                return
+            time.sleep(0.01)
+        self.fail("fixture child did not exit before the deadline")
+
+    # -- refusals / failures ---------------------------------------------------------------------------------------------------------
     def test_refusals_close_conn_without_starter_and_survive(self):
-        log = []
+        log, sink = [], []
         a, p = self.pair()
-        self.assertIsNone(self.b.handoff_connection(a, self.starter(log))[1])
+        self.assertIsNone(self.b.handoff_connection(a, self.starter(log, sink))[1])
         self.assertEqual(a.fileno(), -1)
         a2, p2 = self.pair()
-        self.assertIsNone(self.b.handoff_connection(a2, self.starter(log))[1])            # capacity 2: second fits
+        self.assertIsNone(self.b.handoff_connection(a2, self.starter(log, sink))[1])      # capacity 2: second fits
         a3, p3 = self.pair()
-        self.assertEqual(self.b.handoff_connection(a3, self.starter(log)), (None, "full"))
+        self.assertEqual(self.b.handoff_connection(a3, self.starter(log, sink)), (None, "full"))
         self.assertEqual(log, ["spawn", "spawn"])                                          # never invoked at capacity
+        self.assertEqual(len(sink), 2)                                                     # and no report channel was created for the refusal
         self.assertEqual(a3.fileno(), -1)
-        self.assertTrue(self.eof(p3))                                                      # refused peer sees EOF under the deadline
-        self.assertEqual(self.t.held(), 2)                                                 # unrelated reservations survive the refusal
+        self.assertTrue(self.eof(p3))
+        self.assertEqual(self.t.held(), 2)
         self.assertEqual(self.b.collector.pending(), 2)
+        self.assertEqual(len(self.b._rmap()), 2)                                           # state bounded by capacity
         self.b._stop = True
         a4, p4 = self.pair()
-        self.assertEqual(self.b.handoff_connection(a4, self.starter(log)), (None, "stopped"))
+        self.assertEqual(self.b.handoff_connection(a4, self.starter(log, sink)), (None, "stopped"))
         self.assertEqual(a4.fileno(), -1)
         self.assertTrue(self.eof(p4))
         self.b._stop = False
         self.b._shut = True                                                                # shut down
         a5, p5 = self.pair()
-        self.assertEqual(self.b.handoff_connection(a5, self.starter(log)), (None, "stopped"))
+        self.assertEqual(self.b.handoff_connection(a5, self.starter(log, sink)), (None, "stopped"))
         self.assertTrue(self.eof(p5))
         self.assertEqual(log, ["spawn", "spawn"])
-        self.assertEqual(self.t.held(), 2)
+        self.assertEqual((self.t.held(), len(sink), len(self.b._rmap())), (2, 2, 2))
 
     def test_missing_collector_closes_and_raises(self):
         self.b.collector = None
@@ -2617,128 +2763,247 @@ class BrokerConnectionHandoff(unittest.TestCase):
         self.assertEqual(a.fileno(), -1)
         self.assertTrue(self.eof(p))
 
-    def test_definite_failure_frees_slot_and_closes(self):
+    def assert_report_closed(self, report):
+        self.assertEqual(report.fd, -1)
+        with self.assertRaises(OSError):
+            os.fstat(report.parent_read_fd)          # the broker's read end is gone too (checked immediately: no fd reuse in between)
+        self.assertEqual(self.b._rmap(), {})
+
+    def test_definite_failure_frees_slot_closes_and_leaves_no_report_descriptors(self):
         a, p = self.pair()
-        log = []
-        self.assertEqual(self.b.handoff_connection(a, self.boom(log, B.StartFailedNoChild())), (None, "no_child"))
+        log, sink = [], []
+        self.assertEqual(self.b.handoff_connection(a, self.boom(log, B.StartFailedNoChild(), sink)), (None, "no_child"))
         self.assertEqual(a.fileno(), -1)
         self.assertTrue(self.eof(p))
         self.assertEqual(self.t.held(), 0)
+        self.assert_report_closed(sink[0])
 
-    def test_ambiguous_failures_hold_without_retry_and_close(self):
+    def test_ambiguous_failures_hold_without_retry_and_close_everything(self):
         for exc in (RuntimeError("x"), OSError("y")):
             a, p = self.pair()
-            log = []
-            res, why = self.b.handoff_connection(a, self.boom(log, exc))
+            log, sink = [], []
+            res, why = self.b.handoff_connection(a, self.boom(log, exc, sink))
             self.assertEqual(why, "ambiguous")
             self.assertEqual(log, ["spawn"])                                               # exactly one attempt: no retry
             self.assertEqual(a.fileno(), -1)
             self.assertTrue(self.eof(p))
             self.assertEqual(self.b.collector.pending(), 0)                                # nothing indexed: nothing could ever free it
+            self.assert_report_closed(sink[0])
         self.assertEqual(self.t.held(), 2)
         a, p = self.pair()
         self.assertEqual(self.b.handoff_connection(a, self.starter([])), (None, "full"))   # held slots keep counting
         self.assertTrue(self.eof(p))
 
-    def test_propagated_interrupt_closes_socket_and_holds_ambiguous(self):
+    def test_propagated_interrupt_closes_socket_and_report_and_holds_ambiguous(self):
         a, p = self.pair()
-        log = []
+        log, sink = [], []
         with self.assertRaises(KeyboardInterrupt):
-            self.b.handoff_connection(a, self.boom(log, KeyboardInterrupt()))
+            self.b.handoff_connection(a, self.boom(log, KeyboardInterrupt(), sink))
         self.assertEqual(a.fileno(), -1)
         self.assertTrue(self.eof(p))
         self.assertEqual(self.t.held(), 1)
         self.assertEqual(self.b.collector.pending(), 0)
         self.assertEqual(log, ["spawn"])
+        self.assert_report_closed(sink[0])
 
-    def test_success_leaves_only_child_copy_held_until_clean_evidence_and_reap_then_reuse(self):
+    def test_report_channel_creation_failure_is_a_definite_no_child(self):
         a, p = self.pair()
         log = []
-        res, why = self.b.handoff_connection(a, self.starter(log))
+        with mock.patch.object(B.os, "pipe", side_effect=OSError("emfile")):
+            self.assertEqual(self.b.handoff_connection(a, self.starter(log)), (None, "no_child"))
+        self.assertEqual((log, self.t.held(), a.fileno()), ([], 0, -1))
+
+    # -- success: real data on the inherited socket, real report + real exact wait ------------------------------------------------------
+    def test_success_real_exchange_report_and_exit_release_only_together_then_reuse(self):
+        a, p = self.pair()
+        log, sink = [], []
+        res, why = self.b.handoff_connection(a, self.starter(log, sink))
         self.assertIsNone(why)
-        self.assertEqual(a.fileno(), -1)                                                   # the broker's copy is gone
-        p.settimeout(0.3)
-        with self.assertRaises(socket.timeout):
-            p.recv(1)                                                                      # not EOF: the child's inherited copy is open
-        p.settimeout(5)
+        self.assertEqual(a.fileno(), -1)                                                   # the broker's socket copy is gone
+        self.assertEqual(sink[0].fd, -1)                                                   # and so is its report write end
+        self.assertEqual(list(self.b._rmap()), [res])                                      # receiving end bound to this reservation
         self.assertEqual(self.t.held(), 1)
-        p.shutdown(socket.SHUT_RDWR)                                                       # peer EOF alone never releases
-        self.b.collector.poll()
-        self.assertEqual(self.t.held(), 1)
-        # SIMULATED report (not a real exit): still held until the exact reap
-        self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))
-        self.assertEqual(self.t.held(), 1)
-        # REAL clean child exit, collected by the exact-pid collector
-        os.write(self.writers[0], b"c")
-        end = time.monotonic() + 5
-        while self.t.held() and time.monotonic() < end:
-            self.b.collector.poll()
-            time.sleep(0.01)
-        self.assertEqual(self.t.held(), 0)
+        self.exchange(0, p)                                                                # bidirectional data on the inherited accepted socket
+        self.exchange(0, p, b"again")
+        p.shutdown(socket.SHUT_RDWR)                                                       # peer EOF alone never releases or poisons
+        self.assertFalse(self.pump(lambda: False, 0.3))
+        self.assertEqual((self.t.held(), res.terminal, res.exit_ok, res.poisoned), (1, None, None, None))
+        self.cmd(0, b"R")                                                                  # real report frame + end of report stream
+        self.assertTrue(self.pump(lambda: res.terminal == "clean"))
+        self.assertEqual((self.t.held(), res.exit_ok), (1, None))                          # report alone never releases
+        self.assertEqual(self.b._rmap(), {})                                               # stream complete: descriptor closed
+        self.cmd(0, b"c")                                                                  # real exit, collected by the exact-pid wait
+        self.assertTrue(self.pump(lambda: self.t.held() == 0))
         self.assertEqual(self.b.collector.pending(), 0)
+        self.assertEqual(self.b._report_event(res), None)                                  # stale handle: ignored, no error, no change
         a2, p2 = self.pair()
         self.assertIsNone(self.b.handoff_connection(a2, self.starter(log))[1])             # slot reusable
         self.assertEqual(log, ["spawn", "spawn"])
 
-    def test_real_exit_without_clean_report_or_failed_exit_stays_held(self):
-        a, p = self.pair()
-        self.b.handoff_connection(a, self.starter([]))
-        os.write(self.writers[0], b"c")                                                    # real clean exit, but no terminal report
-        self.wait_pending_zero()
-        self.assertEqual(self.t.held(), 1)
-        a2, p2 = self.pair()
-        res2, _ = self.b.handoff_connection(a2, self.starter([]))
-        self.assertFalse(self.t.terminal_report(res2, res2.supervisor, dict(CLEAN)))       # simulated report
-        os.write(self.writers[1], b"f")                                                    # real abnormal exit (3)
-        self.wait_pending_zero()
-        self.assertEqual(self.t.held(), 2)
+    def test_report_and_exit_in_both_orders(self):
+        for order in ("report_first", "exit_first"):
+            with self.subTest(order):
+                self.new_broker(1)
+                res, p, i = self.hand()
+                if order == "report_first":
+                    self.cmd(i, b"R")
+                    self.assertTrue(self.pump(lambda: res.terminal == "clean"))
+                    self.assertEqual(self.t.held(), 1)
+                    self.cmd(i, b"c")
+                else:
+                    self.cmd(i, b"R")
+                    self.cmd(i, b"c")
+                    self.wait_pending_zero()                                               # exact wait only: the report is still unread
+                    self.assertEqual((res.terminal, res.exit_ok, self.t.held()), (None, True, 1))
+                self.assertTrue(self.pump(lambda: self.t.held() == 0))
+                self.assertEqual((self.b.collector.pending(), self.b._rmap()), (0, {}))
 
-    # -- bounded shutdown collection of supervisors (disabled path). Real exit = fixture child's actual exit collected by the real exact-pid
-    # collector; the clean terminal report is ALWAYS simulated (terminal_report) and never inferred from EOF or exit. UNRUN by the agent.
+    def test_report_without_exit_and_exit_without_report_never_release(self):
+        self.new_broker(2)
+        res0, p0, i0 = self.hand()
+        res1, p1, i1 = self.hand()
+        self.cmd(i0, b"R")                                                                 # clean report, child keeps running
+        self.assertFalse(self.pump(lambda: self.t.held() == 0, 0.4))
+        self.assertEqual((res0.terminal, res0.exit_ok, self.t.held()), ("clean", None, 2))
+        self.cmd(i1, b"c")                                                                 # clean real exit, no report at all
+        self.assertTrue(self.pump(lambda: res1.poisoned is not None))
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 1))
+        self.assertEqual(self.t.held(), 2)
+        self.assertEqual(res1.poisoned, "EOF without a terminal report")
+
+    def test_report_defects_and_abnormal_exit_hold_forever(self):
+        for label, cmds, check_terminal in (("truncated", b"hc", True), ("duplicate_identical", b"dc", True), ("extra_byte", b"ec", True),
+                                            ("not_clean", b"bc", True), ("missing", b"c", True), ("valid_but_abnormal_exit", b"Rf", False)):
+            with self.subTest(label):
+                self.new_broker(1)
+                res, p, i = self.hand()
+                for c in cmds:
+                    self.cmd(i, bytes([c]))
+                self.assertTrue(self.pump(lambda: res.poisoned is not None and self.b.collector.pending() == 0))
+                self.assertEqual(self.t.held(), 1)
+                if check_terminal:
+                    self.assertIsNone(res.terminal)
+                self.assertEqual(self.b._rmap(), {})                                       # descriptor closed on this failure path too
+                a, p2 = self.pair()
+                self.assertEqual(self.b.handoff_connection(a, self.starter([])), (None, "full"))   # the slot is never freed by anything
+                self.assertFalse(self.pump(lambda: self.t.held() == 0, 0.2))
+
+    def test_oversized_report_is_rejected_without_unbounded_buffering(self):
+        self.new_broker(1)
+        res, p, i = self.hand()
+        ch = self.b._rmap()[res]
+        ch.buf = b"x" * B.REPORT_MAX                                                       # already at the bound...
+        self.cmd(i, b"r")                                                                  # ...one more byte can only be rejected
+        self.assertTrue(self.pump(lambda: res.poisoned is not None))
+        self.assertEqual((self.t.held(), self.b._rmap()), (1, {}))
+
+    def test_peer_eof_alone_never_releases(self):
+        res, p, i = self.hand()
+        p.shutdown(socket.SHUT_RDWR)
+        self.assertFalse(self.pump(lambda: self.t.held() == 0, 0.4))
+        self.assertEqual((self.t.held(), res.poisoned), (1, None))
+
+    def test_independent_concurrent_reservations_capacity_and_cleanup(self):
+        res0, p0, i0 = self.hand()
+        res1, p1, i1 = self.hand()
+        self.assertEqual(len(self.b._rmap()), 2)
+        a3, p3 = self.pair()
+        self.assertEqual(self.b.handoff_connection(a3, self.starter([])), (None, "full"))
+        self.assertEqual((len(self.b._rmap()), self.t.held()), (2, 2))
+        self.exchange(i0, p0, b"aa")
+        self.exchange(i1, p1, b"bb")                                                       # separate accepted sockets, separate data
+        self.cmd(i1, b"h")                                                                 # child 1: truncated frame, then exits
+        self.cmd(i1, b"c")
+        self.cmd(i0, b"R")                                                                 # child 0: complete clean pair
+        self.cmd(i0, b"c")
+        self.assertTrue(self.pump(lambda: self.t.held() == 1 and res1.poisoned is not None and self.b.collector.pending() == 0))
+        self.assertFalse(self.t.is_live(res0))
+        self.assertTrue(self.t.is_live(res1))                                              # child 1's failure did not free or disturb child 0
+        self.assertEqual(self.b._rmap(), {})
+        a4, p4 = self.pair()
+        res4, why = self.b.handoff_connection(a4, self.starter([]))                        # the one freed slot is reusable
+        self.assertIsNone(why)
+        self.assertEqual((len(self.b._rmap()), self.t.held()), (1, 2))
+        a5, p5 = self.pair()
+        self.assertEqual(self.b.handoff_connection(a5, self.starter([])), (None, "full"))  # the held slot still counts
+
+    def test_wire_binding_ignores_numbers_and_message_content(self):
+        import inspect
+        src = inspect.getsource(B.Broker._report_event)
+        for needle in ("pid", "uid", "getpeer", "recvmsg"):
+            self.assertNotIn(needle, src, needle)
+        res, p, i = self.hand()
+        self.assertTrue(all(type(k) is B.ConnectionReservation for k in self.b._rmap()))
+        # a frame that claims other identities is just an unknown shape: poisoned, never credited, never re-bound
+        rep, why = B.parse_report(b'{"terminal": true, "clean": true, "remaining_children": 0, "reservation": 99}\n')
+        self.assertIsNone(why)
+        self.assertFalse(self.t.terminal_report(res, res.supervisor, rep))
+        self.assertIsNotNone(res.poisoned)
+        self.assertEqual(self.t.held(), 1)
+
+    # -- bounded shutdown collection of supervisors (disabled path) ---------------------------------------------------------------------
     def shut_ready(self, reap_orphans=False):
         b = self.b
-        b.pending, b._pst, b.reap_orphans, b.grace = {}, {}, reap_orphans, 0.1
-        b.sel, b.listener = mock.Mock(), mock.Mock()
+        b.reap_orphans, b.grace = reap_orphans, 0.1
         return b
 
-    def hand(self):
-        a, p = self.pair()
-        res, why = self.b.handoff_connection(a, self.starter([]))
-        self.assertIsNone(why)
-        return res, p
-
-    def test_shutdown_drains_real_exit_with_simulated_clean_report_without_relays(self):
+    def test_shutdown_credits_a_complete_clean_pair_one_exits_before_and_one_is_held(self):
         b = self.shut_ready()
-        res, p = self.hand()
+        res0, p0, i0 = self.hand()
+        res1, p1, i1 = self.hand()
+        self.cmd(i0, b"R")
+        self.cmd(i0, b"c")                                                                 # child 0: complete clean pair, gone before shutdown
+        self.wait_exited_unreaped(i0)
+        self.cmd(i1, b"R")                                                                 # child 1: clean report, but held running (bounded handshake)
+        ch1 = b._rmap()[res1]
+        t0 = time.monotonic()
+        b.shutdown(deadline=0.5)
+        self.assertLess(time.monotonic() - t0, 2.5)                                        # one budget, no fresh deadline
+        self.assertFalse(self.t.is_live(res0))                                             # complete pair credited during shutdown
+        self.assertEqual((b.collector.pending(), self.t.held(), res1.terminal), (1, 1, "clean"))
+        self.assertEqual((b._rmap(), ch1.rfd, ch1.writer.fd), ({}, -1, -1))                # every report descriptor closed on return
+        os.kill(self.pids[i1], 0)                                                          # never signalled
+        self.cmd(i1, b"c")
+        self.wait_pending_zero()
+        self.assertEqual(self.t.held(), 0)                                                 # the earlier real report + this exact wait
+
+    def test_shutdown_without_reports_both_slots_stay_held_even_after_exact_waits(self):
+        b = self.shut_ready()
+        res0, p0, i0 = self.hand()
+        res1, p1, i1 = self.hand()
+        self.cmd(i0, b"c")                                                                 # exits before shutdown, never reported
+        self.wait_exited_unreaped(i0)
+        chans = list(b._rmap().values())
+        t0 = time.monotonic()
+        b.shutdown(deadline=0.4)                                                           # child 1 is held by the handshake through the deadline
+        self.assertLess(time.monotonic() - t0, 2.5)
+        self.assertEqual((b.collector.pending(), self.t.held()), (1, 2))
+        self.assertIsNotNone(res0.poisoned)                                                # EOF without a report: held for good
+        self.assertIsNone(res0.terminal)                                                   # nothing was synthesised from EOF/exit
+        self.assertEqual((b._rmap(), [c.rfd for c in chans]), ({}, [-1, -1]))
+        self.cmd(i1, b"c")
+        self.wait_pending_zero()
+        self.assertEqual((self.t.held(), res1.exit_ok, res1.terminal), (2, True, None))    # both stay held after their exact waits
+
+    def test_shutdown_drains_real_exit_with_real_report_without_relays(self):
+        b = self.shut_ready()
+        res, p, i = self.hand()
         p.shutdown(socket.SHUT_RDWR)                                       # peer EOF: no credit
-        self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))   # SIMULATED report
-        os.write(self.writers[0], b"c")                                    # REAL clean exit of the fixture child
+        self.cmd(i, b"R")
+        self.cmd(i, b"c")                                                  # REAL clean exit of the fixture child
         t0 = time.monotonic()
         b.shutdown(deadline=0.5)
         self.assertLess(time.monotonic() - t0, 2.5)
-        self.assertEqual((self.b.collector.pending(), self.t.held()), (0, 0))
+        self.assertEqual((self.b.collector.pending(), self.t.held(), self.b._rmap()), (0, 0, {}))
 
     def test_shutdown_real_exit_without_report_stays_held_and_nothing_synthesised(self):
         b = self.shut_ready()
-        res, p = self.hand()
+        res, p, i = self.hand()
         p.shutdown(socket.SHUT_RDWR)                                       # EOF alone is never evidence
-        os.write(self.writers[0], b"c")
+        self.cmd(i, b"c")
         b.shutdown(deadline=0.5)
         self.assertEqual((b.collector.pending(), self.t.held()), (0, 1))   # collected, but no report: held
         self.assertIsNone(res.terminal)
-
-    def test_shutdown_running_child_times_out_indexed_then_later_collected(self):
-        b = self.shut_ready()
-        res, p = self.hand()
-        self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))   # SIMULATED
-        t0 = time.monotonic()
-        b.shutdown(deadline=0.3)
-        self.assertLess(time.monotonic() - t0, 2.0)                        # one budget, no fresh deadline, no signal
-        self.assertEqual((b.collector.pending(), self.t.held()), (1, 1))   # still indexed for later collection
-        os.kill(self.pids[0], 0)                                           # never signalled: still alive
-        os.write(self.writers[0], b"c")
-        self.wait_pending_zero()
-        self.assertEqual((b.collector.pending(), self.t.held()), (0, 0))
 
     def test_shutdown_does_not_spin_on_held_only_slots(self):
         b = self.shut_ready()
@@ -2758,8 +3023,8 @@ class BrokerConnectionHandoff(unittest.TestCase):
 
     def test_relay_finishing_first_then_supervisor_only_drain_skips_orphans(self):
         b = self.shut_ready(reap_orphans=True)
-        res, p = self.hand()
-        self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))   # SIMULATED
+        res, p, i = self.hand()
+        self.cmd(i, b"R")                                                  # real report (EOF only once the child really exits)
         relay = 999991
         b.children[relay] = mock.Mock(pid=relay, term_at=None, killed=True)
         b.cancel = mock.Mock()
