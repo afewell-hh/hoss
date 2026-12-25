@@ -1316,5 +1316,96 @@ class LibrarySupervisorHandoff(unittest.TestCase):
         self.assertIsNotNone(res.poisoned)
 
 
+class SupervisorDeadlineIsolated(unittest.TestCase):
+    """Pure-double tests of the supervisor's deadline logic: no real children, signals, descriptors or subreaper are touched."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.B = _load_broker()
+
+    class Clock:
+        def __init__(self):
+            self.t, self.sleeps = 100.0, []
+
+        def now(self):
+            return self.t
+
+        def sleep(self, d):
+            self.sleeps.append(d)
+            self.t += d
+
+    def run_collect(self, script, budget=1.0, tick=0.0):
+        """script entries: ('st', pid, status) | ('none',) | ('echild',) | ('oserr',), one per waitpid call."""
+        c = self.Clock()
+        it = iter(script)
+        wrote, closed = [], []
+
+        def waitpid(p, f):
+            c.t += tick
+            e = next(it, None)
+            if e is None:
+                raise AssertionError("waitpid called after the script ended")
+            if e[0] == "st":
+                return e[1], e[2]
+            if e[0] == "none":
+                return 0, 0
+            if e[0] == "echild":
+                raise ChildProcessError()
+            raise OSError("x")
+        code = self.B._collect_and_report(7, 55, c.t + budget, waitpid=waitpid, now=c.now, sleep=c.sleep,
+                                          write=wrote.append, close=closed.append)
+        return code, wrote, closed, c
+
+    def test_timely_success_publishes_one_frame(self):
+        code, wrote, closed, c = self.run_collect([("none",), ("st", 8, 0), ("st", 7, 0), ("echild",)])
+        self.assertEqual((code, wrote, closed), (self.B.SUP_OK, [55], [55]))
+        self.assertEqual(c.sleeps, [0.02])
+
+    def test_worker_failure_still_reports_completeness(self):
+        code, wrote, _, _ = self.run_collect([("st", 7, 256), ("echild",)])
+        self.assertEqual((code, wrote), (self.B.SUP_WORKER_FAILED, [55]))
+
+    def test_continuous_statuses_cannot_postpone_the_deadline(self):
+        code, wrote, _, c = self.run_collect([("st", 100 + i, 0) for i in range(1000)], budget=0.5, tick=0.01)
+        self.assertEqual((code, wrote), (self.B.SUP_DEADLINE, []))
+        self.assertLessEqual(c.t, 100.0 + 0.5 + 0.011)
+
+    def test_late_echild_after_deadline_publishes_nothing(self):
+        code, wrote, closed, _ = self.run_collect([("st", 7, 0), ("echild",)], budget=0.05, tick=0.03)
+        self.assertEqual((code, wrote, closed), (self.B.SUP_DEADLINE, [], []))
+
+    def test_sleep_is_capped_by_remaining_budget_10ms(self):
+        code, wrote, _, c = self.run_collect([("none",)] * 5, budget=0.01)
+        self.assertEqual((code, wrote), (self.B.SUP_DEADLINE, []))
+        self.assertTrue(c.sleeps and max(c.sleeps) <= 0.01 + 1e-9, c.sleeps)   # capped by the remaining budget, never the 20 ms poll
+        self.assertLessEqual(sum(c.sleeps), 0.01 + 1e-9)
+        self.assertLessEqual(c.t, 100.01 + 1e-9)
+
+    def test_expired_before_first_wait_never_waits(self):
+        c = self.Clock()
+        calls = []
+        r = self.B._collect_and_report(7, 55, c.t, waitpid=lambda *a: calls.append(a), now=c.now, sleep=c.sleep, write=calls.append)
+        self.assertEqual((r, calls), (self.B.SUP_DEADLINE, []))
+
+    def test_missing_worker_status_and_wait_error_give_no_frame(self):
+        code, wrote, _, _ = self.run_collect([("st", 9, 0), ("echild",)])
+        self.assertEqual((code, wrote), (self.B.SUP_EVIDENCE, []))
+        code, wrote, _, _ = self.run_collect([("oserr",)])
+        self.assertEqual((code, wrote), (self.B.SUP_EVIDENCE, []))
+
+    def test_invalid_nonfinite_and_unrepresentable_budgets_rejected(self):
+        for bad in (0, -1, -0.0, "x", True, False, [1], float("nan"), float("inf"), -float("inf"), 10 ** 400):
+            self.assertIsNone(self.B._budget_end(bad), repr(bad))
+        self.assertIsNone(self.B._budget_end(1e-300, now=lambda: 1000.0))   # expiry would equal now
+        self.assertIsNone(self.B._budget_end(1, now=lambda: float("inf")))
+        self.assertIsNotNone(self.B._budget_end(0.5))
+        self.assertIsNotNone(self.B._budget_end(3))
+        self.assertIsNotNone(self.B._budget_end(None))                       # finite default, never unbounded
+
+    def test_no_unbounded_wait_remains_in_source(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "jumpbox", "image", "hoss_broker.py")) as fh:
+            self.assertNotIn("os.waitpid(-1, 0)", fh.read())
+
+
 if __name__ == "__main__":
     unittest.main()

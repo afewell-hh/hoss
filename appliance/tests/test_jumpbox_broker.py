@@ -2168,7 +2168,10 @@ class SupervisorCollectorTests(unittest.TestCase):
     def test_no_wildcard_wait_or_signals_in_collector_source(self):
         with open(SRC) as fh:
             src = fh.read()
-        seg = src[src.index("class SupervisorCollector"):src.index("class _Child")]
+        import ast
+        classes = [n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "SupervisorCollector"]
+        self.assertEqual(len(classes), 1)
+        seg = ast.get_source_segment(src, classes[0])
         for forbidden in ("waitpid(-1", "os.wait(", "waitid", "os.kill", "killpg", "sleep", "WEXITSTATUS", "returncode"):
             self.assertNotIn(forbidden, seg, forbidden)
         self.assertIn("os.waitpid(pid, os.WNOHANG)", seg)

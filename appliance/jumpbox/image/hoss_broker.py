@@ -27,6 +27,7 @@ entry main() takes no arguments and reads no path/uid/target from argv or the en
 import array
 import ctypes
 import json
+import math
 import os
 import resource
 import selectors
@@ -629,6 +630,8 @@ SUP_SETUP = 70           # setup error (bad arguments, subreaper not verified, d
 SUP_REPORT = 71          # the frame could not be written completely: nothing claimed
 SUP_DEADLINE = 72        # explicit test deadline missed with the tree still live: no frame
 SUP_EVIDENCE = 73        # incomplete evidence (e.g. ECHILD without the direct child's status): no frame
+SUP_DEFAULT_BUDGET = 3600.0   # finite collection budget used when the caller supplies none: NO supervisor path blocks without a deadline
+SUP_POLL = 0.02
 SUPERVISOR_FRAME = b'{"terminal": true, "clean": true, "remaining_children": 0}\n'
 
 
@@ -679,18 +682,80 @@ def _write_report_frame(fd):
         raise OSError("short report write")
 
 
+def _budget_end(budget, now=time.monotonic):
+    """Absolute monotonic expiry for a collection budget, or None when the budget is invalid. None selects SUP_DEFAULT_BUDGET.
+    Rejects bool/non-numeric, NaN/inf, <= 0 and values whose expiry is not a finite float strictly after `now` (unrepresentable)."""
+    if budget is None:
+        budget = SUP_DEFAULT_BUDGET
+    if type(budget) not in (int, float):
+        return None
+    try:
+        b = float(budget)
+        t = now()
+        end = t + b
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if not math.isfinite(b) or b <= 0 or not math.isfinite(t) or not math.isfinite(end) or not end > t:
+        return None
+    return end
+
+
+def _collect_and_report(w, rfd, end, waitpid=os.waitpid, now=time.monotonic, sleep=time.sleep, write=_write_report_frame, close=os.close):
+    """Collect the supervisor's tree under the absolute deadline `end` and publish the one frame. Dependencies are injectable so the
+    logic is testable without real children. Expiry is checked before EVERY wait (a continuous stream of statuses cannot postpone it),
+    after the terminal ECHILD and immediately before publication; a sleep never exceeds the remaining budget. At or beyond the deadline
+    the result is SUP_DEADLINE and NO frame is written."""
+    wstatus = None
+    while True:
+        if now() >= end:
+            return SUP_DEADLINE
+        try:
+            pid, st = waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            break                                  # terminal ECHILD: nothing of this tree is left
+        except OSError:
+            return SUP_EVIDENCE
+        if pid == 0:
+            remaining = end - now()
+            if remaining <= 0:
+                return SUP_DEADLINE
+            sleep(min(SUP_POLL, remaining))
+            continue
+        if pid == w:
+            if wstatus is not None:
+                return SUP_EVIDENCE
+            wstatus = st
+    if now() >= end:
+        return SUP_DEADLINE                        # late ECHILD: too late to claim anything
+    if wstatus is None:
+        return SUP_EVIDENCE
+    if now() >= end:
+        return SUP_DEADLINE                        # last check before publication
+    try:
+        write(rfd)
+    except OSError:
+        return SUP_REPORT
+    try:
+        close(rfd)                                 # EOF is the end of the report stream
+    except OSError:
+        return SUP_REPORT
+    if os.WIFEXITED(wstatus):
+        return SUP_OK if os.WEXITSTATUS(wstatus) == 0 else SUP_WORKER_FAILED
+    return SUP_WORKER_SIGNALED
+
+
 def _supervise(conn, report, worker, deadline):
     """Body of the forked supervisor; returns its exit code. Every path that does not return SUP_OK / SUP_WORKER_* has written NO frame.
 
     Order: (1) validate arguments; (2) set+verify the subreaper (before ANY worker exists); (3) close every descriptor except 0/1/2, `conn`
     and the report writer, and verify the broker's read end and nothing else of the report pipe is reachable; (4) fork the worker, which closes
     the report writer and every descriptor except 0/1/2 and `conn` BEFORE `worker(conn)` runs; (5) close this process's own copy of `conn`;
-    (6) collect: the direct worker's actual wait status and every adopted descendant, blocking (WNOHANG=0) until the terminal ECHILD. A live
+    (6) collect: the direct worker's actual wait status and every adopted descendant, polling (WNOHANG, never an unbounded block) until the terminal ECHILD or the deadline. A live
     descendant, the worker's exit, or EOF on the peer socket alone can therefore never produce success; (7) only then write the one frame."""
     if not isinstance(report, ReportWriter) or report.fd < 0 or not callable(worker) or not hasattr(conn, "fileno"):
         return SUP_SETUP
-    if deadline is not None and (type(deadline) not in (int, float) or deadline <= 0):
-        return SUP_SETUP
+    if _budget_end(deadline) is None:
+        return SUP_SETUP                  # invalid / nonfinite / unrepresentable budget: rejected before any side effect
     try:
         cfd, rfd = conn.fileno(), report.fd
     except (OSError, ValueError):
@@ -706,7 +771,9 @@ def _supervise(conn, report, worker, deadline):
         return SUP_SETUP
     if report.parent_read_fd >= 0 and report.parent_read_fd not in (cfd, rfd) and not _fd_is_closed(report.parent_read_fd):
         return SUP_SETUP
-    end = None if deadline is None else time.monotonic() + deadline
+    end = _budget_end(deadline)
+    if end is None:
+        return SUP_SETUP
     try:
         w = os.fork()
     except OSError:
@@ -729,41 +796,7 @@ def _supervise(conn, report, worker, deadline):
         conn.close()                       # the supervisor's own copy is not needed after worker creation
     except OSError:
         pass
-    wstatus, adopted = None, 0
-    while True:
-        try:
-            if end is None:
-                pid, st = os.waitpid(-1, 0)
-            else:
-                pid, st = os.waitpid(-1, os.WNOHANG)
-                if pid == 0:
-                    if time.monotonic() >= end:
-                        return SUP_DEADLINE       # tree still live at the explicit deadline: fail closed, no frame, no signal
-                    time.sleep(0.02)
-                    continue
-        except ChildProcessError:
-            break                                  # terminal ECHILD: nothing of this tree is left
-        except OSError:
-            return SUP_EVIDENCE
-        if pid == w:
-            if wstatus is not None:
-                return SUP_EVIDENCE
-            wstatus = st
-        else:
-            adopted += 1
-    if wstatus is None:
-        return SUP_EVIDENCE
-    try:
-        _write_report_frame(rfd)
-    except OSError:
-        return SUP_REPORT
-    try:
-        os.close(rfd)                              # EOF is the end of the report stream
-    except OSError:
-        return SUP_REPORT
-    if os.WIFEXITED(wstatus):
-        return SUP_OK if os.WEXITSTATUS(wstatus) == 0 else SUP_WORKER_FAILED
-    return SUP_WORKER_SIGNALED
+    return _collect_and_report(w, rfd, end)
 
 
 def spawn_supervisor(res, conn, report, worker, deadline=None):
@@ -774,7 +807,7 @@ def spawn_supervisor(res, conn, report, worker, deadline=None):
     * `worker(conn) -> int` is the supplied benign worker body: it runs in a process forked by the supervisor with ONLY descriptors 0/1/2
       and `conn` (never the report writer, the broker's read end or any other descriptor) and its return value (0..255) is its exit code.
     * os.fork() failing raises StartFailedNoChild (no process exists: the slot is freed); nothing else is proved before a pid exists.
-    * `deadline` is an EXPLICIT test knob (seconds, monotonic); the default None means NO deadline for a production session.
+    * `deadline` is an EXPLICIT test knob (seconds, monotonic); None selects the finite SUP_DEFAULT_BUDGET; no path waits without a deadline.
     Outcome vs completeness: the frame {"terminal":true,"clean":true,"remaining_children":0} asserts ONLY that the supervisor's whole tree was
     collected (the direct child's real wait status plus every adopted descendant, then ECHILD); it says nothing about whether the worker
     succeeded. The worker's outcome is carried by the supervisor's own exit status (0 only when the worker exited 0). Both are required
