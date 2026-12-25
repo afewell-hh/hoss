@@ -616,6 +616,192 @@ class _ReportBindFailed(Exception):
     pass
 
 
+# -- trusted child-side supervisor (DISABLED library: only a caller-supplied spawn hook for Broker.handoff_connection may use it) ----------
+# Runs ONLY in its own freshly forked Linux process; never in the broker, never as an extra per-connection outer process. The broker's own
+# child handling (relay children, exact-pid collector, aux) is not touched by anything here.
+PR_SET_CHILD_SUBREAPER = 36
+PR_GET_CHILD_SUBREAPER = 37
+# supervisor exit codes (its wait status is what the parent-side collector sees; only 0 can ever contribute to freeing a slot)
+SUP_OK = 0               # worker exited 0 AND the tree was fully collected AND the one clean frame was written
+SUP_WORKER_FAILED = 10   # worker exited non-zero: cleanup was still completed and reported (see "outcome vs completeness")
+SUP_WORKER_SIGNALED = 11
+SUP_SETUP = 70           # setup error (bad arguments, subreaper not verified, descriptor hygiene, worker fork failed): no frame
+SUP_REPORT = 71          # the frame could not be written completely: nothing claimed
+SUP_DEADLINE = 72        # explicit test deadline missed with the tree still live: no frame
+SUP_EVIDENCE = 73        # incomplete evidence (e.g. ECHILD without the direct child's status): no frame
+SUPERVISOR_FRAME = b'{"terminal": true, "clean": true, "remaining_children": 0}\n'
+
+
+def _set_subreaper():
+    """Set AND verify PR_SET_CHILD_SUBREAPER on the calling process (the forked supervisor only). False on any failure."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+            return False
+        v = ctypes.c_int(0)
+        return libc.prctl(PR_GET_CHILD_SUBREAPER, ctypes.byref(v), 0, 0, 0) == 0 and v.value == 1
+    except (OSError, AttributeError):
+        return False
+
+
+def _close_fds_except(keep):
+    """Close every descriptor of THIS (forked) process except `keep` (Linux /proc/self/fd). Raises OSError if the list is unavailable."""
+    for name in os.listdir("/proc/self/fd"):
+        fd = int(name)
+        if fd not in keep:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _fd_is_closed(fd):
+    try:
+        os.fstat(fd)
+    except OSError:
+        return True
+    return False
+
+
+def _reset_signals():
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGCHLD, signal.SIGWINCH):
+        try:
+            signal.signal(s, signal.SIG_DFL)      # no inherited broker handler may ever run in a supervisor or its worker
+        except (OSError, ValueError):
+            pass
+
+
+def _write_report_frame(fd):
+    """Write the ONE clean terminal frame completely (it is far below PIPE_BUF: a single write is atomic), then close the end (EOF).
+    Raises OSError on any short or failed write; a partial frame is never retried (the parser rejects a truncated frame)."""
+    n = os.write(fd, SUPERVISOR_FRAME)
+    if n != len(SUPERVISOR_FRAME):
+        raise OSError("short report write")
+
+
+def _supervise(conn, report, worker, deadline):
+    """Body of the forked supervisor; returns its exit code. Every path that does not return SUP_OK / SUP_WORKER_* has written NO frame.
+
+    Order: (1) validate arguments; (2) set+verify the subreaper (before ANY worker exists); (3) close every descriptor except 0/1/2, `conn`
+    and the report writer, and verify the broker's read end and nothing else of the report pipe is reachable; (4) fork the worker, which closes
+    the report writer and every descriptor except 0/1/2 and `conn` BEFORE `worker(conn)` runs; (5) close this process's own copy of `conn`;
+    (6) collect: the direct worker's actual wait status and every adopted descendant, blocking (WNOHANG=0) until the terminal ECHILD. A live
+    descendant, the worker's exit, or EOF on the peer socket alone can therefore never produce success; (7) only then write the one frame."""
+    if not isinstance(report, ReportWriter) or report.fd < 0 or not callable(worker) or not hasattr(conn, "fileno"):
+        return SUP_SETUP
+    if deadline is not None and (type(deadline) not in (int, float) or deadline <= 0):
+        return SUP_SETUP
+    try:
+        cfd, rfd = conn.fileno(), report.fd
+    except (OSError, ValueError):
+        return SUP_SETUP
+    if cfd < 0 or cfd == rfd:
+        return SUP_SETUP
+    _reset_signals()
+    if not _set_subreaper():
+        return SUP_SETUP
+    try:
+        _close_fds_except({0, 1, 2, cfd, rfd})
+    except (OSError, ValueError):
+        return SUP_SETUP
+    if report.parent_read_fd >= 0 and report.parent_read_fd not in (cfd, rfd) and not _fd_is_closed(report.parent_read_fd):
+        return SUP_SETUP
+    end = None if deadline is None else time.monotonic() + deadline
+    try:
+        w = os.fork()
+    except OSError:
+        return SUP_SETUP                  # no worker exists; nothing is claimed
+    if w == 0:
+        code = SUP_SETUP
+        try:
+            try:
+                _close_fds_except({0, 1, 2, cfd})        # the report writer is closed here, before any worker code
+                if not _fd_is_closed(rfd) and rfd != cfd:
+                    code = SUP_SETUP
+                else:
+                    rc = worker(conn)
+                    code = rc if type(rc) is int and 0 <= rc <= 255 else 98
+            except BaseException:
+                code = 99
+        finally:
+            os._exit(code)
+    try:
+        conn.close()                       # the supervisor's own copy is not needed after worker creation
+    except OSError:
+        pass
+    wstatus, adopted = None, 0
+    while True:
+        try:
+            if end is None:
+                pid, st = os.waitpid(-1, 0)
+            else:
+                pid, st = os.waitpid(-1, os.WNOHANG)
+                if pid == 0:
+                    if time.monotonic() >= end:
+                        return SUP_DEADLINE       # tree still live at the explicit deadline: fail closed, no frame, no signal
+                    time.sleep(0.02)
+                    continue
+        except ChildProcessError:
+            break                                  # terminal ECHILD: nothing of this tree is left
+        except OSError:
+            return SUP_EVIDENCE
+        if pid == w:
+            if wstatus is not None:
+                return SUP_EVIDENCE
+            wstatus = st
+        else:
+            adopted += 1
+    if wstatus is None:
+        return SUP_EVIDENCE
+    try:
+        _write_report_frame(rfd)
+    except OSError:
+        return SUP_REPORT
+    try:
+        os.close(rfd)                              # EOF is the end of the report stream
+    except OSError:
+        return SUP_REPORT
+    if os.WIFEXITED(wstatus):
+        return SUP_OK if os.WEXITSTATUS(wstatus) == 0 else SUP_WORKER_FAILED
+    return SUP_WORKER_SIGNALED
+
+
+def spawn_supervisor(res, conn, report, worker, deadline=None):
+    """Trusted spawn callback body for Broker.handoff_connection(conn, spawn) (DISABLED: nothing calls it). Forks the supervisor and returns
+    its pid; the parent returns immediately (the broker's collector then waits that exact pid; the broker's reader judges the report).
+
+    * The supervisor is a fresh process; the broker is never a subreaper and never waits with a wildcard on its behalf.
+    * `worker(conn) -> int` is the supplied benign worker body: it runs in a process forked by the supervisor with ONLY descriptors 0/1/2
+      and `conn` (never the report writer, the broker's read end or any other descriptor) and its return value (0..255) is its exit code.
+    * os.fork() failing raises StartFailedNoChild (no process exists: the slot is freed); nothing else is proved before a pid exists.
+    * `deadline` is an EXPLICIT test knob (seconds, monotonic); the default None means NO deadline for a production session.
+    Outcome vs completeness: the frame {"terminal":true,"clean":true,"remaining_children":0} asserts ONLY that the supervisor's whole tree was
+    collected (the direct child's real wait status plus every adopted descendant, then ECHILD); it says nothing about whether the worker
+    succeeded. The worker's outcome is carried by the supervisor's own exit status (0 only when the worker exited 0). Both are required
+    before the table frees the slot, so a failed worker with complete cleanup still holds it. Neither is ever manufactured: any setup error,
+    ambiguous start, incomplete evidence, report failure or missed deadline exits non-zero WITHOUT a frame (EOF alone poisons the slot)."""
+    try:
+        pid = os.fork()
+    except OSError:
+        raise StartFailedNoChild("cannot fork the supervisor")
+    if pid == 0:
+        code = SUP_SETUP
+        try:
+            code = _supervise(conn, report, worker, deadline)
+        except BaseException:
+            code = SUP_SETUP
+        finally:
+            os._exit(code)
+    return pid
+
+
+def make_supervisor_spawn(worker, deadline=None):
+    """spawn(res, conn, report) for Broker.handoff_connection built on spawn_supervisor (the broker's own code path is unchanged)."""
+    def spawn(res, conn, report):
+        return spawn_supervisor(res, conn, report, worker, deadline)
+    return spawn
+
+
 class _Child:
     def __init__(self, proc, uid, conn):
         self.proc, self.pid, self.uid, self.conn = proc, proc.pid, uid, conn
@@ -856,6 +1042,8 @@ class Broker:
           report ends and of every unrelated descriptor before an untrusted worker runs. A leaked write end only keeps a slot HELD (no EOF, no
           credit): it can never forge credit. The report is the supervisor's own claim about its tree; what proves that claim is production
           supervisor code, not this library (fixture self-reports are only fixtures).
+        make_supervisor_spawn(worker) / spawn_supervisor (this module, also DISABLED) are the library implementation of such a trusted starter:
+        the report frame is then derived from the supervisor's own ownership evidence (see spawn_supervisor); production wiring is not done.
         Shutdown: after shutdown()/stop() no new handoff starts. shutdown() reads available reports within its one budget (a complete clean
         pair can still free a slot) and closes ALL remaining report descriptors before returning; unreported reservations then stay held."""
         chans = []

@@ -1068,5 +1068,253 @@ class BrokerReservationWithRealSupervisor(unittest.TestCase):
         self.assertEqual(self.rs.reserve(lambda r: self.fail("starter invoked while held")), (None, "full"))
 
 
+def _open_fds():
+    """Open descriptors of THIS process (the /proc listing's own descriptor is already closed when fstat is tried)."""
+    out = []
+    for n in os.listdir("/proc/self/fd"):
+        try:
+            os.fstat(int(n))
+            out.append(int(n))
+        except OSError:
+            pass
+    return sorted(out)
+
+
+def _lib_worker(mode):
+    """Benign worker body for the library supervisor. It runs in a process forked by the supervisor, so it may only see fds 0/1/2 and conn.
+    "ok": report its descriptors, start ONE grandchild (blocks reading conn; alarm lifetime), exit 0 leaving the grandchild to be adopted.
+    "nochild": report its descriptors, exit 0.  "fail": report its descriptors, exit 3."""
+    def worker(conn):
+        conn.settimeout(None)
+        conn.sendall((json.dumps({"fds": _open_fds(), "conn": conn.fileno()}) + "\n").encode())
+        if mode == "fail":
+            return 3
+        if mode == "ok":
+            g = os.fork()
+            if g == 0:
+                try:
+                    signal.alarm(GRAND_LIFETIME)
+                    conn.sendall((json.dumps({"gpid": os.getpid()}) + "\n").encode())
+                    conn.recv(16)                 # blocks until the test sends data or closes its end (EOF); the alarm is the backstop
+                    os._exit(0)
+                finally:
+                    os._exit(98)
+        return 0
+    return worker
+
+
+@unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER and /proc/self/fd are Linux primitives")
+class LibrarySupervisorHandoff(unittest.TestCase):
+    """Broker.handoff_connection -> hoss_broker.make_supervisor_spawn (the trusted child-side supervisor LIBRARY) on private socketpairs,
+    driven through the real Broker.poll() (selector for the report pipe, exact-pid collector for the supervisor exit). The report frame is
+    produced by the supervisor from what it really collected (direct worker status + adopted descendant + ECHILD), not by a fixture
+    self-report. Benign children only; no SSH, listener or deployment. FIXTURE proof, not runtime acceptance. The runner never makes a
+    wildcard wait (the broker is built without reap_orphans) and signals only SIGKILL to supervisor pids its own collector still owns."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.B = _load_broker()
+
+    def setUp(self):
+        self.socks, self.peers, self.brokers = [], [], []
+        self.addCleanup(self.cleanup)
+        self.new_broker(1)
+
+    def new_broker(self, cap):
+        self.table = self.B.ConnectionReservations(cap)
+        ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socks.append(ls)
+        self.b = self.B.Broker("unused", None, None, listener=ls, collector=self.B.SupervisorCollector(self.table))
+        self.brokers.append(self.b)
+
+    def cleanup(self):
+        for p in self.peers:
+            p.close()                               # EOF releases every grandchild (they exit 0); their alarm lifetime is the backstop
+        left = 0
+        for b in self.brokers:
+            end = time.monotonic() + STEP
+            while b.collector.pending() and time.monotonic() < end:
+                b.poll(0.02)
+            for pid in b.collector.pids():          # only supervisors this broker's collector still owns (unreaped)
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            end = time.monotonic() + STEP
+            while b.collector.pending() and time.monotonic() < end:
+                b.poll(0.02)
+            left += b.collector.pending()
+            b._report_close_all()
+        for s in self.socks:
+            s.close()
+        for b in self.brokers:
+            b.sel.close()
+        self.assertEqual(left, 0, "a supervisor was not collected")
+
+    def hand(self, worker, deadline=None):
+        a, p = socket.socketpair()
+        self.peers.append(p)
+        res, why = self.b.handoff_connection(a, self.B.make_supervisor_spawn(worker, deadline))
+        return res, why, Lines(p.fileno()), p
+
+    def pump(self, cond, timeout=2 * STEP):
+        end = time.monotonic() + timeout
+        while not cond():
+            if time.monotonic() >= end:
+                return False
+            self.b.poll(0.02)
+        return True
+
+    @staticmethod
+    def ppid(pid):
+        try:
+            return int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            return None
+
+    def watch(self):
+        """Record every evidence event the broker delivers, with the held count right after it."""
+        ev = []
+        o_t, o_e = self.table.terminal_report, self.table.supervisor_exit
+
+        def t(*a):
+            r = o_t(*a)
+            ev.append(("report", r, self.table.held(), a[2]))
+            return r
+
+        def e(*a):
+            r = o_e(*a)
+            ev.append(("exit", r, self.table.held(), a[2]))
+            return r
+        self.table.terminal_report, self.table.supervisor_exit = t, e
+        return ev
+
+    def test_frame_constant_is_exactly_the_clean_shape_and_bad_arguments_fork_nothing(self):
+        rep, why = self.B.parse_report(self.B.SUPERVISOR_FRAME)
+        self.assertEqual((rep, why), ({"terminal": True, "clean": True, "remaining_children": 0}, None))
+        rs = self.B.ConnectionReservations(1)
+        sup = object()
+        res, _ = rs.reserve(lambda r: sup)
+        rs.terminal_report(res, sup, rep)
+        self.assertEqual(res.terminal, "clean")
+        w = self.B.ReportWriter(-1)
+        for args in ((object(), w, lambda c: 0, None), (object(), object(), lambda c: 0, None)):
+            self.assertEqual(self.B._supervise(*args), self.B.SUP_SETUP)      # returns before any prctl/fork/close
+        a, p = socket.socketpair()
+        self.peers += [a, p]
+        r, wfd = os.pipe()
+        self.addCleanup(os.close, r)
+        wr = self.B.ReportWriter(wfd)
+        self.addCleanup(wr.close)
+        for bad in (0, -1, "x"):
+            self.assertEqual(self.B._supervise(a, wr, lambda c: 0, bad), self.B.SUP_SETUP)
+        self.assertEqual(self.B._supervise(a, wr, "not callable", None), self.B.SUP_SETUP)
+
+    def test_fork_failure_is_a_definite_no_child_and_frees_the_slot(self):
+        a, p = socket.socketpair()
+        self.peers.append(p)
+        with mock.patch.object(os, "fork", side_effect=OSError(errno.EAGAIN, "fork")):
+            out = self.b.handoff_connection(a, self.B.make_supervisor_spawn(_lib_worker("nochild")))
+        self.assertEqual(out, (None, "no_child"))
+        self.assertEqual(self.table.held(), 0)
+        self.assertEqual(Lines(p.fileno()).get(STEP), "eof")
+
+    def test_capacity_refusal_while_descendant_lives_then_report_and_exact_wait_before_reuse(self):
+        res, why, ln, p = self.hand(_lib_worker("ok"))
+        self.assertIsNone(why)
+        sup = res.supervisor.pid
+        m1, m2 = ln.get(STEP), ln.get(STEP)
+        self.assertIsInstance(m1, dict, m1)
+        self.assertIsInstance(m2, dict, m2)
+        # descriptor hygiene: the worker saw ONLY 0/1/2 and the accepted socket (no report writer, no broker read end, nothing else)
+        self.assertEqual(m1["fds"], sorted({0, 1, 2, m1["conn"]}))
+        g = m2["gpid"]
+        # the worker has exited and its orphaned child is ADOPTED by this connection's supervisor (the subreaper), not by the runner
+        self.assertTrue(self.pump(lambda: self.ppid(g) == sup), "grandchild was not adopted by the supervisor")
+        a2, p2 = socket.socketpair()
+        self.peers.append(p2)
+        self.assertEqual(self.b.handoff_connection(a2, lambda *x: self.fail("starter invoked while full")), (None, "full"))
+        self.assertEqual(Lines(p2.fileno()).get(STEP), "eof")
+        self.pump(lambda: False, 0.5)                                    # descriptor still alive: nothing may free the slot
+        self.assertEqual(self.table.held(), 1)
+        self.assertEqual(self.b.collector.pending(), 1)                  # the supervisor is still running (live descendant)
+        self.assertEqual(self.ppid(g), sup)
+        ev = self.watch()
+        p.sendall(b"release\n")
+        self.assertTrue(self.pump(lambda: self.table.held() == 0), ev)
+        self.assertEqual(sorted(e[0] for e in ev), ["exit", "report"])
+        first, second = ev
+        self.assertEqual((first[1], first[2]), (False, 1))               # either evidence alone never frees the slot
+        self.assertEqual((second[1], second[2]), (True, 0))
+        st = [e[3] for e in ev if e[0] == "exit"][0]
+        self.assertTrue(os.WIFEXITED(st) and os.WEXITSTATUS(st) == self.B.SUP_OK, st)   # the supervisor's real wait status
+        self.assertEqual([e[3] for e in ev if e[0] == "report"], [{"terminal": True, "clean": True, "remaining_children": 0}])
+        self.assertIsNone(self.ppid(g))                                  # the adopted descendant was really collected
+        self.assertEqual(self.b.collector.pending(), 0)
+        # the slot is reusable only now
+        res2, why2, ln2, p2b = self.hand(_lib_worker("nochild"))
+        self.assertIsNone(why2)
+        self.assertTrue(self.pump(lambda: self.table.held() == 0))
+
+    def _held_without_frame(self, code, patch=None, deadline=None, mode="ok"):
+        self.new_broker(1)
+        import contextlib
+        with (patch if patch is not None else contextlib.nullcontext()):
+            res, why, ln, p = self.hand(_lib_worker(mode), deadline)
+        self.assertIsNone(why)
+        ev = self.watch()
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0), "supervisor never exited")
+        self.pump(lambda: res.poisoned is not None, 2.0)
+        st = [e[3] for e in ev if e[0] == "exit"]
+        self.assertEqual(len(st), 1, ev)
+        self.assertTrue(os.WIFEXITED(st[0]) and os.WEXITSTATUS(st[0]) == code, st)
+        self.assertEqual([e for e in ev if e[0] == "report" and e[3] == {"terminal": True, "clean": True, "remaining_children": 0}], [])
+        self.assertIsNone(res.terminal)                                  # nothing was ever claimed
+        self.assertIsNotNone(res.poisoned)
+        self.assertEqual(self.table.held(), 1)
+        a3, p3 = socket.socketpair()
+        self.peers.append(p3)
+        self.assertEqual(self.b.handoff_connection(a3, lambda *x: self.fail("started while held")), (None, "full"))
+        return res, ln
+
+    def test_missed_explicit_deadline_with_live_descendant_gives_no_evidence(self):
+        self.new_broker(1)
+        res, why, ln, p = self.hand(_lib_worker("ok"), deadline=1.0)
+        self.assertIsNone(why)
+        g = [ln.get(STEP), ln.get(STEP)][1]["gpid"]
+        ev = self.watch()
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0), "the explicit deadline did not end the supervisor")
+        st = [e[3] for e in ev if e[0] == "exit"]
+        self.assertEqual(len(st), 1)
+        self.assertTrue(os.WIFEXITED(st[0]) and os.WEXITSTATUS(st[0]) == self.B.SUP_DEADLINE, st)
+        self.pump(lambda: res.poisoned is not None, 2.0)
+        self.assertIsNotNone(res.poisoned)
+        self.assertIsNone(res.terminal)
+        self.assertEqual(self.table.held(), 1)                           # held for good: no deadline-based release
+        self.assertIsNotNone(self.ppid(g))                               # the descendant was still live (cleanup releases it via the peer)
+
+    def test_setup_error_subreaper_not_verified_starts_no_worker_and_gives_no_evidence(self):
+        res, ln = self._held_without_frame(self.B.SUP_SETUP, patch=mock.patch.object(self.B, "_set_subreaper", return_value=False))
+        self.assertEqual(ln.get(STEP), "eof")                            # the worker never ran: no message ever arrived
+
+    def test_report_write_failure_gives_no_evidence(self):
+        self._held_without_frame(self.B.SUP_REPORT, patch=mock.patch.object(self.B, "_write_report_frame", side_effect=OSError("boom")),
+                                 mode="nochild")
+
+    def test_worker_failure_with_complete_cleanup_reports_clean_but_still_holds_the_slot(self):
+        self.new_broker(1)
+        res, why, ln, p = self.hand(_lib_worker("fail"))
+        self.assertIsNone(why)
+        ev = self.watch()
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0))
+        self.pump(lambda: any(e[0] == "report" for e in ev), 2.0)
+        rep = [e for e in ev if e[0] == "report"]
+        self.assertEqual([r[3] for r in rep], [{"terminal": True, "clean": True, "remaining_children": 0}])   # cleanup completeness
+        st = [e[3] for e in ev if e[0] == "exit"][0]
+        self.assertTrue(os.WIFEXITED(st) and os.WEXITSTATUS(st) == self.B.SUP_WORKER_FAILED, st)            # worker outcome
+        self.assertEqual(self.table.held(), 1)                           # never freed by completeness alone
+        self.assertIsNotNone(res.poisoned)
+
+
 if __name__ == "__main__":
     unittest.main()
