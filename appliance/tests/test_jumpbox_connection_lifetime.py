@@ -1400,11 +1400,50 @@ class SupervisorDeadlineIsolated(unittest.TestCase):
         self.assertIsNone(self.B._budget_end(1, now=lambda: float("inf")))
         self.assertIsNotNone(self.B._budget_end(0.5))
         self.assertIsNotNone(self.B._budget_end(3))
-        self.assertIsNotNone(self.B._budget_end(None))                       # finite default, never unbounded
+        self.assertIs(self.B._budget_end(None, now=lambda: 1 / 0), self.B.NO_EXPIRY)   # deliberate None: sentinel, clock never read
+        self.assertIsNot(self.B._budget_end(5), self.B.NO_EXPIRY)
+        self.assertFalse(hasattr(self.B, "SUP_DEFAULT_BUDGET"))
 
-    def test_no_unbounded_wait_remains_in_source(self):
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "jumpbox", "image", "hoss_broker.py")) as fh:
-            self.assertNotIn("os.waitpid(-1, 0)", fh.read())
+    def test_none_budget_has_no_expiry_blocking_wait_no_sleep(self):
+        c = self.Clock()
+        flags, wrote, closed = [], [], []
+        script = iter([(8, 0), (7, 0)])
+
+        def waitpid(p, f):
+            flags.append((p, f))
+            c.t += 4000.0                      # simulated long-lived successful worker, far beyond any finite default
+            e = next(script, None)
+            if e is None:
+                raise ChildProcessError()
+            return e
+        code = self.B._collect_and_report(7, 55, self.B._budget_end(None), waitpid=waitpid, now=c.now, sleep=c.sleep,
+                                          write=wrote.append, close=closed.append)
+        self.assertEqual((code, wrote, closed), (self.B.SUP_OK, [55], [55]))
+        self.assertEqual(flags, [(-1, 0)] * 3)             # blocking flag zero on every wait
+        self.assertEqual(c.sleeps, [])
+        self.assertGreater(c.t, 100.0 + 8000)
+
+    def test_none_budget_without_status_or_with_wait_error_gives_no_frame(self):
+        wrote = []
+
+        def echild(p, f):
+            raise ChildProcessError()
+
+        def oserr(p, f):
+            raise OSError("x")
+        n = self.B.NO_EXPIRY
+        self.assertEqual(self.B._collect_and_report(7, 55, n, waitpid=echild, write=wrote.append), self.B.SUP_EVIDENCE)
+        self.assertEqual(self.B._collect_and_report(7, 55, n, waitpid=oserr, write=wrote.append), self.B.SUP_EVIDENCE)
+        self.assertEqual(wrote, [])
+
+    def test_invalid_budget_rejected_before_setup_but_none_is_not(self):
+        for bad in (0, -1, float("nan"), float("inf"), True, "x"):
+            self.assertIsNone(self.B._budget_end(bad), repr(bad))          # invalid numeric: rejected (setup error)
+        self.assertIs(self.B._budget_end(None), self.B.NO_EXPIRY)          # None is deliberate, never confused with invalid
+        import inspect
+        src = inspect.getsource(self.B._supervise)
+        self.assertEqual(src.count("_budget_end("), 1)                     # expiry computed once, before any side effect
+        self.assertLess(src.index("_budget_end("), src.index("_set_subreaper()"))
 
 
 if __name__ == "__main__":
