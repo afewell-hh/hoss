@@ -2925,6 +2925,7 @@ class BrokerConnectionHandoff(unittest.TestCase):
                     res, p, i = self.hand()
                     self.cmd(i, letter)
                     if order == "frame_first":
+                        self.cmd(i, b"q")
                         self.assertTrue(self.pump(lambda: res.poisoned is not None))      # frame consumed and rejected first
                         self.assertEqual(res.exit_ok, None)
                         self.cmd(i, b"c")                                                  # zero exit: exact reap would normally credit
