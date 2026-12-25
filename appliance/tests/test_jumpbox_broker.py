@@ -2524,6 +2524,13 @@ class BrokerCollectorIntegration(unittest.TestCase):
 
 
 FRAME = b'{"terminal": true, "clean": true, "remaining_children": 0}\n'
+# single frames whose JSON object repeats a field name; json.loads would silently keep the LAST value
+DUP_FRAMES = {
+    b"D": b'{"terminal": true, "clean": false, "clean": true, "remaining_children": 0}\n',
+    b"E": b'{"terminal": true, "clean": true, "remaining_children": 1, "remaining_children": 0}\n',
+    b"F": b'{"terminal": true, "clean": true, "\\u0063lean": true, "remaining_children": 0}\n',      # decoded-equivalent identical repeat
+    b"G": b'{"terminal": true, "terminal": true, "clean": true, "remaining_children": 0}\n',         # literal identical repeat
+}
 
 
 def _handoff_child(conn, report, close_fds=(), close_socks=(), close_readers=()):
@@ -2581,6 +2588,13 @@ def _handoff_child(conn, report, close_fds=(), close_socks=(), close_readers=())
                     os.write(wfd, FRAME + b"x")
                 elif c == b"b":
                     os.write(wfd, b'{"terminal": true, "clean": false, "remaining_children": 0}\n')
+                elif c == b"P":      # tolerant write: the broker may already have closed its read end (fail-closed registration test)
+                    try:
+                        os.write(wfd, FRAME)
+                    except OSError:
+                        pass
+                elif c in DUP_FRAMES:
+                    os.write(wfd, DUP_FRAMES[c])
         finally:
             os._exit(9)
     os.close(r)
@@ -2604,6 +2618,15 @@ class ReportWireParser(unittest.TestCase):
                 rep, why = B.parse_report(data)
                 self.assertIsNone(rep)
                 self.assertTrue(why)
+
+    def test_duplicate_field_names_rejected_even_when_identical_or_escaped(self):
+        for label, data in (("clean_false_then_true", DUP_FRAMES[b"D"]), ("remaining_1_then_0", DUP_FRAMES[b"E"]),
+                            ("escaped_equivalent", DUP_FRAMES[b"F"]), ("identical_literal", DUP_FRAMES[b"G"])):
+            with self.subTest(label):
+                self.assertEqual(B.parse_report(data), (None, "duplicate_field"))
+        # nested duplicates are rejected too (every object goes through the hook)
+        self.assertEqual(B.parse_report(b'{"a": {"x": 1, "x": 1}}\n'), (None, "duplicate_field"))
+        self.assertEqual(B.parse_report(FRAME)[1], None)                      # the unique-field frame still parses
 
     def test_in_memory_table_tolerates_identical_duplicate_but_wire_does_not(self):
         rs = B.ConnectionReservations(1)
@@ -2887,6 +2910,78 @@ class BrokerConnectionHandoff(unittest.TestCase):
                 a, p2 = self.pair()
                 self.assertEqual(self.b.handoff_connection(a, self.starter([])), (None, "full"))   # the slot is never freed by anything
                 self.assertFalse(self.pump(lambda: self.t.held() == 0, 0.2))
+
+    def test_duplicate_field_frames_over_real_pipe_never_free_even_after_exact_reap(self):
+        for letter in sorted(DUP_FRAMES):
+            with self.subTest(letter):
+                self.new_broker(1)
+                res, p, i = self.hand()
+                self.cmd(i, letter)
+                self.cmd(i, b"c")                                                          # zero exit: exact reap would normally credit
+                self.assertTrue(self.pump(lambda: res.poisoned is not None and self.b.collector.pending() == 0))
+                self.assertEqual((self.t.held(), res.terminal, res.exit_ok), (1, None, None))
+                self.assertEqual(self.b._rmap(), {})
+                self.assertFalse(self.pump(lambda: self.t.held() == 0, 0.2))
+                a, p2 = self.pair()
+                self.assertEqual(self.b.handoff_connection(a, self.starter([])), (None, "full"))
+
+    def test_pipe_nonblocking_failure_closes_both_ends_once_and_is_a_definite_no_child(self):
+        a, p = self.pair()
+        log, fds = [], []
+        real_pipe = os.pipe
+
+        def pipe():
+            r, w = real_pipe()
+            fds.extend((r, w))
+            return r, w
+        with mock.patch.object(B.os, "pipe", side_effect=pipe), mock.patch.object(B.os, "set_blocking", side_effect=OSError("boom")):
+            self.assertEqual(self.b.handoff_connection(a, self.starter(log)), (None, "no_child"))
+            for fd in fds:                                                                 # checked immediately: no reuse in between
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+        self.assertEqual(len(fds), 2)
+        self.assertEqual((log, self.t.held(), a.fileno(), self.b._rmap()), ([], 0, -1, {}))
+        self.assertTrue(self.eof(p))
+        res, _, _ = self.hand()                                                            # capacity restored
+        self.assertEqual(self.t.held(), 1)
+        with mock.patch.object(B.os, "set_blocking", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                B.ReportChannel()                                                          # direct construction propagates, nothing left open
+
+    def test_selector_registration_failure_fails_closed_holds_and_keeps_exact_child_collectable(self):
+        self.new_broker(3)
+        res0, p0, i0 = self.hand()                                                         # independent reservation with a live registration
+        reg_before = self.b.sel.get_map().keys()
+        log, sink = [], []
+        a, p = self.pair()
+        with mock.patch.object(self.b.sel, "register", side_effect=OSError("enomem")):
+            res1, why = self.b.handoff_connection(a, self.starter(log, sink))
+        i1 = len(self.writers) - 1
+        self.assertEqual(why, "ambiguous")                                                 # no retry, never reported as cleanly started
+        self.assertEqual(log, ["spawn"])
+        self.assertEqual(a.fileno(), -1)
+        self.assertEqual(list(self.b._rmap()), [res0])                                     # no stale entry for the failed one
+        self.assertEqual(sink[0].fd, -1)
+        with self.assertRaises(OSError):
+            os.fstat(sink[0].parent_read_fd)                                               # owned read end closed (checked immediately)
+        self.assertEqual(set(self.b.sel.get_map().keys()), set(reg_before))               # nothing unregistered, nothing extra registered
+        self.assertIsNotNone(res1.poisoned)
+        self.assertEqual(self.t.held(), 2)
+        self.cmd(i1, b"P")                                                                 # clean report attempt, then a real zero exit
+        self.cmd(i1, b"c")
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 1))               # exact child collected; res0 still pending
+        for _ in range(5):
+            self.b.poll(0.02)
+        self.assertEqual((self.t.held(), res1.terminal), (2, None))                        # neither freed nor completed
+        self.assertEqual(list(self.b._rmap()), [res0])
+        a3, p3 = self.pair()
+        self.assertIsNone(self.b.handoff_connection(a3, self.starter(log))[1])             # one slot of 3 still free: no false release
+        self.assertEqual(log, ["spawn", "spawn"])
+        a4, p4 = self.pair()
+        self.assertEqual(self.b.handoff_connection(a4, self.starter(log)), (None, "full"))
+        self.cmd(i0, b"R")                                                                 # the unrelated reservation still works end to end
+        self.cmd(i0, b"c")
+        self.assertTrue(self.pump(lambda: self.t.held() == 2 and res0 not in self.b._rmap() and self.b.collector.pending() == 1))
 
     def test_oversized_report_is_rejected_without_unbounded_buffering(self):
         self.new_broker(1)

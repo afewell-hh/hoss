@@ -532,12 +532,29 @@ def parse_report(data):
     if data.count(b"\n") != 1:
         return None, "multiple_frames"
     try:
-        r = json.loads(data[:-1].decode("utf-8"))
+        r = json.loads(data[:-1].decode("utf-8"), object_pairs_hook=_unique_pairs)
+    except _DuplicateField:
+        return None, "duplicate_field"
     except (ValueError, UnicodeDecodeError, RecursionError):
         return None, "bad_message"
     if not isinstance(r, dict):
         return None, "bad_schema"
     return r, None
+
+
+class _DuplicateField(ValueError):
+    pass
+
+
+def _unique_pairs(pairs):
+    """object_pairs_hook: field names are compared AFTER JSON decoding (so escaped equivalents collide); any repeat, even an identical
+    value, is rejected instead of silently keeping the last one."""
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise _DuplicateField("duplicate field")
+        d[k] = v
+    return d
 
 
 class ReportWriter:
@@ -568,9 +585,19 @@ class ReportChannel:
     __slots__ = ("rfd", "writer", "buf")
 
     def __init__(self):
+        self.rfd, self.writer, self.buf = -1, None, b""
         r, w = os.pipe()                 # non-inheritable (close-on-exec) by default
-        os.set_blocking(r, False)
-        self.rfd, self.writer, self.buf = r, ReportWriter(w, r), b""
+        try:
+            self.rfd = r                 # from allocation onwards every owned end is closed exactly once on any failure
+            self.writer = ReportWriter(w, r)
+            os.set_blocking(r, False)
+        except BaseException:
+            try:
+                self.writer.close() if self.writer is not None else os.close(w)
+            except OSError:
+                pass
+            self.close_reader()
+            raise
 
     def close_reader(self):
         fd, self.rfd = self.rfd, -1
@@ -583,6 +610,10 @@ class ReportChannel:
     def close(self):
         self.writer.close()
         self.close_reader()
+
+
+class _ReportBindFailed(Exception):
+    pass
 
 
 class _Child:
@@ -844,7 +875,10 @@ class Broker:
                 return None, "stopped"
             out = self.reserve_supervisor(starter)
             if out[1] is None and chans:
-                self._bind_report(out[0], chans[0])
+                try:
+                    self._bind_report(out[0], chans[0])
+                except _ReportBindFailed:
+                    return out[0], "ambiguous"   # held, poisoned, no report can ever arrive; exact child still collected; no retry
                 bound = True
             return out
         finally:
@@ -1044,13 +1078,24 @@ class Broker:
     def _bind_report(self, res, ch):
         """Bind the receiving end to exactly this reservation (its supervisor handle is res.supervisor). Called only for a started
         reservation; the channel is then owned by the broker until it is dropped."""
-        self._rmap()[res] = ch
         sel = getattr(self, "sel", None)
         if sel is not None:
             try:
                 sel.register(ch.rfd, selectors.EVENT_READ, ("report", res))
-            except (OSError, ValueError, KeyError):
-                pass                         # polling-less contexts still read via the sweep/drain paths
+            except BaseException as e:
+                # FAIL CLOSED: nothing reads this channel, so it could never be judged. Close our owned pipe, record no map entry (nothing
+                # stale), and poison the reservation: it stays held (never failed-as-freed, never completed) and its supervisor child stays
+                # collectable by the exact-pid wait. The selector is NEVER unregistered here (registration did not succeed, and the fd
+                # number may belong to an unrelated entry).
+                ch.close()
+                try:
+                    self.collector.table.channel_eof(res, res.supervisor)
+                except (ValueError, AttributeError):
+                    pass
+                if isinstance(e, (OSError, ValueError, KeyError)):
+                    raise _ReportBindFailed("cannot register the report channel") from e
+                raise
+        self._rmap()[res] = ch
 
     def _report_drop(self, res):
         ch = self._rmap().pop(res, None)
