@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -169,7 +170,8 @@ class InetdFixtureLogic(unittest.TestCase):
     # ---- anchors / copy isolation ----------------------------------------------------------------------------------------------------
     def test_anchors_occur_exactly_once_and_drift_is_refused(self):
         I = self.rt()
-        text = open(os.path.join(I.JB, "hoss_broker.py"), encoding="utf-8").read()
+        with open(os.path.join(I.JB, "hoss_broker.py"), encoding="utf-8") as fh:
+            text = fh.read()
         for a in (I.ANCHOR_STREAM, I.ANCHOR_AUX, I.ANCHOR_RUN):
             self.assertEqual(text.count(a), 1, a)
         for a in (I.ANCHOR_STREAM, I.ANCHOR_AUX, I.ANCHOR_RUN):
@@ -206,7 +208,8 @@ class InetdFixtureLogic(unittest.TestCase):
 
     def test_instrumented_copy_differs_only_by_the_three_guarded_edits(self):
         I = self.rt()
-        orig = open(os.path.join(I.JB, "hoss_broker.py"), encoding="utf-8").read()
+        with open(os.path.join(I.JB, "hoss_broker.py"), encoding="utf-8") as fh:
+            orig = fh.read()
         new = I.instrumented_broker_text()
         compile(new, "hoss_broker.py", "exec")
         back = new.replace(I.RUN_REPLACEMENT, I.ANCHOR_RUN).replace(I.AUX_REPLACEMENT, I.ANCHOR_AUX).replace(I.STREAM_REPLACEMENT, I.ANCHOR_STREAM)
@@ -218,14 +221,16 @@ class InetdFixtureLogic(unittest.TestCase):
             self.assertEqual(new.count(needle), orig.count(needle) + 1, needle)      # added exactly once by the instrumentation
         self.assertNotIn("FRONT_SSHD, pre=", new)
 
-    def test_stream_check_is_adapted_in_the_copy_only(self):
+    def _adapt_env(self):
+        """Loaded instrumented copy + production broker, with a fresh short relay socket path for EVERY build() call."""
         import importlib.util
         import socket
         I = self.rt()
         d = tempfile.mkdtemp(prefix="hossjb-inetd-mod-")
         self.addCleanup(shutil.rmtree, d, True)
         p = os.path.join(d, "inst_broker.py")
-        open(p, "w", encoding="utf-8").write(I.instrumented_broker_text())
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(I.instrumented_broker_text())
 
         def load(name, path):
             spec = importlib.util.spec_from_file_location(name, path)
@@ -233,27 +238,35 @@ class InetdFixtureLogic(unittest.TestCase):
             spec.loader.exec_module(m)
             return m
         inst, prod = load("inetd_inst_broker", p), load("inetd_prod_broker", os.path.join(I.JB, "hoss_broker.py"))
-        socks = []
+        count = [0]
 
         def sk(*a):
             s = socket.socket(*a)
-            socks.append(s)
             self.addCleanup(s.close)
             return s
 
         def build(m, stream):
+            count[0] += 1
             lst = sk(socket.AF_UNIX, socket.SOCK_STREAM)
-            lst.bind(os.path.join(d, "relay-%s.sock" % m.__name__))
+            lst.bind(os.path.join(d, "r%d.sock" % count[0]))                  # unique per invocation: no shared bind path
             lst.listen(1)
             b = m.Broker(None, lambda *a: [], lambda u: True, listener=lst, collector=m.SupervisorCollector(m.ConnectionReservations(1)),
                          stream_listener=stream, stream_starter=lambda *a: None)
             self.addCleanup(b.sel.close)
             return b
+        return socket, d, inst, prod, sk, build
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "real listening-socket attach (SO_ACCEPTCONN) is a Linux case")
+    def test_stream_check_accepts_listening_tcp_in_the_instrumented_copy(self):
+        socket, d, inst, prod, sk, build = self._adapt_env()
         tcp = sk(socket.AF_INET, socket.SOCK_STREAM)
         tcp.bind(("127.0.0.1", 0))
         tcp.listen(1)
         build(inst, tcp)                                                       # accepted by the instrumented copy
+
+    def test_stream_check_is_adapted_in_the_copy_only(self):
+        # negative controls: all refused before any listening-socket probe, so they do not depend on the Linux-only positive attach
+        socket, d, inst, prod, sk, build = self._adapt_env()
         tcp2 = sk(socket.AF_INET, socket.SOCK_STREAM)
         tcp2.bind(("127.0.0.1", 0))
         tcp2.listen(1)
@@ -402,7 +415,11 @@ class InetdFixtureLogic(unittest.TestCase):
             except AssertionError:
                 refused = True
             T._cleanup()
-        return refused, shc, qcc, (json.load(open(evp)) if os.path.exists(evp) else None)
+        ev = None
+        if os.path.exists(evp):
+            with open(evp) as fh:
+                ev = json.load(fh)
+        return refused, shc, qcc, ev
 
     def test_refused_preflight_runs_no_docker_command_and_arms_nothing(self):
         I = self.rt()
