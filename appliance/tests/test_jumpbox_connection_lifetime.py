@@ -1298,8 +1298,18 @@ class LibrarySupervisorHandoff(unittest.TestCase):
         self.assertEqual(ln.get(STEP), "eof")                            # the worker never ran: no message ever arrived
 
     def test_report_write_failure_gives_no_evidence(self):
-        self._held_without_frame(self.B.SUP_REPORT, patch=mock.patch.object(self.B, "_write_report_frame", side_effect=OSError("boom")),
-                                 mode="nochild")
+        # _collect_and_report binds its writer as a DEFAULT PARAMETER at definition time, so patching _write_report_frame has no effect.
+        # Instead wrap the real collection function (saved original, real waits/deadline/SUP_REPORT mapping) and hand it an explicit
+        # writer that fails. The forked supervisor inherits the patched module global; the parent never calls it.
+        orig = self.B._collect_and_report
+
+        def failing_write(*a, **k):
+            raise OSError("boom")
+
+        def wrapper(w, rfd, end, **kw):
+            kw["write"] = failing_write
+            return orig(w, rfd, end, **kw)
+        self._held_without_frame(self.B.SUP_REPORT, patch=mock.patch.object(self.B, "_collect_and_report", wrapper), mode="nochild")
 
     def test_worker_failure_with_complete_cleanup_reports_clean_but_still_holds_the_slot(self):
         self.new_broker(1)

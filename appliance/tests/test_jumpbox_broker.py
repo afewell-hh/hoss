@@ -2915,18 +2915,32 @@ class BrokerConnectionHandoff(unittest.TestCase):
                 self.assertFalse(self.pump(lambda: self.t.held() == 0, 0.2))
 
     def test_duplicate_field_frames_over_real_pipe_never_free_even_after_exact_reap(self):
+        # Two deterministic orders (no timing dependence). The invariant in both: the slot stays held, no terminal credit, no reader left.
+        #   frame_first: the invalid frame is processed BEFORE the exit is permitted, so exit_ok can never be set (stays None).
+        #   exit_first : the exit is collected (collector only) while the frame is still unread, so exit_ok is legitimately True.
         for letter in sorted(DUP_FRAMES):
-            with self.subTest(letter):
-                self.new_broker(1)
-                res, p, i = self.hand()
-                self.cmd(i, letter)
-                self.cmd(i, b"c")                                                          # zero exit: exact reap would normally credit
-                self.assertTrue(self.pump(lambda: res.poisoned is not None and self.b.collector.pending() == 0))
-                self.assertEqual((self.t.held(), res.terminal, res.exit_ok), (1, None, None))
-                self.assertEqual(self.b._rmap(), {})
-                self.assertFalse(self.pump(lambda: self.t.held() == 0, 0.2))
-                a, p2 = self.pair()
-                self.assertEqual(self.b.handoff_connection(a, self.starter([])), (None, "full"))
+            for order in ("frame_first", "exit_first"):
+                with self.subTest(letter=letter, order=order):
+                    self.new_broker(1)
+                    res, p, i = self.hand()
+                    self.cmd(i, letter)
+                    if order == "frame_first":
+                        self.assertTrue(self.pump(lambda: res.poisoned is not None))      # frame consumed and rejected first
+                        self.assertEqual(res.exit_ok, None)
+                        self.cmd(i, b"c")                                                  # zero exit: exact reap would normally credit
+                        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0))
+                        expect_exit = None
+                    else:
+                        self.cmd(i, b"c")
+                        self.wait_pending_zero()                                           # exact wait only: the frame is still unread
+                        self.assertEqual((res.terminal, res.exit_ok, self.t.held()), (None, True, 1))
+                        self.assertTrue(self.pump(lambda: res.poisoned is not None))
+                        expect_exit = True
+                    self.assertEqual((self.t.held(), res.terminal, res.exit_ok), (1, None, expect_exit))
+                    self.assertEqual(self.b._rmap(), {})
+                    self.assertFalse(self.pump(lambda: self.t.held() == 0, 0.2))
+                    a, p2 = self.pair()
+                    self.assertEqual(self.b.handoff_connection(a, self.starter([])), (None, "full"))
 
     def test_pipe_nonblocking_failure_closes_both_ends_once_and_is_a_definite_no_child(self):
         a, p = self.pair()
