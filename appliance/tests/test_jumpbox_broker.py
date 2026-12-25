@@ -2524,5 +2524,183 @@ class BrokerCollectorIntegration(unittest.TestCase):
         self.assertIn("collector.collect_exact(pid)", seg)
 
 
+class BrokerConnectionHandoff(unittest.TestCase):
+    """Broker.handoff_connection (DISABLED hook) on private socketpairs with benign fixture-owned direct children only. The real child
+    exit is collected by the real exact-pid collector; the terminal cleanup REPORT is a simulated event (terminal_report), clearly separate
+    from the real exit. Not SSH runtime, not idle enforcement, not UID attribution, not an overall resource budget."""
+
+    def setUp(self):
+        self.pids, self.writers, self.socks = [], [], []
+        self.addCleanup(self.cleanup)
+        self.t = B.ConnectionReservations(2)
+        self.b = object.__new__(B.Broker)
+        self.b.collector = B.SupervisorCollector(self.t)
+        self.b.children, self.b.aux, self.b._stop = {}, None, False
+
+    def cleanup(self):
+        for w in self.writers:
+            try:
+                os.close(w)
+            except OSError:
+                pass
+        left = drain_owned_children(self.pids, os.waitpid, os.kill, time.monotonic, time.sleep, deadline=3.0, grace=3.0)
+        for s in self.socks:
+            s.close()
+        self.assertEqual(left, [], "fixture children not reaped")
+
+    def pair(self):
+        a, p = socket.socketpair()
+        self.socks += [a, p]
+        p.settimeout(5)
+        return a, p
+
+    def eof(self, peer):
+        try:
+            return peer.recv(1) == b""
+        except socket.timeout:
+            return False
+
+    def starter(self, log):
+        def spawn(res, conn):
+            log.append("spawn")
+            pid, w = _child_on_pipe(inherited=self.writers)   # the forked child inherits conn: its copy is the usable one
+            self.pids.append(pid)
+            self.writers.append(w)
+            return pid
+        return spawn
+
+    def boom(self, log, exc):
+        def spawn(res, conn):
+            log.append("spawn")
+            raise exc
+        return spawn
+
+    def wait_pending_zero(self):
+        end = time.monotonic() + 5
+        while self.b.collector.pending() and time.monotonic() < end:
+            self.b.collector.poll()
+            time.sleep(0.01)
+
+    def test_refusals_close_conn_without_starter_and_survive(self):
+        log = []
+        a, p = self.pair()
+        self.assertIsNone(self.b.handoff_connection(a, self.starter(log))[1])
+        self.assertEqual(a.fileno(), -1)
+        a2, p2 = self.pair()
+        self.assertIsNone(self.b.handoff_connection(a2, self.starter(log))[1])            # capacity 2: second fits
+        a3, p3 = self.pair()
+        self.assertEqual(self.b.handoff_connection(a3, self.starter(log)), (None, "full"))
+        self.assertEqual(log, ["spawn", "spawn"])                                          # never invoked at capacity
+        self.assertEqual(a3.fileno(), -1)
+        self.assertTrue(self.eof(p3))                                                      # refused peer sees EOF under the deadline
+        self.assertEqual(self.t.held(), 2)                                                 # unrelated reservations survive the refusal
+        self.assertEqual(self.b.collector.pending(), 2)
+        self.b._stop = True
+        a4, p4 = self.pair()
+        self.assertEqual(self.b.handoff_connection(a4, self.starter(log)), (None, "stopped"))
+        self.assertEqual(a4.fileno(), -1)
+        self.assertTrue(self.eof(p4))
+        self.b._stop = False
+        self.b._shut = True                                                                # shut down
+        a5, p5 = self.pair()
+        self.assertEqual(self.b.handoff_connection(a5, self.starter(log)), (None, "stopped"))
+        self.assertTrue(self.eof(p5))
+        self.assertEqual(log, ["spawn", "spawn"])
+        self.assertEqual(self.t.held(), 2)
+
+    def test_missing_collector_closes_and_raises(self):
+        self.b.collector = None
+        a, p = self.pair()
+        log = []
+        with self.assertRaises(RuntimeError):
+            self.b.handoff_connection(a, self.starter(log))
+        self.assertEqual(log, [])
+        self.assertEqual(a.fileno(), -1)
+        self.assertTrue(self.eof(p))
+
+    def test_definite_failure_frees_slot_and_closes(self):
+        a, p = self.pair()
+        log = []
+        self.assertEqual(self.b.handoff_connection(a, self.boom(log, B.StartFailedNoChild())), (None, "no_child"))
+        self.assertEqual(a.fileno(), -1)
+        self.assertTrue(self.eof(p))
+        self.assertEqual(self.t.held(), 0)
+
+    def test_ambiguous_failures_hold_without_retry_and_close(self):
+        for exc in (RuntimeError("x"), OSError("y")):
+            a, p = self.pair()
+            log = []
+            res, why = self.b.handoff_connection(a, self.boom(log, exc))
+            self.assertEqual(why, "ambiguous")
+            self.assertEqual(log, ["spawn"])                                               # exactly one attempt: no retry
+            self.assertEqual(a.fileno(), -1)
+            self.assertTrue(self.eof(p))
+            self.assertEqual(self.b.collector.pending(), 0)                                # nothing indexed: nothing could ever free it
+        self.assertEqual(self.t.held(), 2)
+        a, p = self.pair()
+        self.assertEqual(self.b.handoff_connection(a, self.starter([])), (None, "full"))   # held slots keep counting
+        self.assertTrue(self.eof(p))
+
+    def test_propagated_interrupt_closes_socket_and_holds_ambiguous(self):
+        a, p = self.pair()
+        log = []
+        with self.assertRaises(KeyboardInterrupt):
+            self.b.handoff_connection(a, self.boom(log, KeyboardInterrupt()))
+        self.assertEqual(a.fileno(), -1)
+        self.assertTrue(self.eof(p))
+        self.assertEqual(self.t.held(), 1)
+        self.assertEqual(self.b.collector.pending(), 0)
+        self.assertEqual(log, ["spawn"])
+
+    def test_success_leaves_only_child_copy_held_until_clean_evidence_and_reap_then_reuse(self):
+        a, p = self.pair()
+        log = []
+        res, why = self.b.handoff_connection(a, self.starter(log))
+        self.assertIsNone(why)
+        self.assertEqual(a.fileno(), -1)                                                   # the broker's copy is gone
+        p.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            p.recv(1)                                                                      # not EOF: the child's inherited copy is open
+        p.settimeout(5)
+        self.assertEqual(self.t.held(), 1)
+        p.shutdown(socket.SHUT_RDWR)                                                       # peer EOF alone never releases
+        self.b.collector.poll()
+        self.assertEqual(self.t.held(), 1)
+        # SIMULATED report (not a real exit): still held until the exact reap
+        self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))
+        self.assertEqual(self.t.held(), 1)
+        # REAL clean child exit, collected by the exact-pid collector
+        os.write(self.writers[0], b"c")
+        end = time.monotonic() + 5
+        while self.t.held() and time.monotonic() < end:
+            self.b.collector.poll()
+            time.sleep(0.01)
+        self.assertEqual(self.t.held(), 0)
+        self.assertEqual(self.b.collector.pending(), 0)
+        a2, p2 = self.pair()
+        self.assertIsNone(self.b.handoff_connection(a2, self.starter(log))[1])             # slot reusable
+        self.assertEqual(log, ["spawn", "spawn"])
+
+    def test_real_exit_without_clean_report_or_failed_exit_stays_held(self):
+        a, p = self.pair()
+        self.b.handoff_connection(a, self.starter([]))
+        os.write(self.writers[0], b"c")                                                    # real clean exit, but no terminal report
+        self.wait_pending_zero()
+        self.assertEqual(self.t.held(), 1)
+        a2, p2 = self.pair()
+        res2, _ = self.b.handoff_connection(a2, self.starter([]))
+        self.assertFalse(self.t.terminal_report(res2, res2.supervisor, dict(CLEAN)))       # simulated report
+        os.write(self.writers[1], b"f")                                                    # real abnormal exit (3)
+        self.wait_pending_zero()
+        self.assertEqual(self.t.held(), 2)
+
+    def test_source_has_no_wildcard_wait_or_signal_in_handoff(self):
+        with open(SRC) as fh:
+            src = fh.read()
+        seg = src[src.index("    def handoff_connection("):src.index("    def _aux_check(self):")]
+        for forbidden in ("waitpid(", "os.wait", "os.kill", "killpg", ".listen(", ".accept("):
+            self.assertNotIn(forbidden, seg, forbidden)
+
+
 if __name__ == "__main__":
     unittest.main()

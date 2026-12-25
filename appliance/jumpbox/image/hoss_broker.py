@@ -728,6 +728,33 @@ class Broker:
             return pid
         return self.collector.reserve(guarded)
 
+    def handoff_connection(self, conn, spawn):
+        """DISABLED library hook (nothing calls it; no listener, no entrypoint wiring): hand an ALREADY ACCEPTED connection to a trusted
+        supervisor under the global reservation limit. Separate from the relay request socket and from per-identity Admission.
+
+        Ownership: the broker takes ownership of the `conn` socket object on entry and closes ITS OWN copy on every outcome, including a
+        missing collector (RuntimeError), stopped/shut-down broker, full capacity, definite and ambiguous start failures, an exception
+        and success. Nothing is stored: no reservation, collector entry or table keeps the socket (state stays bounded by the collector).
+        Result: same as reserve_supervisor: (res, None) started; (None, 'stopped'); (None, 'full'); (None, 'no_child'); (res, 'ambiguous').
+        * stopped/shut down or at capacity: `spawn` is NEVER invoked and no worker-side resource is allocated (the peer sees EOF).
+        * `spawn(res, conn)` is a trusted starter called synchronously ONLY after the reservation was taken; it may inherit or duplicate
+          `conn` and returns its direct child pid (collected exactly like any supervisor). The child's copy is the only usable one after
+          return. A definite no-child failure is StartFailedNoChild (slot freed); any other failure is ambiguous: the slot stays held, no
+          retry, and an interrupt (BaseException) propagates AFTER the reservation was marked ambiguous and the socket closed.
+        * Release only follows matching clean terminal evidence plus the exact reap of the direct child; peer EOF alone never releases.
+        Shutdown: after shutdown()/stop() no new handoff starts; reservations already held are left for the collector (not forgotten)."""
+        try:
+            if self.collector is None:
+                raise RuntimeError("no supervisor collector configured")
+            if self._stop or getattr(self, "_shut", False):
+                return None, "stopped"
+            return self.reserve_supervisor(lambda res: spawn(res, conn))
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
     def _aux_check(self):
         a = self.aux
         if a is not None and a.returncode is None and a.poll() is not None:
@@ -861,6 +888,7 @@ class Broker:
 
     def shutdown(self, deadline=None):
         """Stop accepting, terminate ONLY owned process groups, escalate, wait for every owned child, then forget them."""
+        self._shut = True               # no further handoff_connection may start a supervisor
         self._stop_aux()
         try:
             self.sel.unregister(self.listener)
