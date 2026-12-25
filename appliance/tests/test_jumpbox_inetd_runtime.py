@@ -483,6 +483,61 @@ def ws_summary(blob):
         return {"status": "refused", "reason": str(e)}, {}
 
 
+# ---- sanitized front-log lifecycle observation (aggregate only; fixed OpenSSH INFO markers; no attribution, no cause) -----------------------
+LOG_TAIL_LINES = 200
+LOG_MAX_BYTES = 65536
+LOG_COUNT_CAP = 9
+# (key, fixed marker). Only the matching of these fixed phrases is used; no captured text from the log is ever kept.
+LOG_MARKERS = (
+    ("auth_accepted", re.compile(r"\bAccepted (publickey|key|password) for ")),
+    ("auth_failed", re.compile(r"\b(Failed (publickey|password|none)|Connection closed by authenticating user|Invalid user |"
+                               r"Timeout before authentication)\b")),
+    ("session_start", re.compile(r"\b(Starting session|session opened for user)\b")),
+    ("session_close", re.compile(r"\b(session closed for user|Close session)\b")),
+    ("disconnect", re.compile(r"\b(Received disconnect from|Disconnected from|Connection closed by|Connection reset by)\b")),
+    ("error_seen", re.compile(r"(^|[\s:])error:")),
+    ("fatal_seen", re.compile(r"(^|[\s:])fatal:")),
+)
+LOG_KEYS = tuple(k for k, _ in LOG_MARKERS)
+
+
+def log_summary(blob):
+    """Sanitized aggregate of the front's recent log. Pure; never raises; never returns any text taken from the input.
+    status: ok | unavailable (blob None) | empty | unrecognized (non-empty but no fixed marker) | collect_error (unusable input).
+    Counts are capped small integers; `truncated` is True when the bounded read may have cut the log; `noise` is a bucket of lines that
+    matched no marker. A missing marker means NOT OBSERVED (e.g. session start is not logged at the default level), never 'did not happen'."""
+    if blob is None:
+        return {"status": "unavailable"}
+    try:
+        if not isinstance(blob, (bytes, bytearray)):
+            return {"status": "collect_error"}
+        truncated = len(blob) > LOG_MAX_BYTES
+        data = bytes(blob[-LOG_MAX_BYTES:]) if truncated else bytes(blob)
+        text = data.decode("utf-8", "replace")
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        if not lines:
+            return {"status": "empty", "truncated": truncated}
+        if len(lines) >= LOG_TAIL_LINES:
+            truncated = True
+        counts = {k: 0 for k in LOG_KEYS}
+        unmatched = 0
+        for ln in lines:
+            hit = False
+            for k, rx in LOG_MARKERS:
+                if rx.search(ln):
+                    counts[k] += 1
+                    hit = True
+            if not hit:
+                unmatched += 1
+        out = {"status": "ok" if any(counts.values()) else "unrecognized", "truncated": truncated}
+        for k in LOG_KEYS:
+            out[k] = min(counts[k], LOG_COUNT_CAP)
+        out["noise"] = "none" if unmatched == 0 else "some" if unmatched <= 20 else "many"
+        return out
+    except Exception:
+        return {"status": "collect_error"}
+
+
 def categorize(r):
     """One strict diagnostic record (the last state of one connection) -> ONE fixed category. Pure; priority is top to bottom."""
     pz = r["pz"]
@@ -630,8 +685,21 @@ class InetdRuntime(L.LimitsRuntime):
         except Exception:
             return {"status": "collect_error"}
 
+    def _log_blob(self):
+        """Bounded tail of the front's docker log (the worker inherits stderr; sshd -e). Raw bytes stay in memory: only log_summary output is kept."""
+        r = F.sh("docker", "logs", "--tail", str(LOG_TAIL_LINES), type(self).front, timeout=30)
+        return (r.stderr + r.stdout)[-(LOG_MAX_BYTES + 1):] if r.returncode == 0 else None
+
+    def _log(self):
+        """Sanitized lifecycle summary for the receipt; never raises, never contains raw log text."""
+        try:
+            return log_summary(self._log_blob())
+        except Exception:
+            return {"status": "collect_error"}
+
     def _fail(self, reason, msg):
         type(self).ev["inetd"] = {"ok": False, "reason": reason, "diag": self._diag()}
+        type(self).ev["front_log"] = self._log()                   # sibling key: existing inetd evidence shape is unchanged
         self.fail(msg)                                              # fixed text only
 
     def test_inetd_compatibility(self):
@@ -641,6 +709,8 @@ class InetdRuntime(L.LimitsRuntime):
             e = type(self).ev.get("inetd")
             if isinstance(e, dict) and "diag" not in e:             # failure that did not go through _fail: still keep the observation
                 e["diag"] = self._diag()
+            if "front_log" not in type(self).ev:
+                type(self).ev["front_log"] = self._log()
             raise
 
     def _case(self):
@@ -680,6 +750,7 @@ class InetdRuntime(L.LimitsRuntime):
         cls.ev["inetd"] = {"ok": True, "sessions": {"readiness": "op2", "second": "op1"}, "cycles": done,
                            "reservation_held_at_starter": True, "clean_release_and_collection": True, "restart": False,
                            "diag": self._diag()}
+        cls.ev["front_log"] = self._log()
 
 
 # Only the compatibility test belongs to this class: disable every inherited case here (parents are untouched).

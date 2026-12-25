@@ -661,6 +661,104 @@ class InetdFixtureLogic(unittest.TestCase):
         inst._diag_blob = lambda: (_ for _ in ()).throw(OSError("x"))
         self.assertEqual(inst._diag(), {"status": "collect_error"})
 
+    # ---- sanitized front-log lifecycle summary (Docker-free; synthetic inputs only) ---------------------------------------------------------
+    SECRETISH = ("SECRETKEY", "10.9.8.7", "op2", "ssh-ed25519 AAAAKEY", "id -un", "SHA256:abcdef")
+
+    def assertSanitized(self, s):
+        import json
+        blob = json.dumps(s)
+        for x in self.SECRETISH:
+            self.assertNotIn(x, blob)
+        for k, v in s.items():
+            self.assertIsInstance(v, (str, int, bool))
+            if isinstance(v, str):
+                self.assertIn(v, ("ok", "unavailable", "empty", "unrecognized", "collect_error", "none", "some", "many"))
+
+    def test_log_summary_normal_session(self):
+        I = self.rt()
+        log = (b"Accepted publickey for op2 from 10.9.8.7 port 4242 ssh2: ED25519 SHA256:abcdef\n"
+               b"Received disconnect from 10.9.8.7 port 4242:11: disconnected by user\n"
+               b"Disconnected from user op2 10.9.8.7 port 4242\n")
+        s = I.log_summary(log)
+        self.assertEqual((s["status"], s["auth_accepted"], s["disconnect"], s["error_seen"], s["fatal_seen"], s["session_start"]),
+                         ("ok", 1, 2, 0, 0, 0))
+        self.assertIs(s["truncated"], False)
+        self.assertEqual(s["noise"], "none")
+        self.assertSanitized(s)
+
+    def test_log_summary_error_and_fatal_and_noise(self):
+        I = self.rt()
+        log = (b"random SECRETKEY noise line\nsshd: error: kex_exchange_identification: read: Connection reset\n"
+               b"fatal: no matching host key SECRETKEY\nsession closed for user op2\n")
+        s = I.log_summary(log)
+        self.assertEqual((s["error_seen"], s["fatal_seen"], s["session_close"], s["noise"]), (1, 1, 1, "some"))
+        self.assertSanitized(s)
+
+    def test_log_summary_unavailable_empty_unrecognized_malformed(self):
+        I = self.rt()
+        self.assertEqual(I.log_summary(None), {"status": "unavailable"})
+        self.assertEqual(I.log_summary(b"\n  \n"), {"status": "empty", "truncated": False})
+        u = I.log_summary(b"totally SECRETKEY unknown 10.9.8.7\n" * 3)
+        self.assertEqual((u["status"], u["noise"], u["auth_accepted"]), ("unrecognized", "some", 0))
+        self.assertSanitized(u)
+        for bad in ("text-not-bytes", 42, ["x"]):
+            self.assertEqual(I.log_summary(bad), {"status": "collect_error"})
+        b = I.log_summary(b"\xff\xfe\x00Accepted publickey for \xff\n")      # invalid utf-8 still parses; nothing echoed
+        self.assertEqual(b["auth_accepted"], 1)
+        self.assertSanitized(b)
+
+    def test_log_summary_truncation_and_caps(self):
+        I = self.rt()
+        big = b"Accepted publickey for x from y\n" * (I.LOG_TAIL_LINES + 5)
+        s = I.log_summary(big)
+        self.assertIs(s["truncated"], True)
+        self.assertEqual(s["auth_accepted"], I.LOG_COUNT_CAP)
+        huge = b"x" * (I.LOG_MAX_BYTES + 100) + b"\nfatal: z\n"
+        h = I.log_summary(huge)
+        self.assertIs(h["truncated"], True)
+        self.assertEqual(h["fatal_seen"], 1)                                 # the newest bytes are the ones kept
+        many = I.log_summary(b"noise\n" * 50 + b"Accepted key for a\n")
+        self.assertEqual(many["noise"], "many")
+
+    def test_front_log_collection_error_is_fixed_and_never_changes_outcome(self):
+        I = self.rt()
+        T = type("T", (I.InetdRuntime,), {})
+        T.ev = {}
+        inst = T("test_inetd_compatibility")
+        inst._log_blob = lambda: (_ for _ in ()).throw(OSError("SECRETKEY /var/run/x"))
+        self.assertEqual(inst._log(), {"status": "collect_error"})
+        inst._log_blob = lambda: b"Accepted publickey for op2 from 10.9.8.7\n"
+        self.assertEqual(inst._log()["auth_accepted"], 1)
+        # failing path: receipt keeps the existing inetd shape, adds the sibling summary, and still fails with the same fixed text
+        inst._diag_blob = lambda: None
+        inst._ws_blob = lambda: None
+        inst._started_at = lambda: None
+        with self.assertRaises(AssertionError):
+            inst.test_inetd_compatibility()
+        self.assertEqual(T.ev["inetd"], {"ok": False, "reason": "front_not_running", "diag": {"status": "absent"}})
+        self.assertEqual(T.ev["front_log"]["status"], "ok")
+        self.assertSanitized(T.ev["front_log"])
+
+    def test_front_log_collected_even_after_successful_readiness_failure(self):
+        I = self.rt()
+        T = type("T", (I.InetdRuntime,), {})
+        T.ev = {}
+        inst = T("test_inetd_compatibility")
+        inst._log_blob = lambda: b"Disconnected from user op2 10.9.8.7 port 1\n"
+        inst._diag_blob = lambda: None
+        inst._ws_blob = lambda: None
+        inst._started_at = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        with self.assertRaises(RuntimeError):
+            inst.test_inetd_compatibility()
+        self.assertEqual(T.ev["front_log"]["disconnect"], 1)
+
+    def test_front_log_collection_source_is_bounded_and_read_only(self):
+        s = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_jumpbox_inetd_runtime.py")).read()
+        body = s[s.index("def _log_blob"):s.index("def _log(self)")]
+        self.assertIn('"docker", "logs", "--tail"', body)
+        self.assertIn("timeout=30", body)
+        self.assertIn("LOG_MAX_BYTES", body)
+
     # ---- direct-worker wait-status observation (fourth guarded edit; Docker-free, no real child) -----------------------------------------------
     @staticmethod
     def wrec(n=1, bin="one", **kw):
