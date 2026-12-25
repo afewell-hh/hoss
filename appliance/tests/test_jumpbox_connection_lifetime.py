@@ -1567,16 +1567,19 @@ class DualResultReceiptPrototype(LibrarySupervisorHandoff):
         # the owned supervisor is killed while the descendant lives: abnormal status, and no frame was ever written
         res, sup, g, p, ev = self.start("exact")
 
-        def gone():                                                  # absent or an unreaped zombie: no longer running
-            try:
-                return open(f"/proc/{g}/stat").read().rsplit(")", 1)[1].split()[0] == "Z"
-            except (OSError, IndexError):
-                return True
+        # Stable lifetime handle: the descendant is held (cannot exit before "release"), so a pidfd opened now, and verified to still be the
+        # supervisor's adopted child, refers to exactly that process for its whole life. No numeric PID is used to signal or observe it.
+        pfd = os.pidfd_open(g)
+        self.addCleanup(os.close, pfd)                               # registered first => runs last (after force_stop)
+        self.assertEqual(self.ppid(g), sup, "pidfd does not refer to the owned adopted descendant")
 
-        def force_stop():                                            # failure-path cleanup of ONLY the owned fixture descendant
+        def gone():                                                  # pidfd turns readable when the process terminates (even if unreaped)
+            return bool(select.select([pfd], [], [], 0)[0])
+
+        def force_stop():                                            # failure-path cleanup of ONLY the owned fixture descendant, via the handle
             if not gone():
                 try:
-                    os.kill(g, signal.SIGKILL)
+                    signal.pidfd_send_signal(pfd, signal.SIGKILL)
                 except OSError:
                     pass
         self.addCleanup(force_stop)
