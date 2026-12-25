@@ -2694,6 +2694,121 @@ class BrokerConnectionHandoff(unittest.TestCase):
         self.wait_pending_zero()
         self.assertEqual(self.t.held(), 2)
 
+    # -- bounded shutdown collection of supervisors (disabled path). Real exit = fixture child's actual exit collected by the real exact-pid
+    # collector; the clean terminal report is ALWAYS simulated (terminal_report) and never inferred from EOF or exit. UNRUN by the agent.
+    def shut_ready(self, reap_orphans=False):
+        b = self.b
+        b.pending, b._pst, b.reap_orphans, b.grace = {}, {}, reap_orphans, 0.1
+        b.sel, b.listener = mock.Mock(), mock.Mock()
+        return b
+
+    def hand(self):
+        a, p = self.pair()
+        res, why = self.b.handoff_connection(a, self.starter([]))
+        self.assertIsNone(why)
+        return res, p
+
+    def test_shutdown_drains_real_exit_with_simulated_clean_report_without_relays(self):
+        b = self.shut_ready()
+        res, p = self.hand()
+        p.shutdown(socket.SHUT_RDWR)                                       # peer EOF: no credit
+        self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))   # SIMULATED report
+        os.write(self.writers[0], b"c")                                    # REAL clean exit of the fixture child
+        t0 = time.monotonic()
+        b.shutdown(deadline=0.5)
+        self.assertLess(time.monotonic() - t0, 2.5)
+        self.assertEqual((self.b.collector.pending(), self.t.held()), (0, 0))
+
+    def test_shutdown_real_exit_without_report_stays_held_and_nothing_synthesised(self):
+        b = self.shut_ready()
+        res, p = self.hand()
+        p.shutdown(socket.SHUT_RDWR)                                       # EOF alone is never evidence
+        os.write(self.writers[0], b"c")
+        b.shutdown(deadline=0.5)
+        self.assertEqual((b.collector.pending(), self.t.held()), (0, 1))   # collected, but no report: held
+        self.assertIsNone(res.terminal)
+
+    def test_shutdown_running_child_times_out_indexed_then_later_collected(self):
+        b = self.shut_ready()
+        res, p = self.hand()
+        self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))   # SIMULATED
+        t0 = time.monotonic()
+        b.shutdown(deadline=0.3)
+        self.assertLess(time.monotonic() - t0, 2.0)                        # one budget, no fresh deadline, no signal
+        self.assertEqual((b.collector.pending(), self.t.held()), (1, 1))   # still indexed for later collection
+        os.kill(self.pids[0], 0)                                           # never signalled: still alive
+        os.write(self.writers[0], b"c")
+        self.wait_pending_zero()
+        self.assertEqual((b.collector.pending(), self.t.held()), (0, 0))
+
+    def test_shutdown_does_not_spin_on_held_only_slots(self):
+        b = self.shut_ready()
+        a, p = self.pair()
+        self.assertEqual(b.handoff_connection(a, self.boom([], RuntimeError("x")))[1], "ambiguous")
+        t0 = time.monotonic()
+        with mock.patch.object(B.time, "sleep", side_effect=AssertionError("loop entered for a held-only slot")):
+            b.shutdown(deadline=5)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(self.t.held(), 1)
+
+    def test_shutdown_default_without_collector_unchanged(self):
+        b = self.shut_ready()
+        b.collector = None
+        with mock.patch.object(B.os, "waitpid", side_effect=AssertionError), mock.patch.object(B.os, "waitid", side_effect=AssertionError):
+            b.shutdown(deadline=0.2)
+
+    def test_relay_finishing_first_then_supervisor_only_drain_skips_orphans(self):
+        b = self.shut_ready(reap_orphans=True)
+        res, p = self.hand()
+        self.assertFalse(self.t.terminal_report(res, res.supervisor, dict(CLEAN)))   # SIMULATED
+        relay = 999991
+        b.children[relay] = mock.Mock(pid=relay, term_at=None, killed=True)
+        b.cancel = mock.Mock()
+        b._reap_owned = lambda pid, rec: b.children.pop(pid, None)
+        passes, peeks = [], []
+        orig = b._reap
+        b._reap = lambda orphans=True: (passes.append(orphans), orig(orphans=orphans))[1]
+
+        def waitid(idtype, _id, opts):
+            if idtype == os.P_ALL:
+                peeks.append(len(passes))
+                return None
+            if _id == relay:
+                os.write(self.writers[0], b"c")                           # supervisor really exits after the relay finished
+                return mock.Mock(si_pid=relay)
+            raise AssertionError("unexpected waitid")
+        with mock.patch.object(B.os, "waitid", waitid), mock.patch.object(B.os, "killpg", side_effect=AssertionError("signal")):
+            b.shutdown(deadline=2)
+        self.assertEqual(passes[0], True)
+        self.assertTrue(all(x is False for x in passes[1:]))
+        self.assertEqual(peeks, [1])                                       # orphan peek only in the relay pass
+        self.assertEqual((b.children, b.collector.pending(), self.t.held()), ({}, 0, 0))
+
+    def test_ownership_conflicts_block_every_wait_poll_signal_and_credit(self):
+        b = self.shut_ready()
+        res, why = b.reserve_supervisor(lambda r: 5555)                    # supervisor claim on 5555 (no real child: fixture is mocked)
+        self.assertIsNone(why)
+        b.children[5555] = mock.Mock(pid=5555, term_at=None, killed=False)   # overlapping relay claim
+        b.aux = mock.Mock(pid=5555, returncode=None)                       # and an aux claim
+        b.cancel = mock.Mock()
+        b._killpg = mock.Mock()
+        boom = AssertionError("touched a conflicting pid")
+        with mock.patch.object(B.os, "waitpid", side_effect=boom), mock.patch.object(B.os, "waitid", side_effect=boom), \
+                mock.patch.object(B.os, "killpg", side_effect=boom), mock.patch.object(B.os, "kill", side_effect=boom), \
+                mock.patch.object(B.sys, "stderr"):
+            b.shutdown(deadline=0.3)
+        b.cancel.assert_not_called()
+        b._killpg.assert_not_called()
+        b.aux.poll.assert_not_called()
+        self.assertEqual((b.collector.pending(), self.t.held()), (1, 1))   # untouched, uncredited
+
+    def test_shutdown_never_signals_supervisors_in_source(self):
+        with open(SRC) as fh:
+            src = fh.read()
+        seg = src[src.index("    def shutdown(self, deadline=None):"):src.index("# -- client helper")]
+        for forbidden in ("os.kill(", "collector.kill", "sup.kill", "waitpid(-1", "os.wait("):
+            self.assertNotIn(forbidden, seg, forbidden)
+
     def test_source_has_no_wildcard_wait_or_signal_in_handoff(self):
         with open(SRC) as fh:
             src = fh.read()

@@ -689,9 +689,11 @@ class Broker:
             except (KeyError, ValueError):
                 pass
 
-    def _escalate(self):
+    def _escalate(self, skip=()):
         now = time.monotonic()
         for rec in self.children.values():
+            if rec.pid in skip:
+                continue            # conflicting ownership: never signalled
             if rec.term_at is not None and not rec.killed and now - rec.term_at >= self.grace:
                 rec.killed = True
                 self._killpg(rec, signal.SIGKILL)
@@ -802,7 +804,7 @@ class Broker:
             cand.add(self.aux.pid)
         return {p for p in cand if self._claimants(p) > 1}
 
-    def _reap(self):
+    def _reap(self, orphans=True):
         conflicts = self._conflicts()
         if conflicts:
             sys.stderr.write("hoss-broker: ambiguous child ownership; not waiting on it\n")
@@ -822,7 +824,7 @@ class Broker:
         if self.collector is not None:   # supervisors: exact-pid nonblocking collection, also when orphan cleanup is disabled
             self.collector.begin_pass()
             self.collector.poll(conflicts)
-        if self.reap_orphans:           # PID 1 duty: reap re-parented orphans; owned leaders are never reaped before group cleanup
+        if self.reap_orphans and orphans:   # PID 1 duty: reap re-parented orphans; owned leaders are never reaped before group cleanup
             while True:
                 try:
                     r = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)   # peek only: nothing is reaped here
@@ -889,7 +891,11 @@ class Broker:
     def shutdown(self, deadline=None):
         """Stop accepting, terminate ONLY owned process groups, escalate, wait for every owned child, then forget them."""
         self._shut = True               # no further handoff_connection may start a supervisor
-        self._stop_aux()
+        conflicts = self._conflicts()
+        if conflicts:
+            sys.stderr.write("hoss-broker: ambiguous child ownership; not signalling or waiting on it\n")
+        if self.aux is None or self.aux.pid not in conflicts:
+            self._stop_aux()
         try:
             self.sel.unregister(self.listener)
         except (KeyError, ValueError):
@@ -898,18 +904,32 @@ class Broker:
         for conn in list(self.pending):
             _close_all(self._drop_pending(conn))
             conn.close()
+        conflicts = self._conflicts()
         for rec in list(self.children.values()):
-            self.cancel(rec)
+            if rec.pid not in conflicts:
+                self.cancel(rec)
         end = time.monotonic() + (deadline if deadline is not None else self.grace + 5)
-        while self.children and time.monotonic() < end:
-            self._escalate()
-            self._reap()
+        # One monotonic budget for relays AND supervisors. Supervisors are only collected (exact-pid nonblocking wait via the collector),
+        # never signalled; held-only slots (no live wait entry) are not work, so they never keep this loop spinning.
+        while time.monotonic() < end:
+            conflicts = self._conflicts()
+            relays = bool(self.children)
+            if not relays and not self._sup_eligible(conflicts):
+                break
+            self._escalate(conflicts)
+            self._reap(orphans=relays)       # supervisor-only drain never broadens orphan processing
             time.sleep(0.02)
+        conflicts = self._conflicts()
         for rec in list(self.children.values()):    # last resort
-            self._killpg(rec, signal.SIGKILL)
+            if rec.pid not in conflicts:
+                self._killpg(rec, signal.SIGKILL)
         while self.children and time.monotonic() < end + 2:
             self._reap()
             time.sleep(0.02)
+
+    def _sup_eligible(self, conflicts):
+        """True while some indexed supervisor wait entry has no conflicting claim (a lookup only)."""
+        return self.collector is not None and any(p not in conflicts for p in self.collector.pids())
 
 
 # -- client helper (used by tests and by the future front ForceCommand helper) ----------------------------------------------------
