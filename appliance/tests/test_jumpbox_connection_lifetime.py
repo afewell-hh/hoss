@@ -2220,6 +2220,75 @@ class StreamIntakeThroughPoll(unittest.TestCase):
         self.assertEqual(self.b.collector.pids(), [])
         self.assertLess(time.monotonic(), deadline)
 
+    def test_disabled_inet_candidate_attach_through_real_poll_and_supervisor(self):
+        """The unmodified DISABLED _candidate_stream_attach_inet on an ephemeral 127.0.0.1 listener, behind the real Broker.poll(), real
+        SupervisorCollector and the benign real worker, cap one. One monotonic deadline below GRAND_LIFETIME bounds the whole test.
+        FIXTURE proof only: no SSH, no external connection, no production wiring."""
+        deadline = time.monotonic() + GRAND_LIFETIME - 8
+        left = lambda: max(0.05, deadline - time.monotonic())
+        table = self.table = self.B.ConnectionReservations(1)
+        self.relay = self.lsock("relay")
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socks.append(tcp)                                   # registered for owned cleanup before any fallible step
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen(4)
+        tcp.settimeout(2.5)
+        self.b = self.B.Broker("unused", None, None, listener=self.relay, collector=self.B.SupervisorCollector(table))
+        self.brokers.append(self.b)
+        self.b._candidate_stream_attach_inet(tcp, self.starter("ok"))
+        self.assertIs(self.b._stream, tcp)
+        addr = tcp.getsockname()
+        self.assertEqual(addr[0], "127.0.0.1")
+
+        def inet_peer():
+            c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.peers.append(c)
+            c.settimeout(min(STEP, left()))                      # bounded connect
+            c.connect(addr)
+            return c
+        # first peer: held at starter entry, live descendant handshake
+        c1 = inet_peer()
+        ln1 = Lines(c1.fileno())
+        self.assertTrue(self.pump(lambda: len(self.calls) == 1, left()), "no handoff")
+        self.assertEqual(self.calls, [1])
+        m1, m2 = ln1.get(left()), ln1.get(left())
+        self.assertIsInstance(m1, dict, m1)
+        self.assertIsInstance(m2, dict, m2)
+        self.assertIn("gpid", m2)
+        self.assertEqual(table.held(), 1)
+        # second peer while held: closed (EOF) without a second start
+        c2 = inet_peer()
+        ln2 = Lines(c2.fileno())
+        self.assertTrue(self.pump(lambda: ln2.get(0.05) == "eof", left()), "second peer not closed")
+        self.assertEqual(self.calls, [1])
+        self.assertEqual(table.held(), 1)
+        self.assertEqual(self.b.collector.pending(), 1)
+        # release via the existing protocol: clean collection, drained report channel, slot freed
+        c1.sendall(b"release\n")
+        self.assertTrue(self.pump(lambda: table.held() == 0, left()), "slot never freed")
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0 and len(self.b._rmap()) == 0, left()),
+                        "supervisor not collected / report not drained")
+        # another successful handoff and clean release
+        c3 = inet_peer()
+        ln3 = Lines(c3.fileno())
+        self.assertTrue(self.pump(lambda: len(self.calls) == 2, left()), "reuse after evidence failed")
+        self.assertEqual(self.calls, [1, 1])
+        self.assertIsInstance(ln3.get(left()), dict)
+        self.assertIn("gpid", ln3.get(left()))
+        c3.sendall(b"release\n")
+        self.assertTrue(self.pump(lambda: table.held() == 0, left()), "second slot never freed")
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0 and len(self.b._rmap()) == 0, left()))
+        self.assertEqual(self.b.collector.pids(), [])
+        # stop: nothing further starts; the caller-owned listener stays open with its original timeout restored
+        c4 = inet_peer()
+        self.b.stop()
+        self.assertTrue(self.pump(lambda: self.b._stream is None, left()), "intake not detached after stop")
+        self.assertEqual(self.calls, [1, 1])
+        self.assertNotEqual(tcp.fileno(), -1)
+        self.assertEqual(tcp.gettimeout(), 2.5)
+        self.assertEqual(table.held(), 0)
+        self.assertLess(time.monotonic(), deadline)
+
     def test_at_most_one_accept_per_poll(self):
         self.mk(2)
         self.connect(), self.connect()
