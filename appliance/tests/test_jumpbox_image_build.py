@@ -253,7 +253,8 @@ class InetdFixtureLogic(unittest.TestCase):
             lst.bind(os.path.join(d, "r%d.sock" % count[0]))                  # unique per invocation: no shared bind path
             lst.listen(1)
             b = m.Broker(None, lambda *a: [], lambda u: True, listener=lst, collector=m.SupervisorCollector(m.ConnectionReservations(1)),
-                         stream_listener=stream, stream_starter=lambda *a: None)
+                         stream_listener=stream,
+                         stream_starter=(lambda *a: None) if stream is not None else None)
             self.addCleanup(b.sel.close)
             return b
         return socket, d, inst, prod, sk, build
@@ -324,6 +325,8 @@ class InetdFixtureLogic(unittest.TestCase):
         tcp.listen(1)
         with self.assertRaises(TypeError):
             build(prod, tcp)                                                   # ordinary constructor: AF_UNIX only
+        with self.assertRaises(TypeError):
+            build(inst, tcp)                                                   # same for the instrumented module
         b = build(prod, None)
         with self.assertRaises(TypeError):
             b._stream_attach(tcp, lambda *a: None)                             # private AF_UNIX path unchanged
