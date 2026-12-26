@@ -1135,6 +1135,125 @@ class OrphanReapOrdering(unittest.TestCase):
         self.assertEqual(kinds, ["waitpid", "killpg", "waitpid", "finish"])
 
 
+class RelayStatusLoss(unittest.TestCase):
+    """Loss of the exact relay wait status (ChildProcessError) fails closed. Mocked os.waitid/os.waitpid/os.killpg only: no real signals,
+    children or PID churn. Exact success / nonzero statuses are controls."""
+
+    class R:
+        def __init__(self, pid): self.si_pid = pid
+
+    def make(self, pids=(501,), others=()):
+        b = object.__new__(B.Broker)
+        b.children, b.aux, b._stop, b.reap_orphans, b.collector = {}, None, False, True, None
+        b.sel, b.adm, b.grace = mock.Mock(), mock.Mock(), 3.0
+        b._aux_check = lambda: None
+        b._reply = mock.Mock()
+        self.recs = {}
+        for pid in list(pids) + list(others):
+            rec = mock.Mock(pid=pid, uid=20001, term_at=None, killed=False)
+            self.recs[pid] = rec
+            b.children[pid] = rec
+        return b
+
+    def run_reap(self, b, peek_exact=None, peek_all=None, wp_err=(), wid_err=(), st=None):
+        """peek_exact: pids whose P_PID peek reports exit; wid_err: pids whose P_PID peek raises; wp_err: pids whose waitpid raises."""
+        self.waits, self.sigs = [], []
+
+        def waitid(idtype, _id, opts):
+            if idtype == os.P_PID:
+                self.waits.append(("waitid", _id))
+                if _id in wid_err:
+                    raise ChildProcessError
+                return self.R(_id) if _id in (peek_exact or ()) else None
+            self.waits.append(("waitid_all",))
+            return self.R(peek_all) if peek_all else None
+
+        def waitpid(pid, opts):
+            self.waits.append(("waitpid", pid))
+            if pid in wp_err:
+                raise ChildProcessError
+            return pid, (st if st is not None else 0)
+        with mock.patch.object(B.os, "waitid", waitid), mock.patch.object(B.os, "waitpid", waitpid), \
+                mock.patch.object(B.os, "killpg", lambda pid, sig: self.sigs.append((pid, sig))):
+            b._reap()
+
+    def assert_lost(self, b, pid):
+        rec = self.recs[pid]
+        self.assertNotIn(pid, b.children)
+        b.adm.release.assert_not_called()
+        for c in b._reply.call_args_list:
+            self.assertNotIn("exit", c[0][1])          # never claims an exit status (no success)
+        rec.conn.close.assert_called()
+        self.assertNotEqual(rec.proc.returncode, None)  # Popen can never wait on a reused pid
+        self.assertTrue(b._stop)
+
+    def test_peek_loss_fails_closed(self):
+        b = self.make()
+        self.run_reap(b, wid_err={501})
+        self.assert_lost(b, 501)
+        self.assertEqual([w for w in self.waits if w[0] == "waitpid"], [])
+        self.assertEqual(self.sigs, [])
+
+    def test_wait_loss_after_valid_peek_fails_closed_group_cleanup_expected(self):
+        b = self.make()
+        self.run_reap(b, peek_exact={501}, wp_err={501})
+        self.assert_lost(b, 501)
+        self.assertEqual(self.sigs, [(501, B.signal.SIGKILL)])      # group cleanup before the exact wait is expected after a valid peek
+        self.assertEqual([w for w in self.waits if w[0] == "waitpid"], [("waitpid", 501)])   # exactly one wait, none afterwards
+
+    def test_no_generic_wait_in_same_pass_after_peek_loss(self):
+        b = self.make()
+        self.run_reap(b, wid_err={501}, peek_all=501)
+        self.assert_lost(b, 501)
+        self.assertEqual([w for w in self.waits if w[0] == "waitpid"], [])
+        self.assertEqual(self.sigs, [])
+
+    def test_no_generic_wait_in_same_pass_after_wait_loss_via_all_peek(self):
+        b = self.make()
+        self.run_reap(b, peek_all=501, wp_err={501})
+        self.assert_lost(b, 501)
+        self.assertEqual([w for w in self.waits if w[0] == "waitpid"], [("waitpid", 501)])
+        self.assertEqual(self.sigs, [(501, B.signal.SIGKILL)])
+
+    def test_other_children_still_collected_exactly(self):
+        b = self.make(pids=(501,), others=(502,))
+        b._finish = mock.Mock()
+        self.run_reap(b, peek_exact={502}, wid_err={501}, st=7 << 8)
+        self.assert_lost(b, 501)
+        b._finish.assert_called_once_with(self.recs[502], 7 << 8)
+        self.assertNotIn(("waitpid", 501), self.waits)
+
+    def test_no_permanent_blacklist_next_pass_is_fresh(self):
+        b = self.make()
+        self.run_reap(b, wid_err={501})
+        self.assertNotIn(501, b.children)
+        self.run_reap(b, peek_all=501)                 # a later pass's fresh peek of the number is unowned orphan evidence
+        self.assertIn(("waitpid", 501), self.waits)
+
+    def test_shutdown_after_loss_makes_no_wait_or_signal_for_lost_identity(self):
+        b = self.make()
+        self.run_reap(b, wid_err={501})
+        self.assert_lost(b, 501)
+        b.listener, b.pending, b.grace = mock.Mock(), {}, 0.0
+        b._stop_aux = lambda: None
+        b._stream_detach = lambda: None
+        b._conflicts = lambda: set()
+        self.waits.clear(); self.sigs.clear()
+        with mock.patch.object(B.os, "waitid", side_effect=AssertionError("no wait")), \
+                mock.patch.object(B.os, "waitpid", side_effect=AssertionError("no wait")), \
+                mock.patch.object(B.os, "killpg", side_effect=AssertionError("no signal")):
+            b.shutdown(deadline=0.05)
+        b.adm.release.assert_not_called()
+
+    def test_controls_exact_success_and_nonzero_release_and_reply(self):
+        for status, code in ((0, 0), (7 << 8, 7)):
+            b = self.make()
+            self.run_reap(b, peek_exact={501}, st=status)
+            b.adm.release.assert_called_once_with(20001, self.recs[501].token)
+            b._reply.assert_called_once_with(self.recs[501].conn, {"exit": code})
+            self.assertFalse(b._stop)
+
+
 class FrontHarnessBookkeeping(unittest.TestCase):
     """Docker-free checks of the frontend runtime harness' cleanup ownership rules (CODE 5016783185) and ssh argv."""
 

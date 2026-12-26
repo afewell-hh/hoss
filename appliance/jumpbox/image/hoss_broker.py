@@ -1318,8 +1318,33 @@ class Broker:
         try:
             _, st = os.waitpid(pid, 0)
         except ChildProcessError:
-            st = 0
+            self._lose_relay(rec)       # exact status unavailable: never invent one (no success, no release)
+            return
         self._finish(rec, st)
+
+    def _lose_relay(self, rec):
+        """The exact wait status of an owned relay child is gone (ChildProcessError). Fail closed: never report success, never fabricate a
+        status, NEVER release its admission token (the slot stays held until PID 1 teardown), never signal or wait on the lost numeric
+        identity again (it may be reused), detach stale tracking, close the connection without an exit reply (client sees EOF = failure) and
+        request an orderly broker stop: PID 1 exit is the recovery boundary. No generic orphan fallback for this pid in this pass."""
+        pid = rec.pid
+        self.children.pop(pid, None)
+        if not hasattr(self, "_lost_pass"):
+            self._lost_pass = set()
+        self._lost_pass.add(pid)
+        rec.proc.returncode = -1        # non-None: Popen can never wait()/poll() against a possibly reused pid (also at __del__)
+        rec.term_at = rec.term_at if rec.term_at is not None else time.monotonic()
+        rec.killed = True               # no later escalation signal
+        try:
+            self.sel.unregister(rec.conn)
+        except (KeyError, ValueError):
+            pass
+        try:
+            rec.conn.close()
+        except OSError:
+            pass
+        sys.stderr.write("hoss-broker: relay child status lost; failing closed and stopping\n")
+        self._stop = True
 
     def _claimants(self, pid):
         return ((pid in self.children) + (self.collector is not None and self.collector.owns(pid))
@@ -1336,6 +1361,7 @@ class Broker:
         return {p for p in cand if self._claimants(p) > 1}
 
     def _reap(self, orphans=True):
+        self._lost_pass = set()          # pids whose exact status was lost in THIS pass only (no permanent blacklist)
         conflicts = self._conflicts()
         if conflicts:
             sys.stderr.write("hoss-broker: ambiguous child ownership; not waiting on it\n")
@@ -1347,7 +1373,7 @@ class Broker:
             try:
                 r = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             except ChildProcessError:
-                self._finish(rec, 0)
+                self._lose_relay(rec)
                 continue
             if r is None:
                 continue
@@ -1364,12 +1390,16 @@ class Broker:
                 if r is None or not r.si_pid:
                     break
                 pid = r.si_pid
+                if pid in self._lost_pass:
+                    break                # status for this pid was lost in this pass: no generic wait, yield
                 rec = self.children.get(pid)
                 sup = self.collector is not None and self.collector.owns(pid)
                 if pid in conflicts or self._claimants(pid) > 1:
                     break                # no handler may consume a status with more than one claimant; yield to the loop
                 if rec is not None:
                     self._reap_owned(pid, rec)
+                    if pid in self._lost_pass:
+                        break
                     continue
                 if sup:
                     # a supervisor exited after the poll above: exact-child nonblocking wait, never the generic orphan path
