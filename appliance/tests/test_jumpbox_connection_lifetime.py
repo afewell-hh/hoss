@@ -4035,27 +4035,71 @@ class TaskLifetimeTracker:
         if a is not None:
             a.invalid = a.invalid or "lost"
 
+    def on_eof(self, table, res, sup):
+        """An EMPTY report-channel EOF (the real table's channel_eof is only ever called for that): sticky invalidation."""
+        a = self._find(table, res, sup, "eof")
+        if a is not None:
+            a.invalid = a.invalid or "eof_empty"
+
+    _settling = False
+
+    def _owns(self, att):
+        """Identity of THIS tracker's own attempt object (never a number, never another tracker's attempt with the same sequence)."""
+        return type(att) is _Attempt and any(a is att for a in self.attempts)
+
+    def _evidence_ok(self, att):
+        return not (att.invalid or att.frame != "good" or type(att.status) is not int or att.status != self.canon_status)
+
+    def _coherent(self, att):
+        """Exact binding to a live, poisoned, not-freed reservation of its own table, and the table's own matching observation."""
+        return (att.table.is_live(att.res) and att.res.supervisor is att.sup and att.res.poisoned is not None
+                and att.res.exit_ok is None and self.occupied >= 1)
+
     def settle(self, att):
-        """Turn the budget over iff every condition above holds NOW. Returns True exactly once per attempt, never again."""
-        if att is None or att.state != "occupied":
+        """Turn the budget over iff every condition above holds NOW. Returns True exactly once per attempt, never again. The attempt must be
+        this tracker's own currently occupied one; every condition is re-checked after the probe callback before any state transition."""
+        if att is None:
             return False
-        if att.invalid or att.frame != "good" or type(att.status) is not int or att.status != self.canon_status:
+        if not self._owns(att):
+            self._reject("foreign_attempt")                       # invalid/foreign: never dereferenced, its probe never called
             return False
-        if not att.table.is_live(att.res) or att.res.poisoned is None or att.res.exit_ok is not None:
-            self._reject("incoherent")
+        if att.state != "occupied":
             return False
+        if self._settling:
+            self._reject("reentrant_settle")
+            return False
+        self._settling = True
         try:
-            n = att.owned()
-        except Exception as e:
-            self._reject("owned_probe_failed", type(e).__name__)
-            return False
-        if type(n) is not int or n != 0:
-            return False
-        self._seq += 1
-        att.state, att.owned_at_release, att.release_seq = "released", n, self._seq
-        self.occupied -= 1
-        self.released_total += 1
-        return True
+            if not self._evidence_ok(att):
+                return False
+            if not self._coherent(att):
+                self._reject("incoherent")
+                return False
+            if not att.table.failed_worker_cleanup_observed(att.res):
+                self._reject("cleanup_not_observed")
+                return False
+            snap = (att.frames, att.statuses, tuple(att.events), att.invalid)
+            try:
+                n = att.owned()
+            except Exception as e:
+                self._reject("owned_probe_failed", type(e).__name__)
+                return False
+            if type(n) is not int or n != 0:
+                return False
+            # recheck everything after the callback: it may have duplicated/lost evidence or changed ownership/binding
+            if not (self._owns(att) and att.state == "occupied"
+                    and snap == (att.frames, att.statuses, tuple(att.events), att.invalid)
+                    and self._evidence_ok(att) and self._coherent(att)
+                    and att.table.failed_worker_cleanup_observed(att.res)):
+                self._reject("changed_during_probe")
+                return False
+            self._seq += 1
+            att.state, att.owned_at_release, att.release_seq = "released", n, self._seq
+            self.occupied -= 1                                    # never clamped: _coherent() guaranteed occupied >= 1
+            self.released_total += 1
+            return True
+        finally:
+            self._settling = False
 
 
 def _worker_3_with_held_descendant(conn):
@@ -4102,6 +4146,20 @@ class FailedWorkerTaskLifetime(LibrarySupervisorHandoff):
             finally:
                 tracker.on_exit(table, res, supervisor, status)
         table.terminal_report, table.supervisor_exit = t, e
+        o_l, o_f = table.supervisor_lost, table.channel_eof
+
+        def l(res, supervisor):
+            try:
+                return o_l(res, supervisor)
+            finally:
+                tracker.on_lost(table, res, supervisor)
+
+        def f(res, source):
+            try:
+                return o_f(res, source)
+            finally:
+                tracker.on_eof(table, res, source)
+        table.supervisor_lost, table.channel_eof = l, f
 
     def adopt_tree(self, tracker):
         res, why, ln, p = self.hand(_worker_3_with_held_descendant)
@@ -4426,9 +4484,171 @@ class FailedWorkerTaskLifetime(LibrarySupervisorHandoff):
         self.table.terminal_report(res, h, self.rep)
         self.assertEqual((tracker.settle(att), tracker.occupied, tracker.rejected[-1][0]), (False, 1, "owned_probe_failed"))
 
+    def ready(self, tracker, owned):
+        """A bare, attached, fully evidenced attempt: the REAL table callbacks delivered the exit then the clean frame."""
+        att, res, h = self.bare(tracker, owned=owned)
+        self.attach(tracker, self.table)
+        self.table.supervisor_exit(res, h, self.canon)
+        self.table.terminal_report(res, h, self.rep)
+        self.assertTrue(self.table.failed_worker_cleanup_observed(res))
+        return att, res, h
+
+    def test_settle_requires_this_trackers_own_occupied_attempt(self):
+        B = self.B
+        calls = []
+        tA = TaskLifetimeTracker(B)
+        attA, resA, hA = self.ready(tA, lambda: calls.append("A") or 0)
+        # a second tracker with an attempt carrying the SAME sequence number, bound to its own real tree
+        tB = TaskLifetimeTracker(B)
+        t2, r2, h2 = self.synthetic_tree()
+        attB = tB.start(t2, r2, h2, lambda: calls.append("B") or 0)
+        self.assertIsNotNone(attB)
+        self.assertEqual(attA.start_seq, attB.start_seq)
+        empty = TaskLifetimeTracker(B)
+        forged = _Attempt(1, self.table, resA, hA, lambda: calls.append("forged") or 0)
+        forged.frame, forged.status = "good", self.canon
+        for t, a in ((tB, attA), (tA, attB), (empty, attA), (empty, attB), (tA, forged), (tB, forged), (empty, forged),
+                     (tA, object()), (tA, "x"), (tA, 1), (tA, {})):
+            before = (t.occupied, t.released_total, getattr(a, "state", None))
+            self.assertFalse(t.settle(a))
+            self.assertEqual((t.occupied, t.released_total, getattr(a, "state", None)), before)
+            self.assertEqual(t.rejected[-1][0], "foreign_attempt")
+        self.assertEqual(calls, [])                                  # no foreign/invalid probe was ever invoked
+        self.assertEqual((tA.occupied, attA.state, tB.occupied, attB.state), (1, "occupied", 1, "occupied"))
+        # the valid owner settles exactly once; counters never go below zero
+        self.assertTrue(tA.settle(attA))
+        self.assertEqual(calls, ["A"])
+        self.assertFalse(tA.settle(attA))
+        self.assertEqual((tA.occupied, tA.released_total, tB.occupied, tB.released_total, calls), (0, 1, 1, 0, ["A"]))
+        # an attempt released by its owner is never settled by a foreign tracker either
+        self.assertFalse(tB.settle(attA))
+        self.assertEqual((tB.occupied, tB.released_total), (1, 0))
+
+    def test_settle_never_underflows_counters(self):
+        tracker = TaskLifetimeTracker(self.B)
+        att, res, h = self.ready(tracker, lambda: 0)
+        tracker.occupied = 0                                          # corrupted accounting must be refused, not clamped or decremented
+        self.assertFalse(tracker.settle(att))
+        self.assertEqual((tracker.occupied, tracker.released_total, att.state, tracker.rejected[-1][0]), (0, 0, "occupied", "incoherent"))
+        tracker.occupied = 1
+        self.assertTrue(tracker.settle(att))
+        self.assertEqual((tracker.occupied, tracker.released_total), (0, 1))
+        self.assertFalse(tracker.settle(att))
+        self.assertEqual((tracker.occupied, tracker.released_total), (0, 1))
+
+    def test_reentrant_settlement_is_refused_and_outer_settles_once(self):
+        tracker = TaskLifetimeTracker(self.B)
+        box, inner = [], []
+
+        def probe():
+            inner.append(tracker.settle(box[0]))
+            return 0
+        att, res, h = self.ready(tracker, probe)
+        box.append(att)
+        self.assertTrue(tracker.settle(att))
+        self.assertEqual((inner, tracker.occupied, tracker.released_total, att.state), ([False], 0, 1, "released"))
+        self.assertIn("reentrant_settle", [k for k, _ in tracker.rejected])
+        self.assertFalse(tracker._settling)
+
+    def test_probe_that_changes_evidence_or_binding_keeps_the_budget_occupied(self):
+        B = self.B
+        for label in ("duplicate_report", "duplicate_exit", "lost", "eof"):
+            with self.subTest(label):
+                tracker = TaskLifetimeTracker(B)
+                box = []
+
+                def probe():
+                    a, r, h = box[0]
+                    if label == "duplicate_report":
+                        self.table.terminal_report(r, h, self.rep)
+                    elif label == "duplicate_exit":
+                        self.table.supervisor_exit(r, h, self.canon)
+                    elif label == "lost":
+                        self.table.supervisor_lost(r, h)
+                    else:
+                        self.table.channel_eof(r, h)
+                    return 0
+                att, res, h = self.ready(tracker, probe)
+                box.append((att, res, h))
+                self.assertFalse(tracker.settle(att))
+                self.assertEqual((tracker.occupied, tracker.released_total, att.state, att.release_seq), (1, 0, "occupied", None))
+                self.assertIsNotNone(att.invalid)
+                self.assertEqual(tracker.rejected[-1][0], "changed_during_probe")
+                self.assertFalse(tracker._settling)
+                self.assertFalse(tracker.settle(att))                 # sticky: never settles later either
+                self.assertEqual((tracker.occupied, tracker.released_total), (1, 0))
+                self.assertIsNotNone(res.poisoned)                    # inner failure untouched and still held
+                self.assertEqual(self.table.held(), 1)
+        # a loss of the exact binding during the probe (reservation no longer live) also keeps it occupied
+        tracker = TaskLifetimeTracker(B)
+        box = []
+
+        def probe2():
+            box[0].res.supervisor = B.SupervisorHandle(1)            # the binding changes under the settle
+            return 0
+        att, res, h = self.ready(tracker, probe2)
+        box.append(att)
+        orig = res.supervisor
+        self.assertFalse(tracker.settle(att))
+        self.assertEqual((tracker.occupied, tracker.released_total, att.state), (1, 0, "occupied"))
+        res.supervisor = orig
+
+    def test_guard_is_cleared_after_probe_exception_and_base_exception(self):
+        class Stop(BaseException):
+            pass
+        for exc, base in ((RuntimeError("x"), False), (Stop(), True)):
+            with self.subTest(type(exc).__name__):
+                tracker = TaskLifetimeTracker(self.B)
+                box = [exc]
+
+                def probe():
+                    if box:
+                        raise box.pop()
+                    return 0
+                att, res, h = self.ready(tracker, probe)
+                if base:
+                    with self.assertRaises(Stop):
+                        tracker.settle(att)
+                else:
+                    self.assertFalse(tracker.settle(att))
+                self.assertFalse(tracker._settling)
+                self.assertEqual((tracker.occupied, tracker.released_total, att.state), (1, 0, "occupied"))
+                self.assertTrue(tracker.settle(att))                 # not stuck behind a stale guard: valid owner settles exactly once
+                self.assertEqual((tracker.occupied, tracker.released_total), (0, 1))
+                self.assertFalse(tracker.settle(att))
+
+    def test_lost_or_empty_eof_before_the_good_pair_never_turns_over(self):
+        for first in ("lost", "eof"):
+            for attached_first in (True, False):
+                with self.subTest(first=first, observed_by_tracker=attached_first):
+                    tracker = TaskLifetimeTracker(self.B)
+                    att, res, h = self.bare(tracker)
+                    if attached_first:
+                        self.attach(tracker, self.table)
+                    getattr(self.table, "supervisor_lost" if first == "lost" else "channel_eof")(res, h)
+                    if not attached_first:
+                        self.attach(tracker, self.table)             # the lost/EOF callback was NOT seen by the tracker
+                    self.table.supervisor_exit(res, h, self.canon)
+                    self.table.terminal_report(res, h, self.rep)
+                    # the real table never observed a failed-worker cleanup for this reservation
+                    self.assertFalse(self.table.failed_worker_cleanup_observed(res))
+                    if attached_first:
+                        self.assertEqual(att.invalid, "lost" if first == "lost" else "eof_empty")   # sticky invalidation
+                    else:
+                        self.assertIsNone(att.invalid)               # evidence looks strictly good ...
+                        self.assertEqual((att.frame, att.status), ("good", self.canon))
+                    n = len(tracker.rejected)
+                    self.assertFalse(tracker.settle(att))            # ... but the matching table observation is required too
+                    self.assertEqual((tracker.occupied, tracker.released_total, att.state), (1, 0, "occupied"))
+                    if not attached_first:
+                        self.assertEqual(tracker.rejected[n][0], "cleanup_not_observed")
+                    self.assertIsNotNone(res.poisoned)               # inner reservation stays poisoned and held
+                    self.assertEqual(self.table.held(), 1)
+
     def test_tracker_is_fixture_only_and_never_names_success(self):
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        src = open(os.path.join(here, "jumpbox", "image", "hoss_broker.py")).read()
+        with open(os.path.join(here, "jumpbox", "image", "hoss_broker.py")) as f:
+            src = f.read()
         self.assertNotIn("TaskLifetimeTracker", src)
         self.assertFalse([n for n in dir(TaskLifetimeTracker) + dir(_Attempt) if "success" in n.lower()])
         self.assertEqual(TaskLifetimeTracker.MAX_STARTS, 2)
