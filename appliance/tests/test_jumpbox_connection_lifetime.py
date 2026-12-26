@@ -3999,15 +3999,28 @@ class TaskLifetimeTracker:
         self._seq += 1
         att = _Attempt(self._seq, None, None, None, None)
         att.state = "claimed"
+        att.handoff = None                   # (table, res, why) exactly as the real handoff returned them, once recorded
         self.attempts.append(att)
         self.occupied += 1
         return att
 
+    def record_handoff(self, att, table, res, why):
+        """Retain the ACTUAL handoff table/result/verdict on the claim, once. Later bind/abandon decisions use only these retained objects."""
+        if not self._owns(att) or att.state != "claimed" or att.handoff is not None or att.orig_table is not None:
+            self._reject("bad_handoff_record")
+            return False
+        att.handoff = (table, res, why)
+        return True
+
     def bind(self, att, table, res, sup, owned):
         """Bind a claim to the exact returned table/reservation/handle. occupied is NOT touched (no gap, no double count). A failed binding
         leaves the claim occupied for good and sticky-invalid: it can never be settled or abandoned afterwards."""
-        if not self._owns(att) or att.state != "claimed" or att.orig_table is not None:
-            return self._reject("bad_claim")
+        if not self._owns(att) or att.state != "claimed" or att.orig_table is not None or att.invalid:
+            return self._reject("bad_claim")           # includes retries after an invalid binding
+        h = att.handoff
+        if h is not None and (table is not h[0] or res is not h[1]):
+            att.invalid = att.invalid or "bind_failed"
+            return self._reject("bind_handoff_mismatch")
         why = self._binding_problem(table, res, sup, owned)
         if why is not None:
             att.invalid = att.invalid or "bind_failed"
@@ -4023,7 +4036,10 @@ class TaskLifetimeTracker:
         if not self._owns(att) or att.state != "claimed" or att.invalid or att.orig_table is not None:
             self._reject("abandon_refused", "state")
             return False
-        if why != "no_child" or type(table) is not self.B.ConnectionReservations or table.held() != 0:
+        h = att.handoff
+        # only the RETAINED handoff counts: its own table, its own verdict; a caller-supplied table/verdict can never substitute
+        if (h is None or h[2] != "no_child" or h[1] is not None or why != h[2] or table is not h[0]
+                or type(h[0]) is not self.B.ConnectionReservations or h[0].held() != 0):
             self._reject("abandon_refused", why)
             return False
         att.state = "abandoned"
@@ -4235,6 +4251,7 @@ class FailedWorkerTaskLifetime(LibrarySupervisorHandoff):
             a.close()
             return None, None, "gate_refused", p
         res, why = broker.handoff_connection(a, spawn)
+        tracker.record_handoff(claim, broker.collector.table, res, why)   # retained on the claim itself, before returning
         return claim, res, why, p
 
     def refuse_second(self, tracker):
@@ -4259,7 +4276,8 @@ class FailedWorkerTaskLifetime(LibrarySupervisorHandoff):
         with mock.patch.object(os, "fork", spy_fork):
             claim, res, why, p = self.gate(tracker, b2, spawn2)
         self.assertEqual((claim, res, why, starts, forks), (None, None, "gate_refused", [], []))
-        self.assertEqual(tracker.rejected[-1][0], "overlap")
+        # the hard start limit is checked first by claim(): the exact refusal reason follows from the attempt count
+        self.assertEqual(tracker.rejected[-1][0], "limit" if n >= tracker.MAX_STARTS else "overlap")
         self.assertEqual((tracker.occupied, len(tracker.attempts)), (occ, n))
         self.assertEqual((t2.held(), b2.collector.pending(), b2.collector.pids()), (0, 0, []))
         self.assertEqual(Lines(p.fileno()).get(STEP), "eof")             # its socket was closed, never handed over
@@ -4497,7 +4515,52 @@ class FailedWorkerTaskLifetime(LibrarySupervisorHandoff):
         claim = tr.claim()
         t2, r2, h2 = self.synthetic_tree()
         self.assertIsNotNone(tr.bind(claim, t2, r2, h2, lambda: 0))
-        self.assertEqual((tr.bind(claim, t2, r2, h2, lambda: 0), tr.occupied), (None, 1))   # a bound claim can never be reboundself, tracker, owned=lambda: 0):
+        self.assertEqual((tr.bind(claim, t2, r2, h2, lambda: 0), tr.occupied), (None, 1))   # a bound claim can never be rebound
+
+    def test_retained_handoff_identity_governs_bind_and_abandon_and_invalid_binding_never_retries(self):
+        B = self.B
+        # (a) ambiguous handoff (table holds the reservation): never abandoned via a different EMPTY table + caller-supplied no_child
+        tr = TaskLifetimeTracker(B)
+        self.new_broker(1)
+
+        def amb(r, c, w):
+            raise RuntimeError("ambiguous")
+        claim, res, why, p = self.gate(tr, self.b, amb)
+        self.assertEqual((why, self.table.held()), ("ambiguous", 1))
+        empty = B.ConnectionReservations(1)
+        self.assertFalse(tr.abandon(claim, "no_child", empty))
+        self.assertFalse(tr.abandon(claim, "no_child", self.table))
+        self.assertEqual((tr.occupied, claim.state, tr.released_total), (1, "claimed", 0))
+        # (b) the handoff is retained exactly once, on the claim, and cannot be replaced by a later "no_child" story
+        self.assertFalse(tr.record_handoff(claim, empty, None, "no_child"))
+        self.assertIs(claim.handoff[0], self.table)
+        self.assertEqual((claim.handoff[1], claim.handoff[2]), (res, "ambiguous"))
+        # (c) binding must be the exact handoff table/reservation; a different (valid-looking) tree is refused and poisons the claim
+        t2, r2, h2 = self.synthetic_tree()
+        self.assertIsNone(tr.bind(claim, t2, r2, h2, lambda: 0))
+        self.assertEqual((tr.rejected[-1][0], claim.invalid, claim.state, tr.occupied), ("bind_handoff_mismatch", "bind_failed", "claimed", 1))
+        # (d) a retry of the binding (even with the right objects) is rejected after an invalid binding
+        h = B.SupervisorHandle(4244)
+        self.assertIsNone(tr.bind(claim, self.table, res, h, lambda: 0))
+        self.assertEqual(tr.rejected[-1][0], "bad_claim")
+        self.assertEqual((tr.occupied, claim.state), (1, "claimed"))
+        # (e) definite no-child: only the retained empty table with the retained verdict returns the claim
+        tr2 = TaskLifetimeTracker(B)
+        self.new_broker(1)
+        with mock.patch.object(os, "fork", side_effect=OSError(errno.EAGAIN, "fork")):
+            c2, r_, w_, p2 = self.gate(tr2, self.b, B.make_supervisor_spawn(_lib_worker("nochild")))
+        self.assertEqual((r_, w_), (None, "no_child"))
+        self.assertFalse(tr2.abandon(c2, "no_child", B.ConnectionReservations(1)))   # a different empty table is not the handoff's table
+        self.assertEqual((tr2.occupied, c2.state), (1, "claimed"))
+        self.assertTrue(tr2.abandon(c2, "no_child", self.table))
+        self.assertEqual((tr2.occupied, c2.state), (0, "abandoned"))
+        # (f) a claim with no recorded handoff can never be abandoned
+        tr3 = TaskLifetimeTracker(B)
+        c3 = tr3.claim()
+        self.assertFalse(tr3.abandon(c3, "no_child", B.ConnectionReservations(1)))
+        self.assertEqual((tr3.occupied, c3.state), (1, "claimed"))
+
+    def bare(self, tracker, owned=lambda: 0):
         self.new_broker(1)
         h = self.B.SupervisorHandle(4242)
         res, why = self.table.reserve(lambda r: h)
