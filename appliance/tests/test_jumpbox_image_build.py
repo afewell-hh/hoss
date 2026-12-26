@@ -1886,12 +1886,59 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertIs(T.ev["inetd"]["diag"]["connections"][0]["fc"], False)
         self.assertEqual(T.ev["inetd"]["reason"], "no_release_after_readiness")
 
+    @staticmethod
+    def observed_sites(tree):
+        """Every occurrence of failed_worker_cleanup_observed as (enclosing function, receiver, arg names, keyword count).
+        A mention that is not the func of a `<name>.failed_worker_cleanup_observed(...)` call is reported as a "?" entry so it cannot hide."""
+        import ast
+        N = "failed_worker_cleanup_observed"
+        sites, ok = [], set()
+
+        def walk(node, fn):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                fn = getattr(node, "name", "<lambda>")
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == N
+                    and isinstance(node.func.value, ast.Name)):
+                sites.append((fn, node.func.value.id, [a.id if isinstance(a, ast.Name) else None for a in node.args], len(node.keywords)))
+                ok.add(id(node.func))
+            for c in ast.iter_child_nodes(node):
+                walk(c, fn)
+        walk(tree, None)
+        stray = []
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Attribute) and n.attr == N and id(n) not in ok:
+                stray.append(("?", "attr", [], 0))
+            elif isinstance(n, ast.Name) and n.id == N:
+                stray.append(("?", "name", [], 0))
+            elif isinstance(n, ast.Constant) and isinstance(n.value, str) and N in n.value:
+                stray.append(("?", "str", [], 0))
+        return sorted(sites + stray)
+
+    def test_observed_sites_checker_negatives(self):
+        import ast
+        good = "def _fc(res):\n    _tb.failed_worker_cleanup_observed(res)\ndef _qz():\n    _t.failed_worker_cleanup_observed(_r)\n"
+        want = [("_fc", "_tb", ["res"], 0), ("_qz", "_t", ["_r"], 0)]
+        self.assertEqual(self.observed_sites(ast.parse(good)), want)
+        for label, src in (
+                ("missing", "def _fc(res):\n    _tb.failed_worker_cleanup_observed(res)\ndef _qz():\n    pass\n"),
+                ("duplicate", good + "def _qz2():\n    _t.failed_worker_cleanup_observed(_r)\n"),
+                ("displaced", good.replace("def _qz():", "def _other():")),
+                ("keyword", good.replace("(res)", "(res, x=1)", 1)),
+                ("extra arg", good.replace("(_r)", "(_r, 1)")),
+                ("wrong receiver", good.replace("_tb.", "_x.")),
+                ("alias", good + "_f = _t.failed_worker_cleanup_observed\n"),
+                ("string", good + "_g = 'failed_worker_cleanup_observed'\n")):
+            with self.subTest(label):
+                self.assertNotEqual(self.observed_sites(ast.parse(src)), want)
+
     def test_fc_edit_is_observation_only(self):
         I = self.rt()
         s = I.AUX_REPLACEMENT
-        self.assertEqual(s.count("failed_worker_cleanup_observed"), 1)
         import ast
         tree = ast.parse("\n".join(I._AUX_LINES))
+        # exhaustive: every mention of the observation in the emitted code is an attribute call; exactly one in _fc (on _tb, arg res) and
+        # one in _qz (on _t, arg _r), no keywords, no other site (no bare reference, alias or string mention)
+        self.assertEqual(self.observed_sites(tree), [("_fc", "_tb", ["res"], 0), ("_qz", "_t", ["_r"], 0)])
         calls = []                                                                       # (enclosing function, argument names) of every _fc(...) call
         for fn in ast.walk(tree):
             if isinstance(fn, ast.FunctionDef):
