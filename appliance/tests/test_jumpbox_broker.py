@@ -1895,6 +1895,36 @@ class ConnectionReservationTests(unittest.TestCase):
         rs.channel_eof(res, sup)
         self.assertTrue(rs.supervisor_exit(res, sup, 0))
 
+    def test_cleanup_observer_is_table_scoped_in_both_callback_orders(self):
+        wf = 10 << 8                                     # SUP_WORKER_FAILED normal-exit wait status
+        for order in ("report_first", "status_first"):
+            with self.subTest(order=order):
+                a, b = self.mk(1), self.mk(1)
+                ra, _, sa = self.start(a)
+                rb, _, sb = self.start(b)
+                self.assertFalse(b.is_live(ra))
+                self.assertFalse(a.is_live(rb))
+                # incomplete: neither table reports anything yet
+                for t in (a, b):
+                    self.assertIs(t.failed_worker_cleanup_observed(ra), False)
+                if order == "report_first":
+                    self.assertFalse(a.terminal_report(ra, sa, dict(CLEAN)))
+                    self.assertIs(a.failed_worker_cleanup_observed(ra), False)   # still needs the failed status
+                    self.assertFalse(a.supervisor_exit(ra, sa, wf))
+                else:
+                    self.assertFalse(a.supervisor_exit(ra, sa, wf))
+                    self.assertIs(a.failed_worker_cleanup_observed(ra), False)   # still needs the clean frame
+                    self.assertFalse(a.terminal_report(ra, sa, dict(CLEAN)))
+                self.assertIs(a.failed_worker_cleanup_observed(ra), True)        # owner: complete
+                self.assertIs(b.failed_worker_cleanup_observed(ra), False)       # other table: never
+                self.assertIs(a.failed_worker_cleanup_observed(rb), False)       # and not the reverse
+                self.assertIs(b.failed_worker_cleanup_observed(rb), False)
+                # both slots stay held and neither table admits a replacement
+                self.assertEqual((a.held(), b.held()), (1, 1))
+                self.assertEqual(a.reserve(lambda r: object()), (None, "full"))
+                self.assertEqual(b.reserve(lambda r: object()), (None, "full"))
+                self.assertTrue(a.is_live(ra) and b.is_live(rb))
+
     def test_conflicting_evidence_poisons(self):
         rs = self.mk(1)
         res, _, sup = self.start(rs)

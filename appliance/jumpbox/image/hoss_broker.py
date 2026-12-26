@@ -326,7 +326,7 @@ class ConnectionReservations:
     def failed_worker_cleanup_observed(self, res):
         """True iff, for this reservation, the bound supervisor exited with SUP_WORKER_FAILED AND the exact clean frame was judged through EOF
         (either order). Pure observation: the reservation is still poisoned and held; nothing was freed or credited."""
-        return type(res) is ConnectionReservation and res.outcome == "worker_failed" and res.cleanup == "clean" and res.poisoned is not None
+        return self.is_live(res) and res.outcome == "worker_failed" and res.cleanup == "clean" and res.poisoned is not None
 
 
 def validate_message(data):
