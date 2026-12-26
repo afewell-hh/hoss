@@ -101,7 +101,9 @@ def judge(master_pids, channels, three_alive):
     if len(channels) != EXPECT_CHANNEL_COUNT or [c.get("tag") for c in channels] != list(CHANNELS) + [REPLACEMENT]:
         raise MuxError("unexpected_channel_set")
     sids = [c.get("sid") for c in channels]
-    if any(type(s) is not int for s in sids) or len(set(sids)) != len(sids):
+    # Integer ids, distinct within EACH live group (a,b,c,d) and (b,c,d,e). The only permitted reuse is e == a: a's session id is retired
+    # (verified exact completion and e after a's done_at are enforced below), so the master may legitimately recycle it for e.
+    if any(type(s) is not int for s in sids) or len(set(sids[:4])) != 4 or len(set(sids[1:])) != 4:
         raise MuxError("session_ids_missing_or_not_distinct")
     for c in channels:
         if c.get("rc") != 0 or c.get("out") != expected_out(c["tag"]):
@@ -123,32 +125,54 @@ def judge(master_pids, channels, three_alive):
         raise MuxError("peak_concurrency_not_four")
     return {"ok": True, "master_checks": len(master_pids), "master_stable": True, "channels": len(channels), "initial": 4,
             "replacements": 1, "peak_concurrent": peak, "distinct_session_ids": len(set(sids)), "session_ids": sids,
+            "retired_session_id_reused": e["sid"] == a["sid"],
             "survivors_alive_after_replacement": True, "identity": "op1", "exact_completion": True}
 
 
-def verify_teardown(check_rc, check_err, dir_rc, gone_out):
-    """Master gone = `-O check` fails with ssh's own 255 AND names the specific missing control socket (a generic 255, or a refused
-    connection to a still-present socket, is NOT proof), and the owned directory removal/check succeeded and printed GONE."""
-    if check_rc != 255 or not isinstance(check_err, (bytes, bytearray)) or MISSING_SOCKET not in check_err:
+def _lines(blob):
+    if not isinstance(blob, (bytes, bytearray)):
+        return []
+    return bytes(blob).replace(b"\r\n", b"\n").split(b"\n")
+
+
+def exit_acknowledged(exit_rc, exit_text):
+    """The master acknowledged the exit request: ssh -O exit returned 0 AND printed its own exact 'Exit request sent.' line."""
+    return exit_rc == 0 and b"Exit request sent." in _lines(exit_text)
+
+
+def socket_missing(ctl, check_err):
+    """ssh's own diagnostic for THIS run's control socket (exact path), CRLF tolerated. Another path/file or errno does not count."""
+    return (b"Control socket connect(%s): No such file or directory" % ctl.encode()) in _lines(check_err)
+
+
+def verify_teardown(ctl, exit_rc, exit_text, check_rc, check_err, dir_rc, gone_out):
+    """Clean = the master acknowledged exit (rc 0 + 'Exit request sent.'), `-O check` fails with ssh's 255 AND names THIS run's control
+    socket as missing (generic 255, refused connection, or another path is NOT proof), and the owned directory removal/check succeeded
+    (rc 0) and printed exactly GONE. Fixed reason codes only."""
+    if not exit_acknowledged(exit_rc, exit_text):
+        raise MuxError("teardown_exit_not_acknowledged")
+    if check_rc != 255 or not socket_missing(ctl, check_err):
         raise MuxError("teardown_master_not_verified_gone")
     if dir_rc != 0 or gone_out != b"GONE\n":
         raise MuxError("teardown_path_not_verified_gone")
-    return {"master_gone": True, "path_gone": True}
+    return {"exit_acknowledged": True, "master_gone": True, "path_gone": True}
 
 
-def teardown_sequence(run, sleep=time.sleep, polls=TEARDOWN_POLLS):
-    """run(kind) -> (rc, out, err) for kind in exit|check|rmdir. Asks the master to exit (result ignored: it may already be gone), then
-    polls `check` (bounded) until the control socket is specifically missing, then removes and verifies the owned directory."""
-    run("exit")
+def teardown_sequence(run, ctl, sleep=time.sleep, polls=TEARDOWN_POLLS, out=None):
+    """run(kind) -> (rc, out, err) for kind in exit|check|rmdir. Best effort is ALWAYS completed (exit request, bounded poll, directory
+    removal) even if the acknowledgement was bad, then everything is verified. `out` (dict) receives the boolean exit_acknowledged."""
+    erc, eout, eerr = run("exit")
+    if out is not None:
+        out["exit_acknowledged"] = exit_acknowledged(erc, (eout or b"") + (eerr or b""))
     rc = err = None
     for i in range(polls):
         rc, _, err = run("check")
-        if rc == 255 and MISSING_SOCKET in err:
+        if rc == 255 and socket_missing(ctl, err):
             break
         if i + 1 < polls:
             sleep(0.5)
     drc, dout, _ = run("rmdir")
-    return verify_teardown(rc, err, drc, dout)
+    return verify_teardown(ctl, erc, (eout or b"") + (eerr or b""), rc, err, drc, dout)
 
 
 def reap(p):
@@ -385,10 +409,11 @@ class MuxRuntime(L.LimitsRuntime):
                 argv = control_argv(cls.cl, self.ctl, front, user, kind)
             r = self._sh(argv)
             return r.returncode, r.stdout, r.stderr
+        partial = {}
         try:
-            res = teardown_sequence(run)
+            res = teardown_sequence(run, self.ctl, out=partial)
         except (MuxError, subprocess.SubprocessError, OSError) as e:
-            cls.ev["mux_teardown"] = {"ok": False, "reason": str(e) if isinstance(e, MuxError) else "teardown_command_failed"}
+            cls.ev["mux_teardown"] = dict(partial, ok=False, reason=str(e) if isinstance(e, MuxError) else "teardown_command_failed")
             self.fail("ambiguous master/control-path cleanup")
         cls.ev["mux_teardown"] = dict(res, ok=True)
 
@@ -462,13 +487,24 @@ class MuxLogic(unittest.TestCase):
         self.refuses("survivors_not_alive_after_replacement", alive=False)
         self.refuses("survivors_not_alive_after_replacement", alive=None)
 
-    def test_session_ids_must_be_distinct_integers(self):
+    def test_session_ids_distinct_within_live_groups_and_retired_reuse_allowed(self):
         ch = self.good()
+        ch[4]["sid"] = 2                                                  # e reuses a's RETIRED id: allowed, counted truthfully
+        s = self.j(ch=ch)
+        self.assertEqual((s["distinct_session_ids"], s["retired_session_id_reused"], s["session_ids"]), (4, True, [2, 3, 4, 5, 2]))
+        self.assertFalse(self.j()["retired_session_id_reused"])
+        for i, k in ((1, 0), (2, 0), (3, 1), (4, 1), (4, 2), (4, 3)):     # any duplicate inside abcd or bcde
+            ch = self.good()
+            ch[i]["sid"] = ch[k]["sid"]
+            self.refuses("session_ids_missing_or_not_distinct", ch=ch)
+        for bad in (None, "3", 3.0, True):
+            ch = self.good()
+            ch[1]["sid"] = bad
+            self.refuses("session_ids_missing_or_not_distinct", ch=ch)
+        ch = self.good()                                                  # reuse is still subject to the timing rules
         ch[4]["sid"] = 2
-        self.refuses("session_ids_missing_or_not_distinct", ch=ch)
-        ch = self.good()
-        ch[1]["sid"] = None
-        self.refuses("session_ids_missing_or_not_distinct", ch=ch)
+        ch[4]["ready_at"] = 5.2
+        self.refuses("replacement_not_after_close", ch=ch)
 
     def test_exact_identity_and_completion(self):
         for k, v in (("out", b"UP-a\nop2\nDONE-a\n"), ("out", b"UP-a\nop1\n"), ("out", expected_out("a") + b"x"), ("rc", 1), ("rc", None)):
@@ -511,46 +547,94 @@ class MuxLogic(unittest.TestCase):
             with self.assertRaises(MuxError):
                 parse_master_pid(t)
 
-    MISSING = b"Control socket connect(/tmp/hossmux-x/c): No such file or directory\r\n"
+    CTL = "/tmp/hossmux-abcd1234/c"
+    MISSING = b"Control socket connect(/tmp/hossmux-abcd1234/c): No such file or directory\r\n"
+    ACK = b"Exit request sent.\r\n"
+    OK = {"exit_acknowledged": True, "master_gone": True, "path_gone": True}
+
+    def vt(self, exit_rc=0, ack=None, check_rc=255, err=None, dir_rc=0, gone=b"GONE\n"):
+        return verify_teardown(self.CTL, exit_rc, self.ACK if ack is None else ack, check_rc, self.MISSING if err is None else err,
+                               dir_rc, gone)
 
     def test_ambiguous_cleanup_fails_closed(self):
-        self.assertEqual(verify_teardown(255, self.MISSING, 0, b"GONE\n"), {"master_gone": True, "path_gone": True})
-        for args in ((0, self.MISSING, 0, b"GONE\n"), (None, self.MISSING, 0, b"GONE\n"), (125, self.MISSING, 0, b"GONE\n"),
-                     (255, b"", 0, b"GONE\n"),                                              # generic 255 is not proof
-                     (255, b"Control socket connect(/x): Connection refused\n", 0, b"GONE\n"),
-                     (255, None, 0, b"GONE\n"), (255, self.MISSING, 1, b"GONE\n"), (255, self.MISSING, None, b"GONE\n"),
-                     (255, self.MISSING, 0, b""), (255, self.MISSING, 0, b"GONE"), (255, self.MISSING, 0, b"GONE\nGONE\n")):
-            with self.assertRaises(MuxError):
-                verify_teardown(*args)
+        self.assertEqual(self.vt(), self.OK)
+        self.assertEqual(self.vt(ack=b"Exit request sent.\n"), self.OK)
+        cases = (
+            ({"exit_rc": 125}, "teardown_exit_not_acknowledged"),                # the lead's probe: exit failed, everything else looked clean
+            ({"exit_rc": None}, "teardown_exit_not_acknowledged"), ({"exit_rc": 255}, "teardown_exit_not_acknowledged"),
+            ({"ack": b""}, "teardown_exit_not_acknowledged"), ({"ack": b"Exit request sent. extra\n"}, "teardown_exit_not_acknowledged"),
+            ({"ack": b"Master running (pid=1)\n"},"teardown_exit_not_acknowledged"),
+            ({"check_rc": 0}, "teardown_master_not_verified_gone"), ({"check_rc": None}, "teardown_master_not_verified_gone"),
+            ({"check_rc": 125}, "teardown_master_not_verified_gone"),
+            ({"err": b""}, "teardown_master_not_verified_gone"),                  # generic 255 is not proof
+            ({"err": b"Control socket connect(/tmp/hossmux-abcd1234/c): Connection refused\n"}, "teardown_master_not_verified_gone"),
+            ({"err": b"Control socket connect(/tmp/hossmux-other000/c): No such file or directory\n"}, "teardown_master_not_verified_gone"),
+            ({"err": b"other file: No such file or directory\n"}, "teardown_master_not_verified_gone"),   # unrelated ENOENT
+            ({"err": b"x Control socket connect(/tmp/hossmux-abcd1234/c): No such file or directory\n"}, "teardown_master_not_verified_gone"),
+            ({"err": "str"}, "teardown_master_not_verified_gone"),
+            ({"dir_rc": 1}, "teardown_path_not_verified_gone"), ({"dir_rc": None}, "teardown_path_not_verified_gone"),
+            ({"gone": b""}, "teardown_path_not_verified_gone"), ({"gone": b"GONE"}, "teardown_path_not_verified_gone"),
+            ({"gone": b"GONE\nGONE\n"}, "teardown_path_not_verified_gone"),
+        )
+        for kw, code in cases:
+            with self.subTest(kw=kw):
+                with self.assertRaises(MuxError) as cm:
+                    self.vt(**kw)
+                self.assertEqual(str(cm.exception), code)
 
-    def test_teardown_sequence_orders_waits_and_is_bounded(self):
+    def run_fake(self, exit_res=(0, b"", b"Exit request sent.\r\n"), checks=None, rmdir=(0, b"GONE\n", b""), polls=10):
         calls, sleeps = [], []
-        checks = iter([(0, b"Master running (pid=1)\n", b""), (255, b"", b"Control socket connect(/x): Connection refused\n"),
-                       (255, b"", self.MISSING)])
+        it = iter(checks if checks is not None else [(255, b"", self.MISSING)])
 
         def run(kind):
             calls.append(kind)
+            if kind == "exit":
+                return exit_res
             if kind == "check":
-                return next(checks)
-            return (0, b"GONE\n", b"") if kind == "rmdir" else (0, b"", b"")
-        self.assertEqual(teardown_sequence(run, sleep=sleeps.append), {"master_gone": True, "path_gone": True})
+                return next(it, (0, b"Master running (pid=1)\n", b""))
+            return rmdir
+        part = {}
+        try:
+            res = teardown_sequence(run, self.CTL, sleep=sleeps.append, polls=polls, out=part)
+        except MuxError as e:
+            res = str(e)
+        return res, part, calls, sleeps
+
+    def test_teardown_sequence_orders_waits_and_is_bounded(self):
+        refused = (0, b"Master running (pid=1)\n", b"")
+        res, part, calls, sleeps = self.run_fake(checks=[refused, (255, b"", b"Control socket connect(/x): Connection refused\n"),
+                                                         (255, b"", self.MISSING)])
+        self.assertEqual((res, part), (self.OK, {"exit_acknowledged": True}))
         self.assertEqual(calls, ["exit", "check", "check", "check", "rmdir"])
         self.assertEqual(len(sleeps), 2)
-        calls.clear()
 
-        def stuck(kind):
-            calls.append(kind)
-            return (0, b"Master running (pid=1)\n", b"") if kind == "check" else (0, b"GONE\n", b"")
-        with self.assertRaises(MuxError) as cm:
-            teardown_sequence(stuck, sleep=lambda s: None, polls=3)
-        self.assertEqual(str(cm.exception), "teardown_master_not_verified_gone")
+        res, part, calls, _ = self.run_fake(checks=[refused] * 5, polls=3)         # never gone: bounded, directory still removed
+        self.assertEqual(res, "teardown_master_not_verified_gone")
+        self.assertEqual((calls.count("check"), calls[-1]), (3, "rmdir"))
+
+        res, *_ = self.run_fake(rmdir=(1, b"", b""))                                # failed removal
+        self.assertEqual(res, "teardown_path_not_verified_gone")
+        res, *_ = self.run_fake(rmdir=(0, b"", b""))                                # removal rc 0 but absence not confirmed
+        self.assertEqual(res, "teardown_path_not_verified_gone")
+
+    def test_bad_exit_ack_still_completes_bounded_cleanup_and_reports_boolean(self):
+        # the lead's probe: exit rc 125, then check 255 with the expected missing socket, directory 0/GONE
+        res, part, calls, _ = self.run_fake(exit_res=(125, b"", b""))
+        self.assertEqual(res, "teardown_exit_not_acknowledged")
+        self.assertEqual(part, {"exit_acknowledged": False})
+        self.assertEqual(calls, ["exit", "check", "rmdir"])                          # best effort fully performed
+        res, part, _, _ = self.run_fake(exit_res=(0, b"", b""))                      # rc 0 without the acknowledgement line
+        self.assertEqual((res, part), ("teardown_exit_not_acknowledged", {"exit_acknowledged": False}))
+        res, part, _, _ = self.run_fake(exit_res=(0, b"Exit request sent.\n", b""))  # acknowledgement on stdout also accepted
+        self.assertEqual((res, part), (self.OK, {"exit_acknowledged": True}))
+
+    def test_wrong_socket_path_never_counts_as_gone(self):
+        other = b"Control socket connect(/tmp/hossmux-other000/c): No such file or directory\r\n"
+        res, _, calls, _ = self.run_fake(checks=[(255, b"", other)] * 3, polls=3)
+        self.assertEqual(res, "teardown_master_not_verified_gone")
         self.assertEqual(calls.count("check"), 3)
-
-        def baddir(kind):
-            return (255, b"", self.MISSING) if kind == "check" else ((1, b"", b"") if kind == "rmdir" else (0, b"", b""))
-        with self.assertRaises(MuxError) as cm:
-            teardown_sequence(baddir, sleep=lambda s: None)
-        self.assertEqual(str(cm.exception), "teardown_path_not_verified_gone")
+        res, *_ = self.run_fake(checks=[(255, b"", b"other file: No such file or directory\n")])
+        self.assertEqual(res, "teardown_master_not_verified_gone")
 
     # ---- real child processes (sh) through the real open/finish/reap helpers: deterministic, no docker
     def _errp(self):
@@ -601,8 +685,9 @@ class MuxLogic(unittest.TestCase):
 
     # ---- actual orchestration over a deterministic fake io
     class FakeIO:
-        def __init__(self, fail_open=None, bad_a=False):
+        def __init__(self, fail_open=None, bad_a=False, e_sid_of=None):
             self.log, self.t, self.fail_open, self.bad_a, self.sid = [], 0.0, fail_open, bad_a, 1
+            self.e_sid_of, self.sids = e_sid_of, {}
 
         def tick(self):
             self.t += 1.0
@@ -620,7 +705,9 @@ class MuxLogic(unittest.TestCase):
             if tag == self.fail_open:
                 raise MuxError("line_timeout")
             self.sid += 1
-            return {"tag": tag, "sid": self.sid, "ready_at": self.tick(), "rc": None, "out": None}
+            sid = self.sids[self.e_sid_of] if (tag == "e" and self.e_sid_of) else self.sid
+            self.sids[tag] = sid
+            return {"tag": tag, "sid": sid, "ready_at": self.tick(), "rc": None, "out": None}
 
         def finish_channel(self, ch):
             self.log.append("finish-" + ch["tag"])
@@ -640,6 +727,20 @@ class MuxLogic(unittest.TestCase):
         self.assertEqual(io.log.count("open-e"), 1)
         self.assertEqual(io.log[0], "master")
         self.assertEqual(s["distinct_session_ids"], 5)
+
+    def test_orchestrate_accepts_retired_id_reuse_after_a_completed(self):
+        io, st = self.FakeIO(e_sid_of="a"), {}
+        s = orchestrate(io, st)
+        self.assertEqual((s["distinct_session_ids"], s["retired_session_id_reused"], s["replacement_attempts"]), (4, True, 1))
+        self.assertEqual(io.log.index("finish-a") + 1, io.log.index("open-e"))        # reuse only after a completed exactly
+
+    def test_orchestrate_rejects_simultaneous_duplicate_ids(self):
+        for dup in ("b", "c", "d"):                                                    # e duplicates a STILL-LIVE survivor
+            io, st = self.FakeIO(e_sid_of=dup), {}
+            with self.assertRaises(MuxError) as cm:
+                orchestrate(io, st)
+            self.assertEqual(str(cm.exception), "session_ids_missing_or_not_distinct", dup)
+            self.assertEqual(io.log.count("open-e"), 1)
 
     def test_replacement_is_not_attempted_until_a_completed_exactly(self):
         io, st = self.FakeIO(bad_a=True), {}
