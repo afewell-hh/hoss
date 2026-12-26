@@ -498,5 +498,275 @@ class TaskAccounting(unittest.TestCase):
             self.assertEqual((r.total, r.verdict), (228, "exceeds"), role)
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------
+# Per-token bundle ledger over the generation-aware Slots model: INDEPENDENT (partial) reap. Pure in-memory, TEST ONLY. The aggregate
+# reap(counts) above clears EVERY held tree and so only models a complete drain; here each token owns its own reserved bundle of role
+# units and only COMPLETE evidence for THAT token releases it. All numbers (HYP costs, 232 -> 226 -> 220 -> 196) are CONDITIONAL
+# arithmetic over hand-chosen, unmeasured inputs: never a production cap, never a UID/idle decision, never runtime proof.
+# ---------------------------------------------------------------------------------------------------------------------------------
+from collections import Counter
+
+
+def units_total(costs, units, budget=BUDGET):
+    """Task total over explicit per-role UNITS (ctl is added once). Unknown/missing cost with >=1 unit is UNPROVEN, never zero."""
+    u = Counter(units)
+    u["ctl"] = 1
+    known, unproven = 0, []
+    for role, n in u.items():
+        if n == 0:
+            continue
+        if role not in ROLE_COSTS:
+            raise KeyError(role)
+        cost = costs.get(role)
+        if cost is None:
+            unproven.append(role)
+        else:
+            known += n * cost
+    if unproven:
+        return Result(known, None, tuple(sorted(unproven)), "unproven")
+    return Result(known, known, (), "fits" if known <= budget else "exceeds")
+
+
+class BundleLedger:
+    """Each admitted token owns ONE bundle: named live tasks (each with a role) plus a RESERVED upper bound of role units.
+    Reservation >= live at all times. Disconnect only cancels; exits lower LIVE counts; the reservation is dropped only by a successful
+    Slots.release(token), i.e. complete accounting for exactly that (index, generation)."""
+
+    def __init__(self, slots):
+        self.s = slots
+        self.b = {}     # token -> {"names": {task name: role}, "reserved": Counter}
+
+    def admit(self, channels=0, relays=0, extra=None):
+        t = self.s.accept()
+        if t is None:
+            return None
+        self.s.authenticate(t)
+        names = {self.s.sshd(t): "session"}
+        k = [0]
+
+        def add(role):
+            k[0] += 1
+            n = f"{role}-{t[0]}-{t[1]}-{k[0]}"
+            names[n] = role
+            self.s.descendant(t, n)
+        add("supervisor"); add("monitor")
+        for _ in range(channels):
+            self.s.open_channel(t)
+            add("chan_sh"); add("chan_front")
+        for _ in range(relays):
+            add("transport")
+        reserved = Counter(names.values())
+        reserved.update(extra or {})                    # reserved UPPER BOUND may exceed what is actually live
+        self.b[t] = {"names": names, "reserved": reserved}
+        return t
+
+    def disconnect(self, tok):
+        if tok in self.b:
+            self.s.cancel(tok)                          # keeps the reservation
+
+    def exit(self, tok, name):
+        if tok in self.b and name in self.b[tok]["names"]:
+            self.s.reap(tok, name)
+
+    def complete(self, tok):
+        """True only if this token's bundle was released. Unknown/stale/duplicate tokens and incomplete evidence: no effect."""
+        if tok not in self.b:
+            return False
+        if not self.s.release(tok):
+            return False
+        del self.b[tok]
+        return True
+
+    def live_names(self, tok):
+        i = tok[0]
+        return sorted(n for n in self.b[tok]["names"] if n in self.s.tasks[i])
+
+    def drain(self, tok):
+        """Complete evidence for one token: disconnect, every named task exits, unknown descendants accounted, then complete."""
+        self.disconnect(tok)
+        for n in self.live_names(tok):
+            self.exit(tok, n)
+        self.s.account_unknown(tok, self.s.unknown[tok[0]])
+        return self.complete(tok)
+
+    def reserved_units(self):
+        c = Counter()
+        for v in self.b.values():
+            c.update(v["reserved"])
+        return c
+
+    def live_units(self):
+        c = Counter()
+        for t, v in self.b.items():
+            c.update(role for n, role in v["names"].items() if n in self.s.tasks[t[0]])
+        return c
+
+    def reserved_total(self, costs):
+        return units_total(costs, self.reserved_units())
+
+    def live_total(self, costs):
+        return units_total(costs, self.live_units())
+
+
+class IndependentReap(unittest.TestCase):
+    def fleet(self, held=6):
+        """32 separate single-channel/relay sessions + `held` disconnected-but-unreaped single-channel relay trees (HYP: 6 tasks each)."""
+        s = Slots(64)
+        L = BundleLedger(s)
+        sep = [L.admit(channels=1, relays=1) for _ in range(32)]
+        hel = [L.admit(channels=1, relays=1) for _ in range(held)]
+        for t in hel:
+            L.disconnect(t)
+        self.assertNotIn(None, sep + hel)
+        return s, L, sep, hel
+
+    def test_ledger_matches_aggregate_accounting_before_any_reap(self):
+        s, L, sep, hel = self.fleet()
+        agg = dict(SEPARATE, held_admitted=6, held_channels=6, held_relays=6)
+        self.assertEqual(task_total(HYP, agg).total, 232)
+        self.assertEqual(L.reserved_total(HYP).total, 232)
+        self.assertEqual(L.live_total(HYP).total, 232)          # nothing has exited yet: live == reserved
+        self.assertEqual(L.reserved_total(HYP).verdict, "exceeds")
+        self.assertEqual(task_total(HYP, reap(agg)).total, 196)  # aggregate model: ONLY the complete-drain end state
+
+    def test_boundary_232_226_220_then_196_is_conditional_arithmetic(self):
+        s, L, sep, hel = self.fleet()
+        seen = []
+        for t in hel:
+            self.assertTrue(L.drain(t))
+            r = L.reserved_total(HYP)
+            seen.append((r.total, r.verdict))
+        self.assertEqual(seen, [(226, "exceeds"), (220, "fits"), (214, "fits"), (208, "fits"), (202, "fits"), (196, "fits")])
+        self.assertEqual(L.reserved_total(HYP).total, task_total(HYP, reap(dict(SEPARATE, held_admitted=6, held_channels=6, held_relays=6))).total)
+        self.assertEqual(s.violations(), [])
+        # NOT a cap: with other hypothetical costs the same sequence moves the boundary
+        self.assertEqual(L.reserved_total(dict(HYP, ctl=32)).verdict, "fits")      # 224
+        self.assertEqual(L.reserved_total(dict(HYP, ctl=33)).verdict, "exceeds")   # 225: the boundary follows the inputs
+
+    def test_disconnect_keeps_the_reservation(self):
+        s, L, sep, hel = self.fleet()
+        before = (L.reserved_total(HYP).total, s.occupied())
+        L.disconnect(sep[0])
+        self.assertEqual((L.reserved_total(HYP).total, s.occupied()), before)
+        self.assertFalse(L.complete(sep[0]))                    # disconnected but live tasks remain: still held
+        self.assertEqual((L.reserved_total(HYP).total, s.occupied()), before)
+
+    def test_partial_and_unknown_descendant_exit_do_not_release(self):
+        s, L, sep, hel = self.fleet()
+        t = hel[0]
+        before = L.reserved_total(HYP).total
+        names = L.live_names(t)
+        for n in names[:-1]:                                    # all but one named task exits
+            L.exit(t, n)
+            self.assertFalse(L.complete(t))
+        self.assertEqual(L.reserved_total(HYP).total, before)   # reservation untouched
+        self.assertLess(L.live_total(HYP).total, before)        # actual live count did fall: reserved != live
+        L.exit(t, names[-1])
+        s.descendant(t)                                         # an unattributable descendant appears
+        self.assertFalse(L.complete(t))
+        self.assertEqual(L.reserved_total(HYP).total, before)
+        s.account_unknown(t)
+        self.assertTrue(L.complete(t))
+        self.assertEqual(L.reserved_total(HYP).total, before - 6)
+
+    def test_out_of_order_completion_each_releases_only_its_own_bundle(self):
+        s, L, sep, hel = self.fleet()
+        order = [3, 0, 5, 1, 4, 2]
+        done = 0
+        for k in order:
+            sibling = [(t, list(L.b[t]["names"])) for t in hel if t in L.b and t != hel[k]]
+            self.assertTrue(L.drain(hel[k]))
+            done += 1
+            self.assertEqual(L.reserved_total(HYP).total, 196 + 6 * (6 - done))
+            for t, names in sibling:                            # no sibling bundle was touched
+                self.assertIn(t, L.b)
+                self.assertEqual(list(L.b[t]["names"]), names)
+                self.assertEqual(len(L.live_names(t)), 6)
+        self.assertEqual(s.violations(), [])
+
+    def test_duplicate_completion_cannot_release_another_bundle(self):
+        s, L, sep, hel = self.fleet()
+        self.assertTrue(L.drain(hel[0]))
+        total = L.reserved_total(HYP).total
+        occ = s.occupied()
+        for _ in range(3):
+            self.assertFalse(L.complete(hel[0]))
+        self.assertEqual((L.reserved_total(HYP).total, s.occupied()), (total, occ))
+        self.assertEqual(total, 226)
+
+    def test_stale_completion_after_slot_reuse_has_no_effect(self):
+        s = Slots(1)
+        L = BundleLedger(s)
+        old = L.admit(channels=1, relays=1)
+        old_names = list(L.b[old]["names"])
+        self.assertTrue(L.drain(old))
+        new = L.admit(channels=1, relays=1)
+        self.assertEqual(new[0], old[0])
+        self.assertNotEqual(new[1], old[1])
+        L.disconnect(new)
+        for n in L.live_names(new):                             # new is fully drained but NOT yet completed
+            L.exit(new, n)
+        snap = (L.reserved_total(HYP).total, L.live_total(HYP).total, list(s.state), [set(x) for x in s.tasks], s.occupied())
+        self.assertFalse(L.complete(old))                       # stale complete must not release the reused slot
+        L.exit(old, old_names[0]); L.disconnect(old)
+        for n in old_names:
+            L.exit(old, n)
+        self.assertEqual((L.reserved_total(HYP).total, L.live_total(HYP).total, list(s.state), [set(x) for x in s.tasks], s.occupied()), snap)
+        self.assertIn(new, L.b)
+        self.assertTrue(L.complete(new))                        # only the legitimate token releases it, once
+        self.assertFalse(L.complete(new))
+        self.assertEqual((s.occupied(), L.reserved_total(HYP).total), (0, 4))
+
+    def test_distinct_bundles_prevent_fixed_per_tree_subtraction(self):
+        s = Slots(8)
+        L = BundleLedger(s)
+        idle = L.admit()                                        # supervisor + monitor + session = 3
+        mux = L.admit(channels=4, relays=4)                     # 3 + 4*2 + 4 = 15
+        sep = L.admit(channels=1, relays=1)                     # 3 + 2 + 1 = 6
+        base = 4 + 3 + 15 + 6
+        self.assertEqual(L.reserved_total(HYP).total, base)
+        self.assertEqual(task_total(HYP, dict(admitted=1)).total, 4 + 3)    # cross-check with the aggregate model
+        self.assertEqual(task_total(HYP, dict(admitted=1, channels=4, relays=4)).total, 4 + 15)
+        self.assertTrue(L.drain(mux))
+        self.assertEqual(L.reserved_total(HYP).total, base - 15)            # a fixed 6-per-tree subtraction would say base - 6
+        self.assertNotEqual(L.reserved_total(HYP).total, base - 6)
+        self.assertTrue(L.drain(idle))
+        self.assertEqual(L.reserved_total(HYP).total, base - 15 - 3)
+        self.assertTrue(L.drain(sep))
+        self.assertEqual(L.reserved_total(HYP).total, 4)
+
+    def test_reserved_upper_bound_is_distinct_from_live_count(self):
+        s = Slots(4)
+        L = BundleLedger(s)
+        a = L.admit(channels=1, relays=1, extra={"transport": 1})   # reserves 2 transports, only 1 is live
+        b = L.admit(channels=1, relays=1)
+        self.assertEqual((L.reserved_total(HYP).total, L.live_total(HYP).total), (4 + 7 + 6, 4 + 6 + 6))
+        self.assertEqual(L.reserved_units()["transport"], 3)
+        self.assertEqual(L.live_units()["transport"], 2)
+        L.disconnect(a)
+        for n in L.live_names(a):
+            L.exit(a, n)
+        self.assertEqual(L.live_total(HYP).total, 4 + 6)                # a's live tasks are all gone ...
+        self.assertEqual(L.reserved_total(HYP).total, 4 + 7 + 6)        # ... but its reservation stays until completion
+        self.assertTrue(L.complete(a))
+        self.assertEqual(L.reserved_total(HYP).total, 4 + 6)            # release subtracts a's RESERVED 7, not its live count
+        self.assertIn(b, L.b)
+        for r, n in L.live_units().items():
+            self.assertLessEqual(n, L.reserved_units()[r])
+
+    def test_unknown_costs_stay_unproven_through_partial_reap(self):
+        s, L, sep, hel = self.fleet()
+        unknown = (dict(HYP, transport=None), {k: v for k, v in HYP.items() if k != "chan_front"})
+        for costs in unknown:
+            r = L.reserved_total(costs)
+            self.assertEqual((r.verdict, r.total), ("unproven", None))
+        for t in hel:
+            self.assertTrue(L.drain(t))
+            for costs in unknown:                               # reaping trees never turns an unknown cost into "fits"
+                self.assertEqual(L.reserved_total(costs).verdict, "unproven")
+                self.assertEqual(L.live_total(costs).verdict, "unproven")
+        self.assertEqual(L.reserved_total(HYP).verdict, "fits")   # the known-cost scenario is conditional on HYP only
+
+
 if __name__ == "__main__":
     unittest.main()
