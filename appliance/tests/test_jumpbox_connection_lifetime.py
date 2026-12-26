@@ -3490,8 +3490,33 @@ def _direct_supervisor(B, argv, fault, deadline, wfd):
         os._exit(rc)
 
 
+def _reap_owned(pid, wait_s=10.0, kill_s=5.0, waitpid=os.waitpid, kill=os.kill, now=time.monotonic, sleep=time.sleep):
+    """Bounded exact collection of ONE owned child. Only WNOHANG waits (never a blocking wait). Returns (state, status):
+    ("reaped", st) | ("lost", None) ownership lost (ECHILD: nothing is signalled afterwards) | ("unreaped", None) deadline exhausted.
+    SIGKILL is sent at most once, only while the child is still ours (last exact WNOHANG returned 0), then collection is bounded again."""
+    def poll(end):
+        while True:
+            try:
+                got, st = waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                return "lost", None
+            if got == pid:
+                return "reaped", st
+            if now() >= end:
+                return "unreaped", None
+            sleep(0.01)
+    state, st = poll(now() + wait_s)
+    if state != "unreaped":
+        return state, st
+    try:
+        kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return poll(now() + kill_s)
+
+
 def observe_direct(B, argv, fault=None, deadline=5.0):
-    """Fork one owned supervisor, collect its one-line report (bounded), reap it exactly once. Returns the report dict."""
+    """Fork one owned supervisor, collect its one-line report (bounded), reap it exactly once (bounded). Returns the report dict."""
     r, w = os.pipe2(os.O_CLOEXEC)
     pid = os.fork()
     if pid == 0:
@@ -3501,27 +3526,84 @@ def observe_direct(B, argv, fault=None, deadline=5.0):
         finally:
             os._exit(70)
     os.close(w)
+    data, complete, err = b"", False, None
     try:
         data, complete = _read_to_eof(r, time.monotonic() + deadline + 15, buf_max=4096)
+    except BaseException as e:                          # the original error is re-raised after the bounded reap, never replaced
+        err = e
     finally:
         os.close(r)
-        got = None
-        stop = time.monotonic() + 10.0
-        while got != pid and time.monotonic() < stop:
-            try:
-                got, sst = os.waitpid(pid, os.WNOHANG)
-            except ChildProcessError:
-                got = pid
-                sst = None
-            if got != pid:
-                time.sleep(0.01)
-        if got != pid:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            raise RuntimeError("supervisor did not finish within its bound")
+    state, sst = _reap_owned(pid)
+    if err is not None:
+        raise err
+    if state == "unreaped":
+        raise RuntimeError("supervisor was not reaped within its bound (killed once; never waited on without a deadline)")
+    if state == "lost":
+        raise RuntimeError("supervisor ownership lost (ECHILD): no status and no signal sent")
     if not complete or sst != 0:
         raise RuntimeError("supervisor report incomplete or supervisor failed (status %r)" % (sst,))
     return json.loads(data.decode())
+
+
+class ReapOwnedBounded(unittest.TestCase):
+    """Deterministic: injected waitpid/kill/clock, no real process and no live signal."""
+
+    def run_reap(self, results, **kw):
+        t, calls, kills, it = [0.0], [], [], iter(results)
+
+        def wp(pid, flags):
+            calls.append((pid, flags))
+            v = next(it)
+            if isinstance(v, BaseException):
+                raise v
+            return v
+
+        def sleep(d):
+            t[0] += 0.5
+        out = _reap_owned(77, waitpid=wp, kill=lambda p, s: kills.append((p, s)), now=lambda: t[0], sleep=sleep, **kw)
+        return out, calls, kills
+
+    @staticmethod
+    def never():
+        while True:
+            yield (0, 0)
+
+    def test_delayed_reap_collected_without_signal(self):
+        out, calls, kills = self.run_reap([(0, 0), (0, 0), (77, 0)])
+        self.assertEqual(out, ("reaped", 0))
+        self.assertEqual(kills, [])
+        self.assertTrue(all(f == os.WNOHANG for _, f in calls))
+
+    def test_deadline_exhaustion_kills_once_and_fails_explicitly_without_blocking_wait(self):
+        out, calls, kills = self.run_reap(self.never())
+        self.assertEqual(out, ("unreaped", None))
+        self.assertEqual(kills, [(77, signal.SIGKILL)])
+        self.assertTrue(all(p == 77 and f == os.WNOHANG for p, f in calls))      # never waitpid(pid, 0)
+
+    def test_reap_after_the_single_kill_is_collected(self):
+        out, calls, kills = self.run_reap([(0, 0)] * 22 + [(77, 9)])               # 10s bound at 0.5s steps, then the kill, then reaped
+        self.assertEqual(out, ("reaped", 9))
+        self.assertEqual(len(kills), 1)
+
+    def test_ownership_lost_sends_no_signal(self):
+        out, _, kills = self.run_reap([(0, 0), ChildProcessError()])
+        self.assertEqual((out, kills), (("lost", None), []))
+        out, _, kills = self.run_reap([(0, 0)] * 22 + [ChildProcessError()])      # lost after the one kill: nothing further is sent
+        self.assertEqual(out, ("lost", None))
+        self.assertEqual(len(kills), 1)
+
+    def test_original_error_is_not_replaced_and_reap_still_runs(self):
+        orig = ValueError("read failed")
+        seen = []
+        mod = sys.modules[__name__]
+        rr, ww = os.open(os.devnull, os.O_RDONLY), os.open(os.devnull, os.O_WRONLY)
+        with mock.patch.object(mod, "_read_to_eof", side_effect=orig), \
+                mock.patch.object(mod, "_reap_owned", side_effect=lambda pid: seen.append(pid) or ("unreaped", None)), \
+                mock.patch("os.fork", return_value=4242), mock.patch("os.pipe2", return_value=(rr, ww)):
+            with self.assertRaises(ValueError) as cm:
+                observe_direct(None, ("x",))
+        self.assertIs(cm.exception, orig)
+        self.assertEqual(seen, [4242])
 
 
 def direct_observation(rep):
