@@ -522,13 +522,75 @@ class MainEntry(unittest.TestCase):
         self.assertEqual(r.returncode, 78, r.stderr)        # this test process is not PID 1 of a private namespace
         self.assertIn("PID 1", r.stderr)
 
+    DISABLED = "_candidate_stream_attach_inet"
+
+    @classmethod
+    def inet_violations(cls, src):
+        """Strict AST check (list of violations, empty = ok): exactly ONE socket.AF_INET use in the module, as the third argument of
+        self._stream_register(s, starter, socket.AF_INET) inside Broker.<DISABLED>; no in-module call/reference to that method; the
+        default Broker._stream_attach registers AF_UNIX; every socket.socket(...) constructor is AF_UNIX."""
+        import ast
+        tree = ast.parse(src)
+        bad = []
+
+        def is_sock(n, attr):
+            return isinstance(n, ast.Attribute) and n.attr == attr and isinstance(n.value, ast.Name) and n.value.id == "socket"
+        broker = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Broker"]
+        if len(broker) != 1:
+            return ["Broker class not found exactly once"]
+        meths = {n.name: n for n in broker[0].body if isinstance(n, ast.FunctionDef)}
+        disabled = meths.get(cls.DISABLED)
+        if disabled is None:
+            return ["disabled method missing"]
+        inets = [n for n in ast.walk(tree) if is_sock(n, "AF_INET") or (isinstance(n, ast.Name) and n.id == "AF_INET")]
+        if len(inets) != 1:
+            bad.append("expected exactly one AF_INET use, found %d" % len(inets))
+        ok_calls = [c for c in ast.walk(disabled) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                    and c.func.attr == "_stream_register" and isinstance(c.func.value, ast.Name) and c.func.value.id == "self"
+                    and len(c.args) == 3 and not c.keywords and is_sock(c.args[2], "AF_INET")
+                    and all(isinstance(a, ast.Name) for a in c.args[:2]) and [a.id for a in c.args[:2]] == ["s", "starter"]]
+        if len(ok_calls) != 1 or not (inets and any(inets[0] is c.args[2] for c in ok_calls)):
+            bad.append("the single AF_INET use is not the third argument of self._stream_register(s, starter, ...) in the disabled method")
+        # no in-module call/reference (attribute, name, getattr/string constant) outside the definition itself
+        inside = {id(n) for n in ast.walk(disabled)}
+        for n in ast.walk(tree):
+            if id(n) in inside:
+                continue
+            if (isinstance(n, ast.Attribute) and n.attr == cls.DISABLED) or (isinstance(n, ast.Name) and n.id == cls.DISABLED) \
+                    or (isinstance(n, ast.Constant) and isinstance(n.value, str) and cls.DISABLED in n.value):
+                bad.append("disabled method is referenced outside its definition (line %d)" % getattr(n, "lineno", 0))
+        att = meths.get("_stream_attach")
+        regs = [c for c in ast.walk(att) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                and c.func.attr == "_stream_register"] if att else []
+        if len(regs) != 1 or len(regs[0].args) != 3 or not is_sock(regs[0].args[2], "AF_UNIX"):
+            bad.append("_stream_attach must register AF_UNIX only")
+        for c in ast.walk(tree):
+            if isinstance(c, ast.Call) and is_sock(c.func, "socket"):
+                if not c.args or not is_sock(c.args[0], "AF_UNIX"):
+                    bad.append("socket constructor not AF_UNIX (line %d)" % c.lineno)
+        return bad
+
+    def test_inet_regression_negative_controls(self):
+        s = open(SRC).read()
+        self.assertEqual(self.inet_violations(s), [])
+        extra = s + "\n_X = socket.AF_INET\n"
+        self.assertTrue(self.inet_violations(extra))
+        startup = s.replace("                self._stream_attach(stream_listener, stream_starter)",
+                            "                self._candidate_stream_attach_inet(stream_listener, stream_starter)", 1)
+        self.assertNotEqual(startup, s)
+        self.assertTrue(self.inet_violations(startup))
+        inet_ctor = s.replace("s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)", "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)", 1)
+        self.assertTrue(self.inet_violations(inet_ctor))
+        wrong = s.replace("self._stream_register(s, starter, socket.AF_UNIX)", "self._stream_register(s, starter, socket.AF_INET)", 1)
+        self.assertTrue(self.inet_violations(wrong))
+
     def test_fixed_constants_no_overrides_and_not_installed(self):
         s = open(SRC).read()
         for c in ('CONTROL_ROOT = "/run/hoss/front"', 'SOCK_PATH = SOCK_DIR + "/broker.sock"', 'SSH_BIN = "/usr/bin/ssh"'):
             self.assertIn(c, s)
         main = s[s.index("def main("):]
         self.assertNotIn("os.environ", main)
-        self.assertNotIn("socket.AF_INET", s)
+        self.assertEqual(self.inet_violations(s), [])
         for f in ("Containerfile", "sshd_config", "entrypoint.sh"):   # build-image.sh now packages the front image (separate Containerfile.front)
             self.assertNotIn("hoss_broker", open(os.path.join(JB, "image", f)).read(), f)
         self.assertNotIn("hoss_broker", open(os.path.join(JB, "host", "manifests.yaml")).read())
