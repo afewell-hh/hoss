@@ -217,8 +217,35 @@ class OuterGuard:
         except BaseException:
             raise                           # stays held: an ambiguous start is never released by the guard
 
+    @staticmethod
+    def quiescence(lt):
+        """Why `lt`'s OWN broker is not quiescent (empty == quiescent). Missing/inconsistent evidence fails closed. Quiescence alone proves
+        neither ownership nor release; it only rules out a broker that is still (or partly) doing relay work."""
+        b = getattr(lt, "b", None)
+        if b is None:
+            return ["lifetime has no broker"]
+        r = []
+        c = getattr(b, "collector", None)
+        if c is None or getattr(c, "table", None) is not lt.table:
+            r.append("collector table is not this lifetime's own table")
+        try:
+            if len(b.children) != 0:
+                r.append("broker still tracks relay children")
+            if len(b.pending) != 0 or len(b._pst) != 0:
+                r.append("broker has pending or partial requests")
+            if len(b.adm.live) != 0:
+                r.append("broker has live relay admissions")
+            if b._stop is not False:
+                r.append("broker stop requested")
+        except (AttributeError, TypeError):
+            r.append("broker state unreadable")
+        return r
+
     def reasons(self, lt, res, kind):
         """Everything that is still missing/wrong before `lt` may be retired. Empty list == retire allowed."""
+        q = self.quiescence(lt)
+        if q:
+            return q                        # fail closed first: a broker still doing relay work is never retired (failed or clean)
         r = []
         if self.held is not lt:
             r.append("not the held lifetime")
@@ -563,6 +590,75 @@ class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
         self.assertTrue(lt2.receipts.ok())
         ok, why = self.guard.retire(lt2, lt2.res)
         self.assertEqual((ok, why), (True, []))
+
+
+class QuiescenceModel(unittest.TestCase):
+    """Deterministic, no-fork unit cases of OuterGuard's broker-quiescence condition with minimal fake broker state (not Linux-gated)."""
+
+    class Fake:
+        pass
+
+    def mk(self, **over):
+        table = self.Fake()
+        b = self.Fake()
+        b.collector = self.Fake(); b.collector.table = table
+        b.children, b.pending, b._pst = {}, {}, {}
+        b.adm = self.Fake(); b.adm.live = {}
+        b._stop = False
+        for k, v in over.items():
+            setattr(b, k, v)
+        lt = self.Fake(); lt.b, lt.table, lt.lid = b, table, "q"
+        return lt
+
+    def test_quiescent_positive(self):
+        self.assertEqual(OuterGuard.quiescence(self.mk()), [])
+
+    def test_each_condition_in_isolation_and_composite(self):
+        adm = self.Fake(); adm.live = {20001: {object()}}
+        cases = {"children": ({"children": {1: object()}}, "relay children"), "pending": ({"pending": {object(): 1.0}}, "pending or partial"),
+                 "pst": ({"_pst": {object(): object()}}, "pending or partial"), "adm": ({"adm": adm}, "live relay admissions"),
+                 "stop": ({"_stop": True}, "stop requested")}
+        for label, (over, text) in cases.items():
+            with self.subTest(label):
+                why = OuterGuard.quiescence(self.mk(**over))
+                self.assertEqual(len(why), 1, why)
+                self.assertIn(text, why[0])
+        lost = self.mk(adm=adm, _stop=True)             # _lose_relay: child removed, admission retained, broker stopped
+        self.assertEqual(len(OuterGuard.quiescence(lost)), 2)
+
+    def test_missing_or_foreign_evidence_fails_closed(self):
+        lt = self.mk(); lt.b = None
+        self.assertTrue(OuterGuard.quiescence(lt))
+        lt = self.mk(); lt.b.collector = None
+        self.assertTrue(OuterGuard.quiescence(lt))
+        lt = self.mk(); lt.b.collector.table = self.Fake()          # foreign table
+        self.assertIn("collector table is not this lifetime's own table", OuterGuard.quiescence(lt))
+        lt = self.mk(); del lt.b.adm
+        self.assertIn("broker state unreadable", OuterGuard.quiescence(lt))
+
+    def test_refusal_for_failed_and_clean_leaves_guard_held_and_blocks_next(self):
+        for kind in ("failed", "clean"):
+            for over in ({"children": {1: 1}}, {"_stop": True}):
+                with self.subTest(kind=kind, over=tuple(over)):
+                    g = OuterGuard([]); lt = self.mk(**over)
+                    self.assertEqual(g.start(lt, lambda: "r"), ("r", None))
+                    before = (g.starts, list(g.events))
+                    ok, why = g.retire(lt, object(), kind)
+                    self.assertFalse(ok)
+                    self.assertTrue(why and all("broker" in w for w in why), why)
+                    self.assertIs(g.held, lt)
+                    self.assertEqual((g.starts, g.events), before)
+                    called = []
+                    self.assertEqual(g.start(self.mk(), lambda: called.append(1)), (None, "held"))
+                    self.assertEqual(called, [])
+
+    def test_quiescent_lifetime_is_not_retired_by_quiescence_alone(self):
+        # positive quiescence only removes this one refusal; ownership/release still need the full evidence (real Linux cases)
+        for kind in ("failed", "clean"):
+            g = OuterGuard([]); lt = self.mk(); lt.res = None
+            g.start(lt, lambda: "r")
+            self.assertEqual(OuterGuard.quiescence(lt), [])
+            self.assertIs(g.held, lt)
 
 
 for _n in dir(L.LibrarySupervisorHandoff):
