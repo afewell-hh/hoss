@@ -1,0 +1,414 @@
+"""#83 TEST-ONLY model: two sequential benign workers over ONE slot, with a hard budget of two starts. UNRUN by the implementer (Python was
+denied in the agent job): unverified until Linux CI / the lead run it.
+
+What this is: a bounded PRIVATE fixture MODEL of the independent-resource-lifetime hypothesis. It is NOT stock SSH, NOT proof that production
+may reuse a failed-worker reservation, and changes no production rule: ConnectionReservations is used exactly as shipped, so a failed worker's
+reservation stays poisoned and held for the table's lifetime and is never edited, unpoisoned, deleted or credited. The only thing freed is a
+fixture-local OUTER one-slot admission guard that sits over two DISTINCT one-shot inner lifetimes (each its own Broker + table + collector +
+report channel + supervisor/subreaper + benign worker). The guard enforces the full bound (one live lifetime, at most two starts) BEFORE each
+real starter, and retires a failed lifetime only when ALL of the following hold for the exact reservation of that lifetime's own table:
+  1. the broker's exact failed_worker_cleanup_observed(res) (SUP_WORKER_FAILED status + the one clean frame judged through EOF),
+  2. the exact supervisor reap (its collector no longer owns it, the pid is gone),
+  3. an INDEPENDENT positive completion receipt from the fixed worker on a separate private per-lifetime AF_UNIX channel (opened from inside the
+     worker after the descendant was forked, so the descendant never holds it; bound to the exact attempt token + lifetime id; duplicates and
+     mismatches reject), neither an exit code, nor an observation log, nor a client claim,
+  4. the reservation identity itself (object identity, never the generation number: both tables hand out generation 1).
+A clean report alone, waiting alone, or the receipt alone is never enough. Benign children only; bounded waits; only owned pids.
+"""
+import json
+import os
+import shutil
+import socket
+import struct
+import tempfile
+import time
+import unittest
+
+import test_jumpbox_connection_lifetime as L
+
+BUDGET = 2
+RECEIPT_KEYS = {"v", "attempt", "lifetime", "done"}
+
+
+class Receipts:
+    """Private per-lifetime AF_UNIX endpoint owned by the test. One valid receipt for the exact (attempt, lifetime) is required."""
+
+    def __init__(self, tmp, lid, token):
+        self.lid, self.token = lid, token
+        self.path = os.path.join(tmp, lid + ".sock")        # unique per lifetime: never a reused relay/stream name
+        self.ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.ls.bind(self.path)
+        self.ls.listen(4)
+        self.valid, self.bad = [], []
+
+    def close(self):
+        self.ls.close()
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+    def drain(self, window=0.4):
+        end = time.monotonic() + window
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            import select
+            if not select.select([self.ls], [], [], min(left, 0.05))[0]:
+                continue
+            try:
+                c, _ = self.ls.accept()
+            except OSError:
+                continue
+            try:
+                c.settimeout(1.0)
+                uid = struct.unpack("3i", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+                data = b""
+                while b"\n" not in data and len(data) < 512:
+                    d = c.recv(256)
+                    if not d:
+                        break
+                    data += d
+                try:
+                    m = json.loads(data.split(b"\n")[0].decode())
+                except (ValueError, UnicodeDecodeError):
+                    m = None
+                good = (uid == os.getuid() and isinstance(m, dict) and set(m) == RECEIPT_KEYS and m["v"] == 1 and m["done"] is True
+                        and m["attempt"] == self.token and m["lifetime"] == self.lid)
+                (self.valid if good else self.bad).append(m)
+            except OSError:
+                self.bad.append(None)
+            finally:
+                c.close()
+
+    def ok(self):
+        return (len(self.valid) == 1 and not self.bad
+                and all(m["attempt"] == self.token and m["lifetime"] == self.lid for m in self.valid))
+
+
+def make_worker(path, token, lid, mode):
+    """Fixed benign worker (runs in the supervisor's forked worker; sees only fds 0/1/2 and conn). Modes:
+    ok (no descendant, receipt, exit 0) | fail (descendant, receipt, exit 3) | none (descendant, no receipt, exit 3) | wrong_token |
+    wrong_lifetime | dup (two receipts) | setup_fail / exec_fail (descendant, no receipt, exit 95 / 127)."""
+    def worker(conn):
+        conn.settimeout(None)
+        if mode != "ok":
+            g = os.fork()
+            if g == 0:                      # descendant: forked BEFORE the receipt channel exists, so it can never hold it
+                try:
+                    L.signal.alarm(L.GRAND_LIFETIME)
+                    conn.sendall((json.dumps({"gpid": os.getpid()}) + "\n").encode())
+                    conn.recv(16)
+                    os._exit(0)
+                finally:
+                    os._exit(98)
+        if mode in ("setup_fail", "exec_fail"):
+            return 95 if mode == "setup_fail" else 127
+        if mode == "none":
+            return 3
+        att = "0" * 16 if mode == "wrong_token" else token
+        lt = "other" if mode == "wrong_lifetime" else lid
+        msg = (json.dumps({"v": 1, "attempt": att, "lifetime": lt, "done": True}) + "\n").encode()
+        try:
+            for _ in range(2 if mode == "dup" else 1):
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(2.0)
+                s.connect(path)
+                s.sendall(msg)
+                s.close()
+        except OSError:
+            return 99
+        return 0 if mode == "ok" else 3
+    return worker
+
+
+class Lifetime:
+    """One distinct one-shot inner lifetime: its own broker/table/collector plus its private receipt channel."""
+
+    def __init__(self, lid, mode, broker, table, tmp):
+        self.lid, self.mode, self.b, self.table = lid, mode, broker, table
+        self.token = os.urandom(8).hex()
+        self.receipts = Receipts(tmp, lid, self.token)
+        self.res = self.peer = self.lines = None
+        self.sup_pid = None
+        self.t_start = self.t_end = None
+
+
+class OuterGuard:
+    """Fixture-local ONE-slot admission over distinct inner lifetimes, hard budget of BUDGET real starts. Never touches a table."""
+
+    def __init__(self, lifetimes_seen):
+        self.starts, self.held, self.events, self.seen = 0, None, [], lifetimes_seen
+
+    def start(self, lt, real):
+        """The full bound is enforced here, BEFORE `real` (the real starter) is invoked. -> (result, None) | (None, 'held'|'budget')."""
+        if self.held is not None:
+            return None, "held"
+        if self.starts >= BUDGET:
+            return None, "budget"
+        self.starts += 1
+        self.held = lt
+        self.events.append(("start", lt.lid))
+        lt.t_start = time.monotonic()
+        try:
+            return real(), None
+        except BaseException:
+            raise                           # stays held: an ambiguous start is never released by the guard
+
+    def reasons(self, lt, res, kind):
+        """Everything that is still missing/wrong before `lt` may be retired. Empty list == retire allowed."""
+        r = []
+        if self.held is not lt:
+            r.append("not the held lifetime")
+        if lt.res is None or res is not lt.res:
+            r.append("reservation is not this lifetime's own")
+        if not lt.table.is_live(res) and kind == "failed":
+            r.append("failed reservation not (still) live in its own table")
+        for o in self.seen:
+            if o is not lt and o.table.is_live(res):
+                r.append("reservation is live in another lifetime's table")
+        if res is not None and res.supervisor is not None:
+            pid = res.supervisor.pid
+            if pid in lt.b.collector.pids() or lt.b.collector.pending():
+                r.append("supervisor not exactly reaped")
+            try:
+                os.kill(pid, 0)
+                r.append("supervisor pid still exists")
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                r.append("supervisor pid exists")
+        if kind == "failed":
+            if not lt.table.failed_worker_cleanup_observed(res):
+                r.append("no exact failed_worker_cleanup_observed evidence")
+            if res.exit_ok is not None or res.outcome != "worker_failed" or res.poisoned is None:
+                r.append("failed status not preserved")
+        else:
+            if lt.table.held() != 0 or lt.table.is_live(res) or res.exit_ok is not True or res.terminal != "clean":
+                r.append("no clean completion")
+        if not lt.receipts.ok():
+            r.append("no exact independent positive worker receipt")
+        return r
+
+    def retire(self, lt, res, kind="failed"):
+        why = self.reasons(lt, res, kind)
+        if why:
+            return False, why
+        self.held = None
+        lt.t_end = time.monotonic()
+        self.events.append(("retire", lt.lid))
+        return True, []
+
+
+@unittest.skipUnless(L.LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER and SO_PEERCRED are Linux primitives")
+class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
+    """MODEL ONLY (see module docstring). Real Broker.poll / exact collector / supervisor+subreaper / socketpairs / AF_UNIX receipts."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.mkdtemp(prefix="hw2")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.lts = []
+        self.guard = OuterGuard(self.lts)
+
+    def lifetime(self, lid, mode):
+        self.new_broker(1)
+        lt = Lifetime(lid, mode, self.b, self.table, self.tmp)
+        self.addCleanup(lt.receipts.close)
+        self.lts.append(lt)
+        return lt
+
+    def launch(self, lt):
+        """Start through the outer guard and the real broker handoff. Returns the guard's (result, why)."""
+        invoked = []
+
+        def real():
+            invoked.append(1)
+            a, p = socket.socketpair()
+            self.peers.append(p)
+            res, why = lt.b.handoff_connection(a, self.B.make_supervisor_spawn(make_worker(lt.receipts.path, lt.token, lt.lid, lt.mode)))
+            lt.res, lt.peer, lt.lines = res, p, L.Lines(p.fileno())
+            if res is not None and res.supervisor is not None:
+                lt.sup_pid = res.supervisor.pid
+            return res, why
+        out, why = self.guard.start(lt, real)
+        self.assertEqual(bool(invoked), why is None, "the real starter must run iff the guard admitted")
+        return out, why
+
+    def pump(self, lt, cond, timeout=2 * L.STEP):
+        end = time.monotonic() + timeout
+        while not cond():
+            if time.monotonic() >= end:
+                return False
+            lt.b.poll(0.02)
+        return True
+
+    def collected(self, lt):
+        r = lt.res
+        return r.outcome == "worker_failed" and r.cleanup is not None and r not in lt.b._rmap()
+
+    def run_failed(self, lid, mode):
+        """Start a failing worker (descendant held), prove it is held, then release + collect fully. Returns lt (evidence delivered)."""
+        lt = self.lifetime(lid, mode)
+        out, why = self.launch(lt)
+        self.assertIsNone(why)
+        res, w2 = out
+        self.assertIsNone(w2)
+        g = lt.lines.get(L.STEP)["gpid"]
+        lt.gpid = g
+        self.assertTrue(self.pump(lt, lambda: self.ppid(g) == lt.sup_pid), "descendant was not adopted by the supervisor")
+        return lt
+
+    def release_and_collect(self, lt):
+        lt.peer.sendall(b"release\n")
+        self.assertTrue(self.pump(lt, lambda: self.collected(lt)), "evidence never arrived")
+        self.assertTrue(self.pump(lt, lambda: lt.b.collector.pending() == 0), "supervisor not reaped")
+        self.assertIsNone(self.ppid(lt.gpid))
+        lt.receipts.drain()
+
+    # ---- the main two-worker model --------------------------------------------------------------------------------------------------
+    def test_second_worker_only_after_first_is_fully_retired_and_no_third(self):
+        lt1 = self.run_failed("lt1", "fail")
+        res1 = lt1.res
+        # while the first worker's descendant is held: no collection, no evidence -> nothing retires, admission refuses everywhere
+        lt1.receipts.drain()
+        self.assertTrue(lt1.receipts.ok())                       # the positive receipt may already be here ...
+        ok, why = self.guard.retire(lt1, res1)
+        self.assertFalse(ok)                                     # ... but a receipt/waiting alone never retires
+        self.assertIn("no exact failed_worker_cleanup_observed evidence", why)
+        lt2 = self.lifetime("lt2", "ok")
+        invoked = []
+        out, why2 = self.guard.start(lt2, lambda: invoked.append(1))
+        self.assertEqual((out, why2, invoked, self.guard.starts), (None, "held", [], 1))
+        a, p = socket.socketpair()
+        self.peers.append(p)
+        self.assertEqual(lt1.b.handoff_connection(a, lambda *x: self.fail("started while held")), (None, "full"))
+        self.assertEqual(lt1.table.held(), 1)
+        # full collection + exact evidence now arrive
+        self.release_and_collect(lt1)
+        self.assertEqual((res1.outcome, res1.cleanup), ("worker_failed", "clean"))
+        self.assertTrue(lt1.table.failed_worker_cleanup_observed(res1))
+        self.assertIsNotNone(res1.poisoned)
+        self.assertIsNone(res1.exit_ok)
+        self.assertEqual(lt1.table.held(), 1)                    # production reservation still poisoned and held, untouched
+        ok, why = self.guard.retire(lt1, res1)
+        self.assertEqual((ok, why), (True, []))
+        self.assertEqual(lt1.table.held(), 1)                    # retiring the OUTER guard never frees/edits the table
+        self.assertIsNotNone(res1.poisoned)
+        # the second real benign worker, started only now; a distinct lifetime with its own table (also generation 1: identity is by object)
+        out, why2 = self.launch(lt2)
+        self.assertIsNone(why2)
+        res2, w2 = out
+        self.assertIsNone(w2)
+        self.assertEqual((res1.generation, res2.generation), (1, 1))
+        self.assertIsNot(res1, res2)
+        self.assertTrue(self.pump(lt2, lambda: lt2.table.held() == 0))
+        self.assertTrue(self.pump(lt2, lambda: lt2.b.collector.pending() == 0))
+        lt2.receipts.drain()
+        self.assertEqual((res2.exit_ok, res2.terminal, res2.poisoned), (True, "clean", None))
+        # cross-table identity: the first table's evidence can never retire the second and vice versa
+        ok, why = self.guard.retire(lt2, res1, "clean")
+        self.assertFalse(ok)
+        self.assertIn("reservation is not this lifetime's own", why)
+        ok, why = self.guard.retire(lt2, res2, "clean")
+        self.assertEqual((ok, why), (True, []))
+        # strict sequence, no overlap, no third start even though everything is free again
+        self.assertEqual(self.guard.events, [("start", "lt1"), ("retire", "lt1"), ("start", "lt2"), ("retire", "lt2")])
+        self.assertLess(lt1.t_end, lt2.t_start)
+        self.assertIsNone(self.ppid(lt1.gpid))
+        lt3 = self.lifetime("lt3", "ok")
+        invoked = []
+        out, why3 = self.guard.start(lt3, lambda: invoked.append(1))
+        self.assertEqual((out, why3, invoked, self.guard.starts), (None, "budget", [], BUDGET))
+
+    # ---- negative controls: every one stays held ------------------------------------------------------------------------------------
+    def neg(self, mode, expect):
+        lt = self.run_failed("n_" + mode, mode)
+        self.release_and_collect(lt)
+        # the broker evidence IS complete (except for setup/exec cases it is identical): only the independent receipt differs
+        self.assertTrue(lt.table.failed_worker_cleanup_observed(lt.res))
+        ok, why = self.guard.retire(lt, lt.res)
+        self.assertFalse(ok, mode)
+        self.assertIn(expect, why)
+        self.assertIs(self.guard.held, lt)
+        self.assertEqual(lt.table.held(), 1)
+        invoked = []
+        nxt = self.lifetime("after_" + mode, "ok")
+        self.assertEqual(self.guard.start(nxt, lambda: invoked.append(1)), (None, "held"))
+        self.assertEqual((invoked, self.guard.starts), ([], 1))
+
+    def test_absent_receipt_stays_held(self):
+        self.neg("none", "no exact independent positive worker receipt")
+
+    def test_mismatched_attempt_token_stays_held(self):
+        self.neg("wrong_token", "no exact independent positive worker receipt")
+
+    def test_mismatched_lifetime_stays_held(self):
+        self.neg("wrong_lifetime", "no exact independent positive worker receipt")
+
+    def test_duplicate_receipt_stays_held(self):
+        self.neg("dup", "no exact independent positive worker receipt")
+
+    def test_setup_and_exec_failure_stay_held(self):
+        self.neg("setup_fail", "no exact independent positive worker receipt")
+        self.new_broker(1)
+        self.guard = OuterGuard(self.lts)
+        self.neg("exec_fail", "no exact independent positive worker receipt")
+
+    def test_receipt_without_collection_stays_held(self):
+        lt = self.run_failed("n_nocollect", "fail")
+        lt.receipts.drain()
+        self.assertTrue(lt.receipts.ok())
+        for _ in range(20):
+            lt.b.poll(0.02)
+        ok, why = self.guard.retire(lt, lt.res)
+        self.assertFalse(ok)
+        self.assertIn("no exact failed_worker_cleanup_observed evidence", why)
+        self.assertIs(self.guard.held, lt)
+
+    def test_evidence_without_receipt_reproduced_by_wait_alone_stays_held(self):
+        lt = self.run_failed("n_wait", "none")
+        self.release_and_collect(lt)
+        time.sleep(0.3)                                  # waiting changes nothing
+        lt.receipts.drain(0.2)
+        ok, why = self.guard.retire(lt, lt.res)
+        self.assertFalse(ok)
+        self.assertIs(self.guard.held, lt)
+
+    def test_stale_and_foreign_events_touch_nothing(self):
+        lt1 = self.run_failed("s1", "fail")
+        self.release_and_collect(lt1)
+        ok, _ = self.guard.retire(lt1, lt1.res)
+        self.assertTrue(ok)
+        lt2 = self.run_failed("s2", "fail")
+        # events for lt1's reservation replayed into lt2's table, and lt2's into lt1's: ValueError, no state change
+        with self.assertRaises(ValueError):
+            lt2.table.supervisor_exit(lt1.res, lt1.res.supervisor, self.B.SUP_WORKER_FAILED << 8)
+        with self.assertRaises(ValueError):
+            lt2.table.terminal_report(lt1.res, lt1.res.supervisor, {"terminal": True, "clean": True, "remaining_children": 0})
+        with self.assertRaises(ValueError):
+            lt1.table.channel_eof(lt2.res, lt2.res.supervisor)
+        self.assertEqual((lt2.res.outcome, lt2.res.cleanup, lt2.res.poisoned), (None, None, None))
+        # lt1's (stale, already retired) receipt does not satisfy lt2: different token + lifetime
+        lt2.receipts.valid = list(lt1.receipts.valid)
+        ok, why = self.guard.retire(lt2, lt2.res)
+        self.assertFalse(ok)
+        self.assertIn("no exact independent positive worker receipt", why)
+        self.assertIs(self.guard.held, lt2)
+        self.assertEqual(self.guard.starts, 2)
+        # lt2's own exact receipt (still in the channel backlog) arrives with its own evidence
+        lt2.receipts.valid = []
+        self.release_and_collect(lt2)
+        self.assertTrue(lt2.receipts.ok())
+        ok, why = self.guard.retire(lt2, lt2.res)
+        self.assertEqual((ok, why), (True, []))
+
+
+for _n in dir(L.LibrarySupervisorHandoff):
+    if _n.startswith("test") and _n not in TwoSequentialWorkersOneSlot.__dict__:
+        setattr(TwoSequentialWorkersOneSlot, _n, None)           # inherited scenarios are not re-run here
+
+
+if __name__ == "__main__":
+    unittest.main()
