@@ -3599,7 +3599,7 @@ class ReapOwnedBounded(unittest.TestCase):
         rr, ww = os.open(os.devnull, os.O_RDONLY), os.open(os.devnull, os.O_WRONLY)
         with mock.patch.object(mod, "_read_to_eof", side_effect=orig), \
                 mock.patch.object(mod, "_reap_owned", side_effect=lambda pid: seen.append(pid) or ("unreaped", None)), \
-                mock.patch("os.fork", return_value=4242), mock.patch("os.pipe2", return_value=(rr, ww)):
+                mock.patch("os.fork", return_value=4242), mock.patch("os.pipe2", return_value=(rr, ww), create=True):
             with self.assertRaises(ValueError) as cm:
                 observe_direct(None, ("x",))
         self.assertIs(cm.exception, orig)
