@@ -2834,5 +2834,259 @@ class SupervisorDeadlineIsolated(unittest.TestCase):
         self.assertLess(src.index("_budget_end("), src.index("_set_subreaper()"))
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------
+# TEST-ONLY exec-vs-setup-failure distinction for make_stdio_worker, independent of the exit code. Releases nothing, changes nothing.
+#
+# Evidence model (two private, per-child pipes created by the fixture; nothing global, no PID polling, no logs):
+#   ERR  (O_CLOEXEC, written ONLY by the fixture wrapper in the forked child): "ENTER\n" immediately before the trusted callback is
+#        entered (so before any exec attempt); "RET:<n>\n" after make_stdio_worker's worker returned (n is the value it returned).
+#        Being close-on-exec it is closed by a SUCCESSFUL exec and therefore never carries a "RET" for an exec'd image.
+#   AFF  (inheritable, so it survives a successful exec): written ONLY by the exec'd benign image: "EXEC:<its pid>\n". Exec keeps the pid.
+# Classification (exact byte match; anything else is rejected, never guessed):
+#   EXEC_OK    ERR == "ENTER\n"            AFF == "EXEC:<child pid>\n"  child exited normally (any code, 0..255 incl. 95/96/255)
+#   EXEC_FAIL  ERR == "ENTER\nRET:96\n"    AFF == ""                    child exited normally with 96 (callback entered, returned/raised)
+#   SETUP_FAIL ERR == "RET:95\n"           AFF == ""                    child exited normally with 95 (callback never entered)
+# An EOF with nothing, a signal death, a RET that disagrees with the exact wait status, a missing/extra/duplicated/malformed line, or a
+# collection deadline is NEVER classified: EOF alone proves nothing. The worker's outcome (exact waitpid status) and the collection
+# evidence (what was read, whether the bounded collection completed) are kept as separate fields.
+# Assumptions / LIMITS (explicit): the evidence exists only because the fixture wrapper and the fixed benign image cooperate; the
+# production supervisor has no such channel and this proves NOTHING about it beyond "the distinction is achievable only with an
+# affirmative per-child channel, never from exit codes". ENTER precedes execve, so the exec claim rests on the image's own AFF report.
+# A forged/compromised image or wrapper is out of scope (both are fixed, trusted test code). Linux fork/exec semantics only.
+# ---------------------------------------------------------------------------------------------------------------------------------
+EXEC_OK, EXEC_FAIL, SETUP_FAIL = "EXEC_OK", "EXEC_FAIL", "SETUP_FAIL"
+_AFF_CHILD = r'''
+import os, signal, sys
+signal.alarm(30)
+os.write(int(sys.argv[1]), ("EXEC:%d\n" % os.getpid()).encode())
+os.close(int(sys.argv[1]))
+mode = sys.argv[3]
+if mode == "sleep":
+    signal.pause()
+if mode == "kill":
+    os.kill(os.getpid(), signal.SIGKILL)
+sys.exit(int(sys.argv[2]))
+'''
+
+
+class Unclassified(Exception):
+    pass
+
+
+def classify_exec_evidence(err, aff, status, pid, complete):
+    """(kind, exit_code) or raises Unclassified. err/aff are bytes read to EOF; status is the exact waitpid status or None."""
+    if not complete or status is None:
+        raise Unclassified("collection incomplete or no exact wait status")
+    if not os.WIFEXITED(status):
+        raise Unclassified("worker did not exit normally (signal/other)")
+    code = os.WEXITSTATUS(status)
+    if err == b"ENTER\n":
+        if aff == b"EXEC:%d\n" % pid:
+            return EXEC_OK, code
+        raise Unclassified("callback entered but no matching exec report")
+    if err == b"ENTER\nRET:96\n":
+        if aff == b"" and code == 96:
+            return EXEC_FAIL, code
+        raise Unclassified("exec-failure report contradicts exit status or exec report")
+    if err == b"RET:95\n":
+        if aff == b"" and code == 95:
+            return SETUP_FAIL, code
+        raise Unclassified("setup-failure report contradicts exit status or exec report")
+    raise Unclassified("missing, ambiguous or malformed evidence")
+
+
+def _read_to_eof(fd, end, buf_max=256):
+    """Bounded read of one pipe to EOF before the absolute monotonic deadline `end`. (bytes, completed)."""
+    data = b""
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            return data, False
+        r, _, _ = select.select([fd], [], [], min(left, 0.2))
+        if not r:
+            continue
+        chunk = os.read(fd, 64)
+        if not chunk:
+            return data, True
+        data += chunk
+        if len(data) > buf_max:
+            return data, False
+
+
+def run_worker_case(B, inner, kw=None, conn_closed=False, silent=False, deadline=10.0, child_args=None):
+    """Fork ONE owned child that runs the real make_stdio_worker over one end of a private socketpair, then collect. Returns a dict with
+    SEPARATE worker outcome ('status') and collection evidence ('err','aff','complete'). Always reaps the child; closes every fd it opened."""
+    a, b = socket.socketpair()
+    err_r, err_w = os.pipe2(os.O_CLOEXEC)
+    aff_r, aff_w = os.pipe()
+    os.set_inheritable(aff_w, True)
+    os.set_inheritable(aff_r, False)
+    pid = os.fork()
+    if pid == 0:                                         # ---- child: never returns into unittest
+        rc = 70
+        try:
+            os.close(err_r); os.close(aff_r); a.close()
+            if silent:
+                os._exit(95)                             # exits with a worker-looking code but reports NOTHING
+            if conn_closed:
+                b.close()
+
+            def run():
+                os.write(err_w, b"ENTER\n")
+                inner(aff_w)
+            worker = B.make_stdio_worker(run, **(kw or {}))
+            try:
+                rc = worker(b)
+            except BaseException:
+                rc = 97
+            os.write(err_w, b"RET:%d\n" % rc)
+        finally:
+            os._exit(rc)
+    # ---- parent
+    os.close(err_w); os.close(aff_w); b.close()
+    end = time.monotonic() + deadline
+    status, killed, err, aff, complete = None, False, b"", b"", False
+    try:
+        while status is None:
+            got, st = os.waitpid(pid, os.WNOHANG)
+            if got == pid:
+                status = st
+            elif time.monotonic() >= end:
+                killed = True
+                os.kill(pid, signal.SIGKILL)
+                status = os.waitpid(pid, 0)[1]           # owned cleanup; the status is recorded but the evidence is flagged incomplete
+            else:
+                time.sleep(0.01)
+        # every writer was the (now reaped) child; remaining reads are bounded as well
+        end2 = time.monotonic() + 5.0
+        err, c1 = _read_to_eof(err_r, end2)
+        aff, c2 = _read_to_eof(aff_r, end2)
+        complete = c1 and c2 and not killed
+    finally:
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            pass
+        os.close(err_r); os.close(aff_r); a.close()
+    return {"pid": pid, "status": status, "err": err, "aff": aff, "complete": complete, "killed": killed}
+
+
+@unittest.skipUnless(LINUX, "Linux-only fork/exec evidence")
+class StdioWorkerExecEvidence(unittest.TestCase):
+    """TEST-ONLY: actual exec of a fixed benign worker vs pre-exec/setup failure, distinguished independently of the numeric exit code."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.B = _load_broker()
+        assert os.path.isabs(sys.executable)
+
+    def exec_inner(self, code, mode="exit"):
+        argv = (sys.executable, "-I", "-c", _AFF_CHILD)
+
+        def inner(aff_w):
+            self.B.exec_fixed(argv + (str(aff_w), str(code), mode))()
+        return inner
+
+    def case(self, *a, **kw):
+        r = run_worker_case(self.B, *a, **kw)
+        with self.assertRaises(ChildProcessError):       # the child was reaped exactly once by the fixture
+            os.waitpid(r["pid"], os.WNOHANG)
+        return r
+
+    def classify(self, r):
+        return classify_exec_evidence(r["err"], r["aff"], r["status"], r["pid"], r["complete"])
+
+    def test_successful_exec_then_any_exit_code_is_exec_ok(self):
+        for code in (0, 7, 95, 96, 255):                 # 95/96 collide with the worker's own failure codes; 255 gets no special case
+            with self.subTest(code=code):
+                r = self.case(self.exec_inner(code))
+                self.assertTrue(r["complete"])
+                self.assertEqual(self.classify(r), (EXEC_OK, code))
+
+    def test_setup_failures_are_setup_fail_with_95_and_never_entered(self):
+        def boom(*_):
+            raise OSError("injected")
+        cases = {"closed_conn": dict(conn_closed=True), "dup2_error": dict(kw={"_dup2": boom}), "limits_error": dict(kw={"_limits": boom})}
+        for name, extra in cases.items():
+            with self.subTest(name):
+                r = self.case(self.exec_inner(0), **extra)
+                self.assertEqual(r["err"], b"RET:95\n")  # affirmative setup report; the callback was never entered
+                self.assertEqual(r["aff"], b"")
+                self.assertEqual(self.classify(r), (SETUP_FAIL, 95))
+
+    def test_unsuccessful_exec_and_callback_return_are_exec_fail_with_96(self):
+        def returns(aff_w):
+            return None
+
+        def raises(aff_w):
+            raise RuntimeError("callback raised")
+
+        def missing(aff_w):
+            self.B.exec_fixed(("/nonexistent/hoss-no-such-worker",))()
+        for name, inner in (("callback_returns", returns), ("callback_raises", raises), ("exec_fails", missing)):
+            with self.subTest(name):
+                r = self.case(inner)
+                self.assertEqual(r["err"], b"ENTER\nRET:96\n")
+                self.assertEqual(r["aff"], b"")
+                self.assertEqual(self.classify(r), (EXEC_FAIL, 96))
+
+    def test_same_numeric_result_different_kinds(self):
+        ok95, ok96 = self.case(self.exec_inner(95)), self.case(self.exec_inner(96))
+        setup = self.case(self.exec_inner(0), conn_closed=True)
+        failed = self.case(lambda aff_w: None)
+        for r, n in ((ok95, 95), (setup, 95), (ok96, 96), (failed, 96)):
+            self.assertEqual(os.WEXITSTATUS(r["status"]), n)           # identical worker outcome ...
+        self.assertEqual([self.classify(r)[0] for r in (ok95, setup, ok96, failed)], [EXEC_OK, SETUP_FAIL, EXEC_OK, EXEC_FAIL])  # ... distinct kinds
+
+    def test_missing_ambiguous_signal_and_deadline_evidence_is_rejected(self):
+        silent = self.case(self.exec_inner(0), silent=True)            # exit 95 with NO report: EOF alone is not proof
+        self.assertEqual((os.WEXITSTATUS(silent["status"]), silent["err"], silent["aff"]), (95, b"", b""))
+        with self.assertRaises(Unclassified):
+            self.classify(silent)
+        sig = self.case(self.exec_inner(0, mode="kill"))                # exec happened (AFF) but the worker died by signal
+        self.assertEqual(sig["aff"], b"EXEC:%d\n" % sig["pid"])
+        self.assertTrue(os.WIFSIGNALED(sig["status"]))
+        with self.assertRaises(Unclassified):
+            self.classify(sig)
+        slow = self.case(self.exec_inner(0, mode="sleep"), deadline=1.0)  # collection deadline: killed, reaped, evidence flagged incomplete
+        self.assertTrue(slow["killed"] and not slow["complete"])
+        with self.assertRaises(Unclassified):
+            self.classify(slow)
+
+    def test_classifier_rejects_malformed_contradictory_and_forged_combinations(self):
+        ok = lambda c: c << 8
+        p = 4242
+        good_aff = b"EXEC:4242\n"
+        bad = [
+            (b"", b"", ok(95), p, True), (b"", b"", ok(96), p, True), (b"", b"", ok(0), p, True),        # EOF alone
+            (b"ENTER\n", b"", ok(0), p, True),                                                           # entered, no exec report
+            (b"ENTER\n", b"EXEC:1\n", ok(0), p, True),                                                   # wrong pid
+            (b"ENTER\nRET:96\n", good_aff, ok(96), p, True),                                             # exec reported AND returned
+            (b"ENTER\nRET:95\n", b"", ok(95), p, True),                                                  # 95 after entry is contradictory
+            (b"RET:96\n", b"", ok(96), p, True),                                                         # 96 without entry
+            (b"RET:95\n", b"", ok(96), p, True), (b"RET:95\n", good_aff, ok(95), p, True),               # report vs status mismatch
+            (b"ENTER\nENTER\n", good_aff, ok(0), p, True), (b"ENTER", good_aff, ok(0), p, True),        # duplicated / unterminated
+            (b"RET:abc\n", b"", ok(95), p, True), (b"ENTER\n", b"EXEC:4242", ok(0), p, True),            # malformed
+            (b"ENTER\n", good_aff, 9, p, True),                                                          # signal status (SIGKILL)
+            (b"ENTER\n", good_aff, ok(0), p, False), (b"ENTER\n", good_aff, None, p, True),              # incomplete / no status
+        ]
+        for args in bad:
+            with self.subTest(args=args):
+                with self.assertRaises(Unclassified):
+                    classify_exec_evidence(*args)
+        self.assertEqual(classify_exec_evidence(b"ENTER\n", good_aff, ok(255), p, True), (EXEC_OK, 255))
+        self.assertEqual(classify_exec_evidence(b"ENTER\nRET:96\n", b"", ok(96), p, True), (EXEC_FAIL, 96))
+        self.assertEqual(classify_exec_evidence(b"RET:95\n", b"", ok(95), p, True), (SETUP_FAIL, 95))
+
+    def test_fixture_leaves_no_descriptors_behind(self):
+        def count():
+            return len(os.listdir("/proc/self/fd"))
+        before = count()
+        for _ in range(3):
+            self.case(self.exec_inner(0))
+            self.case(lambda aff_w: None)
+        self.assertEqual(count(), before)
+
+
 if __name__ == "__main__":
     unittest.main()
