@@ -880,5 +880,179 @@ class OutsideBundleDescendants(unittest.TestCase):
         self.assertIn(new, L.b)
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------
+# Proposal 4.2 multiplexing gap: EXTRA channels on EXISTING connections, before relay admission. Pure in-memory, TEST ONLY.
+# With sshd_config.front MaxSessions 4 a connection may hold up to MAX_CHANNELS channels in this HYPOTHETICAL snapshot; a channel that is
+# not (yet) an admitted relay still holds its sh + hoss-front pair, and (via refusing_extra) possibly one more task, but adds NO connection.
+# TaskAccounting.ref(k) models refusals as k additional CONNECTIONS, so it cannot express this. All numbers are CONDITIONAL arithmetic over
+# hand-chosen, unmeasured costs: no adopted cap, no reachability claim, no measurement, no enforcement.
+# A snapshot vector is {identity: [(relays, channels), ...]}, one tuple per connection of that identity.
+# ---------------------------------------------------------------------------------------------------------------------------------
+MAX_CHANNELS = 4        # sshd_config.front MaxSessions, per connection, in this hypothetical snapshot
+
+
+def snapshot_counts(vec):
+    """Validate an occupancy vector; return (counts for task_total, summary). Rejects every inconsistent vector with ValueError.
+    channels INCLUDES the channel of each admitted relay; extra = channels - relays = unadmitted channels, counted separately."""
+    if not isinstance(vec, dict) or len(vec) != IDENTITIES:
+        raise ValueError("expected exactly %d identities" % IDENTITIES)
+    conns = relays = channels = 0
+    for ident, cl in vec.items():
+        if not isinstance(cl, (list, tuple)) or not 1 <= len(cl) <= PER_IDENTITY:
+            raise ValueError("%s: 1..%d connections required" % (ident, PER_IDENTITY))
+        ident_relays = 0
+        for t in cl:
+            if not (isinstance(t, tuple) and len(t) == 2 and all(type(x) is int for x in t)):
+                raise ValueError("%s: connection must be an (int relays, int channels) tuple" % ident)
+            r, c = t
+            if r < 1:
+                raise ValueError("%s: every connection keeps at least one admitted relay" % ident)
+            if c < r:
+                raise ValueError("%s: fewer channels than admitted relays" % ident)
+            if c > MAX_CHANNELS:
+                raise ValueError("%s: more than %d channels on one connection" % (ident, MAX_CHANNELS))
+            ident_relays += r
+            relays += r
+            channels += c
+            conns += 1
+        if ident_relays != PER_IDENTITY:
+            raise ValueError("%s: must keep exactly %d admitted relays, has %d" % (ident, PER_IDENTITY, ident_relays))
+    extra = channels - relays
+    return (dict(admitted=conns, channels=channels, relays=relays, refusing=extra),
+            dict(connections=conns, relays=relays, channels=channels, extra=extra))
+
+
+def cost_of(vec, costs=HYP, with_refusing_extra=False):
+    counts, _ = snapshot_counts(vec)
+    if not with_refusing_extra:
+        counts = dict(counts, refusing=0)           # extras still hold their sh + hoss-front pair through `channels`
+    return task_total(costs, counts)
+
+
+def separate_vec(extras):
+    """8 identities x 4 connections x 1 admitted relay (32 connections); extras[i] unadmitted channels on connection i (0..3)."""
+    assert len(extras) == 32
+    return {"id%d" % i: [(1, 1 + extras[4 * i + j]) for j in range(4)] for i in range(IDENTITIES)}
+
+
+FULL = {"id%d" % i: [(4, 4)] for i in range(IDENTITIES)}                       # 1 connection per identity, 4 relays, 4 channels: no extras
+MIXED = {"id0": [(4, 4)], "id1": [(1, 4), (3, 4)], "id2": [(2, 3), (2, 2)], "id3": [(1, 1), (1, 2), (2, 4)],
+         "id4": [(1, 4), (1, 1), (1, 3), (1, 2)], "id5": [(2, 4), (2, 4)], "id6": [(3, 3), (1, 4)], "id7": [(1, 1), (1, 1), (1, 1), (1, 1)]}
+
+
+class ExtraChannelOccupancy(unittest.TestCase):
+    def test_full_occupancy_hand_total(self):
+        _, s = snapshot_counts(FULL)
+        self.assertEqual(s, dict(connections=8, relays=32, channels=32, extra=0))
+        # 4 ctl + 8*3 connections + 32*2 channel pairs + 32 transports = 124; no extras, so refusing_extra is irrelevant
+        self.assertEqual(cost_of(FULL).total, 4 + 24 + 64 + 32)
+        self.assertEqual(cost_of(FULL, with_refusing_extra=True).total, 124)
+        self.assertEqual(cost_of(FULL).total, task_total(HYP, MULTIPLEXED).total)     # consistent with the earlier aggregate model
+
+    def test_mixed_distribution_hand_totals(self):
+        _, s = snapshot_counts(MIXED)
+        # connections 1+2+2+3+4+2+2+4 = 20; relays 32; channels 4+8+5+7+10+8+7+4 = 53; extra 21
+        self.assertEqual(s, dict(connections=20, relays=32, channels=53, extra=21))
+        # no refusing_extra: 4 + 20*3 + 53*2 + 32 = 202; one extra task per unadmitted channel: 202 + 21 = 223
+        self.assertEqual(cost_of(MIXED).total, 4 + 60 + 106 + 32)
+        self.assertEqual(cost_of(MIXED).total, 202)
+        self.assertEqual(cost_of(MIXED, with_refusing_extra=True).total, 223)
+        self.assertEqual(cost_of(MIXED, with_refusing_extra=True).verdict, "fits")
+
+    def test_every_connection_count_per_identity_is_representable(self):
+        for n in range(1, PER_IDENTITY + 1):
+            base, rem = divmod(PER_IDENTITY, n)
+            cl = [(base + (1 if j < rem else 0), MAX_CHANNELS) for j in range(n)]
+            vec = {"id%d" % i: list(cl) for i in range(IDENTITIES)}
+            _, s = snapshot_counts(vec)
+            self.assertEqual((s["connections"], s["relays"], s["channels"]), (IDENTITIES * n, 32, 32 * n))
+            self.assertEqual(s["extra"], 32 * n - 32)
+            self.assertEqual(cost_of(vec).total, 4 + 3 * 8 * n + 2 * 32 * n + 32)      # hand: 4 + 3*connections + 2*channels + 32
+
+    def test_extra_channels_are_counted_separately_from_relays_and_connections(self):
+        a = separate_vec([0] * 32)
+        b = separate_vec([1] + [0] * 31)
+        (_, sa), (_, sb) = snapshot_counts(a), snapshot_counts(b)
+        self.assertEqual((sb["connections"], sb["relays"]), (sa["connections"], sa["relays"]))   # one extra channel adds neither
+        self.assertEqual(sb["channels"] - sa["channels"], 1)
+        self.assertEqual((sa["extra"], sb["extra"]), (0, 1))
+        self.assertEqual(cost_of(b).total - cost_of(a).total, 2)                                 # +1 channel = sh + hoss-front
+        self.assertEqual(cost_of(b, with_refusing_extra=True).total - cost_of(a, with_refusing_extra=True).total, 3)
+        # contrast: TaskAccounting.ref(k) adds a CONNECTION per refusal: 3 + 2 + 1 = 6 each
+        r1 = task_total(HYP, dict(SEPARATE, admitted=33, channels=33, refusing=1)).total - task_total(HYP, SEPARATE).total
+        self.assertEqual(r1, 6)
+
+    def test_46_47_without_refusing_extra(self):
+        v46 = separate_vec([1] * 14 + [0] * 18)
+        v47 = separate_vec([1] * 15 + [0] * 17)
+        for v, ch in ((v46, 46), (v47, 47)):
+            _, s = snapshot_counts(v)
+            self.assertEqual((s["connections"], s["relays"], s["channels"]), (32, 32, ch))
+        # 4 + 96 + 2*channels + 32 = 132 + 2*channels
+        self.assertEqual((cost_of(v46).total, cost_of(v46).verdict), (224, "fits"))
+        self.assertEqual((cost_of(v47).total, cost_of(v47).verdict), (226, "exceeds"))
+        self.assertEqual((132 + 2 * 46, 132 + 2 * 47), (224, 226))
+
+    def test_41_42_with_one_extra_task_per_unadmitted_channel(self):
+        v41 = separate_vec([1] * 9 + [0] * 23)
+        v42 = separate_vec([1] * 10 + [0] * 22)
+        for v, ch, ex in ((v41, 41, 9), (v42, 42, 10)):
+            _, s = snapshot_counts(v)
+            self.assertEqual((s["connections"], s["relays"], s["channels"], s["extra"]), (32, 32, ch, ex))
+        r41, r42 = cost_of(v41, with_refusing_extra=True), cost_of(v42, with_refusing_extra=True)
+        self.assertEqual((r41.total, r41.verdict), (223, "fits"))
+        self.assertEqual((r42.total, r42.verdict), (226, "exceeds"))
+        self.assertEqual((132 + 2 * 41 + 9, 132 + 2 * 42 + 10), (223, 226))
+
+    def test_connection_and_relay_bounds_alone_do_not_prove_the_budget(self):
+        # Every vector satisfies the SAME bounds (32 connections, 32 relays, <= 4 channels per connection) yet the verdict differs.
+        vs = [separate_vec([0] * 32), separate_vec([1] * 14 + [0] * 18), separate_vec([1] * 15 + [0] * 17), separate_vec([3] * 32)]
+        for v in vs:
+            _, s = snapshot_counts(v)
+            self.assertEqual((s["connections"], s["relays"]), (32, 32))
+        self.assertEqual([cost_of(v).total for v in vs], [196, 224, 226, 388])
+        self.assertEqual({cost_of(v).verdict for v in vs}, {"fits", "exceeds"})
+        self.assertEqual(cost_of(vs[3], with_refusing_extra=True).total, 388 + 96)
+        # a channel bound would also be needed, and even then only CONDITIONALLY: no cap is adopted and no reachability is asserted here
+
+    def test_unknown_active_costs_remain_unproven(self):
+        v = separate_vec([1] * 14 + [0] * 18)
+        for role in ("supervisor", "monitor", "session", "chan_sh", "chan_front", "transport", "ctl"):
+            r = cost_of(v, dict(HYP, **{role: None}))
+            self.assertEqual((r.verdict, r.total), ("unproven", None), role)
+        # refusing_extra unknown: decisive only when unadmitted channels exist
+        self.assertEqual(cost_of(v, dict(HYP, refusing_extra=None), with_refusing_extra=True).verdict, "unproven")
+        self.assertEqual(cost_of(FULL, dict(HYP, refusing_extra=None), with_refusing_extra=True).verdict, "fits")
+        missing = {k: x for k, x in HYP.items() if k != "chan_front"}
+        self.assertEqual(cost_of(MIXED, missing).verdict, "unproven")
+
+    def test_inconsistent_vectors_are_rejected(self):
+        ok = lambda: {k: list(x) for k, x in FULL.items()}
+        bad = {}
+        d = ok(); d.pop("id7"); bad["seven identities"] = d
+        d = ok(); d["extra"] = [(4, 4)]; bad["nine identities"] = d
+        d = ok(); d["id0"] = [(3, 3)]; bad["three relays"] = d
+        d = ok(); d["id0"] = [(4, 4), (1, 1)]; bad["five relays"] = d
+        d = ok(); d["id0"] = [(1, 1)] * 5; bad["five connections"] = d
+        d = ok(); d["id0"] = []; bad["no connection"] = d
+        d = ok(); d["id0"] = [(0, 1), (4, 4)]; bad["relay-less connection"] = d
+        d = ok(); d["id0"] = [(4, 3)]; bad["channels below relays"] = d
+        d = ok(); d["id0"] = [(2, 5), (2, 4)]; bad["five channels"] = d
+        d = ok(); d["id0"] = [(2, -1), (2, 2)]; bad["negative"] = d
+        d = ok(); d["id0"] = [(True, 4), (3, 3)]; bad["bool"] = d
+        d = ok(); d["id0"] = [(2.0, 4), (2, 2)]; bad["float"] = d
+        d = ok(); d["id0"] = [(4,)]; bad["short tuple"] = d
+        d = ok(); d["id0"] = (4, 4); bad["not a list of tuples"] = d
+        for label, v in bad.items():
+            with self.assertRaises(ValueError, msg=label):
+                snapshot_counts(v)
+        with self.assertRaises(ValueError):
+            snapshot_counts([])
+
+    def test_no_cap_or_claim_is_introduced(self):
+        self.assertEqual((BUDGET, CEILING, IDENTITIES * PER_IDENTITY, CEILING - FRONTEND_TASKS), (224, 256, 32, 32))
+        self.assertEqual(MAX_CHANNELS, 4)       # a hypothetical snapshot bound, not an adopted production cap
+
+
 if __name__ == "__main__":
     unittest.main()
