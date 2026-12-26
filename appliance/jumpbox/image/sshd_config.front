@@ -1,0 +1,38 @@
+# HOSS FRONT sshd (#83 step 4): authentication only. Supervised by the broker (PID 1). Never runs operator shells, rc files, env,
+# forwarding, subsystems or anything but the fixed ForceCommand client. Key-only. Container port 2200 (host port 22 via hostPort).
+Port 2200
+HostKey /run/hoss/front/sshd/ssh_host_ed25519_key
+PidFile none
+# root-owned authorized_keys staged by control BEFORE admission; never under an operator-writable path
+AuthorizedKeysFile /run/hoss/front/keys/%u
+StrictModes yes
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PermitEmptyPasswords no
+UsePAM no
+PermitUserEnvironment no
+PermitUserRC no
+# (no AcceptEnv: an argumentless AcceptEnv is a fatal parse error; the default accepts no environment variables)
+AllowGroups hoss-operators
+# the user's (normal, root-owned, read-only) login shell runs ONLY this fixed command; the original command is data for the client
+ForceCommand /usr/local/bin/hoss-front
+PermitTTY yes
+AllowTcpForwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+GatewayPorts no
+X11Forwarding no
+PermitTunnel no
+PrintMotd no
+PrintLastLog no
+LogLevel VERBOSE
+MaxAuthTries 3
+# pre-auth bound: <= 8 unauthenticated connections (x2 processes with privsep) so floods cannot exhaust the pod pids budget
+MaxStartups 4:30:8
+MaxSessions 4
+LoginGraceTime 10
+ClientAliveInterval 60
+ClientAliveCountMax 3

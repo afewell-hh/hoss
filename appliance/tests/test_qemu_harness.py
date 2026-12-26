@@ -785,8 +785,20 @@ class SecretLeakTests(Base):
         self.assertTrue(leaks[0].startswith("journal/dmesg via SYSLOG_IDENTIFIER"))
 
     def test_wired_into_positive_path(self):
+        import inspect
+        # Per-path wiring (no global count): positive path (main) and jumpbox path each scan after boot1 AND after power-off.
+        pos = inspect.getsource(gate.main)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 {name} boot1", seed)', pos)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 {name} after power-off", seed)', pos)
+        self.assertEqual(pos.count("check_no_secret_leaks(lab, vm,"), 2)
+        jb = inspect.getsource(gate.jumpbox_acceptance)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 J {name} boot1", seed)', jb)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 J {name} after power-off", seed)', jb)
+        self.assertEqual(jb.count("check_no_secret_leaks(lab, vm,"), 2)
+        # the definition exists exactly once and these four calls are the only call sites in the module
         src = open(gate.__file__).read()
-        self.assertEqual(src.count("check_no_secret_leaks(lab, vm,"), 3)  # definition + 2 call sites
+        self.assertEqual(src.count("def check_no_secret_leaks(lab, vm, tag, seed)"), 1)
+        self.assertEqual(src.count("check_no_secret_leaks(lab, vm,"), 5)
 
 
 class PersistenceTests(Base):
@@ -1246,6 +1258,219 @@ class HistoryAndDeadlineTests(Base):
                 gate.wait_ready_after_restart(self.V(10))
         finally:
             gate.wait_ready = orig
+
+
+class JumpboxModeWiringTests(Base):
+    """#83 opt-in jumpbox mode: wiring, evidence and cleanup boundaries. Fixture-level only; NOT QEMU/Flatcar evidence."""
+
+    def test_jumpbox_mode_runs_node_egress_and_inventory_probes(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "qemu_offline_boot_test.py")).read()
+        body = src[src.index("def jumpbox_acceptance("):]
+        self.assertIn('verify_node(lab, vm, f"J {name}")', body)
+        vn = src[src.index("def verify_node("):src.index("PERSIST_CMD")]
+        self.assertIn("guest egress blocked", vn)
+        self.assertIn("images imported from airgap tarball", vn)
+
+    def test_jumpbox_checks_verify_per_operator_home_filesystems(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "qemu_offline_boot_test.py")).read()
+        body = src[src.index("def jumpbox_checks("):src.index("def jumpbox_acceptance(")]
+        for frag in ("each operator home is its own bounded filesystem", "cannot write into another operator's home filesystem",
+                     "slot backing files are root-only 128MiB images", "len({dpar, ddata, dme}) == 3", "<= 4096"):
+            self.assertIn(frag, body)
+        self.assertNotIn("dd if=", body)   # no resource-exhaustion demonstration
+
+    def test_jumpbox_mode_runs_t8_leak_scan_on_its_own_install(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "qemu_offline_boot_test.py")).read()
+        body = src[src.index("def jumpbox_acceptance("):src.index("def main(")]
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 J {name} boot1", seed)', body)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 J {name} after power-off", seed)', body)
+        # the seed passed is the operator-carrying jumpbox seed of this very install
+        self.assertIn('seed = lab.make_seed(name, operators=("alice", "bob"))', body)
+
+    def test_default_netdev_has_no_forward_and_stays_restricted(self):
+        vm = self.lab.vm("d", "d.qcow2", "v.fd")
+        nd = _pairs(vm.args, "-netdev")
+        self.assertEqual(nd, ["user,id=n0,restrict=on"])
+
+    def test_forwards_are_loopback_only_and_keep_egress_blocked(self):
+        vm = self.lab.vm("j", "d.qcow2", "v.fd", fwd=[(2201, 22), (2202, 2222)])
+        (nd,) = _pairs(vm.args, "-netdev")
+        self.assertIn("restrict=on", nd)
+        self.assertEqual(nd.count("hostfwd="), 2)
+        for part in nd.split(",")[3:]:
+            self.assertTrue(part.startswith("hostfwd=tcp:127.0.0.1:"), part)
+        self.assertNotIn("0.0.0.0", nd)
+
+    def test_argument_gate(self):
+        v = gate.validate_jumpbox_args
+        self.assertIsNone(v("full", None, None))
+        self.assertIn("only valid", v("full", "x.tar", None))
+        self.assertIn("requires", v("jumpbox", None, None))
+        self.assertIn("requires", v("jumpbox", "x.tar", None))
+        self.assertIn("64", v("jumpbox", "x.tar", "abc"))
+        self.assertIn("not a file", v("jumpbox", "/nonexistent.tar", "a" * 64))
+        with tempfile.NamedTemporaryFile() as t:
+            self.assertIsNone(v("jumpbox", t.name, "a" * 64))
+
+    def test_image_must_match_pin_and_iso_no_skip(self):
+        with tempfile.TemporaryDirectory() as d:
+            tar = os.path.join(d, "i.tar")
+            open(tar, "wb").write(b"image")
+            with self.assertRaises(gate.InstrumentationError):
+                gate.verify_iso_image(self.lab, "unused.iso", tar, "0" * 64)   # pin mismatch
+            with self.assertRaises(gate.InstrumentationError):                  # ISO unreadable / no jumpbox artifact
+                gate.verify_iso_image(self.lab, os.path.join(d, "missing.iso"), tar, gate.sha256(tar))
+
+    def test_ssh_argv_is_strict_key_only_and_bounded(self):
+        a = gate.ssh_argv("/k", "/kh", 2201, "alice", "true")
+        j = " ".join(a)
+        for need in ("StrictHostKeyChecking=yes", "UserKnownHostsFile=/kh", "GlobalKnownHostsFile=/dev/null", "BatchMode=yes",
+                     "PasswordAuthentication=no", "IdentitiesOnly=yes", "IdentityAgent=none", "ConnectTimeout=10"):
+            self.assertIn(need, j)
+        self.assertNotIn("StrictHostKeyChecking=no", j)
+        self.assertEqual(a[-2:], ["alice@127.0.0.1", "true"])
+
+    def test_known_hosts_and_hostkey_parsing_are_strict(self):
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc"
+        self.assertEqual(gate.parse_pubkey_line(key + " root@x\n"), key)
+        for bad in ("", "\n", key + "\n" + key, "ssh-rsa AAAA x", "garbage", "ssh-ed25519"):
+            with self.assertRaises(gate.InstrumentationError, msg=bad):
+                gate.parse_pubkey_line(bad)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "kh")
+            gate.write_known_hosts(p, 2201, key)
+            self.assertEqual(open(p).read(), f"[127.0.0.1]:2201 {key}\n")
+
+    def test_host_key_failure_is_instrumentation_fault_not_a_refusal(self):
+        fake = [sys.executable, "-c", "import sys; sys.stderr.write('Host key verification failed.\\n'); sys.exit(255)"]
+        with self.assertRaises(gate.InstrumentationError):
+            gate.ssh_run(self.lab, fake)
+        deny = [sys.executable, "-c", "import sys; sys.stderr.write('alice@127.0.0.1: Permission denied (publickey).\\n'); sys.exit(255)"]
+        rc, out, err = gate.ssh_run(self.lab, deny)
+        self.assertTrue(gate.auth_denied(rc, err))
+        self.assertFalse(gate.auth_denied(1, "Permission denied"))
+        self.assertFalse(gate.auth_denied(255, "Connection refused"))
+
+    def test_ssh_timeout_is_bounded(self):
+        t0 = time.time()
+        rc, _, err = gate.ssh_run(self.lab, [sys.executable, "-c", "import time; time.sleep(60)"], timeout=1)
+        self.assertEqual(rc, 124)
+        self.assertLess(time.time() - t0, 15)
+
+    def test_forbidden_verdict_requires_forbidden_text_and_failure(self):
+        self.assertTrue(gate.forbidden_ok(1, 'Error from server (Forbidden): secrets is forbidden'))
+        self.assertFalse(gate.forbidden_ok(0, "forbidden"))
+        self.assertFalse(gate.forbidden_ok(255, "ssh: connect to host: Connection refused"))
+        self.assertFalse(gate.forbidden_ok(1, "Error: not found"))
+
+    def test_tokens_and_private_keys_are_redacted(self):
+        jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4eHh4eHgifQ.c2lnbmF0dXJl"
+        self.assertNotIn("eyJ", self.lab.redact("tok " + jwt))
+        priv = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZWQyNTUxOQ\n-----END OPENSSH PRIVATE KEY-----\n"
+        self.lab.secrets_.append(priv)
+        self.lab.secrets_.append(priv.splitlines()[1])
+        out = self.lab.redact("x " + priv + " y")
+        self.assertNotIn("b3BlbnNzaC1r", out)
+
+    def test_helper_processes_are_killed_and_reaped_on_failure(self):
+        procs = []
+
+        def body():
+            p = self.lab.popen([sys.executable, "-c", "import time; time.sleep(600)"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            procs.append(p)
+            raise RuntimeError("boom")
+        rc = gate.guarded(self.lab, body)
+        self.assertEqual(rc, 1)
+        self.assertIsNotNone(procs[0].poll())
+        self.assertFalse(pid_alive(procs[0].pid))
+        self.assertNotIn("teardown_failed", self.evidence())
+
+    def test_helper_processes_killed_on_signal_interrupt(self):
+        procs = []
+
+        def body():
+            procs.append(self.lab.popen([sys.executable, "-c", "import time; time.sleep(600)"]))
+            raise gate.Interrupted("signal 15")
+        self.assertEqual(gate.guarded(self.lab, body), 130)
+        self.assertFalse(pid_alive(procs[0].pid))
+
+    def test_seed_carries_operator_public_keys_only(self):
+        if not shutil.which("ssh-keygen") or not shutil.which("mkfs.vfat") or not shutil.which("mcopy") or not shutil.which("openssl"):
+            self.skipTest("seed tools not installed")
+        seed = self.lab.make_seed("s", operators=("alice", "bob"))
+        self.assertEqual(sorted(seed["op_keys"]), ["alice", "bob"])
+        for p in seed["op_keys"].values():
+            self.assertTrue(os.path.dirname(p).startswith(self.lab.tmp))
+            self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o600")
+        plain = self.lab.make_seed("t")
+        self.assertEqual(plain["op_keys"], {})
+
+    def test_password_hash_uses_stdin_not_argv(self):
+        from unittest import mock
+        real = subprocess.run
+        seen = []
+
+        def spy(cmd, *a, **kw):
+            seen.append((list(cmd), kw.get("input")))
+            return real(cmd, *a, **kw)
+        for pw in ("-leading-hyphen", "--stdin", "-6", "ordinary-Pass_123"):
+            seen.clear()
+            with mock.patch.object(gate.subprocess, "run", spy):
+                if not shutil.which("openssl"):
+                    self.skipTest("openssl not installed")
+                h = gate.passwd_hash(pw)
+            self.assertRegex(h, r"^\$6\$[^$]+\$[./0-9A-Za-z]{86}$")
+            for argv, inp in seen:
+                # Exact public command structure: only the fixed algorithm flag and -stdin; no extra operand. The password
+                # '-6' equals the legitimate algorithm flag, so detect a plaintext operand by structure, not by membership.
+                self.assertEqual(argv, ["openssl", "passwd", "-6", "-stdin"])
+                self.assertEqual(len(argv), 4)
+                self.assertEqual(argv.count("-stdin"), 1)
+                self.assertEqual(inp, pw + "\n")
+                if pw != "-6":   # for every other password the plaintext must appear nowhere in argv
+                    self.assertNotIn(pw, argv)
+            # same salt + same password reproduces the hash (the password really was hashed, not an option)
+            salt = h.split("$")[2]
+            again = real(["openssl", "passwd", "-6", "-salt", salt, "-stdin"], input=pw + "\n", capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(h, again)
+
+    def test_make_seed_with_option_looking_password(self):
+        if not all(shutil.which(t) for t in ("ssh-keygen", "mkfs.vfat", "mcopy", "openssl")):
+            self.skipTest("seed tools not installed")
+        for i, pw in enumerate(("-starts-with-hyphen", "ordinary-pw")):
+            # distinct fixture namespace per case: make_seed refuses to overwrite an existing <name>.key (kept as is)
+            seed = self.lab.make_seed(f"pw{i}", password=pw, operators=("alice",))
+            self.assertEqual(seed["password"], pw)
+            self.assertTrue(seed["hash"].startswith("$6$"))
+            self.assertEqual(sorted(seed["op_keys"]), ["alice"])
+
+    def test_make_seed_failure_does_not_leak_password_in_error(self):
+        from unittest import mock
+        pw = "-synthetic-secret-pw"
+
+        def boom(*a, **kw):
+            raise subprocess.CalledProcessError(1, list(a))
+        with mock.patch.object(gate, "sh", boom):
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                gate.passwd_hash(pw)
+        self.assertNotIn(pw, str(cm.exception))
+        self.assertNotIn(pw, repr(cm.exception.cmd))
+
+    def test_source_tree_hash_changes_with_content(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "a"), "w").write("1")
+            h1 = gate.tree_sha256(d, ["a"])
+            open(os.path.join(d, "a"), "w").write("2")
+            self.assertNotEqual(h1, gate.tree_sha256(d, ["a"]))
+            with self.assertRaises(OSError):
+                gate.tree_sha256(d, ["missing"])
+
+    def test_loopback_ports_are_distinct(self):
+        p = gate.free_loopback_port()
+        self.assertNotEqual(p, gate.free_loopback_port(avoid=(p,)))
+        j = gate.Jb(self.lab, "x", {"op_keys": {}, "admin_key": "k"})
+        self.assertNotEqual(j.jb_port, j.adm_port)
+        self.assertEqual(j.fwd, [(j.jb_port, 22), (j.adm_port, 2222)])
 
 
 if __name__ == "__main__":

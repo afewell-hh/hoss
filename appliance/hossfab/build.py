@@ -14,6 +14,7 @@ from .errors import HossfabError, ASSEMBLY, SCAN, ARTIFACT
 ART_PATH = {"flatcar-image": "hoss/artifacts/flatcar_production_image.bin.bz2",
             "k3s-binary": "hoss/artifacts/k3s",
             "k3s-airgap-images": "hoss/artifacts/k3s-airgap-images-amd64.tar.zst"}
+JUMPBOX_ART_PATH = {"jumpbox-image": "hoss/artifacts/hoss-jumpbox-image.tar"}
 BASE_REQUIRED = ("/flatcar/vmlinuz", "/flatcar/cpio.gz")
 TOOLS = ("xorriso", "grub-mkstandalone", "mkfs.vfat", "mmd", "mcopy", "gpg", "zstd")
 
@@ -87,6 +88,10 @@ def build(cfg_path, out, repo_root):
     epoch = _epoch()
     resolved = artifacts.resolve(doc, base)
     ver = doc["versions"]["hoss_appliance"]
+    jumpbox = doc["jumpbox"]["mode"] == "container"
+    if jumpbox:   # defence in depth: config.check already rejects it; nothing is staged or written for this mode
+        raise HossfabError(ASSEMBLY, "jumpbox.mode: container is unavailable (no per-identity execution boundary); refusing to build")
+    art_path = {**ART_PATH, **(JUMPBOX_ART_PATH if jumpbox else {})}
     out_dir = os.path.join(base, doc["build"]["output_dir"])
     os.makedirs(out_dir, exist_ok=True)
     final_iso = os.path.join(out_dir, f"hoss-appliance-{ver}.iso")
@@ -102,7 +107,9 @@ def build(cfg_path, out, repo_root):
         params = {"state_min_gib": doc["node"]["disk"]["state_min_gib"],
                   "state_partition_label": doc["node"]["disk"]["state_partition_label"],
                   "hostname_default": doc["node"]["hostname_default"]}
-        trust = payload.trust_bytes([(n, ART_PATH[n], resolved[n]["sha256"]) for n in ART_PATH], params)
+        if jumpbox:   # key absent for mode none, so the trust anchor and ISO of a node-only build are unchanged
+            params["jumpbox"] = True
+        trust = payload.trust_bytes([(n, art_path[n], resolved[n]["sha256"]) for n in art_path], params)
         files = {
             "hoss/hossfab.yaml": config.canonical_config_bytes(doc),
             "hoss/install/hoss-install.sh": script,
@@ -144,8 +151,8 @@ def build(cfg_path, out, repo_root):
                            "built_at": datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
             "versions": {"flatcar": doc["versions"]["flatcar"], "k3s": doc["versions"]["k3s"]},
             "artifacts": [{"name": n, "source": resolved[n]["source"], "sha256": resolved[n]["sha256"],
-                           "size": resolved[n]["size"], "path_in_iso": ART_PATH[n],
-                           "signature_verified": resolved[n]["signature_verified"]} for n in ART_PATH],
+                           "size": resolved[n]["size"], "path_in_iso": art_path[n],
+                           "signature_verified": resolved[n]["signature_verified"]} for n in art_path],
             "base_iso": {"name": "flatcar-live-iso", "source": resolved["flatcar-live-iso"]["source"],
                          "sha256": resolved["flatcar-live-iso"]["sha256"],
                          "signature_verified": resolved["flatcar-live-iso"]["signature_verified"]},
@@ -174,7 +181,7 @@ def build(cfg_path, out, repo_root):
                "-map", os.path.join(stage, "boot", "efiboot.img"), "/boot/efiboot.img"]
         for ip, sg in boot_sigs.items():
             cmd += ["-map", sg, ip + ".sig"]
-        for n, p in ART_PATH.items():
+        for n, p in art_path.items():
             cmd += ["-map", resolved[n]["path"], "/" + p]
         cmd += ["-boot_image", "any", "next", "-boot_image", "any", "efi_path=/boot/efiboot.img",
                 "-boot_image", "any", "platform_id=0xef", "-boot_image", "any", "emul_type=no_emulation", "-commit"]

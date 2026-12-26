@@ -1,0 +1,166 @@
+#!/bin/bash
+# HOSS per-identity BACKEND entry (#83 backend component). PID 1 of ONE backend pod = exactly ONE immutable identity/generation.
+# Image-side only; the topology that starts it (host/backend.yaml.tmpl, hoss-topology) is still UNINSTALLED.
+#
+# Inputs (all fixed by control; nothing comes from the operator):
+#   env HOSS_UID  numeric unix uid of the identity (>= 20001)     env HOSS_GEN  identity generation token
+#   /run/hoss/cred   (Secret, root 0400, read-only)  token ca.crt relay.pub hostkey [authorized_keys = operator keys, IGNORED here]
+#   /home/op         the identity's OWN bounded home slot (its own filesystem);  /tmp = subPath .tmp of the SAME slot
+#   /run/hoss/etc    pod-private root-owned in-memory emptyDir for account files, derived credentials and the accepted relay key
+# Capabilities: CHOWN SETUID SETGID SYS_CHROOT only. No CAP_KILL, no FOWNER/DAC_OVERRIDE: slot modes are fixed to 0700 while still
+# root-owned, BEFORE ownership is handed to the operator.
+# Fail closed: every input is validated BEFORE sshd is started; any problem exits non-zero (the pod crash-loops, nothing is served).
+# Never prints key/token material. Exit codes: 64 bad identity env, 65 bad credential input, 66 bad slot, 74 setup failure, 78 not PID 1.
+set -uo pipefail
+umask 077
+# Test hook (gated by HOSS_SOURCE_ONLY): re-root every path under a fixture prefix. Production never sets HOSS_SOURCE_ONLY.
+P=""; [ -z "${HOSS_SOURCE_ONLY:-}" ] || P=${HOSS_BE_PREFIX:-}
+CRED=$P/run/hoss/cred; ETC=$P/run/hoss/etc; HOMED=$P/home/op; TMPD=$P/tmp; BASE=$P/usr/share/hoss
+ACCT=op; OPS_GID=20000
+POLL=${HOSS_BE_POLL:-10}
+KCTIMEOUT=${HOSS_KUBECONFIG_TIMEOUT:-10}
+KEYRE='^ssh-ed25519 [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+log() { printf 'hoss-backend: %s\n' "$*"; }
+die() { local rc=$1; shift; log "refusing to start: $*"; exit "$rc"; }
+
+shared_ok() { [ -n "${HOSS_SOURCE_ONLY:-}" ] && [ "${HOSS_BE_ALLOW_SHARED:-}" = 1 ]; }   # fixture only
+
+require_pid1() { [ "$$" = 1 ] || die 78 "not PID 1 of a private PID namespace (hostPID/shareProcessNamespace?)"; }
+
+validate_env() {
+  [[ ${HOSS_UID:-} =~ ^[1-9][0-9]{4,9}$ ]] && [ "$HOSS_UID" -ge 20001 ] && [ "$HOSS_UID" -lt 4000000000 ] || die 64 "HOSS_UID missing or invalid"
+  [[ ${HOSS_GEN:-} =~ ^[A-Za-z0-9-]{8,64}$ ]] || die 64 "HOSS_GEN missing or invalid"
+  UID_=$HOSS_UID
+}
+
+# regular, non-empty, bounded; Secret volume entries are symlinks to ..data, so test the resolved file
+cred_file() { [ -f "$CRED/$1" ] && [ -r "$CRED/$1" ] && [ -s "$CRED/$1" ] && [ "$(stat -L -c %s "$CRED/$1")" -le "$2" ]; }
+
+validate_cred() {
+  [ -d "$CRED" ] || die 65 "credential Secret is not mounted"
+  local f
+  for f in token ca.crt relay.pub hostkey; do cred_file "$f" 16384 || die 65 "credential input '$f' missing, empty, unreadable or too large"; done
+  local tok; tok=$(tr -d '\n' < "$CRED/token")
+  # NOTE: no {n,m} bounds in the regex: musl's regcomp caps repetition counts at RE_DUP_MAX=255, so {20,8192} fails to compile on Alpine
+  # and every real (>255 char) TokenRequest JWT was rejected. Charset via regex, length checked separately (same limits as before).
+  [[ $tok =~ ^[A-Za-z0-9._~+/=-]+$ ]] && [ "${#tok}" -ge 20 ] && [ "${#tok}" -le 8192 ] || die 65 "token malformed"
+  grep -q -- '-----BEGIN CERTIFICATE-----' "$CRED/ca.crt" && ! grep -q 'PRIVATE KEY' "$CRED/ca.crt" || die 65 "ca.crt malformed"
+  [ "$(grep -c . "$CRED/relay.pub")" = 1 ] && [[ $(grep . "$CRED/relay.pub") =~ $KEYRE ]] || die 65 "relay.pub must be exactly one ssh-ed25519 public key"
+  # ssh-keygen resolves the CURRENT uid (0) through getpwuid(); /etc/passwd is a symlink into the initially EMPTY private etc volume,
+  # so without base accounts it fails with "No user exists for uid 0" for every key, valid or not. Seed the base image accounts first
+  # (no operator account yet; setup_accounts later publishes the final files atomically).
+  seed_base_accounts
+  local pub
+  pub=$(ssh-keygen -y -P '' -f "$CRED/hostkey" 2>/dev/null) && [[ $pub == ssh-ed25519\ * ]] || die 65 "hostkey is not a usable unencrypted ed25519 private key"
+}
+
+seed_base_accounts() {
+  [ -d "$ETC" ] && [ ! -L "$ETC" ] && [ -w "$ETC" ] || die 74 "private etc volume missing or not writable"
+  local f
+  for f in passwd group shadow; do
+    [ -s "$BASE/$f" ] && cp "$BASE/$f" "$ETC/$f.seed" || die 74 "cannot seed base account file $f"
+  done
+  chmod 0644 "$ETC/passwd.seed" "$ETC/group.seed"; chmod 0600 "$ETC/shadow.seed"
+  for f in passwd group shadow; do mv -f "$ETC/$f.seed" "$ETC/$f" || die 74 "cannot seed base account file $f"; done
+}
+
+# the identity's slot must be its OWN filesystem (not the container root, not the private etc volume) and /tmp must live inside it
+slot_ok() {
+  [ -d "$HOMED" ] && [ ! -L "$HOMED" ] && [ -d "$TMPD" ] && [ ! -L "$TMPD" ] || die 66 "home slot or /tmp is not mounted"
+  shared_ok && return 0
+  local hd td rd ed
+  hd=$(stat -c %d "$HOMED") && td=$(stat -c %d "$TMPD") && rd=$(stat -c %d "$P/") && ed=$(stat -c %d "$ETC") || die 66 "cannot stat slot"
+  [ "$hd" != "$rd" ] && [ "$hd" != "$ed" ] || die 66 "home is not a dedicated filesystem (quota isolation)"
+  [ "$td" = "$hd" ] || die 66 "/tmp is not inside the identity's own slot"
+}
+
+# root-owned dir -> mode 0700 (verified) -> then chown to the operator. Once operator-owned (no FOWNER) it can no longer be repaired,
+# so an operator-owned dir with any other mode is refused rather than trusted.
+fix_mode() {   # path
+  local o m
+  o=$(stat -c %u "$1") && m=$(stat -c %a "$1") || die 66 "cannot stat $1"
+  if [ "$o" != "$UID_" ]; then chmod 0700 "$1" 2>/dev/null; m=$(stat -c %a "$1") || die 66 "cannot stat $1"; fi
+  [ "$m" = 700 ] || die 66 "$1 has unsafe mode $m (must be 0700)"
+}
+hand_over() {  # path
+  if [ "$(stat -c %u "$1")" != "$UID_" ]; then
+    chown "$UID_:$UID_" "$1" || die 66 "cannot hand over $1"
+    [ "$(stat -c %a "$1")" = 700 ] || die 66 "mode of $1 changed during handover"
+  fi
+}
+
+setup_accounts() {
+  [ -d "$ETC" ] && [ ! -L "$ETC" ] && [ -w "$ETC" ] || die 74 "private etc volume missing or not writable"
+  chmod 0755 "$ETC" || die 74 "cannot set etc mode"
+  local f
+  for f in passwd group shadow; do [ -s "$BASE/$f" ] || die 74 "base account file $f missing"; done
+  ! grep -q "^$ACCT:" "$BASE/passwd" "$BASE/group" || die 74 "account name collides with a base image account"
+  ! awk -F: -v u="$UID_" '$3 == u || $4 == u {f = 1} END {exit !f}' "$BASE/passwd" || die 74 "uid collides with a base image account"
+  { cat "$BASE/passwd"; echo "$ACCT:x:$UID_:$UID_:operator:/home/op:/bin/bash"; } > "$ETC/passwd.new" \
+    && { cat "$BASE/shadow"; echo "$ACCT:*:19000:0:99999:7:::"; } > "$ETC/shadow.new" \
+    && { grep -v '^hoss-operators:' "$BASE/group"; echo "$ACCT:x:$UID_:"; echo "hoss-operators:x:$OPS_GID:$ACCT"; } > "$ETC/group.new" \
+    || die 74 "cannot write account files"
+  chmod 0644 "$ETC/passwd.new" "$ETC/group.new"; chmod 0600 "$ETC/shadow.new"
+  mv -f "$ETC/passwd.new" "$ETC/passwd" && mv -f "$ETC/group.new" "$ETC/group" && mv -f "$ETC/shadow.new" "$ETC/shadow" || die 74 "cannot publish account files"
+  # the only key this sshd accepts is the front's relay key of THIS generation (never the operator keys carried in the Secret)
+  printf 'restrict,pty %s\n' "$(grep . "$CRED/relay.pub")" > "$ETC/authorized_keys.new" && chmod 0644 "$ETC/authorized_keys.new" \
+    && mv -f "$ETC/authorized_keys.new" "$ETC/authorized_keys" || die 74 "cannot publish relay authorization"
+}
+
+# token/CA are copied to a root:<uid> 0440 directory so ONLY this operator can read them (Secret files are root-only 0400)
+publish_creds() {
+  local d=$ETC/cred k
+  mkdir -p "$d" && chown "0:$UID_" "$d" && chmod 0750 "$d" || return 1
+  for k in token ca.crt; do
+    cred_file "$k" 16384 || return 1
+    cp "$CRED/$k" "$d/$k.new" && chown "0:$UID_" "$d/$k.new" && chmod 0440 "$d/$k.new" && mv -f "$d/$k.new" "$d/$k" || { rm -f "$d/$k.new"; return 1; }
+  done
+}
+
+# The root supervisor has NO CAP_KILL, so once `su` switches to the operator uid it can neither signal nor reliably poll that
+# process. The deadline is therefore enforced INSIDE the operator context: every operator-file-touching kubectl runs under
+# `timeout -s KILL` as the operator itself (same uid => signalling permitted, no extra capability). su/timeout exit when the
+# child dies, so the supervisor's plain wait returns; worst case ~5 x per-call limit (total ~= KCTIMEOUT).
+# the `hoss` context is (re)written AS the operator (needs SETUID/SETGID only); other contexts in ~/.kube/config are preserved
+write_kubeconfig() {
+  local per=$((KCTIMEOUT / 5)); [ "$per" -ge 1 ] || per=1
+  su -s /bin/bash "$ACCT" -c '
+    T='"$per"'
+    kcx() { timeout -s KILL "$T" kubectl config --kubeconfig "$kc" "$@"; }
+    set -e; umask 077; mkdir -p "$HOME/.kube"; kc="$HOME/.kube/config"; d=/run/hoss/etc/cred
+    kcx set-cluster hoss --server=https://kubernetes.default.svc:443 --certificate-authority="$d/ca.crt" >/dev/null
+    kcx set users.hoss.tokenFile "$d/token" >/dev/null
+    kcx set-context hoss --cluster=hoss --user=hoss >/dev/null
+    cur=$(kcx current-context 2>/dev/null) || cur=""
+    [ -n "$cur" ] || kcx use-context hoss >/dev/null
+    chmod 0600 "$kc"'
+}
+
+start_sshd_limited() {   # own subshell; execs sshd so $! is sshd. Soft limits first, then hard (hard below an inherited soft limit is EINVAL)
+  ulimit -S -u "${HOSS_OP_NPROC:-64}" && ulimit -H -u "${HOSS_OP_NPROC:-64}" \
+    && ulimit -S -n "${HOSS_OP_NOFILE:-256}" && ulimit -H -n "${HOSS_OP_NOFILE:-256}" \
+    && ulimit -S -c 0 && ulimit -H -c 0 || { log "cannot apply per-identity limits; refusing to start sshd"; exit 1; }
+  exec /usr/sbin/sshd -D -e -f /etc/hoss/sshd_config.backend
+}
+
+if [ -n "${HOSS_SOURCE_ONLY:-}" ]; then return 0 2>/dev/null || exit 0; fi
+
+require_pid1
+validate_env
+validate_cred
+slot_ok
+setup_accounts
+fix_mode "$HOMED"; fix_mode "$TMPD"
+hand_over "$HOMED"; hand_over "$TMPD"
+publish_creds || die 74 "cannot publish credentials"
+write_kubeconfig || die 74 "cannot write the hoss kubeconfig context (bounded ${KCTIMEOUT}s)"
+log "identity validated (uid $UID_, generation $HOSS_GEN); starting sshd"
+( start_sshd_limited ) &
+SSHD=$!
+trap 'kill "$SSHD" 2>/dev/null; exit 0' TERM INT
+while kill -0 "$SSHD" 2>/dev/null; do
+  sleep "$POLL"
+  publish_creds || log "credential refresh failed; keeping the previous copy"
+done
+exit 1

@@ -8,6 +8,8 @@ outside a private temp dir: the console password is random per run and redacted 
 Usage: qemu_offline_boot_test.py --iso hoss.iso --out evidence/ [--tests full|negatives|positive|quick-install]
   full: negatives then positives; negatives: T3/T3b only; positive: two-VM install/Ready/reboot/poweroff/persistence/identity, no negatives.
   Acceptance requires BOTH a positive run and a negatives run (separate --out dirs).
+  jumpbox (#83, opt-in): needs a jumpbox-mode ISO plus --jumpbox-image-tar/--jumpbox-image-sha256; no fallback, no skip. Two real guests,
+  loopback-only SSH forwards (guest egress stays blocked). Default modes are unchanged.
 """
 import argparse
 import hashlib
@@ -46,8 +48,11 @@ def sha256(path):
 
 
 class VM:
-    def __init__(self, name, workdir, disk, iso=None, seed=None, mem=8192, cpus=4, vars_fd=None, kvm=True, cmd_override=None):
+    def __init__(self, name, workdir, disk, iso=None, seed=None, mem=8192, cpus=4, vars_fd=None, kvm=True, cmd_override=None, fwd=None):
         self.name, self.dir = name, workdir
+        # fwd: [(host_loopback_port, guest_port)] user-mode hostfwd, bound to 127.0.0.1 ONLY (jumpbox mode). Guest egress stays blocked.
+        self.fwd = list(fwd or [])
+        netdev = "user,id=n0,restrict=on" + "".join(f",hostfwd=tcp:127.0.0.1:{h}-:{g}" for h, g in self.fwd)
         self.sock_path = os.path.join(workdir, f"{name}.sock")
         self.logfile = os.path.join(workdir, f"{name}.serial.log")
         self.buf = b""
@@ -59,7 +64,7 @@ class VM:
                      # installing: ISO (bootindex 0) then OS disk (1); disk-only: OS disk is bootindex 0.
                      "-drive", f"file={disk},if=none,id=osdisk,format=qcow2",
                      "-device", f"virtio-blk-pci,drive=osdisk,bootindex={1 if iso else 0}",
-                     "-netdev", "user,id=n0,restrict=on", "-device", "virtio-net-pci,netdev=n0",
+                     "-netdev", netdev, "-device", "virtio-net-pci,netdev=n0",
                      "-chardev", f"socket,id=ser,path={self.sock_path},server=on,wait=off,logfile={self.logfile}",
                      "-serial", "chardev:ser"]
         if iso:
@@ -219,6 +224,12 @@ class VM:
         return self.proc is not None and self.proc.poll() is None
 
 
+def passwd_hash(pw):
+    """SHA-512 crypt hash ($6$) of pw. The password goes over stdin, never argv: a leading '-' would be parsed as an option,
+    and argv (and CalledProcessError text) would expose it."""
+    return sh("openssl", "passwd", "-6", "-stdin", input=pw + "\n").strip()
+
+
 class Lab:
     def __init__(self, iso, out, kvm=True, disk_gib=60, mem=8192):
         self.iso, self.out, self.kvm, self.disk_gib, self.mem = iso, out, kvm, disk_gib, mem
@@ -228,6 +239,7 @@ class Lab:
         self.cmd_override = None
         self.qemu_img = "qemu-img"
         self.secrets_ = []   # strings to redact from logs
+        self.procs = []      # host-side helper processes (ssh sessions); killed+reaped unconditionally in finish()
         self.ev = {"steps": []}
         os.makedirs(out, exist_ok=True)
 
@@ -238,22 +250,36 @@ class Lab:
         if not ok:
             raise AssertionError(name)
 
-    def make_seed(self, name, hostname=None, password=None, tamper=None):
-        pw = password or secrets.token_urlsafe(18)
-        self.secrets_.append(pw)
-        h = sh("openssl", "passwd", "-6", pw).strip()
-        self.secrets_.append(h)
+    def new_keypair(self, name):
+        """Fresh ed25519 pair in the private lab dir. The private key text is registered for redaction. Returns (private_path, public_line)."""
         key = os.path.join(self.tmp, f"{name}.key")
         sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key, "-C", f"test-{name}")
-        pub = open(key + ".pub").read().strip()
+        priv = open(key).read()
+        self.secrets_.append(priv)
+        self.secrets_.extend(l for l in priv.splitlines() if len(l) >= 20 and not l.startswith("-----"))
+        return key, open(key + ".pub").read().strip()
+
+    def make_seed(self, name, hostname=None, password=None, tamper=None, operators=()):
+        pw = password or secrets.token_urlsafe(18)
+        self.secrets_.append(pw)
+        h = passwd_hash(pw)
+        self.secrets_.append(h)
+        key, pub = self.new_keypair(name)
+        op_keys = {}
         body = f"admin:\n  password_hash: \"{h}\"\n  ssh_authorized_keys:\n    - \"{pub}\"\n"
         if hostname:
             body += f"hostname: {hostname}\n"
+        if operators:   # jumpbox mode: only PUBLIC keys enter the seed; private keys stay in the lab temp dir
+            body += "operators:\n"
+            for op in operators:
+                k, pk = self.new_keypair(f"{name}-op-{op}")
+                op_keys[op] = k
+                body += f"  - name: {op}\n    ssh_authorized_keys:\n      - \"{pk}\"\n"
         p = os.path.join(self.tmp, f"{name}.seed.yaml")
         open(p, "w").write(body)
         digest = sha256(p)
         if tamper in ("hash", "plant"):          # same keys, different password hash (ADR T3b iii)
-            h2 = sh("openssl", "passwd", "-6", "other-" + pw).strip()
+            h2 = passwd_hash("other-" + pw)
             self.secrets_.append(h2)
             open(p, "w").write(body.replace(h, h2))
         elif tamper == "newline":     # one trailing byte (T3b v)
@@ -268,7 +294,7 @@ class Lab:
             open(q, "w").write(sha256(p) + "\n")
             sh("mcopy", "-i", img, q, "::seed.yaml.sha256")
         os.unlink(p)
-        return {"img": img, "digest": digest, "password": pw, "hash": h}
+        return {"img": img, "digest": digest, "password": pw, "hash": h, "admin_key": key, "op_keys": op_keys}
 
     def new_disk(self, name):
         d = os.path.join(self.tmp, f"{name}.qcow2")
@@ -276,6 +302,12 @@ class Lab:
         v = os.path.join(self.tmp, f"{name}.vars.fd")
         shutil.copyfile(OVMF_VARS, v)
         return d, v
+
+    def popen(self, args, **kw):
+        """Host helper process registered for unconditional teardown."""
+        p = subprocess.Popen(args, **kw)
+        self.procs.append(p)
+        return p
 
     def vm(self, name, disk, vars_fd, **kw):
         vm = VM(name, self.tmp, disk, vars_fd=vars_fd, kvm=self.kvm, mem=self.mem, cmd_override=self.cmd_override, **kw)
@@ -325,18 +357,29 @@ class Lab:
         for s in sorted(self.secrets_, key=len, reverse=True):
             if s:
                 text = text.replace(s, "<REDACTED>").replace(json.dumps(s)[1:-1], "<REDACTED>")
+        text = re.sub(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*", "<REDACTED-TOKEN>", text)
         return re.sub(r"\$6\$[A-Za-z0-9./$]+", "<REDACTED-HASH>", text)
 
     def finish(self):
         """Unconditional teardown: kill+wait every guest, save sanitized logs, write evidence, THEN delete temp files.
         Never raises (an original failure must not be masked); cleanup problems are recorded in evidence."""
         errs = []
+        for pr in self.procs:
+            try:
+                if pr.poll() is None:
+                    pr.kill()
+                pr.wait(timeout=30)
+                for f in (pr.stdout, pr.stderr):
+                    if f:
+                        f.close()
+            except Exception as e:
+                errs.append(f"kill helper: {type(e).__name__}")
         for vm in self.vms:
             try:
                 vm.kill()
             except Exception as e:
                 errs.append(f"kill {vm.name}: {type(e).__name__}")
-        survivors = [vm.name for vm in self.vms if vm.alive()]
+        survivors = [vm.name for vm in self.vms if vm.alive()] + ["helper-process" for pr in self.procs if pr.poll() is None]
         for vm in self.vms:
             try:
                 self.save_log(vm)
@@ -428,8 +471,8 @@ def install(lab, name, seed, disk, vars_fd, digest=None, expect="COMPLETE", time
         raise
 
 
-def boot_installed(lab, name, disk, vars_fd, password, login_timeout=600):
-    vm = lab.vm(name, disk, vars_fd)
+def boot_installed(lab, name, disk, vars_fd, password, login_timeout=600, fwd=None):
+    vm = lab.vm(name, disk, vars_fd, fwd=fwd)
     vm.start()
     t0 = time.time()
     got = vm.expect(r"login: |Shell> ", login_timeout, "login prompt (or UEFI shell)")
@@ -828,22 +871,448 @@ def check_no_secret_leaks(lab, vm, tag, seed):
     lab.step(f"{tag}: permitted credential files are root-only (shadow no other access, config.ign 0600)", ok_shadow and ok_ign)
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Jumpbox acceptance (#83), OPT-IN: --tests jumpbox. Needs an ISO built with `jumpbox.mode: container` and the exact image
+# tar (+ its sha256) that was pinned into it. There is no fallback and no skip: a missing/mismatching input aborts the run.
+# Real guests only: operator SSH goes through user-mode hostfwd bound to 127.0.0.1 (guest egress stays blocked, restrict=on) to
+# the guest's jumpbox port 22 and host-admin port 2222; every SSH call is bounded, key-only, and strictly host-key-checked
+# against keys read independently over the serial console (never trust-on-first-use). Host admin operations (onboarding,
+# revocation) run as root on the serial console exactly as an admin would. No token or private key is ever printed.
+# ---------------------------------------------------------------------------------------------------------------------
+JB_IMAGE_IN_ISO = "/hoss/artifacts/hoss-jumpbox-image.tar"
+JB_IMAGE_IN_GUEST = "/var/lib/hoss/k3s/agent/images/hoss-jumpbox-image.tar"
+EXPECT_KUBECTL = "v1.37.3"
+EXPECT_HHFCTL = "0.148.2"
+SSH_STEP_TIMEOUT = 30        # one bounded SSH call
+JB_READY_DEADLINE = 300      # pod up + first successful sync + sshd listening
+JB_REVOKE_DEADLINE = 120     # old session gone / old key refused after a host-admin removal
+JB_RESTART_DEADLINE = 300    # container restart after a removal/replacement, then operators reconnect
+PUBKEY_RE = re.compile(r"ssh-ed25519 [A-Za-z0-9+/]+={0,2}")
+PUBLINE_RE = re.compile(r"ssh-ed25519 [A-Za-z0-9+/]+={0,2} test-[A-Za-z0-9_-]+")
+HOSTKEY_FAIL_RE = re.compile(r"Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|No ED25519 host key is known")
+FORBIDDEN_CMDS = (   # server-side dry-run for mutations: an (unexpected) allow could not change the cluster
+    "kubectl --context hoss get secrets -A",
+    "kubectl --context hoss get secrets -n hoss-jumpbox",
+    "kubectl --context hoss get pods -A",
+    "kubectl --context hoss create namespace accept-forbidden --dry-run=server",
+    "kubectl --context hoss delete node accept-nonexistent --dry-run=server",
+    "kubectl --context hoss create clusterrolebinding accept-x --clusterrole=cluster-admin --user=accept-x --dry-run=server",
+)
+
+
+def validate_jumpbox_args(tests, tar, sha):
+    """None when fine; otherwise the reason to abort before any guest is created. Applies ONLY to --tests jumpbox."""
+    if tests != "jumpbox":
+        return "--jumpbox-image-tar/--jumpbox-image-sha256 are only valid with --tests jumpbox" if (tar or sha) else None
+    if not tar or not sha:
+        return "--tests jumpbox requires --jumpbox-image-tar and --jumpbox-image-sha256 (no fallback)"
+    if not SHA256_RE.fullmatch(sha):
+        return "--jumpbox-image-sha256 must be 64 lowercase hex characters"
+    if not os.path.isfile(tar):
+        return "--jumpbox-image-tar is not a file"
+    return None
+
+
+def verify_iso_image(lab, iso, tar, expect_sha):
+    """The supplied image tar must match the pinned sha AND be byte-identical to the copy carried by the ISO. Raises; never skips."""
+    got = sha256(tar)
+    if got != expect_sha:
+        raise InstrumentationError("jumpbox image tar sha256 does not match --jumpbox-image-sha256")
+    dst = os.path.join(lab.tmp, "iso-jumpbox-image.tar")
+    try:
+        r = subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", JB_IMAGE_IN_ISO, dst],
+                           capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        raise InstrumentationError("xorriso unavailable or timed out; cannot verify the ISO's jumpbox image")
+    if r.returncode != 0 or not os.path.isfile(dst):
+        raise InstrumentationError("ISO does not carry a jumpbox image (not a jumpbox-mode build?) or xorriso failed")
+    iso_sha = sha256(dst)
+    os.unlink(dst)
+    if iso_sha != expect_sha:
+        raise InstrumentationError("jumpbox image inside the ISO differs from the supplied tar")
+    return iso_sha
+
+
+def tree_sha256(root, rels):
+    """Digest over the named files (path + content hash), so evidence ties the run to exact source bytes. Missing file raises."""
+    h = hashlib.sha256()
+    for rel in sorted(rels):
+        h.update(rel.encode() + b"\0" + sha256(os.path.join(root, rel)).encode() + b"\n")
+    return h.hexdigest()
+
+
+def free_loopback_port(avoid=()):
+    while True:
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        p = s.getsockname()[1]
+        s.close()
+        if p not in avoid:
+            return p
+
+
+def parse_pubkey_line(text):
+    """Exactly one well-formed 'ssh-ed25519 KEY [comment]' line (serial noise or extra lines are instrumentation faults)."""
+    lines = [l for l in text.splitlines() if l.strip()]
+    if len(lines) != 1:
+        raise InstrumentationError("host key probe did not return exactly one line")
+    f = lines[0].split()
+    if len(f) < 2 or not PUBKEY_RE.fullmatch(f[0] + " " + f[1]):
+        raise InstrumentationError("host key probe returned a malformed key")
+    return f[0] + " " + f[1]
+
+
+def write_known_hosts(path, port, key):
+    with open(path, "w") as f:
+        f.write(f"[127.0.0.1]:{port} {key}\n")
+
+
+def ssh_argv(key_path, known_hosts, port, user, remote_cmd):
+    """Key-only, strict host-key check against ONLY the independently obtained key, no agent, bounded connect."""
+    return ["ssh", "-p", str(port), "-i", key_path, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}", "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o", "IdentityAgent=none",
+            "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR",
+            f"{user}@127.0.0.1", remote_cmd]
+
+
+def ssh_run(lab, argv, timeout=SSH_STEP_TIMEOUT):
+    """(rc, stdout, stderr), redacted. A host-key failure is an instrumentation fault, never a 'refusal'. Timeout -> rc 124."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "", "ssh timed out"
+    out, err = lab.redact(r.stdout or "").strip(), lab.redact(r.stderr or "").strip()
+    if HOSTKEY_FAIL_RE.search(err):
+        raise InstrumentationError("strict SSH host-key verification failed; result is not usable as evidence")
+    return r.returncode, out, err
+
+
+def auth_denied(rc, err):
+    return rc == 255 and "Permission denied" in err
+
+
+def forbidden_ok(rc, text):
+    """An unauthorized API operation must fail AND say Forbidden (not a transport/instrumentation error)."""
+    return rc != 0 and re.search(r"forbidden", text, re.I) is not None
+
+
+def wait_until(desc, fn, deadline, interval=3):
+    """Poll fn() (truthy = done) until the deadline; raises TimeoutError naming only the step."""
+    end = time.time() + deadline
+    while True:
+        v = fn()
+        if v:
+            return v
+        if time.time() >= end:
+            raise TimeoutError(f"timeout {deadline}s: {desc}")
+        time.sleep(interval)
+
+
+class Jb:
+    """Per-instance SSH access: loopback hostfwd ports, known_hosts files, keys. Nothing here is secret except key files in lab.tmp."""
+
+    def __init__(self, lab, name, seed):
+        self.lab, self.name, self.seed = lab, name, seed
+        self.jb_port = free_loopback_port()
+        self.adm_port = free_loopback_port(avoid=(self.jb_port,))
+        self.kh_jb = os.path.join(lab.tmp, f"{name}.known_hosts.jumpbox")
+        self.kh_adm = os.path.join(lab.tmp, f"{name}.known_hosts.admin")
+        self.keys = dict(seed["op_keys"])
+        self.jb_hostkey = self.adm_hostkey = None
+
+    @property
+    def fwd(self):
+        return [(self.jb_port, 22), (self.adm_port, 2222)]
+
+    def op_argv(self, user, cmd):
+        return ssh_argv(self.keys[user], self.kh_jb, self.jb_port, user, cmd)
+
+    def op(self, user, cmd, timeout=SSH_STEP_TIMEOUT):
+        return ssh_run(self.lab, self.op_argv(user, cmd), timeout)
+
+    def admin(self, cmd, user="core", timeout=SSH_STEP_TIMEOUT):
+        return ssh_run(self.lab, ssh_argv(self.seed["admin_key"], self.kh_adm, self.adm_port, user, cmd), timeout)
+
+    def read_hostkeys(self, vm):
+        """Independent channel: the serial console. Pod key lives on the jumpbox data volume; host key is the node's sshd key."""
+        rc, out = vm.run("/var/lib/hoss/bin/k3s kubectl -n hoss-jumpbox exec deploy/jumpbox -- cat /data/hostkeys/ssh_host_ed25519_key.pub 2>/dev/null", 60)
+        if rc != 0:
+            raise InstrumentationError("could not read the jumpbox pod host key over the console")
+        jb = parse_pubkey_line(out)
+        rc, out = vm.run("cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null", 30)
+        if rc != 0:
+            raise InstrumentationError("could not read the host sshd key over the console")
+        adm = parse_pubkey_line(out)
+        write_known_hosts(self.kh_jb, self.jb_port, jb)
+        write_known_hosts(self.kh_adm, self.adm_port, adm)
+        self.jb_hostkey, self.adm_hostkey = jb, adm
+        return jb, adm
+
+
+def jb_pod_ready(vm):
+    rc, out = vm.run("/var/lib/hoss/bin/k3s kubectl -n hoss-jumpbox get deploy jumpbox -o jsonpath='{.status.readyReplicas}' 2>/dev/null", 60)
+    return rc == 0 and out.strip() == "1"
+
+
+def start_session(lab, jb, user):
+    """A live, authenticated operator session (benign `sleep`) held open by a registered helper process."""
+    p = lab.popen(jb.op_argv(user, "echo SESSION-UP; exec sleep 3000"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    import select
+    r, _, _ = select.select([p.stdout], [], [], SSH_STEP_TIMEOUT)
+    line = p.stdout.readline().strip() if r else ""
+    if line != "SESSION-UP":
+        raise InstrumentationError(f"could not establish a live {user} session")
+    return p
+
+
+def host_admin_add(lab, vm, jb, name, tag):
+    """Real host-admin onboarding on the console: a fresh keypair, public key only is written into the guest."""
+    key, pub = lab.new_keypair(f"{jb.name}-{name}-{tag}")
+    if not PUBLINE_RE.fullmatch(pub):
+        raise InstrumentationError("generated public key has an unexpected format")
+    path = f"/run/accept-{name}-{tag}.pub"
+    rc, _ = vm.run(f"printf '%s\\n' '{pub}' > {path}", 30)
+    if rc != 0:
+        raise InstrumentationError("could not stage the public key on the guest")
+    return key, path
+
+
+def wait_replacement(lab, jb, vm, user, key, live):
+    """Poll until the replacement key works. If it is accepted while the OLD session is still alive, publication preceded teardown."""
+    jb.keys[user] = key
+
+    def ok():
+        rc, out, err = jb.op(user, "id -u")
+        if rc == 0 and re.fullmatch(r"\d+", out):
+            if live.poll() is None:
+                raise InstrumentationError("replacement credentials were accepted while the old session was still alive")
+            return int(out)
+        return None
+    return wait_until(f"replacement {user} login", ok, JB_RESTART_DEADLINE)
+
+
+def jumpbox_checks(lab, vm, jb, tag):
+    """Steady-state functional checks for one instance; every result is a recorded step."""
+    rc, out, err = jb.op("alice", "id -un")
+    lab.step(f"{tag}: operator SSH to jumpbox port (strict host key)", rc == 0 and out == "alice")
+    rc, out, err = jb.admin("id -un")
+    lab.step(f"{tag}: host admin SSH on port 2222 is the host, not the jumpbox", rc == 0 and out == "core")
+    # alice's key against the host admin sshd must be refused (only the admin key is authorized there)
+    rc2, out2, err2 = ssh_run(lab, ssh_argv(jb.keys["alice"], jb.kh_adm, jb.adm_port, "alice", "id -un"))
+    lab.step(f"{tag}: operator is refused on host admin port", auth_denied(rc2, err2))
+    rc3, out3, err3 = ssh_run(lab, ssh_argv(jb.seed["admin_key"], jb.kh_jb, jb.jb_port, "core", "id -un"))
+    lab.step(f"{tag}: host admin user is refused on jumpbox port", auth_denied(rc3, err3))
+    lab.step(f"{tag}: jumpbox and host sshd have distinct host keys", jb.jb_hostkey != jb.adm_hostkey)
+
+    rc, out, err = jb.op("alice", "kubectl version --client 2>&1")
+    lab.step(f"{tag}: shipped kubectl version", rc == 0 and EXPECT_KUBECTL in out, expected=EXPECT_KUBECTL)
+    rc, out, err = jb.op("alice", "hhfctl --version 2>&1 || hhfctl version 2>&1")
+    lab.step(f"{tag}: shipped hhfctl version", rc == 0 and EXPECT_HHFCTL in out, expected=EXPECT_HHFCTL)
+
+    rc, out, err = jb.op("alice", "kubectl config get-contexts -o name")
+    lab.step(f"{tag}: kubeconfig has the hoss context", rc == 0 and out.split() == ["hoss"], contexts=out.split())
+    rc, out, err = jb.op("alice", "kubectl --context hoss get nodes --no-headers")
+    lab.step(f"{tag}: --context hoss get nodes shows Ready", rc == 0 and re.search(r"\sReady\s", out) is not None)
+    rc, out, err = jb.op("alice", "kubectl get nodes --no-headers")
+    lab.step(f"{tag}: default context get nodes shows Ready", rc == 0 and re.search(r"\sReady\s", out) is not None)
+    for cmd in FORBIDDEN_CMDS:
+        rc, out, err = jb.op("alice", cmd + " 2>&1")
+        lab.step(f"{tag}: unauthorized API operation denied ({cmd.split()[2]} {cmd.split()[3]})", forbidden_ok(rc, out + err))
+
+    sa = {}
+    uid = {}
+    for u in ("alice", "bob"):
+        rc, out, err = jb.op(u, "kubectl --context hoss auth whoami -o jsonpath='{.status.userInfo.username}'")
+        sa[u] = out if rc == 0 else None
+        rc, out, err = jb.op(u, "id -u")
+        uid[u] = out if rc == 0 and re.fullmatch(r"\d+", out) else None
+    lab.step(f"{tag}: per-operator Kubernetes identities", sa["alice"] == "system:serviceaccount:hoss-jumpbox:op-alice"
+             and sa["bob"] == "system:serviceaccount:hoss-jumpbox:op-bob")
+    lab.step(f"{tag}: per-operator unix uids differ", bool(uid["alice"] and uid["bob"]) and uid["alice"] != uid["bob"])
+    # Storage isolation (real loop-mounted home filesystem): distinct device from the control state, bounded block + inode capacity.
+    rc, out, err = jb.op("alice", "echo $(stat -c %d /data/home) $(stat -c %d /data); stat -f -c '%b %S %c' /data/home")
+    ok_iso = False
+    if rc == 0:
+        ls = out.splitlines()
+        try:
+            dh, dd = ls[0].split()
+            blocks, bsize, inodes = (int(x) for x in ls[1].split())
+            ok_iso = dh != dd and blocks * bsize <= 1024 * 1048576 and inodes <= 16384
+        except (ValueError, IndexError):
+            ok_iso = False
+    lab.step(f"{tag}: operator home is a separate filesystem with bounded blocks and inodes", ok_iso)
+    rc, out = vm.run("findmnt -n -o SOURCE,FSTYPE,OPTIONS /var/lib/hoss/jumpbox-home/mnt; stat -c '%s %a %U' /var/lib/hoss/jumpbox-home/home.img", 60)
+    lab.step(f"{tag}: host home mount is a root-only loop-mounted ext4 backing file (nosuid,nodev)",
+             rc == 0 and "ext4" in out and "nosuid" in out and "nodev" in out and re.search(r"^1073741824 600 root$", out, re.M) is not None)
+    # Per-operator quota isolation: each identity's home is its OWN fixed-size, inode-limited loop filesystem (no exhaustion demo:
+    # the guarantee is read from the real mounts' statfs). Defaults: 128 MiB / 4096 inodes each, at most 8 slots incl. retired homes.
+    slot_ok = True
+    devs = {}
+    for me in ("alice", "bob"):
+        rc, out, err = jb.op(me, f"echo $(stat -c %d /data/home) $(stat -c %d /data) $(stat -c %d /data/home/{me}.{uid[me]}) "
+                                 f"$(stat -c %u /data/home/{me}.{uid[me]}); stat -f -c '%b %S %c' /data/home/{me}.{uid[me]}")
+        try:
+            ls = out.splitlines()
+            dpar, ddata, dme, owner = ls[0].split()
+            blocks, bsize, inodes = (int(x) for x in ls[1].split())
+            devs[me] = dme
+            slot_ok = slot_ok and rc == 0 and len({dpar, ddata, dme}) == 3 and owner == uid[me] \
+                and 0 < blocks * bsize <= 128 * 1048576 and 0 < inodes <= 4096
+        except (ValueError, IndexError):
+            slot_ok = False
+    slot_ok = slot_ok and len(devs) == 2 and devs["alice"] != devs["bob"]
+    lab.step(f"{tag}: each operator home is its own bounded filesystem (distinct device, <=128MiB, <=4096 inodes)", slot_ok)
+    rc, out, err = jb.op("alice", f"touch /data/home/bob.{uid['bob']}/x 2>&1; echo rc=$?")
+    lab.step(f"{tag}: an operator cannot write into another operator's home filesystem", "rc=0" not in out)
+    rc, out = vm.run("findmnt -n -o TARGET,SOURCE,FSTYPE,OPTIONS -R /var/lib/hoss/jumpbox-home/mnt; "
+                     "stat -c '%n %s %a %U' /var/lib/hoss/jumpbox-home/slots/*.img; ls /var/lib/hoss/jumpbox-home/slots/*.img | wc -l", 60)
+    lab.step(f"{tag}: slot backing files are root-only 128MiB images, loop-mounted nosuid,nodev, one per identity",
+             rc == 0 and len(re.findall(r"slots/\S+\.img 134217728 600 root", out)) >= 2 and out.count("nosuid") >= 3)
+    rc, out, err = jb.op("alice", "cat /data/identities >/dev/null 2>&1; echo rc=$?")
+    lab.step(f"{tag}: operators cannot read the control ledger", "rc=0" not in out)
+    for me, other in (("alice", "bob"), ("bob", "alice")):
+        rc, out, err = jb.op(me, "test -r /run/hoss/creds/%s/token && test -r /run/hoss/creds/%s/ca.crt" % (me, me))
+        lab.step(f"{tag}: {me} can read own credential files", rc == 0)
+        rc, out, err = jb.op(me, f"cat /run/hoss/creds/{other}/token >/dev/null")   # never printed; stdout discarded in the guest
+        lab.step(f"{tag}: {me} cannot read {other}'s token", rc != 0 and "Permission denied" in err + out)
+        rc, out, err = jb.op(me, f"ls -A /data/home/{other}.{uid[other]}/ 2>&1")
+        lab.step(f"{tag}: {me} cannot enter {other}'s home", rc != 0 and "Permission denied" in out + err)
+
+
+def jumpbox_acceptance(lab, tar, expect_sha, source_root):
+    """Two independent guests, full lifecycle. Raises on the first failed requirement."""
+    iso_sha = verify_iso_image(lab, lab.iso, tar, expect_sha)
+    jb_src = os.path.join(source_root, "jumpbox")
+    rels = sorted(os.path.relpath(os.path.join(d, f), source_root) for d, _, fs in os.walk(jb_src) for f in fs)
+    lab.ev["jumpbox"] = {"image_tar_sha256": expect_sha, "image_in_iso_sha256": iso_sha,
+                         "jumpbox_source_tree_sha256": tree_sha256(source_root, rels), "jumpbox_source_files": len(rels),
+                         "harness_sha256": sha256(os.path.abspath(__file__)),
+                         "expected_kubectl": EXPECT_KUBECTL, "expected_hhfctl": EXPECT_HHFCTL,
+                         "ssh_forwarding": "127.0.0.1 only; guest egress blocked (restrict=on)"}
+    lab.step("ISO carries the supplied jumpbox image (byte-identical)", True, sha256=expect_sha)
+    ids, hostkeys = {}, {}
+    for name in ("vmA", "vmB"):
+        disk, v = lab.new_disk(name)
+        seed = lab.make_seed(name, operators=("alice", "bob"))
+        jb = Jb(lab, name, seed)
+        vm, _, t_inst = install(lab, f"{name}-install", seed, disk, v)
+        lab.save_log(vm)
+        lab.step(f"T4 {name}: installer completed and powered off", True, seconds=round(t_inst, 1))
+        vm, t_login = boot_installed(lab, f"{name}-boot1", disk, v, seed["password"], fwd=jb.fwd)
+        lab.step(f"T7 {name}: boots without seed/ISO, console login", True, seconds_to_login=round(t_login, 1))
+        check_state_mount(lab, vm, f"J {name}")
+        wait_ready(vm)
+        rc, out = vm.run(f"sha256sum {JB_IMAGE_IN_GUEST}", 120)
+        m = re.fullmatch(r"([0-9a-f]{64})  " + re.escape(JB_IMAGE_IN_GUEST), out.strip()) if rc == 0 else None
+        lab.step(f"J {name}: installed image on the state partition matches the pinned sha", bool(m) and m.group(1) == expect_sha)
+        # real host-admin operation: converge the jumpbox now instead of waiting for the timer
+        # the agent's own exit status is captured (a pipeline into tail would mask it); its output holds no credentials
+        rc, out = vm.run("/opt/bin/hoss-jumpbox reconcile >/run/jb-reconcile.log 2>&1; echo HOSS_RC=$?; tail -n 12 /run/jb-reconcile.log", 400)
+        lab.step(f"J {name}: host agent reconcile", rc == 0 and "HOSS_RC=0" in out and "reconciled" in out,
+                 detail=lab.redact(out)[-800:])
+        wait_until(f"{name} jumpbox deployment ready", lambda: jb_pod_ready(vm), JB_READY_DEADLINE, 5)
+        verify_node(lab, vm, f"J {name}")
+        ids[name] = identity(vm)
+        hostkeys[name] = jb.read_hostkeys(vm)
+        wait_until(f"{name} operator SSH", lambda: jb.op("alice", "true")[0] == 0, JB_READY_DEADLINE, 5)
+        jumpbox_checks(lab, vm, jb, f"J {name}")
+        # T8 against this jumpbox ISO's own installed state (operators/ledger/homes/audit log included in the scanned dirs)
+        check_no_secret_leaks(lab, vm, f"T8 J {name} boot1", seed)
+
+        # persistent state for bob (alice is the lifecycle subject below)
+        rc, out, err = jb.op("bob", "printf 'm-%s\\n' $RANDOM$RANDOM > ~/.accept-marker && kubectl config set-context fabric-x --cluster=hoss --user=hoss >/dev/null && cat ~/.accept-marker")
+        marker = out.strip()
+        lab.step(f"J {name}: bob marker + extra context written", rc == 0 and re.fullmatch(r"m-\d+", marker) is not None)
+
+        # add / remove / re-add with a fresh identity: sequential, then back-to-back (remove+add between two polls)
+        rc, uid0 = jb.op("alice", "id -u")[:2]
+        live = start_session(lab, jb, "alice")
+        rc, _ = vm.run("/opt/bin/hoss-jumpbox remove alice", 300)
+        lab.step(f"J {name}: host admin removal", rc == 0)
+        wait_until("old alice session ended after removal", lambda: live.poll() is not None, JB_REVOKE_DEADLINE, 2)
+        lab.step(f"J {name}: removed operator's live session ended", True)
+        wait_until("bob reconnects after the restart boundary", lambda: jb.op("bob", "true")[0] == 0, JB_RESTART_DEADLINE, 5)
+        rc, out, err = jb.op("alice", "true")
+        lab.step(f"J {name}: removed operator's key is refused for a new session", auth_denied(rc, err))
+        k1, p1 = host_admin_add(lab, vm, jb, "alice", "1")
+        rc, _ = vm.run(f"/opt/bin/hoss-jumpbox add alice {p1}", 300)
+        lab.step(f"J {name}: host admin re-add with a fresh key", rc == 0)
+        jb.keys["alice"] = k1
+        uid1 = wait_until("re-added alice login", lambda: (lambda r: int(r[1]) if r[0] == 0 and r[1].isdigit() else None)(jb.op("alice", "id -u")), JB_RESTART_DEADLINE, 5)
+        lab.step(f"J {name}: re-added operator has a fresh uid", str(uid1) != uid0)
+        rc, out, err = jb.op("alice", "test ! -e ~/.accept-marker && kubectl config get-contexts -o name")
+        lab.step(f"J {name}: re-added operator starts with a clean home/context", rc == 0 and out.split() == ["hoss"])
+
+        live2 = start_session(lab, jb, "alice")
+        k2, p2 = host_admin_add(lab, vm, jb, "alice", "2")
+        rc, _ = vm.run(f"/opt/bin/hoss-jumpbox remove alice && /opt/bin/hoss-jumpbox add alice {p2}", 600)
+        lab.step(f"J {name}: back-to-back remove+re-add", rc == 0)
+        uid2 = wait_replacement(lab, jb, vm, "alice", k2, live2)
+        lab.step(f"J {name}: old session ended before replacement credentials were accepted", live2.poll() is not None)
+        lab.step(f"J {name}: replacement identity is fresh", str(uid2) not in (uid0, str(uid1)))
+        rc, out, err = ssh_run(lab, ssh_argv(k1, jb.kh_jb, jb.jb_port, "alice", "true"))
+        lab.step(f"J {name}: previous key is refused after replacement", auth_denied(rc, err))
+
+        # real reboot, then hard power-off: marker/context, host key, identity and operator access persist
+        for kind in ("reboot", "power-off"):
+            if kind == "reboot":
+                vm.send("reboot")
+                vm.wait_exit(120)
+            else:
+                vm.kill()
+            lab.save_log(vm)
+            vm, _ = boot_installed(lab, f"{name}-{kind}", disk, v, seed["password"], fwd=jb.fwd)
+            check_state_mount(lab, vm, f"J {name} {kind}")
+            t, _ = wait_ready_after_restart(vm)
+            lab.step(f"J {name}: Ready after {kind}", True, seconds=round(t, 1))
+            wait_until(f"{name} jumpbox ready after {kind}", lambda: jb_pod_ready(vm), JB_READY_DEADLINE, 5)
+            wait_until(f"{name} operator SSH after {kind}", lambda: jb.op("bob", "true")[0] == 0, JB_READY_DEADLINE, 5)
+            lab.step(f"J {name}: operator SSH after {kind} passes the pre-boot strict host key (stable per instance)", True)
+            lab.step(f"J {name}: same jumpbox host key after {kind}", jb.read_hostkeys(vm) == hostkeys[name])
+            rc, out, err = jb.op("bob", "cat ~/.accept-marker; kubectl config get-contexts -o name; kubectl config current-context")
+            lines = out.split()
+            lab.step(f"J {name}: bob marker/contexts survived {kind}", rc == 0 and lines[:1] == [marker] and set(lines[1:3]) == {"hoss", "fabric-x"} and lines[-1] == "hoss")
+            rc, out, err = jb.op("bob", "kubectl --context hoss get nodes --no-headers")
+            lab.step(f"J {name}: get nodes Ready after {kind}", rc == 0 and re.search(r"\sReady\s", out) is not None)
+            lab.step(f"J {name}: re-added alice still logs in after {kind}", jb.op("alice", "id -u")[1] == str(uid2))
+            lab.step(f"J {name}: same node identity after {kind}", identity(vm) == ids[name])
+            if kind == "power-off":
+                check_no_secret_leaks(lab, vm, f"T8 J {name} after power-off", seed)
+            check_no_failed_units(lab, vm, f"J {name} {kind}")
+        vm.kill()
+        lab.save_log(vm)
+    check_distinct(lab, ids["vmA"], ids["vmB"])
+    lab.step("jumpbox SSH host keys differ between instances", hostkeys["vmA"][0] != hostkeys["vmB"][0])
+    lab.step("host sshd keys differ between instances", hostkeys["vmA"][1] != hostkeys["vmB"][1])
+    lab.ev["identities_redacted"] = {n: {k: hashlib.sha256(x.encode()).hexdigest()[:12] for k, x in d.items()} for n, d in ids.items()}
+    lab.ev["jumpbox"]["host_key_fingerprints"] = {n: [hashlib.sha256(k.encode()).hexdigest()[:16] for k in ks] for n, ks in hostkeys.items()}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--iso", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--no-kvm", action="store_true", help="TCG; only for smoke, far too slow for k3s Ready")
-    ap.add_argument("--tests", default="full", choices=["full", "negatives", "positive", "quick-install"])
+    ap.add_argument("--tests", default="full", choices=["full", "negatives", "positive", "quick-install", "jumpbox"])
+    ap.add_argument("--jumpbox-image-tar", help="--tests jumpbox only: the exact image tar pinned into the ISO")
+    ap.add_argument("--jumpbox-image-sha256", help="--tests jumpbox only: its sha256 (must match the tar and the copy inside the ISO)")
     ap.add_argument("--disk-gib", type=int, default=60)
     ap.add_argument("--mem", type=int, default=8192)
     ap.add_argument("--max-seconds", type=int, default=7200, help="outer watchdog: tear down all guests and fail after this long")
     a = ap.parse_args()
+    bad = validate_jumpbox_args(a.tests, a.jumpbox_image_tar, a.jumpbox_image_sha256)
+    if bad:
+        sys.exit(bad)
     if not OVMF_CODE:
         sys.exit("OVMF not found")
     lab = Lab(a.iso, a.out, kvm=not a.no_kvm, disk_gib=a.disk_gib, mem=a.mem)
     lab.ev.update({"iso": os.path.basename(a.iso), "iso_sha256": sha256(a.iso), "qemu": sh("qemu-system-x86_64", "--version").splitlines()[0],
                    "host_kernel": os.uname().release, "netdev": "user,restrict=on (guest egress blocked)", "mem_mib": a.mem, "disk_gib": a.disk_gib})
     def body():
+        if a.tests == "jumpbox":
+            jumpbox_acceptance(lab, a.jumpbox_image_tar, a.jumpbox_image_sha256, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            return
         if a.tests in ("full", "negatives"):
             # T3: no seed -> refuse, disk untouched
             disk, v = lab.new_disk("neg-noseed")

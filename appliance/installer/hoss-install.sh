@@ -35,6 +35,16 @@ rm -rf "$STAGE"; mkdir -m 0700 "$STAGE"
 # a digest from $TRUST, so a replacement manifest + replacement payload on another volume cannot pass.
 [ -s "$TRUST" ] || fail "trust anchor missing from the booted installer environment"
 jq -e '.schema=="hossfab.hoss.dev/trust/v1"' "$TRUST" >/dev/null 2>&1 || fail "trust anchor malformed"
+# Jumpbox (#83): only when the build trust anchor says so. Absent key == node-only (#82) behaviour, byte-for-byte.
+JUMPBOX=$(jq -r '.params.jumpbox // false' "$TRUST" 2>/dev/null) || fail "trust anchor malformed"
+case "$JUMPBOX" in true|false) ;; *) fail "trust anchor jumpbox flag malformed";; esac
+JBASSETS=${HOSS_JUMPBOX_ASSETS:-/opt/hoss/jumpbox}
+# CONTAINMENT (#83): the shared-operator container deployment is UNAVAILABLE until a per-identity execution boundary is installed and
+# accepted. Refuse before anything is read from the media, mounted, prompted for or written to any disk. No environment override.
+[ "$JUMPBOX" != true ] || fail "this build carries the shared-operator jumpbox, which is unavailable (no per-identity execution boundary); node-only builds are unaffected"
+if [ "$JUMPBOX" = true ]; then
+  for f in hoss-jumpbox manifests.yaml audit-policy.yaml; do [ -s "$JBASSETS/$f" ] || fail "jumpbox host asset missing from the booted installer environment: $f"; done
+fi
 for _ in $(seq 1 60); do
   devs=$(blkid -t LABEL=HOSS-ISO -o device 2>/dev/null || true)
   [ -n "$devs" ] && break; sleep 1
@@ -68,7 +78,8 @@ while IFS=$'\t' read -r name path sha; do
   [ "$got" = "$sha" ] || fail "payload digest mismatch: $name (media does not match the booted installer)"
   n=$((n+1))
 done < <(jq -r '.artifacts[] | [.name, .path_in_iso, .sha256] | @tsv' "$TRUST")
-[ "$n" -eq 3 ] || fail "trust anchor must list exactly the 3 payload artifacts"
+want_n=3; [ "$JUMPBOX" = true ] && want_n=4
+[ "$n" -eq "$want_n" ] || fail "trust anchor must list exactly the $want_n payload artifacts"
 say "payload digests OK (staged $(du -sk "$STAGE" | cut -f1) KiB in live storage; media not read again)"
 umount "$MEDIA" 2>/dev/null || true
 STATE_MIN_GIB=$(jq -r '.params.state_min_gib' "$TRUST")
@@ -81,6 +92,9 @@ K3S_SHA=$(jq -r '.artifacts[] | select(.name=="k3s-binary") | .sha256' "$TRUST")
 [[ $K3S_SHA =~ ^[0-9a-f]{64}$ ]] || fail "trust anchor k3s digest malformed"
 AIR=$(jq -r '.artifacts[] | select(.name=="k3s-airgap-images") | .path_in_iso' "$TRUST")
 AIR_BASE=$(basename "$AIR")
+if [ "$JUMPBOX" = true ]; then
+  [ "$(jq -r '[.artifacts[] | select(.name=="jumpbox-image")] | length' "$TRUST")" = 1 ] || fail "trust anchor lacks the jumpbox-image artifact"
+fi
 
 # ---- 2. seed: locate, bound, read ONCE, authenticate before any use ----
 seeds=$(blkid -t LABEL=HOSS-SEED -o device 2>/dev/null || true)
@@ -104,6 +118,7 @@ say "seed digest verified"
 
 # ---- 3. parse the verified bytes (restricted YAML subset; values are never echoed) ----
 HASH=""; HOSTN=""; KEYS=()
+OPNAMES=(); OPKEYS=()      # operators: name + newline-joined public keys (index-aligned)
 section=""; subsec=""; lineno=0
 while IFS= read -r line || [ -n "$line" ]; do
   lineno=$((lineno+1)); line=${line%$'\r'}
@@ -112,6 +127,11 @@ while IFS= read -r line || [ -n "$line" ]; do
   unq() { local v=$1; v=${v#\"}; v=${v%\"}; v=${v#\'}; v=${v%\'}; printf '%s' "$v"; }
   if   [[ $line =~ ^admin:[[:space:]]*$ ]]; then section="admin"; subsec=""
   elif [[ $line =~ ^hostname:[[:space:]]*(.+)$ ]]; then section=""; HOSTN=$(unq "${BASH_REMATCH[1]}")
+  elif [[ $line =~ ^operators:[[:space:]]*$ ]]; then section="operators"; subsec=""
+  elif [[ $section = operators && $line =~ ^[[:space:]]{2}-[[:space:]]+name:[[:space:]]*(.+)$ ]]; then subsec=""; OPNAMES+=("$(unq "${BASH_REMATCH[1]}")"); OPKEYS+=("")
+  elif [[ $section = operators && ${#OPNAMES[@]} -gt 0 && $line =~ ^[[:space:]]{4}ssh_authorized_keys:[[:space:]]*$ ]]; then subsec=keys
+  elif [[ $section = operators && $subsec = keys && $line =~ ^[[:space:]]{6}-[[:space:]]+(.+)$ ]]; then
+    OPKEYS[$((${#OPKEYS[@]}-1))]+="$(unq "${BASH_REMATCH[1]}")"$'\n'
   elif [[ $line =~ ^network: ]]; then fail "seed.yaml line $lineno: 'network' is not supported in this release"
   elif [[ $section = admin && $line =~ ^[[:space:]]{2}password_hash:[[:space:]]*(.+)$ ]]; then subsec=""; HASH=$(unq "${BASH_REMATCH[1]}")
   elif [[ $section = admin && $line =~ ^[[:space:]]{2}ssh_authorized_keys:[[:space:]]*$ ]]; then subsec=keys
@@ -123,10 +143,26 @@ done < "$WORK/seed.yaml"
 for k in "${KEYS[@]}"; do
   [[ $k =~ ^ssh-(ed25519|rsa)[[:space:]][A-Za-z0-9+/=]+([[:space:]][A-Za-z0-9@._-]+)?$ ]] || fail "an admin.ssh_authorized_keys entry is malformed"
 done
+if [ "$JUMPBOX" = true ]; then
+  [ "${#OPNAMES[@]}" -ge 1 ] || fail "this build has a jumpbox: seed operators needs at least one operator (name + ssh_authorized_keys)"
+  declare -A seen=()
+  for i in "${!OPNAMES[@]}"; do
+    [[ ${OPNAMES[$i]} =~ ^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$ ]] || fail "operator name must match ^[a-z]([a-z0-9-]{0,29}[a-z0-9])?\$ (no trailing hyphen)"
+    [[ ${OPNAMES[$i]} =~ ^(root|bin|daemon|adm|lp|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|ftp|sshd|games|ntp|guest|nobody|smmsp|xfs|at|core|hoss-operators)$ ]] && fail "operator name ${OPNAMES[$i]} is reserved (collides with an image account)"
+    [ -z "${seen[${OPNAMES[$i]}]:-}" ] || fail "duplicate operator name"; seen[${OPNAMES[$i]}]=1
+    [ -n "${OPKEYS[$i]}" ] || fail "every operator needs at least one ssh key"
+    while IFS= read -r k; do
+      [ -z "$k" ] && continue
+      [[ $k =~ ^ssh-(ed25519|rsa)[[:space:]][A-Za-z0-9+/=]+([[:space:]][A-Za-z0-9@._-]+)?$ ]] || fail "an operator ssh key is malformed"
+    done <<<"${OPKEYS[$i]}"
+  done
+else
+  [ "${#OPNAMES[@]}" -eq 0 ] || fail "seed has operators but this build has no jumpbox (jumpbox.mode: none)"
+fi
 INSTANCE_ID=$(cat /proc/sys/kernel/random/uuid)
 [ -n "$HOSTN" ] || HOSTN="${HOST_DEFAULT}-${INSTANCE_ID:0:8}"
 [[ $HOSTN =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || fail "hostname must be a lowercase RFC1123 label"
-say "seed accepted: ${#KEYS[@]} ssh key(s); hostname=$HOSTN; instance-id=$INSTANCE_ID"
+say "seed accepted: ${#KEYS[@]} ssh key(s), ${#OPNAMES[@]} operator(s); hostname=$HOSTN; instance-id=$INSTANCE_ID"
 
 # ---- 4. target disk: the only non-removable, non-media disk, big enough ----
 cands=()
@@ -206,8 +242,106 @@ mkdir -p /etc/hoss
 : > /etc/hoss/scrubbed
 SCRUBEOF
 SCRUB_SRC="data:,$(jq -rn --rawfile s "$WORK/scrub.sh" '$s|@uri')"
+# Jumpbox node additions (#83). Host admin sshd moves to 2222 so the jumpbox pod can own host port 22 (hostPort).
+K3S_EXTRA=""; JB_JSON='{"files":[],"units":[]}'
+if [ "$JUMPBOX" = true ]; then
+  # Operator homes get their own fixed-size, inode-limited ext4 filesystem (backing file on the state partition, created below).
+  # This boot-time script mounts it before k3s and FAILS CLOSED (k3s will not start) if anything is off: there is no fallback
+  # to storing homes on the shared state filesystem.
+  cat > "$WORK/jb-home-mount.sh" <<'JBHOMEEOF'
+#!/bin/bash
+# hoss-jumpbox-home.sh [mount-all|ensure NAME UID|purge NAME.UID]
+# Shared home parent filesystem (home.img, mounted at mnt) + ONE fixed-size, fully allocated, inode-limited ext4 loop filesystem
+# per operator identity (slots/<name>.<uid>.img mounted at mnt/<name>.<uid>). The slot images live on the state partition,
+# outside everything operators can write, so one operator can exhaust only their own blocks/inodes. Retired homes keep their slot.
+set -euo pipefail
+B=/var/lib/hoss/jumpbox-home; IMG=$B/home.img; M=$B/mnt; S=$B/slots
+fail() { echo "hoss-jumpbox-home: $*" >&2; exit 1; }
+for t in mount stat mountpoint; do command -v "$t" >/dev/null || fail "required tool missing: $t"; done
+mountpoint -q /var/lib/hoss || fail "state is not mounted"
+slot_re='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?\.[0-9]+$'
+mount_shared() {
+  { [ -f "$IMG" ] && [ ! -L "$IMG" ]; } || fail "home backing file missing"
+  want=$(cat "$B/size-bytes") || fail "size record missing"
+  [[ $want =~ ^[0-9]+$ ]] || fail "size record corrupt"
+  [ "$(stat -c %s "$IMG")" = "$want" ] || fail "home backing file size changed"
+  [ $(( $(stat -c %b "$IMG") * $(stat -c %B "$IMG") )) -ge "$want" ] || fail "home backing file is not fully allocated"
+  mkdir -p "$M"
+  mountpoint -q "$M" || mount -o loop,nosuid,nodev "$IMG" "$M" || fail "cannot loop-mount the home filesystem"
+  mountpoint -q "$M" || fail "home filesystem is not mounted"
+  [ "$(stat -c %d "$M")" != "$(stat -c %d /var/lib/hoss)" ] || fail "home shares a filesystem with the control state"
+  chmod 0755 "$M"
+}
+mount_slot() {   # fails closed: a slot that is missing, resized, sparse, or not a distinct filesystem is never used
+  local id=$1 img=$S/$1.img sz mp=$M/$1
+  [[ $id =~ $slot_re ]] || fail "invalid slot id"
+  { [ -f "$img" ] && [ ! -L "$img" ]; } || fail "slot backing file missing: $id"
+  sz=$(cat "$S/$id.size") || fail "slot size record missing: $id"
+  [[ $sz =~ ^[0-9]+$ ]] || fail "slot size record corrupt: $id"
+  [ "$(stat -c %s "$img")" = "$sz" ] || fail "slot backing file size changed: $id"
+  [ $(( $(stat -c %b "$img") * $(stat -c %B "$img") )) -ge "$sz" ] || fail "slot backing file is not fully allocated: $id"
+  mkdir -p "$mp"
+  mountpoint -q "$mp" || mount -o loop,nosuid,nodev "$img" "$mp" || fail "cannot mount slot $id"
+  mountpoint -q "$mp" || fail "slot $id is not mounted"
+  [ "$(stat -c %d "$mp")" != "$(stat -c %d "$M")" ] || fail "slot $id shares the parent filesystem"
+}
+mk_slot() {   # create a new slot atomically; refused (nothing left behind) at capacity
+  local id=$1 mib inodes max n tmp
+  read -r mib inodes max < "$B/limits" || fail "limits record missing"
+  [[ $mib =~ ^[0-9]+$ && $inodes =~ ^[0-9]+$ && $max =~ ^[0-9]+$ ]] || fail "limits record corrupt"
+  n=$(ls -1 "$S" 2>/dev/null | grep -c '\.img$' || true)
+  [ "$n" -lt "$max" ] || fail "home slot capacity exhausted ($n of $max slots incl. retired homes; purge a retired home)"
+  for t in fallocate mkfs.ext4 sync; do command -v "$t" >/dev/null || fail "required tool missing: $t"; done
+  tmp=$S/$id.img.new
+  rm -f "$tmp"
+  { fallocate -l "${mib}M" "$tmp" && chmod 0600 "$tmp" \
+    && mkfs.ext4 -q -F -m 0 -N "$inodes" -E nodiscard -L HOSS-OPHOME "$tmp" >/dev/null \
+    && fallocate -l "${mib}M" "$tmp" && sync; } || { rm -f "$tmp"; fail "cannot create the home filesystem for $id (state partition full?)"; }
+  [ $(( $(stat -c %b "$tmp") * $(stat -c %B "$tmp") )) -ge $((mib * 1048576)) ] || { rm -f "$tmp"; fail "home filesystem for $id is not fully allocated"; }
+  printf '%s\n' $((mib * 1048576)) > "$S/$id.size" && mv "$tmp" "$S/$id.img" && sync || { rm -f "$tmp" "$S/$id.size"; fail "cannot record home filesystem for $id"; }
+}
+cmd=${1:-mount-all}
+case "$cmd" in
+  mount-all)
+    mount_shared
+    mkdir -p "$S"; chmod 0700 "$S"
+    for f in "$S"/*.img; do [ -e "$f" ] || continue; id=$(basename "$f" .img); mount_slot "$id"; done;;
+  ensure)
+    [ $# -eq 3 ] || fail "usage: ensure NAME UID"
+    id="$2.$3"; [[ $id =~ $slot_re ]] || fail "invalid operator name or uid"
+    mountpoint -q "$M" || fail "home parent filesystem is not mounted"
+    mkdir -p "$S"; chmod 0700 "$S"
+    [ -f "$S/$id.img" ] || mk_slot "$id"
+    mount_slot "$id";;
+  purge)
+    [ $# -eq 2 ] || fail "usage: purge NAME.UID"
+    id=$2; [[ $id =~ $slot_re ]] || fail "invalid slot id"
+    if mountpoint -q "$M/$id"; then umount "$M/$id" || fail "cannot unmount $id (in use?)"; fi
+    rmdir "$M/$id" 2>/dev/null || true
+    rm -f "$S/$id.img" "$S/$id.size";;
+  *) fail "usage: mount-all|ensure NAME UID|purge NAME.UID";;
+esac
+JBHOMEEOF
+  JB_HOME_SRC="data:,$(jq -rn --rawfile s "$WORK/jb-home-mount.sh" '$s|@uri')"
+  K3S_EXTRA=" --kube-apiserver-arg=audit-policy-file=/etc/hoss/audit-policy.yaml --kube-apiserver-arg=audit-log-path=/var/lib/hoss/audit/audit.log --kube-apiserver-arg=audit-log-maxage=30 --kube-apiserver-arg=audit-log-maxbackup=5 --kube-apiserver-arg=audit-log-maxsize=50"
+  JB_AGENT="data:,$(jq -rn --rawfile s "$JBASSETS/hoss-jumpbox" '$s|@uri')"
+  JB_MAN="data:,$(jq -rn --rawfile s "$JBASSETS/manifests.yaml" '$s|@uri')"
+  JB_AUD="data:,$(jq -rn --rawfile s "$JBASSETS/audit-policy.yaml" '$s|@uri')"
+  JB_JSON=$(jq -n --arg a "$JB_AGENT" --arg m "$JB_MAN" --arg u "$JB_AUD" --arg h "$JB_HOME_SRC" '
+  {files:[
+    {path:"/opt/bin/hoss-jumpbox-home.sh",mode:493,overwrite:true,contents:{source:$h}},
+    {path:"/etc/systemd/system/hoss-k3s.service.d/10-jumpbox-home.conf",mode:420,overwrite:true,contents:{source:"data:,%5BUnit%5D%0ARequires%3Dhoss-jumpbox-home.service%0AAfter%3Dhoss-jumpbox-home.service%0A%5BService%5D%0AExecStartPre%3D%2Fusr%2Fbin%2Fmountpoint%20-q%20%2Fvar%2Flib%2Fhoss%2Fjumpbox-home%2Fmnt%0A"}},
+    {path:"/opt/bin/hoss-jumpbox",mode:493,overwrite:true,contents:{source:$a}},
+    {path:"/etc/hoss/jumpbox/manifests.yaml",mode:292,overwrite:true,contents:{source:$m}},
+    {path:"/etc/hoss/audit-policy.yaml",mode:292,overwrite:true,contents:{source:$u}}],
+   units:[
+    {name:"hoss-jumpbox-home.service",enabled:true,contents:"[Unit]\nDescription=HOSS jumpbox home filesystem (fixed-size, inode-limited)\nAfter=hoss-state.service\nRequires=hoss-state.service\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/opt/bin/hoss-jumpbox-home.sh\n[Install]\nWantedBy=multi-user.target\n"},
+    {name:"sshd.socket",dropins:[{name:"10-hoss-admin-port.conf",contents:"[Socket]\nListenStream=\nListenStream=2222\n"}]},
+    {name:"hoss-jumpbox-reconcile.service",contents:"[Unit]\nDescription=Reconcile HOSS jumpbox operators and credentials\nAfter=hoss-k3s.service\nWants=hoss-k3s.service\n[Service]\nType=oneshot\nTimeoutStartSec=900\nExecStart=/opt/bin/hoss-jumpbox reconcile\n"},
+    {name:"hoss-jumpbox-reconcile.timer",enabled:true,contents:"[Unit]\nDescription=Refresh HOSS jumpbox operator credentials\n[Timer]\nOnBootSec=20s\nOnUnitInactiveSec=10min\nAccuracySec=5s\n[Install]\nWantedBy=timers.target\n"}]}')
+fi
 KEYS_JSON=$(printf '%s\n' "${KEYS[@]}" | jq -R . | jq -s .)
-jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg guid "$STATE_GUID" --arg ksum "$K3S_SUM_SRC" --arg msrc "$MOUNT_SRC" --arg ssrc "$SCRUB_SRC" '
+jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg guid "$STATE_GUID" --arg ksum "$K3S_SUM_SRC" --arg msrc "$MOUNT_SRC" --arg ssrc "$SCRUB_SRC" --arg k3sx "$K3S_EXTRA" --argjson jb "$JB_JSON" '
 { ignition:{version:"3.3.0"},
   passwd:{users:[ {name:"root",passwordHash:$hash}, {name:"core",sshAuthorizedKeys:$keys} ]},
   storage:{directories:[{path:"/var/lib/hoss",mode:493,overwrite:false}],files:[
@@ -220,9 +354,9 @@ jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg g
   systemd:{units:[
     {name:"hoss-scrub.service",enabled:true,contents:"[Unit]\nDescription=Remove credential copies left by first-boot provisioning\nConditionPathExists=!/etc/hoss/scrubbed\nAfter=local-fs.target systemd-journal-flush.service\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nExecStart=/opt/bin/hoss-scrub.sh\n[Install]\nWantedBy=multi-user.target\n"},
     {name:"hoss-state.service",enabled:true,contents:("[Unit]\nDescription=HOSS state mount (bound to the OS disk)\nAfter=local-fs.target\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/opt/bin/hoss-state-mount.sh "+$guid+"\n[Install]\nWantedBy=multi-user.target\n")},
-    {name:"hoss-k3s.service",enabled:true,contents:("[Unit]\nDescription=HOSS single-node k3s\nAfter=network-online.target hoss-state.service hoss-scrub.service\nRequires=hoss-state.service hoss-scrub.service\nWants=network-online.target\nConditionPathExists=/var/lib/hoss/bin/k3s\n[Service]\nType=notify\nExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss\nExecStartPre=/usr/bin/sha256sum --check --status /etc/hoss/k3s.sha256\nKillMode=process\nDelegate=yes\nLimitNOFILE=1048576\nRestart=always\nRestartSec=5\nExecStart=/var/lib/hoss/bin/k3s server --data-dir=/var/lib/hoss/k3s --disable=servicelb --disable=traefik --node-name="+$host+"\n[Install]\nWantedBy=multi-user.target\n")}
+    {name:"hoss-k3s.service",enabled:true,contents:("[Unit]\nDescription=HOSS single-node k3s\nAfter=network-online.target hoss-state.service hoss-scrub.service\nRequires=hoss-state.service hoss-scrub.service\nWants=network-online.target\nConditionPathExists=/var/lib/hoss/bin/k3s\n[Service]\nType=notify\nExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss\nExecStartPre=/usr/bin/sha256sum --check --status /etc/hoss/k3s.sha256\nKillMode=process\nDelegate=yes\nLimitNOFILE=1048576\nRestart=always\nRestartSec=5\nExecStart=/var/lib/hoss/bin/k3s server --data-dir=/var/lib/hoss/k3s --disable=servicelb --disable=traefik --node-name="+$host+$k3sx+"\n[Install]\nWantedBy=multi-user.target\n")}
   ]}
-}' > "$WORK/config.ign"
+} | .storage.files += $jb.files | .systemd.units += $jb.units' > "$WORK/config.ign"
 chmod 600 "$WORK/config.ign"
 
 # ---- 6. write disk: Flatcar image + per-node Ignition, then state partition ----
@@ -240,6 +374,52 @@ cp "$STAGE/k3s-binary" "$WORK/state/bin/k3s"; chmod 755 "$WORK/state/bin/k3s"
 echo "$K3S_SHA  $WORK/state/bin/k3s" | sha256sum --check --status || fail "staged k3s does not match the trust anchor digest"
 cp "$STAGE/k3s-airgap-images" "$WORK/state/k3s/agent/images/$AIR_BASE"
 printf '%s\n' "$INSTANCE_ID" > "$WORK/state/instance-id"
+if [ "$JUMPBOX" = true ]; then
+  # Operator PUBLIC keys only (from the digest-verified seed) + uid allocation. No token/kubeconfig exists yet: the host
+  # agent mints a per-install Kubernetes identity per operator after k3s is up. The image is imported by k3s from agent/images.
+  cp "$STAGE/jumpbox-image" "$WORK/state/k3s/agent/images/hoss-jumpbox-image.tar"
+  mkdir -p "$WORK/state/jumpbox/operators" "$WORK/state/audit"; chmod 0700 "$WORK/state/jumpbox" "$WORK/state/jumpbox/operators"
+  uid=20001
+  for i in "${!OPNAMES[@]}"; do
+    od="$WORK/state/jumpbox/operators/${OPNAMES[$i]}"; mkdir -m 0700 "$od"
+    printf '%s' "${OPKEYS[$i]}" > "$od/authorized_keys"; echo "$uid" > "$od/uid"; uid=$((uid+1))
+  done
+  echo "$uid" > "$WORK/state/jumpbox/next-uid"; chmod 0700 "$WORK/state/jumpbox"
+  # Home filesystem backing file: fully preallocated (never sparse, never grows), root-only, block AND inode limited.
+  HOME_MIB=${HOSS_JUMPBOX_HOME_MIB:-1024}; HOME_INODES=${HOSS_JUMPBOX_HOME_INODES:-16384}
+  [[ $HOME_MIB =~ ^[0-9]+$ && $HOME_INODES =~ ^[0-9]+$ ]] || fail "invalid jumpbox home limits"
+  command -v fallocate >/dev/null || fail "fallocate is required to preallocate the jumpbox home filesystem"
+  jbh="$WORK/state/jumpbox-home"; mkdir -m 0700 "$jbh"
+  fallocate -l "${HOME_MIB}M" "$jbh/home.img" || fail "cannot preallocate the jumpbox home filesystem (state partition too small?)"
+  chmod 0600 "$jbh/home.img"
+  # nodiscard: mke2fs otherwise punches holes in the backing file (undoing the preallocation); then re-fill any hole and VERIFY
+  # the allocated bytes, because the boot-time check refuses a not-fully-allocated image (and k3s would not start).
+  mkfs.ext4 -q -F -m 0 -N "$HOME_INODES" -E nodiscard -L HOSS-HOME "$jbh/home.img" >>"$LOG" 2>&1 || fail "cannot create the jumpbox home filesystem"
+  fallocate -l "${HOME_MIB}M" "$jbh/home.img" || fail "cannot re-allocate the jumpbox home filesystem after formatting"
+  sync
+  read -r _blocks _bsz < <(stat -c '%b %B' "$jbh/home.img") || fail "cannot stat the jumpbox home filesystem"
+  [ $((_blocks * _bsz)) -ge $((HOME_MIB * 1048576)) ] || fail "jumpbox home filesystem is not fully allocated after formatting"
+  printf '%s\n' $((HOME_MIB * 1048576)) > "$jbh/size-bytes"
+  # Per-operator home filesystems (one fixed-size, fully allocated, inode-limited slot per identity; the boot-time tool mounts them).
+  # MAX_HOMES bounds admission INCLUDING retired homes (which are retained until an admin purges them).
+  OPHOME_MIB=${HOSS_JUMPBOX_OPHOME_MIB:-128}; OPHOME_INODES=${HOSS_JUMPBOX_OPHOME_INODES:-4096}; MAX_HOMES=${HOSS_JUMPBOX_MAX_HOMES:-8}
+  [[ $OPHOME_MIB =~ ^[1-9][0-9]*$ && $OPHOME_INODES =~ ^[1-9][0-9]*$ && $MAX_HOMES =~ ^[1-9][0-9]*$ ]] || fail "invalid per-operator home limits"
+  [ "${#OPNAMES[@]}" -le "$MAX_HOMES" ] || fail "more operators than home slots (HOSS_JUMPBOX_MAX_HOMES)"
+  mkdir -m 0700 "$jbh/slots"
+  printf '%s %s %s\n' "$OPHOME_MIB" "$OPHOME_INODES" "$MAX_HOMES" > "$jbh/limits"
+  slot_uid=20001
+  for i in "${!OPNAMES[@]}"; do
+    sid="${OPNAMES[$i]}.$slot_uid"; slot_uid=$((slot_uid+1)); simg="$jbh/slots/$sid.img"
+    fallocate -l "${OPHOME_MIB}M" "$simg" || fail "cannot preallocate the home filesystem for ${OPNAMES[$i]}"
+    chmod 0600 "$simg"
+    mkfs.ext4 -q -F -m 0 -N "$OPHOME_INODES" -E nodiscard -L HOSS-OPHOME "$simg" >>"$LOG" 2>&1 || fail "cannot create the home filesystem for ${OPNAMES[$i]}"
+    fallocate -l "${OPHOME_MIB}M" "$simg" || fail "cannot re-allocate the home filesystem for ${OPNAMES[$i]}"
+    sync
+    read -r _blocks _bsz < <(stat -c '%b %B' "$simg") || fail "cannot stat the home filesystem for ${OPNAMES[$i]}"
+    [ $((_blocks * _bsz)) -ge $((OPHOME_MIB * 1048576)) ] || fail "home filesystem for ${OPNAMES[$i]} is not fully allocated"
+    printf '%s\n' $((OPHOME_MIB * 1048576)) > "$jbh/slots/$sid.size"
+  done
+fi
 sync; umount "$WORK/state"
 rm -rf "$WORK/seed.yaml" "$WORK/seed.env"
 say "COMPLETE: remove the install media and the seed volume, then boot from disk"

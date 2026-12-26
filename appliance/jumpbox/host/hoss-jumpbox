@@ -1,0 +1,307 @@
+#!/bin/bash
+# HOSS jumpbox host agent (runs as root on the appliance host; admin path is `ssh -p 2222 core@<host>`).
+#   hoss-jumpbox reconcile        make the cluster match /var/lib/hoss/jumpbox/operators (also run by a 10-minute timer)
+#   hoss-jumpbox add NAME KEYFILE onboard an operator (public key(s) only) and reconcile
+#   hoss-jumpbox remove NAME      revoke an operator and reconcile
+#   hoss-jumpbox list
+# Source of truth: /var/lib/hoss/jumpbox/operators/<name>/{authorized_keys,uid} on the state partition.
+# Per-operator Kubernetes identity = ServiceAccount op-<name> in hoss-jumpbox; its short-lived (1h) token is minted
+# here and refreshed every reconcile. No credential is ever printed. The host admin kubeconfig is never exposed to the pod.
+set -euo pipefail
+umask 077
+STATE=${HOSS_JUMPBOX_STATE:-/var/lib/hoss/jumpbox}
+OPS=$STATE/operators
+ASSETS=${HOSS_JUMPBOX_ASSETS:-/etc/hoss/jumpbox}
+K3S=${HOSS_K3S:-/var/lib/hoss/bin/k3s}
+NS=hoss-jumpbox
+TOKEN_TTL=${HOSS_TOKEN_TTL:-1h}
+export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
+NAME_RE='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$'
+RESERVED_RE='^(root|bin|daemon|adm|lp|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|ftp|sshd|games|ntp|guest|nobody|smmsp|xfs|at|core|hoss-operators)$'
+KEY_RE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
+TMPD=""; trap 'rm -rf "${TMPD:-}"' EXIT   # token/CA scratch dir (mode 0700) never outlives the process
+# Every kubectl call has a hard deadline (TERM, then KILL), so a wedged API/command cannot hold the host-wide state lock.
+KCTO=${HOSS_KC_TIMEOUT:-60}
+# fd 9 (the state lock) is closed for children, so an orphaned/wedged child can never keep the lock alive after this process dies.
+kc() { timeout -k 5 "$KCTO" "$K3S" kubectl "$@" 9>&-; }
+die() { echo "hoss-jumpbox: $*" >&2; exit 1; }
+# Per-operator home storage (block AND inode limited, one fixed-size loop filesystem per identity). The tool creates/mounts the
+# slot idempotently and REFUSES (admission) when the configured slot capacity is exhausted. Bounded, lock fd closed for it.
+HOMETOOL=${HOSS_JUMPBOX_HOME_TOOL:-/opt/bin/hoss-jumpbox-home.sh}
+ensure_home() { timeout -k 5 "${HOSS_HOME_TIMEOUT:-300}" "$HOMETOOL" ensure "$1" "$2" 9>&-; }
+WATCHDOG=""
+# Pure-bash /proc walk (no procps dependency): print every descendant pid of $1, deepest first, skipping $2 and its subtree.
+descendants() {
+  local root=$1 skip=$2 f pid line ppid c
+  local -a kids=()
+  for f in /proc/[0-9]*/stat; do
+    pid=${f#/proc/}; pid=${pid%/stat}
+    line=$(<"$f") 2>/dev/null || continue
+    line=${line##*) }                     # comm may contain spaces/parens: drop everything through the last ") "
+    read -r _ ppid _ <<<"$line"
+    if [ "$ppid" = "$root" ] && [ "$pid" != "$skip" ]; then kids+=("$pid"); fi
+  done
+  for c in "${kids[@]}"; do descendants "$c" "$skip"; echo "$c"; done
+}
+# Whole-operation deadline for lock-holding commands: the watchdog closes the lock fd first (so it never keeps the lock alive),
+# then terminates this process (EXIT trap cleans scratch; the flock is released when the fd closes with the process).
+start_watchdog() {
+  (
+    exec 9>&-
+    # The sleep gets no inherited stdout/stderr (it must never hold a caller's capture pipe open) and is killed with the watchdog.
+    sleep "${HOSS_OP_TIMEOUT:-1200}" >/dev/null 2>&1 & local sp=$! me=$BASHPID
+    trap 'kill "$sp" 2>/dev/null; exit 0' TERM INT
+    wait "$sp" || exit 0
+    echo "hoss-jumpbox: operation deadline exceeded; aborting" >&2
+    # Freeze the command first (it cannot spawn replacements), kill its WHOLE descendant tree (timeout -> kubectl -> sleep ...,
+    # whose inherited stdout/stderr would otherwise keep the caller's capture pipes open), then let it exit through its EXIT
+    # trap (scratch cleanup, lock fd closes with the process). The watchdog itself is excluded from the sweep.
+    kill -STOP "$1" 2>/dev/null
+    local v; for v in $(descendants "$1" "$me"); do kill -KILL "$v" 2>/dev/null; done
+    kill -TERM "$1" 2>/dev/null; kill -CONT "$1" 2>/dev/null
+    local _i; for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 "$1" 2>/dev/null || exit 0; sleep 0.1; done
+    for v in $(descendants "$1" "$me"); do kill -KILL "$v" 2>/dev/null; done
+    kill -KILL "$1" 2>/dev/null
+    exit 0
+  ) &
+  WATCHDOG=$!
+}
+stop_watchdog() { [ -z "${WATCHDOG:-}" ] || { kill -TERM "$WATCHDOG" 2>/dev/null; wait "$WATCHDOG" 2>/dev/null; }; WATCHDOG=""; }
+trap 'rm -rf "${TMPD:-}"; stop_watchdog' EXIT
+
+# Prints the apiserver's endpoint IPv4 (EndpointSlice first, the core Endpoints object as supported fallback); empty if not yet published.
+api_endpoint_ip() {
+  local v
+  v=$(kc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].endpoints[0].addresses[0]}' 2>/dev/null) || v=""
+  if [[ $v =~ ^[0-9.]+$ ]]; then printf '%s\n' "$v"; return 0; fi
+  v=$(kc get endpoints kubernetes -n default -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null) || v=""
+  if [[ $v =~ ^[0-9.]+$ ]]; then printf '%s\n' "$v"; return 0; fi
+  return 1
+}
+
+wait_api() {
+  local _; for _ in $(seq 1 "${HOSS_API_WAIT:-300}"); do kc get --raw /readyz >/dev/null 2>&1 && return 0; sleep 1; done
+  die "Kubernetes API not ready"
+}
+
+refresh_operator() {   # subshell. Called in an `||` list, where errexit is IGNORED: every step is an explicit status check.
+  (
+    set -uo pipefail
+    local n=$1 d=$2 ca=$3 tmp=$4
+    rm -f "$tmp/token" "$tmp/ca.crt" "$tmp/authorized_keys" "$tmp/uid" "$tmp/secret.yaml" "$tmp/secret.labeled.yaml"
+    kc create serviceaccount "op-$n" -n "$NS" --dry-run=client -o yaml > "$tmp/sa.yaml" || exit 1
+    kc apply -f "$tmp/sa.yaml" >/dev/null || exit 1
+    kc create clusterrolebinding "hoss-op-$n" --clusterrole=hoss-operator --serviceaccount="$NS:op-$n" --dry-run=client -o yaml > "$tmp/crb.yaml" || exit 1
+    kc apply -f "$tmp/crb.yaml" >/dev/null || exit 1
+    kc create token "op-$n" -n "$NS" --duration="$TOKEN_TTL" > "$tmp/token" || exit 1
+    [ -s "$tmp/token" ] || exit 1                      # never publish a Secret without a freshly minted token
+    printf '%s\n' "$ca" > "$tmp/ca.crt" || exit 1
+    [ -s "$tmp/ca.crt" ] || exit 1
+    cp "$d/authorized_keys" "$tmp/authorized_keys" || exit 1
+    cp "$d/uid" "$tmp/uid" || exit 1
+    # Each stage writes a file and is checked BEFORE the next runs, so a failed stage can never feed a partial Secret to apply.
+    kc create secret generic "op-$n" -n "$NS" --from-file=token="$tmp/token" --from-file=ca.crt="$tmp/ca.crt" \
+      --from-file=authorized_keys="$tmp/authorized_keys" --from-file=uid="$tmp/uid" --dry-run=client -o yaml > "$tmp/secret.yaml" || exit 1
+    [ -s "$tmp/secret.yaml" ] || exit 1
+    kc label --local -f "$tmp/secret.yaml" hoss.dev/operator=true "hoss.dev/operator-name=$n" -o yaml > "$tmp/secret.labeled.yaml" || exit 1
+    [ -s "$tmp/secret.labeled.yaml" ] || exit 1
+    kc apply -f "$tmp/secret.labeled.yaml" >/dev/null || exit 1
+  )
+}
+
+# Durable flush barrier around an atomic replace: data, rename, then the rename itself. Any failure is a failure of the caller.
+persist_replace() { sync && mv -f "$1" "$2" && sync; }
+
+# Reserve the next unix uid durably (counter flushed) BEFORE any operator state is published. Result in $RESERVED.
+# Fails closed on unreadable/corrupt/missing counters when existing or retired identities make initialization unsafe.
+reserve_uid() {
+  local f v max=20000 have=0 next
+  for f in "$OPS"/*/uid "$OPS"/.removed-*/uid "$STATE"/retired/*.uid; do
+    [ -e "$f" ] || continue
+    have=1
+    v=$(cat "$f") || { echo "hoss-jumpbox: cannot read allocated uid state" >&2; return 1; }
+    [[ $v =~ ^[0-9]+$ ]] || { echo "hoss-jumpbox: corrupt allocated uid state" >&2; return 1; }
+    if [ "$v" -gt "$max" ]; then max=$v; fi
+  done
+  if [ -e "$STATE/next-uid" ] || [ -L "$STATE/next-uid" ]; then
+    { [ -f "$STATE/next-uid" ] && [ ! -L "$STATE/next-uid" ]; } || { echo "hoss-jumpbox: next-uid is not a regular file" >&2; return 1; }
+    next=$(cat "$STATE/next-uid") || { echo "hoss-jumpbox: cannot read next-uid" >&2; return 1; }
+    { [[ $next =~ ^[0-9]+$ ]] && [ "$next" -ge 20001 ]; } || { echo "hoss-jumpbox: corrupt next-uid state" >&2; return 1; }
+    [ "$next" -gt "$max" ] || { echo "hoss-jumpbox: next-uid is not above already allocated uids" >&2; return 1; }
+  else
+    [ "$have" -eq 0 ] || { echo "hoss-jumpbox: next-uid is missing but operators/retired identities exist; refusing to reset the allocator" >&2; return 1; }
+    next=20001
+  fi
+  printf '%s\n' $((next+1)) > "$STATE/next-uid.new" || { rm -f "$STATE/next-uid.new"; return 1; }
+  persist_replace "$STATE/next-uid.new" "$STATE/next-uid" || { rm -f "$STATE/next-uid.new"; echo "hoss-jumpbox: could not persist uid reservation" >&2; return 1; }
+  RESERVED=$next
+}
+
+reconcile() {
+  [ "$(id -u)" -eq 0 ] || [ "${HOSS_JUMPBOX_TEST_NONROOT:-}" = 1 ] || die "must run as root"
+  mkdir -p "$OPS"; chmod 0700 "$STATE" "$OPS"
+  # NOTE: no readiness gate here. Revocation is attempted FIRST (a failing /readyz with a working Secret API must not preserve
+  # removed access); wait_api runs only after the sweep, or between two sweep attempts when the first one failed (e.g. API
+  # still starting after boot), so first-boot behaviour is unchanged.
+  TMPD=$(mktemp -d)
+  local d n
+  local -A have=()
+  for d in "$OPS"/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d"); { [[ $n =~ $NAME_RE ]] && ! [[ $n =~ $RESERVED_RE ]]; } || { echo "hoss-jumpbox: skipping invalid operator dir name" >&2; continue; }
+    [ -s "$d/authorized_keys" ] && [ -s "$d/uid" ] || { echo "hoss-jumpbox: skipping incomplete operator $n" >&2; continue; }
+    have[$n]=1
+  done
+  # 1. REVOKE FIRST: pending revocations never wait on (or get skipped by) a fallible refresh of the remaining operators.
+  # Called inside `( reconcile ) || ...` by remove, where errexit is IGNORED: every enumeration and deletion is checked explicitly,
+  # a failure never stops the remaining revocations, and any failure makes the whole command fail (never a false "revoked").
+  local revfail=0 attempt
+  for attempt in 1 2; do
+  revfail=0
+  local okn existing sas
+  if ! existing=$(kc get secrets -n "$NS" -l hoss.dev/operator=true -o jsonpath='{range .items[*]}{.metadata.labels.hoss\.dev/operator-name}{"\n"}{end}'); then
+    echo "hoss-jumpbox: cannot enumerate operator Secrets; revocation incomplete" >&2; revfail=$((revfail+1)); existing=""
+  fi
+  for n in $existing; do
+    [ -n "${have[$n]:-}" ] && continue
+    [[ $n =~ $NAME_RE ]] || continue
+    okn=1
+    kc delete clusterrolebinding "hoss-op-$n" --ignore-not-found >/dev/null || okn=0
+    kc delete serviceaccount "op-$n" -n "$NS" --ignore-not-found >/dev/null || okn=0
+    kc delete secret "op-$n" -n "$NS" --ignore-not-found >/dev/null || okn=0
+    if [ "$okn" -eq 1 ]; then echo "hoss-jumpbox: revoked $n"; else
+      echo "hoss-jumpbox: FAILED to revoke $n completely" >&2; revfail=$((revfail+1))
+    fi
+  done
+  # SAs/bindings orphaned without a Secret (e.g. interrupted add)
+  if ! sas=$(kc get serviceaccount -n "$NS" -o name); then
+    echo "hoss-jumpbox: cannot enumerate operator ServiceAccounts; revocation incomplete" >&2; revfail=$((revfail+1)); sas=""
+  fi
+  for n in $(printf '%s\n' "$sas" | sed -n 's#^serviceaccount/op-##p'); do
+    [ -n "${have[$n]:-}" ] && continue
+    okn=1
+    kc delete clusterrolebinding "hoss-op-$n" --ignore-not-found >/dev/null || okn=0
+    kc delete serviceaccount "op-$n" -n "$NS" --ignore-not-found >/dev/null || okn=0
+    [ "$okn" -eq 1 ] || { echo "hoss-jumpbox: FAILED to revoke orphaned identity $n" >&2; revfail=$((revfail+1)); }
+  done
+  [ "$revfail" -eq 0 ] && break
+  # first attempt failed: give the API a bounded chance to become ready, then sweep once more
+  [ "$attempt" -eq 1 ] && { ( wait_api ) 2>/dev/null || true; }   # subshell: die() exits it, not us
+  done
+  [ "$revfail" -eq 0 ] || die "$revfail revocation step(s) failed; removal is NOT complete (rerun reconcile; the operator stays withdrawn from desired state)"
+  # readiness is required only for the refresh below (die inside wait_api reports honestly; revocations were already applied)
+  ( wait_api ) 2>/dev/null || die "Kubernetes API not ready (revocations were already applied)"
+  # 2. refresh setup (API endpoint IP, manifests, CA). Fallible, but only AFTER revocation has been applied.
+  # The apiserver publishes default/kubernetes endpoints shortly AFTER the node is Ready, so discovery retries (bounded).
+  local ip="" _e
+  for _e in $(seq 1 "${HOSS_ENDPOINT_WAIT:-60}"); do
+    ip=$(api_endpoint_ip) && [ -n "$ip" ] && break
+    ip=""; sleep 1
+  done
+  if [ -z "$ip" ]; then
+    echo "hoss-jumpbox: diagnostic: endpointslices(kubernetes): $(kc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o wide --no-headers 2>&1 | head -n 3 | tr '\n' ';')" >&2
+    echo "hoss-jumpbox: diagnostic: endpoints(kubernetes): $(kc get endpoints kubernetes -n default --no-headers 2>&1 | head -n 3 | tr '\n' ';')" >&2
+    die "cannot determine API endpoint IP after ${HOSS_ENDPOINT_WAIT:-60}s (revocations were already applied)"
+  fi
+  [[ $ip =~ ^[0-9.]+$ ]] || die "API endpoint address is not an IPv4 address (revocations were already applied)"
+  sed "s#__API_IP__#$ip#g" "$ASSETS/manifests.yaml" > "$TMPD/manifests.yaml" || die "cannot render manifests"
+  kc apply -f "$TMPD/manifests.yaml" >/dev/null || die "manifest apply failed (revocations were already applied)"
+  # kube-root-ca.crt is published per namespace by a controller shortly after the namespace exists
+  local ca _
+  for _ in $(seq 1 "${HOSS_CA_WAIT:-60}"); do
+    ca=$(kc get configmap kube-root-ca.crt -n "$NS" -o jsonpath='{.data.ca\.crt}' 2>/dev/null || true)
+    [ -n "$ca" ] && break; sleep 1
+  done
+  [ -n "$ca" ] || die "cluster CA not available (revocations were already applied)"
+  local tmp=$TMPD
+  # 3. refresh the remaining operators; one operator's failure must not stop the others, and is reported by exit status.
+  local failed=0
+  for n in "${!have[@]}"; do
+    # the operator's dedicated home filesystem must exist and be mounted before its Secret (credentials) can be published
+    ensure_home "$n" "$(cat "$OPS/$n/uid")" || { echo "hoss-jumpbox: home storage unavailable for $n (not published)" >&2; failed=$((failed+1)); continue; }
+    refresh_operator "$n" "$OPS/$n" "$ca" "$tmp" || { echo "hoss-jumpbox: refresh failed for $n" >&2; failed=$((failed+1)); }
+  done
+  [ "$failed" -eq 0 ] || die "$failed operator refresh(es) failed (revocations were already applied)"
+  echo "hoss-jumpbox: reconciled ${#have[@]} operator(s)"
+}
+
+add() {
+  [ $# -eq 2 ] || die "usage: hoss-jumpbox add NAME PUBKEY_FILE"
+  local n=$1 f=$2 k cnt=0
+  [[ $n =~ $NAME_RE ]] || die "operator name must match $NAME_RE"
+  ! [[ $n =~ $RESERVED_RE ]] || die "operator name $n is reserved (collides with an image account)"
+  [ -f "$f" ] || die "key file not found"
+  mkdir -p "$OPS"; chmod 0700 "$STATE" "$OPS"
+  [ ! -e "$OPS/$n" ] || die "operator $n already exists"
+  local d; d=$(mktemp -d "$OPS/.new-XXXXXX")
+  while IFS= read -r k || [ -n "$k" ]; do
+    case "$k" in ''|'#'*) continue;; esac
+    [[ $k =~ $KEY_RE ]] || { rm -rf "$d"; die "key file must contain only plain ssh-ed25519/ssh-rsa public keys (no options)"; }
+    printf '%s\n' "$k" >> "$d/authorized_keys"; cnt=$((cnt+1))
+  done < "$f"
+  [ "$cnt" -ge 1 ] || { rm -rf "$d"; die "no public key found"; }
+  # Every onboarding gets a NEW unix uid, including a name that returns after `remove`: a recreated identity must never share
+  # a uid (credential ownership, home, leftover processes) with a previous generation. Retired uids are never reallocated.
+  RESERVED=""
+  reserve_uid || { rm -rf "$d"; die "uid reservation failed (nothing was onboarded)"; }
+  printf '%s\n' "$RESERVED" > "$d/uid" || { rm -rf "$d"; die "cannot write uid"; }
+  # Bounded admission: the identity's own fixed-size home filesystem must be created BEFORE the operator is published; at capacity
+  # (retired homes are retained and count) onboarding is refused and nothing is published.
+  ensure_home "$n" "$RESERVED" || { rm -rf "$d"; die "home storage admission refused for $n (slot capacity exhausted or storage error; nothing was onboarded)"; }
+  mv "$d" "$OPS/$n"
+  reconcile
+}
+
+# Delete a RETIRED home (name.uid) to free its slot. Refuses an active operator's home.
+purge_home() {
+  [ $# -eq 1 ] || die "usage: hoss-jumpbox purge-home NAME.UID"
+  [[ $1 =~ ^([a-z]([a-z0-9-]{0,29}[a-z0-9])?)\.([0-9]+)$ ]] || die "invalid home id"
+  local pn=${BASH_REMATCH[1]} pu=${BASH_REMATCH[3]}
+  if [ -s "$OPS/$pn/uid" ] && [ "$(cat "$OPS/$pn/uid")" = "$pu" ]; then die "home $1 belongs to an active operator"; fi
+  timeout -k 5 "${HOSS_HOME_TIMEOUT:-300}" "$HOMETOOL" purge "$1" 9>&- || die "purge failed"
+}
+
+remove() {
+  [ $# -eq 1 ] || die "usage: hoss-jumpbox remove NAME"
+  [[ $1 =~ $NAME_RE ]] || die "invalid operator name"
+  [ -d "$OPS/$1" ] || die "no such operator"
+  # 1. WITHDRAW ACCESS FIRST: an in-place rename (no new space needed) takes the operator out of the desired state. Dot-dirs are
+  #    ignored by reconcile but still count for uid allocation (reserve_uid), so the uid can never be reused while it sits here.
+  local gone="$OPS/.removed-$1.$$"
+  mv "$OPS/$1" "$gone" || die "could not withdraw operator $1 (nothing changed)"
+  # 2. revoke in the cluster (always attempted, whatever happens to the retirement record below)
+  local rc_rec=0 rc_rec_msg=""
+  { mkdir -p "$STATE/retired" && cp "$gone/uid" "$STATE/retired/$1.uid" && sync; } 2>/dev/null || { rc_rec=1; rc_rec_msg="could not persist the uid retirement record"; }
+  local rc_rec2=0
+  # (subshell: reconcile's die() must not skip step 3; the subshell has its own scratch cleanup)
+  ( trap 'rm -rf "${TMPD:-}"' EXIT; reconcile ) || rc_rec2=$?
+  # 3. drop the withdrawn copy only once the retirement record is durable; otherwise it stays as the (counted) uid reservation
+  if [ "$rc_rec" -eq 0 ]; then rm -rf "${gone:?}"; else
+    echo "hoss-jumpbox: $rc_rec_msg; operator $1 WAS revoked, its uid stays reserved in $gone (fix storage, then rerun remove cleanup by deleting that directory)" >&2
+  fi
+  [ "$rc_rec" -eq 0 ] || exit 1
+  return "$rc_rec2"
+}
+
+list() { for d in "$OPS"/*/; do [ -d "$d" ] && basename "$d"; done || true; }
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  reconcile|add|remove|purge-home)
+    # CONTAINMENT (#83): the legacy shared-operator container deployment (all operators in one pod/PID namespace) is UNAVAILABLE until a
+    # real per-identity execution boundary is installed and accepted. As root (the only way this can reach the real cluster) the commands
+    # that publish or refresh operator access refuse, with NO override. The unprivileged fixture seam (HOSS_JUMPBOX_TEST_NONROOT, which
+    # cannot reach k3s) and purge-home (state cleanup, publishes nothing) are unaffected. Nothing is deleted or migrated by this refusal.
+    if [ "$cmd" != purge-home ] && [ "$(id -u)" -eq 0 ]; then
+      die "the shared-operator jumpbox deployment is unavailable (no per-identity execution boundary installed); refusing to $cmd. See docs/appliance/JUMPBOX.md"
+    fi
+    # One host-wide lock, taken once here (never inside add/remove/reconcile, so no nested-lock deadlock):
+    # all state mutation and UID allocation is serialized.
+    mkdir -p "$STATE"; chmod 0700 "$STATE"
+    exec 9>"$STATE/.lock"
+    flock -w "${HOSS_LOCK_WAIT:-600}" 9 || die "could not acquire the state lock"
+    start_watchdog "$$"
+    "${cmd//-/_}" "$@";;
+  list) list;;
+  *) die "usage: hoss-jumpbox reconcile|add NAME KEYFILE|remove NAME|purge-home NAME.UID|list";;
+esac

@@ -12,6 +12,51 @@ on:
       - '.github/workflows/appliance-ci.yml'
   workflow_dispatch:
     inputs:
+      topology_runtime:
+        description: Run bounded real Kubernetes jumpbox topology diagnostic
+        required: false
+        default: false
+        type: boolean
+      backend_runtime:
+        description: Run bounded real backend SSH and k3s component diagnostic
+        required: false
+        default: false
+        type: boolean
+      limits_runtime:
+        description: Measure private client and transport limits in the uninstalled test fixture
+        required: false
+        default: false
+        type: boolean
+      mux_runtime:
+        description: Check channel replacement over one connection in the isolated stock frontend fixture
+        required: false
+        default: false
+        type: boolean
+      inetd_runtime:
+        description: Check the candidate starter inside an isolated instrumented frontend
+        required: false
+        default: false
+        type: boolean
+      front_runtime:
+        description: Run bounded uninstalled production frontend image SSH diagnostic
+        required: false
+        default: false
+        type: boolean
+      broker_runtime:
+        description: Test the uninstalled broker with real UID, PID namespace and SSH fixtures
+        required: false
+        default: false
+        type: boolean
+      jumpbox_runtime:
+        description: Run bounded real SSH container and local k3s jumpbox tests
+        required: false
+        default: false
+        type: boolean
+      build_jumpbox_image:
+        description: Build an unpublished jumpbox image tar from verified immutable inputs
+        required: false
+        default: false
+        type: boolean
       real_flatcar_preflight:
         description: Verify and scan the pinned real Flatcar disk image and complete base ISO
         required: false
@@ -26,12 +71,917 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  jumpbox-topology-runtime:
+    name: jumpbox real Kubernetes topology diagnostic
+    needs: appliance-tests
+    if: github.event_name == 'workflow_dispatch' && inputs.topology_runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Record private fixture ownership before runtime
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PYCTX'
+          import json, os, pathlib, subprocess, uuid
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          run_id = uuid.uuid4().hex[:10]
+          label = 'label=hossjb-topo=' + run_id
+          for args in (['ps', '-aq'], ['volume', 'ls', '-q'], ['network', 'ls', '-q'], ['images', '-aq']):
+              result = subprocess.run(['docker', *args, '--filter', label], capture_output=True, timeout=30)
+              assert result.returncode == 0 and not result.stdout.strip(), 'ownership preflight failed; no cleanup armed'
+          work = root / 'hoss-topology-work'
+          work.mkdir(mode=0o700)
+          (root / 'hoss-topology-owned.json').write_text(json.dumps({'run': run_id, 'source_sha': os.environ['GITHUB_SHA']}))
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              env.write('HOSS_TOPO_RUN_ID=' + run_id + '\n')
+          PYCTX
+      - name: Install verified real tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml openssh-client jq util-linux
+          mkdir -p "$RUNNER_TEMP/hoss-topology-tools"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/hoss-topology-tools/kubectl"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://github.com/githedgehog/fabric/releases/download/v0.148.2/hhfctl-linux-amd64-v0.148.2.tar.gz \
+            -o "$RUNNER_TEMP/hoss-topology-tools/hhfctl.tar.gz"
+          printf '%s  %s\n' \
+            9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c "$RUNNER_TEMP/hoss-topology-tools/kubectl" \
+            838da285e1a170cfad4678cc7f23ddd0cb22633d432257d77ae1b26834c37c8f "$RUNNER_TEMP/hoss-topology-tools/hhfctl.tar.gz" | sha256sum --check --strict
+          python3 - "$RUNNER_TEMP/hoss-topology-tools" <<'PY'
+          import pathlib, sys, tarfile
+          root = pathlib.Path(sys.argv[1])
+          with tarfile.open(root / "hhfctl.tar.gz") as archive:
+              files = [m for m in archive if m.isfile() and pathlib.PurePosixPath(m.name).name == "hhfctl"]
+              assert len(files) == 1, "release archive must contain exactly one regular hhfctl"
+              with archive.extractfile(files[0]) as source:
+                  (root / "hhfctl").write_bytes(source.read())
+          PY
+          printf '%s  %s\n' 36fb8aa8d9e48349e09013e5fa4f08f253d0de6a8076947fafa1c12172eafc3f "$RUNNER_TEMP/hoss-topology-tools/hhfctl" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/hoss-topology-tools/kubectl" "$RUNNER_TEMP/hoss-topology-tools/hhfctl"
+          printf '%s\n' "$RUNNER_TEMP/hoss-topology-tools" >> "$GITHUB_PATH"
+      - name: Real topology diagnostic without skips
+        working-directory: appliance/tests
+        env:
+          HOSS_TOPO_RUNTIME: '1'
+          HOSS_TOPO_HHFCTL: ${{ runner.temp }}/hoss-topology-tools/hhfctl
+          HOSS_TOPO_EVIDENCE: ${{ runner.temp }}/hoss-topology-runtime.json
+          TMPDIR: ${{ runner.temp }}/hoss-topology-work
+        run: |
+          set -Eeuo pipefail
+          timeout --kill-after=20s 1800s python3 - <<'PYTEST'
+          import json, os, pathlib, sys, unittest
+          import test_jumpbox_topology_runtime as fixture
+          suite = unittest.defaultTestLoader.loadTestsFromModule(fixture)
+          expected = suite.countTestCases()
+          result = unittest.TextTestRunner(verbosity=2, failfast=True).run(suite)
+          path = pathlib.Path(os.environ['HOSS_TOPO_EVIDENCE'])
+          ev = fixture.sanitized(fixture.TopologyRuntime.ev)
+          ok = (result.wasSuccessful() and expected > len(fixture.RUNTIME_TESTS)
+                and result.testsRun == expected and not result.skipped
+                and ev.get('source', {}).get('sha') == os.environ['GITHUB_SHA']
+                and ev.get('source', {}).get('sha_check') == 'matched'
+                and ev.get('run') == os.environ['HOSS_TOPO_RUN_ID']
+                and ev.get('setup_complete') is True
+                and ev.get('cleanup', {}).get('verified_absent') is True
+                and set(ev.get('tests', {})) == set(fixture.RUNTIME_TESTS)
+                and all(v == 'pass' for v in ev.get('tests', {}).values()))
+          ev['fixture_outcome'] = ev.get('outcome', 'unavailable')
+          ev['outcome'] = 'pass' if ok else 'fail'
+          ev['controller'] = {'expected_tests': expected, 'tests_run': result.testsRun,
+                              'skipped': len(result.skipped), 'errors': len(result.errors), 'failures': len(result.failures)}
+          # Only aggregate verdict metadata is added; source/test/cleanup facts are preserved.
+          path.write_text(json.dumps(ev, indent=1, sort_keys=True))
+          sys.exit(0 if ok else 1)
+          PYTEST
+      - name: Independently remove only this topology fixture and verify absence
+        if: always()
+        timeout-minutes: 5
+        run: |
+          python3 - <<'PYCLEAN'
+          import json, os, pathlib, re, shutil, subprocess, sys
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          context = root / 'hoss-topology-owned.json'
+          report = {'verified_absent': False, 'errors': [], 'remaining': {}}
+          if not context.is_file():
+              report['status'] = 'ownership_not_initialized; no Docker objects deleted'
+          else:
+              owned = json.loads(context.read_text())
+              run_id = owned.get('run', '')
+              assert re.fullmatch('[0-9a-f]{10}', run_id), 'invalid ownership record; refusing deletion'
+              report['run'] = run_id
+              report['source_sha'] = owned['source_sha']
+              label = 'label=hossjb-topo=' + run_id
+              kinds = {'container': (['ps', '-aq'], ['rm', '-f', '-v']),
+                       'network': (['network', 'ls', '-q'], ['network', 'rm']),
+                       'volume': (['volume', 'ls', '-q'], ['volume', 'rm', '-f']),
+                       'image': (['images', '-aq'], ['rmi', '-f'])}
+              def query(args):
+                  try:
+                      r = subprocess.run(['docker', *args, '--filter', label], capture_output=True, timeout=30)
+                      if r.returncode == 0:
+                          return sorted(set(r.stdout.decode().split()))
+                  except (OSError, subprocess.SubprocessError):
+                      pass
+                  return None
+              for kind, (listing, removal) in kinds.items():
+                  ids = query(listing)
+                  if ids is None:
+                      report['errors'].append('enumerate_' + kind)
+                      continue
+                  for object_id in ids:
+                      try:
+                          r = subprocess.run(['docker', *removal, object_id], capture_output=True, timeout=30)
+                          if r.returncode:
+                              report['errors'].append('remove_' + kind)
+                      except (OSError, subprocess.SubprocessError):
+                          report['errors'].append('remove_' + kind)
+              for kind, (listing, _) in kinds.items():
+                  ids = query(listing)
+                  if ids is None:
+                      report['errors'].append('verify_' + kind)
+                  else:
+                      report['remaining'][kind] = len(ids)
+              work = root / 'hoss-topology-work'
+              if work.exists():
+                  shutil.rmtree(work)
+              report['private_dir_removed'] = not work.exists()
+              report['verified_absent'] = (not report['errors'] and len(report['remaining']) == len(kinds)
+                                           and not any(report['remaining'].values()) and report['private_dir_removed'])
+          (root / 'hoss-topology-independent-cleanup.json').write_text(json.dumps(report, indent=1, sort_keys=True))
+          sys.exit(0 if not context.is_file() or report['verified_absent'] else 1)
+          PYCLEAN
+      - name: Preserve sanitized topology evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hoss-topology-runtime-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/hoss-topology-runtime.json
+            ${{ runner.temp }}/hoss-topology-runtime.json.cleanup.json
+            ${{ runner.temp }}/hoss-topology-independent-cleanup.json
+          if-no-files-found: warn
+          retention-days: 3
+  jumpbox-backend-runtime:
+    name: jumpbox backend component diagnostic
+    needs: appliance-tests
+    if: github.event_name == 'workflow_dispatch' && inputs.backend_runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install verified real tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml openssh-client
+          mkdir -p "$RUNNER_TEMP/hoss-backend-tools"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/hoss-backend-tools/kubectl"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://github.com/githedgehog/fabric/releases/download/v0.148.2/hhfctl-linux-amd64-v0.148.2.tar.gz \
+            -o "$RUNNER_TEMP/hoss-backend-tools/hhfctl.tar.gz"
+          printf '%s  %s\n' \
+            9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c "$RUNNER_TEMP/hoss-backend-tools/kubectl" \
+            838da285e1a170cfad4678cc7f23ddd0cb22633d432257d77ae1b26834c37c8f "$RUNNER_TEMP/hoss-backend-tools/hhfctl.tar.gz" | sha256sum --check --strict
+          python3 - "$RUNNER_TEMP/hoss-backend-tools" <<'PY'
+          import pathlib, sys, tarfile
+          root = pathlib.Path(sys.argv[1])
+          with tarfile.open(root / "hhfctl.tar.gz") as archive:
+              files = [m for m in archive if m.isfile() and pathlib.PurePosixPath(m.name).name == "hhfctl"]
+              assert len(files) == 1, "release archive must contain exactly one regular hhfctl"
+              with archive.extractfile(files[0]) as source:
+                  (root / "hhfctl").write_bytes(source.read())
+          PY
+          printf '%s  %s\n' 36fb8aa8d9e48349e09013e5fa4f08f253d0de6a8076947fafa1c12172eafc3f "$RUNNER_TEMP/hoss-backend-tools/hhfctl" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/hoss-backend-tools/kubectl" "$RUNNER_TEMP/hoss-backend-tools/hhfctl"
+          printf '%s\n' "$RUNNER_TEMP/hoss-backend-tools" >> "$GITHUB_PATH"
+      - name: Real backend diagnostic without skips
+        working-directory: appliance/tests
+        env:
+          HOSS_BACKEND_RUNTIME: '1'
+          HOSS_BACKEND_HHFCTL: ${{ runner.temp }}/hoss-backend-tools/hhfctl
+          HOSS_BACKEND_EVIDENCE: ${{ runner.temp }}/hoss-backend-runtime.json
+        run: |
+          set -Eeuo pipefail
+          timeout --kill-after=15s 900s python3 - <<'PYTEST'
+          import json, os, sys, unittest
+          suite = unittest.defaultTestLoader.loadTestsFromName('test_jumpbox_backend_runtime')
+          result = unittest.TextTestRunner(verbosity=2, failfast=True).run(suite)
+          ok = result.wasSuccessful() and result.testsRun and not result.skipped
+          p = os.environ['HOSS_BACKEND_EVIDENCE']
+          if os.path.isfile(p):
+              ev = json.load(open(p))
+              ok = ok and ev['source']['sha'] == os.environ['GITHUB_SHA']
+              ok = ok and ev['hhfctl']['placeholder'] is False
+              ok = ok and not any(ev['cleanup']['remaining_labelled_objects'].values())
+          else:
+              ok = False
+          sys.exit(0 if ok else 1)
+          PYTEST
+      - name: Independent task cleanup and absence
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          for spec in 'container ls -aq' 'volume ls -q' 'network ls -q' 'image ls -q'; do
+            read -r -a args <<< "$spec"
+            kind=${args[0]}
+            ids=$(docker "${args[@]}" --filter label=hossjb-backend)
+            if [ -n "$ids" ]; then
+              mapfile -t owned_ids <<< "$ids"
+              if [ "$kind" = network ]; then docker network rm "${owned_ids[@]}"; else docker "$kind" rm -f "${owned_ids[@]}"; fi
+            fi
+            test -z "$(docker "${args[@]}" --filter label=hossjb-backend)"
+          done
+      - name: Preserve sanitized backend evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hoss-backend-runtime-${{ github.sha }}
+          path: ${{ runner.temp }}/hoss-backend-runtime.json
+          if-no-files-found: warn
+          retention-days: 3
+  jumpbox-limits-runtime:
+    name: jumpbox private limits diagnostic
+    if: github.event_name == 'workflow_dispatch' && inputs.limits_runtime
+    needs: appliance-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HOSS_LIMITS_RUN_ID: limits-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install frontend fixture tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml jq openssh-client util-linux
+          python3 --version
+          docker version
+          git rev-parse HEAD
+      - name: Measure only the admitted client and confined transport
+        working-directory: appliance/tests
+        env:
+          HOSS_LIMITS_RUNTIME: '1'
+          HOSS_LIMITS_EVIDENCE: ${{ runner.temp }}/limits.json
+          HOSS_BROKER_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_JUMPBOX_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          TMPDIR: ${{ runner.temp }}/limits-work
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 "$TMPDIR"
+          timeout --kill-after=30s 660s python3 - <<'PYTHON'
+          import os, pathlib, unittest
+          from test_jumpbox_limits_runtime import LimitsRuntime
+
+          class Measured(LimitsRuntime):
+              @classmethod
+              def _preflight(cls):
+                  super()._preflight()
+                  if not cls.CLEANUP_ARMED:
+                      raise RuntimeError("cleanup not armed")
+                  (pathlib.Path(os.environ["TMPDIR"]) / cls.run_id).touch(exist_ok=False)
+
+          suite = unittest.defaultTestLoader.loadTestsFromTestCase(Measured)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.testsRun != 1 or result.skipped:
+              raise SystemExit(1)
+          PYTHON
+          jq -e --arg run "$HOSS_LIMITS_RUN_ID" --arg sha "$GITHUB_SHA" '
+            .source.sha == $sha and .source.sha_check == "matched" and .run_id == $run and .preflight.ok == true and
+            .tests == {"test_limits_measurement":"pass"} and .outcome == "pass" and
+            .limits.ok == true' "$HOSS_LIMITS_EVIDENCE"
+      - name: Independently remove and verify only resources with the armed run label
+        if: always()
+        timeout-minutes: 3
+        run: |
+          set -uo pipefail
+          work="$RUNNER_TEMP/limits-work"
+          label="label=hossjb-front=$HOSS_LIMITS_RUN_ID"
+          failed=0
+          if [[ -f "$work/$HOSS_LIMITS_RUN_ID" ]]; then
+            for kind in container network volume image; do
+              list=(timeout 10 docker "$kind" ls -q --filter "$label")
+              if [[ "$kind" == container ]]; then list+=(-a); fi
+              if ids=$("${list[@]}"); then
+                if [[ -n "$ids" ]]; then
+                  flags=()
+                  if [[ "$kind" == container ]]; then flags=(-f -v); fi
+                  sort -u <<< "$ids" | xargs -r timeout 25 docker "$kind" rm "${flags[@]}" || failed=1
+                fi
+              else
+                failed=1
+              fi
+              left=$("${list[@]}") && [[ -z "$left" ]] || failed=1
+            done
+          else
+            echo "No successful preflight recorded. Docker cleanup disarmed."
+            failed=1
+          fi
+          rm -rf -- "$work" || failed=1
+          [[ ! -e "$work" && "$failed" == 0 ]]
+      - name: Retain sanitized limits evidence
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-limits-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/limits.json
+          if-no-files-found: error
+          retention-days: 3
+
+  jumpbox-mux-runtime:
+    name: jumpbox private mux diagnostic
+    if: github.event_name == 'workflow_dispatch' && inputs.mux_runtime
+    needs: appliance-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HOSS_MUX_RUN_ID: mux-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install frontend fixture tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml jq openssh-client util-linux
+          python3 --version
+          docker version
+          git rev-parse HEAD
+      - name: Check four simultaneous channels and one replacement on the same master
+        working-directory: appliance/tests
+        env:
+          HOSS_MUX_RUNTIME: '1'
+          HOSS_MUX_EVIDENCE: ${{ runner.temp }}/mux.json
+          HOSS_BROKER_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_JUMPBOX_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          TMPDIR: ${{ runner.temp }}/mux-work
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 "$TMPDIR"
+          timeout --kill-after=30s 660s python3 - <<'PYTHON'
+          import os, pathlib, unittest
+          from test_jumpbox_mux_runtime import MuxRuntime
+
+          class Measured(MuxRuntime):
+              @classmethod
+              def _preflight(cls):
+                  super()._preflight()
+                  if not cls.CLEANUP_ARMED:
+                      raise RuntimeError("cleanup not armed")
+                  (pathlib.Path(os.environ["TMPDIR"]) / cls.run_id).touch(exist_ok=False)
+
+          suite = unittest.defaultTestLoader.loadTestsFromTestCase(Measured)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.testsRun != 1 or result.skipped:
+              raise SystemExit(1)
+          PYTHON
+          jq -e --arg fixture "$(sha256sum test_jumpbox_mux_runtime.py | cut -d' ' -f1)" --arg run "$HOSS_MUX_RUN_ID" --arg sha "$GITHUB_SHA" --arg base "$HOSS_BROKER_TEST_BASE" '
+            .source.sha == $sha and .source.sha_check == "matched" and .run_id == $run and .preflight.ok == true and
+            .tests == {"test_mux_four_channels_one_master_then_replace":"pass"} and .outcome == "pass" and .installed == false and
+            .context == {"stock":true,"instrumented":false} and .diagnostic.mux_runtime_sha256 == $fixture and
+            .packages.source_sha == $sha and .packages.base_ref == $base and .base == $base and
+            .packages.front_image_id == .front_image_id and (.front_image_id | test("^sha256:[a-f0-9]{64}$")) and
+            (.packages.packages | [.["openssh-server"], .["openssh-client-default"], .python3] |
+             all(.[]; [.version, .arch] | all(.[]; type == "string" and length > 0))) and
+            .mux.ok == true and .mux.identity == "op1" and .mux.exact_completion == true and
+            .mux.master_checks == 4 and .mux.master_stable == true and .mux.survivors_alive_after_replacement == true and
+            .mux.initial == 4 and .mux.channels == 5 and .mux.peak_concurrent == 4 and
+            .mux.replacement_attempts == 1 and .mux.replacements == 1 and
+            (.mux.session_ids | type == "array" and length == 5 and all(.[]; type == "number" and . >= 0 and . == floor)
+             and (.[:4] | unique | length) == 4 and (.[1:] | unique | length) == 4) and
+            .mux.retired_session_id_reused == (.mux.session_ids[0] == .mux.session_ids[4]) and
+            .mux.distinct_session_ids == (.mux.session_ids | unique | length) and
+            .mux_teardown.ok == true and .mux_teardown.exit_acknowledged == true and .mux_teardown.master_gone == true and .mux_teardown.path_gone == true and
+            .cleanup.containers_left == [] and .cleanup.images_left == [] and .cleanup.volumes_left == [] and
+            .cleanup.networks_left == [] and .cleanup.tmpdir_exists == false and .cleanup.query_failures == []' "$HOSS_MUX_EVIDENCE"
+      - name: Independently remove and verify only resources with the armed run label
+        if: always()
+        timeout-minutes: 3
+        run: |
+          set -uo pipefail
+          work="$RUNNER_TEMP/mux-work"
+          label="label=hossjb-front=$HOSS_MUX_RUN_ID"
+          failed=0
+          if [[ -f "$work/$HOSS_MUX_RUN_ID" ]]; then
+            for kind in container network volume image; do
+              list=(timeout 10 docker "$kind" ls -q --filter "$label")
+              if [[ "$kind" == container ]]; then list+=(-a); fi
+              if ids=$("${list[@]}"); then
+                if [[ -n "$ids" ]]; then
+                  flags=()
+                  if [[ "$kind" == container ]]; then flags=(-f -v); fi
+                  sort -u <<< "$ids" | xargs -r timeout 25 docker "$kind" rm "${flags[@]}" || failed=1
+                fi
+              else
+                failed=1
+              fi
+              left=$("${list[@]}") && [[ -z "$left" ]] || failed=1
+            done
+          else
+            echo "No successful preflight recorded. Docker cleanup disarmed."
+            failed=1
+          fi
+          rm -rf -- "$work" || failed=1
+          [[ ! -e "$work" ]] || failed=1
+          jq -n --arg sha "$GITHUB_SHA" --arg id "$HOSS_MUX_RUN_ID" --argjson failed "$failed" '{source:$sha,run_id:$id,cleanup_verified:($failed==0)}' > "$RUNNER_TEMP/mux-cleanup.json" || exit 1
+          [[ "$failed" == 0 ]]
+      - name: Retain sanitized mux evidence
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-mux-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/mux.json
+            ${{ runner.temp }}/mux-cleanup.json
+          if-no-files-found: error
+          retention-days: 3
+
+  jumpbox-inetd-runtime:
+    name: jumpbox private inetd diagnostic
+    if: github.event_name == 'workflow_dispatch' && inputs.inetd_runtime
+    needs: appliance-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HOSS_INETD_RUN_ID: inetd-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install frontend fixture tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml jq openssh-client util-linux
+          python3 --version
+          docker version
+          git rev-parse HEAD
+      - name: Exercise the instrumented private frontend with two sequential owned sessions
+        working-directory: appliance/tests
+        env:
+          HOSS_INETD_RUNTIME: '1'
+          HOSS_INETD_EVIDENCE: ${{ runner.temp }}/inetd.json
+          HOSS_BROKER_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_JUMPBOX_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          TMPDIR: ${{ runner.temp }}/inetd-work
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 "$TMPDIR"
+          timeout --kill-after=30s 660s python3 - <<'PYTHON'
+          import os, pathlib, unittest
+          from test_jumpbox_inetd_runtime import InetdRuntime
+
+          class Measured(InetdRuntime):
+              @classmethod
+              def _preflight(cls):
+                  super()._preflight()
+                  if not cls.CLEANUP_ARMED:
+                      raise RuntimeError("cleanup not armed")
+                  (pathlib.Path(os.environ["TMPDIR"]) / cls.run_id).touch(exist_ok=False)
+
+          suite = unittest.defaultTestLoader.loadTestsFromTestCase(Measured)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.testsRun != 1 or result.skipped:
+              raise SystemExit(1)
+          PYTHON
+          jq -e --arg broker "$(sha256sum ../jumpbox/image/hoss_broker.py | cut -d' ' -f1)" --arg fixture "$(sha256sum test_jumpbox_inetd_runtime.py | cut -d' ' -f1)" --arg run "$HOSS_INETD_RUN_ID" --arg sha "$GITHUB_SHA" --arg base "$HOSS_BROKER_TEST_BASE" '
+            .source.sha == $sha and .source.sha_check == "matched" and .run_id == $run and .preflight.ok == true and
+            .tests == {"test_inetd_compatibility":"pass"} and .outcome == "pass" and .installed == false and
+            .context.ok == true and .context.changed == ["hoss_broker.py"] and
+            .broker.original_sha256 == $broker and .diagnostic.inetd_runtime_sha256 == $fixture and
+            .broker.original_sha256 == .source_files["hoss_broker.py"] and
+            .broker.original_sha256 == .context.original["hoss_broker.py"] and
+            .broker.instrumented_sha256 == .context.instrumented["hoss_broker.py"] and
+            .broker.original_sha256 != .broker.instrumented_sha256 and
+            (.broker.instrumented_sha256 | test("^[a-f0-9]{64}$")) and
+            .packages.source_sha == $sha and .packages.base_ref == $base and .base == $base and
+            .packages.front_image_id == .front_image_id and (.front_image_id | test("^sha256:[a-f0-9]{64}$")) and
+            (.packages.packages | [.["openssh-server"], .["openssh-client-default"], .python3] |
+             all(.[]; [.version, .arch] | all(.[]; type == "string" and length > 0))) and
+            .readiness.outcome == "success" and .inetd.ok == true and .inetd.restart == false and
+            .inetd.sessions == {"readiness":"op2","second":"op1"} and
+            .inetd.reservation_held_at_starter == true and .inetd.clean_release_and_collection == true and
+            (.inetd.cycles | type == "number" and . >= 2) and
+            .cleanup.containers_left == [] and .cleanup.images_left == [] and .cleanup.volumes_left == [] and
+            .cleanup.networks_left == [] and .cleanup.tmpdir_exists == false and .cleanup.query_failures == []' "$HOSS_INETD_EVIDENCE"
+      - name: Independently remove and verify only resources with the armed run label
+        if: always()
+        timeout-minutes: 3
+        run: |
+          set -uo pipefail
+          work="$RUNNER_TEMP/inetd-work"
+          label="label=hossjb-front=$HOSS_INETD_RUN_ID"
+          failed=0
+          if [[ -f "$work/$HOSS_INETD_RUN_ID" ]]; then
+            for kind in container network volume image; do
+              list=(timeout 10 docker "$kind" ls -q --filter "$label")
+              if [[ "$kind" == container ]]; then list+=(-a); fi
+              if ids=$("${list[@]}"); then
+                if [[ -n "$ids" ]]; then
+                  flags=()
+                  if [[ "$kind" == container ]]; then flags=(-f -v); fi
+                  sort -u <<< "$ids" | xargs -r timeout 25 docker "$kind" rm "${flags[@]}" || failed=1
+                fi
+              else
+                failed=1
+              fi
+              left=$("${list[@]}") && [[ -z "$left" ]] || failed=1
+            done
+          else
+            echo "No successful preflight recorded. Docker cleanup disarmed."
+            failed=1
+          fi
+          rm -rf -- "$work" || failed=1
+          [[ ! -e "$work" ]] || failed=1
+          jq -n --arg sha "$GITHUB_SHA" --arg id "$HOSS_INETD_RUN_ID" --argjson failed "$failed" '{source:$sha,run_id:$id,cleanup_verified:($failed==0)}' > "$RUNNER_TEMP/inetd-cleanup.json" || exit 1
+          [[ "$failed" == 0 ]]
+      - name: Retain sanitized inetd evidence
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-inetd-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/inetd.json
+            ${{ runner.temp }}/inetd-cleanup.json
+          if-no-files-found: error
+          retention-days: 3
+
+  jumpbox-front-runtime:
+    name: jumpbox frontend component diagnostic
+    if: github.event_name == 'workflow_dispatch' && inputs.front_runtime
+    needs: appliance-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install frontend fixture tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml jq openssh-client util-linux
+          python3 --version
+          docker version
+          git rev-parse HEAD
+      - name: Exercise production frontend image and actual SSH relay
+        working-directory: appliance/tests
+        env:
+          HOSS_FRONT_RUNTIME: '1'
+          HOSS_BROKER_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_JUMPBOX_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_FRONT_EVIDENCE: ${{ runner.temp }}/hoss-front-runtime.json
+          TMPDIR: ${{ runner.temp }}/hoss-front-work
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$TMPDIR"
+          chmod 0700 "$TMPDIR"
+          timeout --kill-after=20s 600s python3 - <<'PY'
+          import sys, unittest
+          suite = unittest.defaultTestLoader.loadTestsFromName('test_jumpbox_front_runtime')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)
+          PY
+      - name: Remove frontend fixture resources and verify absence
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          for name in $(docker ps -a --format '{{.Names}}'); do
+            case "$name" in hossjb-front-*) docker rm -f -v "$name";; esac
+          done
+          for name in $(docker volume ls --format '{{.Name}}'); do
+            case "$name" in hossjb-front-*) docker volume rm -f "$name";; esac
+          done
+          for name in $(docker network ls --format '{{.Name}}'); do
+            case "$name" in hossjb-front-*) docker network rm "$name";; esac
+          done
+          for tag in $(docker image ls --format '{{.Repository}}:{{.Tag}}'); do
+            case "$tag" in hossjb-front-*|localhost/hossjb-front-*) docker image rm -f "$tag";; esac
+          done
+          test -z "$(docker ps -a --format '{{.Names}}' | awk '/^hossjb-front-/ {print}')"
+          test -z "$(docker volume ls --format '{{.Name}}' | awk '/^hossjb-front-/ {print}')"
+          test -z "$(docker network ls --format '{{.Name}}' | awk '/^hossjb-front-/ {print}')"
+          test -z "$(docker image ls --format '{{.Repository}}:{{.Tag}}' | awk '/^(localhost\/)?hossjb-front-/ {print}')"
+          rm -rf -- "$RUNNER_TEMP/hoss-front-work"
+          test ! -e "$RUNNER_TEMP/hoss-front-work"
+      - name: Retain sanitized frontend component evidence
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-front-runtime-${{ github.sha }}
+          path: ${{ runner.temp }}/hoss-front-runtime.json
+          if-no-files-found: warn
+          retention-days: 3
+  jumpbox-broker-runtime:
+    name: jumpbox broker component runtime
+    if: github.event_name == 'workflow_dispatch' && inputs.broker_runtime
+    needs: appliance-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install broker fixture tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml jq openssh-client util-linux
+          python3 --version
+          docker version
+          git rev-parse HEAD
+      - name: Exercise isolated UID, PID 1 and actual SSH transport
+        working-directory: appliance/tests
+        env:
+          HOSS_BROKER_RUNTIME: '1'
+          HOSS_BROKER_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_JUMPBOX_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_BROKER_EVIDENCE: ${{ runner.temp }}/hoss-broker-runtime.json
+          TMPDIR: ${{ runner.temp }}/hoss-broker-work
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$TMPDIR"
+          chmod 0700 "$TMPDIR"
+          timeout --kill-after=20s 600s python3 - <<'PY'
+          import sys, unittest
+          suite = unittest.defaultTestLoader.loadTestsFromName('test_jumpbox_broker_runtime')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)
+          PY
+      - name: Remove broker fixture resources and verify absence
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          for name in $(docker ps -a --format '{{.Names}}'); do
+            case "$name" in hossjb-broker-*) docker rm -f -v "$name";; esac
+          done
+          for name in $(docker volume ls --format '{{.Name}}'); do
+            case "$name" in hossjb-broker-*) docker volume rm -f "$name";; esac
+          done
+          for name in $(docker network ls --format '{{.Name}}'); do
+            case "$name" in hossjb-broker-*) docker network rm "$name";; esac
+          done
+          for tag in $(docker image ls --format '{{.Repository}}:{{.Tag}}'); do
+            case "$tag" in hossjb-broker-*|localhost/hossjb-broker-*) docker image rm -f "$tag";; esac
+          done
+          test -z "$(docker ps -a --format '{{.Names}}' | awk '/^hossjb-broker-/ {print}')"
+          test -z "$(docker volume ls --format '{{.Name}}' | awk '/^hossjb-broker-/ {print}')"
+          test -z "$(docker network ls --format '{{.Name}}' | awk '/^hossjb-broker-/ {print}')"
+          test -z "$(docker image ls --format '{{.Repository}}:{{.Tag}}' | awk '/^(localhost\/)?hossjb-broker-/ {print}')"
+          rm -rf -- "$RUNNER_TEMP/hoss-broker-work"
+          test ! -e "$RUNNER_TEMP/hoss-broker-work"
+      - name: Retain sanitized broker component evidence
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-broker-runtime-${{ github.sha }}
+          path: ${{ runner.temp }}/hoss-broker-runtime.json
+          if-no-files-found: warn
+          retention-days: 3
+  jumpbox-runtime:
+    name: jumpbox SSH and k3s runtime
+    if: github.event_name == 'workflow_dispatch' && inputs.jumpbox_runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install verified runtime test tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml jq openssh-client util-linux
+          mkdir -p "$RUNNER_TEMP/hoss-runtime-bin"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/hoss-runtime-bin/kubectl"
+          printf '%s  %s\n' 9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c "$RUNNER_TEMP/hoss-runtime-bin/kubectl" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/hoss-runtime-bin/kubectl"
+          printf '%s\n' "$RUNNER_TEMP/hoss-runtime-bin" >> "$GITHUB_PATH"
+          sudo -n true
+          docker version
+          git rev-parse HEAD
+      - name: Exercise real SSH and local k3s with pinned test images
+        working-directory: appliance/tests
+        env:
+          HOSS_JUMPBOX_RUNTIME: '1'
+          HOSS_JUMPBOX_K3S: '1'
+          HOSS_JUMPBOX_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_K3S_IMAGE: docker.io/rancher/k3s:v1.37.3-k3s1@sha256:80bfd663457d6bab8f12c97a6023bd681ceca2a3e9de8279e995665a33a2b956
+        run: |
+          set -Eeuo pipefail
+          timeout --kill-after=15s 600s python3 - <<'PY'
+          import sys, unittest
+          suite = unittest.defaultTestLoader.loadTestsFromNames(["test_jumpbox_runtime", "test_jumpbox_k3s"])
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)
+          PY
+      - name: Remove task-owned test containers and volumes
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          for container in $(docker ps -a --format '{{.Names}}'); do
+            case "$container" in hossjb-*) docker rm -f "$container";; esac
+          done
+          for volume in $(docker volume ls --format '{{.Name}}'); do
+            case "$volume" in hossjb-*) docker volume rm -f "$volume";; esac
+          done
+          docker image rm -f localhost/hoss-jumpbox:appliance >/dev/null 2>&1 || true
+          remaining=$(docker ps -a --format '{{.Names}}' | awk '/^hossjb-/ {print}')
+          test -z "$remaining"
+  jumpbox-image:
+    name: unpublished jumpbox image
+    needs: appliance-tests
+    if: github.event_name == 'workflow_dispatch' && inputs.build_jumpbox_image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Record image build ownership before creating resources
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, uuid
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          assert source == os.environ['GITHUB_SHA'], 'source mismatch before build'
+          tags = ['localhost/hoss-jumpbox:appliance', 'localhost/hoss-front:appliance']
+          result = subprocess.run(['docker', 'image', 'ls', '--format', '{{json .}}'], capture_output=True, text=True, timeout=30)
+          assert result.returncode == 0, 'image ownership query failed'
+          present = {d['Repository'] + ':' + d['Tag'] for d in map(json.loads, result.stdout.splitlines())}
+          assert not set(tags) & present, 'image tag collision; refusing build or cleanup'
+          for name in ('hoss-jumpbox-output', 'hoss-jumpbox-inputs'):
+              assert not (root / name).exists(), 'private build path collision'
+          with (root / 'hoss-jumpbox-build-owned.json').open('x') as record:
+              json.dump({'source_sha': source, 'run': uuid.uuid4().hex[:10], 'tags': tags}, record)
+          for name in ('hoss-jumpbox-output', 'hoss-jumpbox-inputs'):
+              (root / name).mkdir(mode=0o700)
+          PY
+      - name: Build from verified base and static tool inputs
+        env:
+          JUMPBOX_OUT: ${{ runner.temp }}/hoss-jumpbox-output
+        run: |
+          set -Eeuo pipefail
+          input_dir="$RUNNER_TEMP/hoss-jumpbox-inputs"
+          trap 'rm -rf -- "$input_dir"' EXIT
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl -o "$input_dir/kubectl"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            https://github.com/githedgehog/fabric/releases/download/v0.148.2/hhfctl-linux-amd64-v0.148.2.tar.gz \
+            -o "$input_dir/hhfctl.tar.gz"
+          printf '%s  %s\n' \
+            9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c "$input_dir/kubectl" \
+            838da285e1a170cfad4678cc7f23ddd0cb22633d432257d77ae1b26834c37c8f "$input_dir/hhfctl.tar.gz" | sha256sum --check --strict
+          python3 - "$input_dir" <<'PY'
+          import pathlib, sys, tarfile
+          root = pathlib.Path(sys.argv[1])
+          with tarfile.open(root / "hhfctl.tar.gz") as archive:
+              files = [m for m in archive if m.isfile() and pathlib.PurePosixPath(m.name).name == "hhfctl"]
+              assert len(files) == 1, "release archive must contain exactly one regular hhfctl"
+              with archive.extractfile(files[0]) as source:
+                  (root / "hhfctl").write_bytes(source.read())
+          PY
+          printf '%s  %s\n' 36fb8aa8d9e48349e09013e5fa4f08f253d0de6a8076947fafa1c12172eafc3f "$input_dir/hhfctl" | sha256sum --check --strict
+          chmod 0755 "$input_dir/kubectl" "$input_dir/hhfctl"
+          base_image=docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          printf 'BASE_IMAGE=%q\nKUBECTL_FILE=%q\nKUBECTL_SHA256=%q\nHHFCTL_FILE=%q\nHHFCTL_SHA256=%q\n' \
+            "$base_image" "$input_dir/kubectl" 9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c \
+            "$input_dir/hhfctl" 36fb8aa8d9e48349e09013e5fa4f08f253d0de6a8076947fafa1c12172eafc3f > "$input_dir/pins"
+          bash appliance/jumpbox/image/build-image.sh "$input_dir/pins" "$JUMPBOX_OUT/hoss-jumpbox-image.tar"
+          python3 - "$JUMPBOX_OUT" "$base_image" "$input_dir" <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys, tarfile
+          root = pathlib.Path(sys.argv[1])
+          owned = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'hoss-jumpbox-build-owned.json').read_text())
+          tags = owned['tags']
+          def call(*args):
+              return subprocess.check_output(args, text=True, timeout=120)
+          def identities():
+              return {tag: call('docker', 'image', 'inspect', '--format', '{{.Id}}', tag).strip() for tag in tags}
+          built = identities()
+          with tarfile.open(root / 'hoss-jumpbox-image.tar') as archive:
+              member = archive.getmember('manifest.json')
+              assert member.isfile() and member.size <= 1048576, 'invalid archive manifest'
+              with archive.extractfile(member) as stream:
+                  manifest = json.load(stream)
+              assert len(manifest) == 2, 'archive must contain exactly two images'
+              archived = {}
+              for entry in manifest:
+                  assert len(entry['RepoTags']) == 1, 'unexpected archive tags'
+                  tag = entry['RepoTags'][0]
+                  assert tag in tags and tag not in archived, 'unexpected or duplicate image'
+                  config = archive.getmember(entry['Config'])
+                  assert config.isfile() and config.size <= 4194304, 'invalid image config'
+                  with archive.extractfile(config) as stream:
+                      archived[tag] = 'sha256:' + hashlib.file_digest(stream, 'sha256').hexdigest()
+          assert set(archived) == set(built), 'archive tags differ from built images'
+          # Config digests and engine image IDs have different scopes: containerd-backed Docker may identify an OCI index.
+          # Preserve both, and compare engine IDs only across the actual archive reload below.
+          # Remove only tags proven absent before this build, then prove the actual archive reloads both images without a pull.
+          call('docker', 'image', 'rm', *tags)
+          call('docker', 'load', '--input', str(root / 'hoss-jumpbox-image.tar'))
+          reloaded = identities()
+          assert reloaded == built, 'reloaded image identities differ'
+          label = 'hoss-jb-build=' + owned['run']
+          print(call('docker', 'run', '--rm', '--label', label, '--network', 'none', '--entrypoint', '/bin/sh', tags[0],
+                     '-ec', 'kubectl version --client; hhfctl --version'))
+          front_paths = {
+              'sshd_config.front': '/etc/hoss/sshd_config.front',
+              'hoss_broker.py': '/opt/hoss/hoss_broker.py',
+              'hoss_front_stage.py': '/opt/hoss/hoss_front_stage.py',
+              'hoss_front_entry.py': '/opt/hoss/hoss_front_entry.py',
+              'hoss_front_client.py': '/usr/local/bin/hoss-front'}
+          program = ('import hashlib,json,pathlib; paths=' + repr(front_paths) +
+                     '; print(json.dumps({n:hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest() for n,p in paths.items()}))')
+          actual = json.loads(call('docker', 'run', '--rm', '--label', label, '--network', 'none', '--entrypoint',
+                                   '/usr/bin/python3', tags[1], '-I', '-c', program))
+          image_source = pathlib.Path('appliance/jumpbox/image')
+          expected = {name: hashlib.sha256((image_source / name).read_bytes()).hexdigest() for name in front_paths}
+          assert actual == expected, 'frontend archive content differs from exact source'
+          names = ['build-image.sh', 'Containerfile', 'sshd_config', 'entrypoint.sh', 'hoss-session', 'sshd_config.backend',
+                   'hoss-backend-entry', 'Containerfile.front', *front_paths]
+          source_hashes = {name: hashlib.sha256((image_source / name).read_bytes()).hexdigest() for name in names}
+          with (root / "hoss-jumpbox-image.tar").open("rb") as f:
+              digest = hashlib.file_digest(f, "sha256").hexdigest()
+          metadata = {
+              "source_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+              "base_image": sys.argv[2], "kubectl_version": "v1.37.3", "hhfctl_version": "v0.148.2",
+              "tool_hashes": {name: hashlib.sha256((pathlib.Path(sys.argv[3]) / name).read_bytes()).hexdigest()
+                              for name in ('kubectl', 'hhfctl')},
+              "images": built, "archive_images": reloaded, "archive_config_ids": archived,
+              "archive_reload_verified": True, "docker_version": call('docker', 'version', '--format', '{{.Server.Version}}').strip(),
+              "source_hashes": source_hashes, "frontend_source_verified": True,
+              "artifact_sha256": digest, "artifact_bytes": (root / "hoss-jumpbox-image.tar").stat().st_size,
+              "published": False, "runtime_acceptance": "pending",
+          }
+          assert metadata['source_sha'] == owned['source_sha'] == os.environ['GITHUB_SHA']
+          (root / "build-manifest.json").write_text(json.dumps(metadata, indent=2) + "\n")
+          print(json.dumps(metadata, sort_keys=True))
+          PY
+      - name: Remove owned build resources and verify absence
+        if: always()
+        timeout-minutes: 5
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, shutil, subprocess, sys
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          out = root / 'hoss-jumpbox-output'
+          report = {'verified_absent': False, 'errors': [], 'remaining': {}}
+          context = root / 'hoss-jumpbox-build-owned.json'
+          if not context.is_file():
+              print('ownership not initialized; no resources or private paths deleted')
+              sys.exit(1)
+          out.mkdir(mode=0o700, exist_ok=True)
+          def query(*args):
+              r = subprocess.run(args, capture_output=True, text=True, timeout=60)
+              if r.returncode:
+                  raise RuntimeError('owned resource query failed')
+              return r.stdout
+          try:
+              owned = json.loads(context.read_text())
+              assert owned['source_sha'] == os.environ['GITHUB_SHA']
+              assert re.fullmatch('[0-9a-f]{10}', owned['run'])
+              assert owned['tags'] == ['localhost/hoss-jumpbox:appliance', 'localhost/hoss-front:appliance']
+              filt = 'label=hoss-jb-build=' + owned['run']
+              containers = query('docker', 'ps', '-aq', '--filter', filt).split()
+              if containers:
+                  query('docker', 'rm', '-f', *containers)
+              present = {d['Repository'] + ':' + d['Tag'] for d in map(json.loads, query('docker', 'image', 'ls', '--format', '{{json .}}').splitlines())}
+              tags = [tag for tag in owned['tags'] if tag in present]
+              if tags:
+                  query('docker', 'image', 'rm', *tags)
+              report['remaining']['container'] = len(query('docker', 'ps', '-aq', '--filter', filt).split())
+              present = {d['Repository'] + ':' + d['Tag'] for d in map(json.loads, query('docker', 'image', 'ls', '--format', '{{json .}}').splitlines())}
+              report['remaining']['image_tags'] = len(set(owned['tags']) & present)
+              shutil.rmtree(root / 'hoss-jumpbox-inputs', ignore_errors=True)
+              report['private_inputs_removed'] = not (root / 'hoss-jumpbox-inputs').exists()
+              report['source_sha'] = owned['source_sha']
+              report['verified_absent'] = not any(report['remaining'].values()) and report['private_inputs_removed']
+          except (OSError, ValueError, KeyError, AssertionError, RuntimeError, subprocess.TimeoutExpired):
+              report['errors'].append('owned_build_cleanup_failed')
+          (out / 'build-cleanup.json').write_text(json.dumps(report, indent=2) + '\n')
+          print(json.dumps(report, sort_keys=True))
+          sys.exit(0 if report['verified_absent'] and not report['errors'] else 1)
+          PY
+      - name: Retain private test input and source manifest
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-jumpbox-${{ github.sha }}
+          path: ${{ runner.temp }}/hoss-jumpbox-output/
+          if-no-files-found: error
+          retention-days: 3
   appliance-tests:
     name: appliance tests
     # The repository's pinned actionlint predates the ubuntu-24.04 label.
     # ubuntu-latest is supported by that linter; tool versions are logged below.
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Run 51506337792 reached 25 minutes before the root and quota checks.
+    timeout-minutes: 35
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -65,6 +1015,13 @@ jobs:
         run: |
           set -Eeuo pipefail
           make -C appliance test PY=python3
+      - name: Verify root-invoked host fixtures and legacy activation refusal
+        working-directory: appliance/tests
+        timeout-minutes: 5
+        run: |
+          set -Eeuo pipefail
+          sudo -n /usr/bin/python3 -m unittest -v \
+            test_jumpbox_host test_jumpbox.LegacyHostActivationRefused
       - name: Prove real byte and inode exhaustion without root
         env:
           PYTHONPATH: ${{ github.workspace }}/appliance

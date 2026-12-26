@@ -1,0 +1,1893 @@
+#!/bin/bash
+# UNINSTALLED (#83 topology slice 1): host-side orchestration for the front/per-identity-backend architecture.
+# Not called by hoss-jumpbox, the installer or any unit. Sourceable for tests with HOSS_TOPO_SOURCE_ONLY=1 (kc may be predefined).
+#   hoss-topology add NAME AUTHORIZED_KEYS_FILE   PRODUCTION (slice 1B): auto UID, epoch-1 SA/binding, TokenRequest, identity gate, then as below
+#   hoss-topology add NAME UID TOKEN_FILE CA_FILE AUTHORIZED_KEYS_FILE   FIXTURE SEAM ONLY (needs HOSS_TOPO_FIXTURE_SEAM=1): generate per-generation keys, stage, start backend, publish route LAST
+#   hoss-topology remove NAME                                             withdraw, recycle front + ALL backends, verify gone, re-apply the rest
+#   hoss-topology rotate NAME                                             explicit credential-epoch rotation (slice 1C; resumable via reconcile)
+#   hoss-topology reconcile                                               idempotent re-apply of desired state (no teardown when unchanged)
+# State (root-only, outside every operator-writable path): $TOPO_STATE/ident/<name>/{uid,gen,authorized_keys,relay,relay.pub,hostkey,hostkey.pub}
+#   and $TOPO_STATE/front/{hostkey (stable per-install front SSH host key, generated once, never regenerated), dirty (retry intent)}
+# Front publication: ONE whole-snapshot Secret `front-bundle` (key bundle.json, schema hoss.front-bundle/v1 = the contract consumed by
+# image/hoss_front_stage.py; documented in docs/appliance/JUMPBOX-ARCHITECTURE-CHECKPOINT.md). The front loads it once per container
+# lifetime (no live reload), so ANY change to the snapshot first withdraws it and recycles the front + ALL backends (verified gone),
+# and only then publishes the new snapshot. The bundle never contains backend operator tokens, CA or any admin credential.
+# Contract: ordering is checked step by step; ANY failure returns non-zero and nothing is published after a failed teardown.
+set -uo pipefail
+umask 077
+TOPO_STATE=${HOSS_TOPO_STATE:-/var/lib/hoss/topology}
+ASSETS=${HOSS_JUMPBOX_ASSETS:-/etc/hoss/jumpbox}
+K3S=${HOSS_K3S:-/var/lib/hoss/bin/k3s}
+NSF=hoss-front; NSB=hoss-backend
+MAX_IDENTITIES=${HOSS_TOPO_MAX_IDENTITIES:-8}
+WAIT=${HOSS_TOPO_WAIT:-90}; READY_WAIT=${HOSS_TOPO_READY_WAIT:-120}
+NAME_RE='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$'
+export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
+LOCK_WAIT=${HOSS_TOPO_LOCK_WAIT:-600}
+FRONT_DIR=$TOPO_STATE/front
+BUNDLE_SECRET=front-bundle; BUNDLE_SCHEMA=hoss.front-bundle/v1; MAX_BUNDLE=262144
+# Names the FRONT image reserves (users + groups of /usr/share/hoss/{passwd,group}, incl. its own hbtrans transport account); the consumer
+# (hoss_front_stage.py) rejects the WHOLE bundle if any identity name collides, so the producer must refuse them before persisting anything.
+RESERVED_RE='^(root|bin|daemon|sys|adm|tty|disk|lp|mem|kmem|wheel|floppy|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|console|audio|cdrom|dialout|ftp|sshd|input|tape|video|netdev|kvm|games|shadow|www-data|users|ntp|abuild|utmp|ping|nogroup|guest|nobody|smmsp|locate|xfs|at|core|hbtrans|hoss-operators)$'
+KEY_RE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?$'
+TORN=0
+SEED_DIR=$TOPO_STATE/seed; SEEDC=$TOPO_STATE/seed.consumed
+# Internal onboarding switches (shell variables, never read from the environment: assigned here and only by topo_seed_pass):
+# SEED_SRC=<name> records seed provenance in the pending add (A0, before any effect); NOAPPLY=1 makes topo_add_prod_run stop after the A6
+# commit so the seed pass can publish ONCE for the whole processed set.
+SEED_SRC=; NOAPPLY=0
+# fd 9 (the state lock) is closed for kubectl children so an orphaned child can never keep the lock alive.
+declare -F kc >/dev/null || kc() { timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl "$@" 9>&-; }
+tlog() { echo "hoss-topology: $*" >&2; }
+
+# The pinned Alpine images reserve UID 65534 for nobody. All other base-account
+# UIDs (including hbtrans) are below the admitted range. Reject it before any
+# credential/state creation or withdrawal, matching both image consumers.
+valid_ident() { [[ $1 =~ $NAME_RE ]] && ! [[ $1 =~ $RESERVED_RE ]] && [[ $2 =~ ^[1-9][0-9]{4,9}$ ]] && [ "$2" -ge 20001 ] && [ "$2" -le 3999999999 ] && [ "$2" -ne 65534 ]; }
+
+# Validate + normalise an operator authorized_keys file to stdout: plain ssh-ed25519/ssh-rsa keys only (no options), 1..16 unique,
+# comments/blank lines dropped. Mirrors the consumer (hoss_front_stage.py) so a bad key is refused BEFORE any state is written.
+topo_norm_keys() {   # file
+  local l k
+  local -a keys=()
+  while IFS= read -r l || [ -n "$l" ]; do
+    case "$l" in ''|'#'*) continue;; esac
+    { [ "${#l}" -le 600 ] && [[ $l =~ $KEY_RE ]]; } || return 1
+    for k in "${keys[@]}"; do [ "$k" != "$l" ] || return 1; done   # duplicates refused
+    keys+=("$l")
+  done < "$1" || return 1
+  [ "${#keys[@]}" -ge 1 ] && [ "${#keys[@]}" -le 16 ] || return 1
+  printf '%s\n' "${keys[@]}"
+}
+
+# wait (bounded) until `get pods` of the selector is empty; any API error counts as NOT verified
+wait_gone() {   # ns selector
+  local i out
+  for ((i = 0; i < WAIT; i++)); do
+    if out=$(kc get pods -n "$1" -l "$2" -o name) && [ -z "$out" ]; then return 0; fi
+    sleep 1
+  done
+  tlog "pods in $1 ($2) not verified gone within ${WAIT}s"; return 1
+}
+
+# Withdraw every front route, then recycle the front AND every backend session pod, verifying each is gone. No replacement is
+# published here; on any failure the caller must not publish anything.
+topo_front_scale_zero() {
+  # The Deployment controller would immediately recreate a deleted front pod (possibly Pending forever), so the controller is stopped
+  # FIRST: remember the intended replica count durably (only when > 0; never overwritten by 0), scale to zero, verify it took.
+  local present cur
+  present=$(kc get deployment hoss-front -n "$NSF" --ignore-not-found -o name) || { tlog "cannot query the front Deployment"; return 1; }
+  [ -n "$present" ] || return 0
+  cur=$(kc get deployment hoss-front -n "$NSF" -o 'jsonpath={.spec.replicas}') || { tlog "cannot read front replicas"; return 1; }
+  [[ ${cur:-0} =~ ^[0-9]+$ ]] || { tlog "front replicas unreadable"; return 1; }
+  if [ "${cur:-0}" -gt 0 ]; then
+    mkdir -p "$FRONT_DIR" && { printf '%s\n' "$cur" > "$FRONT_DIR/replicas.new" && sync && mv -f "$FRONT_DIR/replicas.new" "$FRONT_DIR/replicas" && sync; } \
+      || { tlog "cannot persist intended front replicas"; return 1; }
+  fi
+  kc scale deployment hoss-front -n "$NSF" --replicas=0 >/dev/null || { tlog "cannot scale the front to zero"; return 1; }
+  cur=$(kc get deployment hoss-front -n "$NSF" -o 'jsonpath={.spec.replicas}') || { tlog "cannot verify front scale-down"; return 1; }
+  [ "${cur:-0}" = 0 ] || { tlog "front Deployment still wants replicas"; return 1; }
+}
+
+# After a verified publication: give the front back its intended replicas (if it had any). Never done before publication.
+topo_front_restore() {
+  local f=$FRONT_DIR/replicas r present cur
+  [ -e "$f" ] || return 0
+  r=$(cat "$f") && [[ $r =~ ^[1-9][0-9]*$ ]] || { tlog "intended front replicas state corrupt"; return 1; }
+  present=$(kc get deployment hoss-front -n "$NSF" --ignore-not-found -o name) || return 1
+  [ -n "$present" ] || return 0
+  kc scale deployment hoss-front -n "$NSF" --replicas="$r" >/dev/null || { tlog "cannot restore front replicas"; return 1; }
+  cur=$(kc get deployment hoss-front -n "$NSF" -o 'jsonpath={.spec.replicas}') || { tlog "cannot verify front restoration"; return 1; }
+  [ "$cur" = "$r" ] || { tlog "front restoration not verified"; return 1; }
+  # Only an unfinished transition owns restoration intent. A later explicit
+  # administrator scale-to-zero must not resurrect this completed transition.
+  rm -f "$f" && sync || { tlog "cannot retire front restoration intent"; return 1; }
+}
+
+topo_teardown_all() {
+  kc delete secret -n "$NSF" -l hoss.dev/front=true --ignore-not-found >/dev/null || { tlog "cannot delete front routes"; return 1; }
+  topo_front_scale_zero || return 1
+  kc delete pod -n "$NSF" -l app=hoss-front --ignore-not-found >/dev/null || { tlog "cannot delete front pods"; return 1; }
+  wait_gone "$NSF" app=hoss-front || return 1
+  kc delete pod -n "$NSB" -l app=hoss-backend --ignore-not-found >/dev/null || { tlog "cannot delete backend pods"; return 1; }
+  wait_gone "$NSB" app=hoss-backend || return 1
+  local left
+  left=$(kc get secrets -n "$NSF" -l hoss.dev/front=true -o name) || { tlog "cannot verify front routes gone"; return 1; }
+  [ -z "$left" ] || { tlog "front routes still present"; return 1; }
+}
+
+render() {   # name uid gen > file
+  valid_ident "$1" "$2" && [[ $3 =~ ^[A-Za-z0-9-]{8,64}$ ]] || return 1
+  sed -e "s#@NAME@#$1#g" -e "s#@UID@#$2#g" -e "s#@GEN@#$3#g" "$ASSETS/backend.yaml.tmpl"
+}
+
+secret_apply() {   # ns name "label=value [label=value]" --from-file=... (rendered manifests hold secrets: scratch lives in root-only state)
+  local ns=$1 nm=$2 lab=$3; shift 3
+  local t; t=$(mktemp -d "$TOPO_STATE/.tmp-XXXXXX") || return 1
+  # shellcheck disable=SC2086  # $lab is a space-separated list of safe label=value words
+  kc create secret generic "$nm" -n "$ns" "$@" --dry-run=client -o yaml > "$t/a.yaml" && [ -s "$t/a.yaml" ] \
+    && kc label --local -f "$t/a.yaml" $lab -o yaml > "$t/b.yaml" && [ -s "$t/b.yaml" ] \
+    && kc apply -f "$t/b.yaml" >/dev/null
+  local rc=$?; rm -rf "$t"; return $rc
+}
+
+ident_field() { cat "$TOPO_STATE/ident/$1/$2"; }
+
+# Pending teardown intent = any ident/.removed-<name>.<pid> dir without a `cleaned` marker. It is created by the rename in
+# topo_remove BEFORE teardown, persists across failures/restarts, keeps the uid reserved (never reused) and is finished by every
+# add/reconcile/remove before anything can be published.
+topo_finish_pending() {
+  local d b n uid left=0 ok
+  local -a pend=()
+  for d in "$TOPO_STATE"/ident/.removed-*/; do
+    [ -d "$d" ] || continue
+    [ -e "$d/cleaned" ] || pend+=("${d%/}")
+  done
+  [ "${#pend[@]}" -gt 0 ] || return 0
+  topo_teardown_all || { tlog "pending removal teardown incomplete: nothing published"; return 1; }
+  TORN=1   # front bundle withdrawn, front + all backends verified gone: the caller must not repeat the teardown
+  if topo_rot_present && ! topo_rot_validate_all; then
+    # SSH withdrawal is verified; a rotation/revocation record that cannot be validated (garbage, foreign ledger, orphan private dir) is
+    # never interpreted or mutated here. Keep the tombstone pending and touch no intent.
+    tlog "removal withdrawn (route and backends verified gone); object cleanup and token revocation NOT completed: rotation/revocation intent pending and not recoverable"
+    return 1
+  fi
+  for d in "${pend[@]}"; do
+    b=$(basename "$d"); b=${b#.removed-}; n=${b%%.*}
+    uid=$(cat "$d/uid") && valid_ident "$n" "$uid" || { tlog "pending removal state unreadable"; left=1; continue; }
+    ok=0
+    # Production identity: the old credential (read-only, before ANY object/Secret is deleted) becomes a private proof bound to a removal
+    # record; without it nothing is deleted and the tombstone stays pending (never mint/recreate anything to satisfy removal).
+    if [ -f "$d/sa.uid" ] && [ ! -e "$d/revoked" ] && ! topo_rm_receipt_ok "$n" "$d"; then   # a bound terminal receipt = rejection already verified
+      topo_rm_prove "$n" "$d" || { tlog "old-credential proof for removed identity $n unavailable: objects kept, tombstone pending (revocation not claimed)"; left=1; continue; }
+    fi
+    if [ -f "$d/sa.uid" ] && [ -f "$d/ledger" ] && [ ! -L "$d/ledger" ] && [ -f "$d/op" ] && [ ! -L "$d/op" ]; then   # production identity: UID-precondition delete
+      topo_sweep_secrets "$(own_selector "$(cat "$d/ledger")" "$(cat "$d/op")")" || ok=1
+    else
+      kc delete secret "hjb-cred-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
+    fi
+    kc delete service "hjb-$n-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
+    kc delete pvc "hjb-home-$uid" -n "$NSB" --ignore-not-found >/dev/null || ok=1
+    kc delete pv "hjb-home-$uid" --ignore-not-found >/dev/null || ok=1
+    if [ -f "$d/sa.uid" ] && [ -e "$TOPO_STATE/pending/$n.rot" ]; then   # interrupted rotation: honor its target-epoch UID receipts BEFORE any label sweep
+      { topo_rot_load "$n" && { [ "$R_dir" != "$d" ] || topo_rot_del_target; }; } || { tlog "rotation target-epoch receipts not honored for $n"; ok=1; }
+    fi
+    if [ "$ok" -eq 0 ] && [ -f "$d/sa.uid" ]; then   # production identity: UID-aware deletion of every epoch's SA/binding (foreign/other-UID objects refuse)
+      { [ ! -L "$d/sa.uid" ] && [ -f "$d/crb.uid" ] && [ ! -L "$d/crb.uid" ] && [ -f "$d/ledger" ] \
+        && topo_delete_epoch_objs "$(cat "$d/ledger")" "$uid" "$(cat "$d/sa.uid")" "$(cat "$d/crb.uid")" "$(cat "$d/cred.epoch" 2>/dev/null || echo 1)"; } || ok=1
+    fi
+    # Removal supersedes a pending rotation of THIS identity: with every epoch's objects now deleted, the old-credential rejection must
+    # still be proven (proof or matching checkpoint) before the rotation record is disposed and the tombstone is marked cleaned.
+    if [ "$ok" -eq 0 ] && [ -e "$TOPO_STATE/pending/$n.rot" ]; then topo_rot_finish_removed "$n" "$d" || ok=1; fi
+    # Durable "rejection verified, proof/record disposed" marker BEFORE cleaned (interruption between the two recovers without a proof).
+    if [ "$ok" -eq 0 ] && [ -f "$d/sa.uid" ] && [ ! -e "$d/revoked" ]; then
+      { [ ! -e "$TOPO_STATE/pending/$n.rot" ] && [ ! -L "$TOPO_STATE/pending/$n.rot" ] && : > "$d/revoked" && sync; } || { tlog "revocation record of $n not disposed/marked"; ok=1; }
+    fi
+    if [ "$ok" -eq 0 ] && : > "$d/cleaned" && sync; then :; else tlog "identity object cleanup failed for $n"; left=1; fi
+  done
+  [ "$left" -eq 0 ]
+}
+
+# Apply ONLY the Service document of the canonical backend template (never the Pod/PV/PVC).
+topo_apply_service() {   # name uid gen
+  local t s rc
+  t=$(mktemp) || return 1
+  s=$(mktemp) || { rm -f "$t"; return 1; }
+  render "$1" "$2" "$3" > "$t" && [ -s "$t" ] \
+    && awk '/^---[ \t]*$/ {if (f) printf "%s", b; b = ""; f = 0; next} {b = b $0 "\n"; if ($0 == "kind: Service") f = 1} END {if (f) printf "%s", b}' "$t" > "$s" \
+    && [ -s "$s" ] && grep -q "^  name: hjb-$1-$2\$" "$s" && ! grep -q '^kind: Pod$' "$s" \
+    && kc apply -f "$s" >/dev/null
+  rc=$?; rm -f "$t" "$s"; return $rc
+}
+
+# Start (idempotent) one identity's backend; refuse while ANY pod of that uid exists (old generation must be verified gone first).
+topo_apply_backend() {   # name
+  local n=$1 uid gen t out
+  uid=$(ident_field "$n" uid) && gen=$(ident_field "$n" gen) || return 1
+  out=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o name) || return 1
+  if [ -n "$out" ]; then
+    local cur; cur=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o jsonpath='{.items[0].metadata.labels.hoss\.dev/generation}') || return 1
+    [ "$cur" = "$gen" ] || { tlog "old-generation pod for uid $uid still present; refusing replacement"; return 1; }
+    # Same generation: the Pod (and PV/PVC) are immutable and left alone, but the Service is reconciled from the canonical template.
+    topo_apply_service "$n" "$uid" "$gen" || { tlog "backend Service reconcile failed for $n"; return 1; }
+    return 0
+  fi
+  t=$(mktemp) || return 1
+  render "$n" "$uid" "$gen" > "$t" && [ -s "$t" ] && kc apply -f "$t" >/dev/null
+  local rc=$?; rm -f "$t"; return $rc
+}
+
+backend_ready() {   # name
+  local n=$1 uid i
+  uid=$(ident_field "$n" uid) || return 1
+  for ((i = 0; i < READY_WAIT; i++)); do
+    [ "$(kc get pod "hjb-$n-$uid" -n "$NSB" -o jsonpath='{.status.containerStatuses[0].ready}' 2>/dev/null)" = true ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Stable per-install front SSH host key: generated ONCE into root-only control state and reused for every reconcile/restart (operators
+# see the same front key across bundle changes). A present-but-unusable key fails closed; it is never silently regenerated.
+topo_front_hostkey() {
+  local k=$FRONT_DIR/hostkey t
+  mkdir -p "$FRONT_DIR" && chmod 0700 "$FRONT_DIR" || return 1
+  if [ -e "$k" ] || [ -L "$k" ]; then
+    { [ -f "$k" ] && [ ! -L "$k" ]; } || { tlog "front host key path is not a regular file; refusing"; return 1; }
+    ssh-keygen -y -P '' -f "$k" >/dev/null 2>&1 || { tlog "front host key unusable; refusing to regenerate"; return 1; }
+    return 0
+  fi
+  t=$(mktemp -d "$FRONT_DIR/.new-XXXXXX") || return 1
+  { ssh-keygen -q -t ed25519 -N '' -C hoss-front -f "$t/hostkey" && chmod 0600 "$t/hostkey" && sync \
+    && mv -T -n "$t/hostkey" "$k" && sync; } >/dev/null 2>&1 || { rm -rf "$t"; tlog "cannot create front host key"; return 1; }
+  rm -rf "$t"
+  ssh-keygen -y -P '' -f "$k" >/dev/null 2>&1 || { tlog "front host key unusable after creation"; return 1; }
+}
+
+# "<uid> <name>" for every ACTIVE identity (tombstones/staging are dot-dirs and never listed), numerically sorted. Corrupt state fails closed.
+topo_ident_list() {
+  local d n u
+  for d in "$TOPO_STATE"/ident/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    { [ ! -L "${d%/}" ] && [ -f "$d/uid" ] && [ ! -L "$d/uid" ]; } && u=$(cat "$d/uid") && valid_ident "$n" "$u" || { tlog "identity state corrupt: $n"; return 1; }
+    printf '%s %s\n' "$u" "$n"
+  done | sort -n
+  [ "${PIPESTATUS[0]}" -eq 0 ]
+}
+
+# Structural validation of the whole bundle, mirroring hoss_front_stage.parse (the consumer stays the authority). \A..\z anchors:
+# jq/Oniguruma ^ and $ are not whole-string anchors.
+topo_validate_bundle() {   # file
+  local sz
+  sz=$(wc -c < "$1") && [ "$sz" -gt 0 ] && [ "$sz" -le "$MAX_BUNDLE" ] || { tlog "bundle empty or over $MAX_BUNDLE bytes"; return 1; }
+  jq -e --arg schema "$BUNDLE_SCHEMA" '
+    def re($r): type == "string" and test($r);
+    def pem: type == "string" and length <= 4096 and test("\\A-----BEGIN OPENSSH PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END OPENSSH PRIVATE KEY-----\n?\\z");
+    (keys == ["host_key", "identities", "schema"]) and .schema == $schema and (.host_key | pem)
+    and (.identities | type == "array" and length >= 1 and length <= 8)
+    and ((.identities | map(.name) | unique | length) == (.identities | length))
+    and ((.identities | map(.uid) | unique | length) == (.identities | length))
+    and all(.identities[];
+      (keys == ["authorized_keys", "backend_host", "backend_pin", "gen", "name", "relay_key", "uid"])
+      and (.name | re("\\A[a-z]([a-z0-9-]{0,29}[a-z0-9])?\\z"))
+      and (.uid | type == "number" and . == floor and . >= 20001 and . <= 3999999999 and . != 65534)
+      and (.gen | re("\\A[A-Za-z0-9-]{8,64}\\z"))
+      and (.authorized_keys | type == "array" and length >= 1 and length <= 16 and ((unique | length) == length)
+           and all(.[]; length <= 600 and re("\\Assh-(ed25519|rsa) [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?\\z")))
+      and (.relay_key | pem)
+      and (.backend_host | re("\\A[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?\\z") and (contains("..") | not))
+      and (.backend_pin | re("\\Assh-ed25519 [A-Za-z0-9+/=]{20,200}\\z")))' "$1" >/dev/null \
+    || { tlog "bundle failed validation; nothing published"; return 1; }
+}
+
+# Build the WHOLE front snapshot (deterministic: sorted keys, identities by uid) from durable state only. Contains per-identity front
+# authorized keys, the relay PRIVATE key (front transport -> that backend only), the strict backend host pin and the front host key.
+# No backend operator token/CA, no cluster credential. Output is validated before it is returned.
+topo_build_bundle() {   # outfile
+  local out=$1 t uid n gen pin i=0
+  local -a parts=()
+  topo_front_hostkey || return 1
+  t=$(mktemp -d "$FRONT_DIR/.tmp-XXXXXX") || return 1
+  topo_ident_list > "$t/list" || { rm -rf "$t"; return 1; }
+  while read -r uid n; do
+    i=$((i+1))
+    gen=$(ident_field "$n" gen) && topo_norm_keys "$TOPO_STATE/ident/$n/authorized_keys" > "$t/ak.$i" \
+      && pin=$(awk 'NR == 1 && $1 == "ssh-ed25519" && NF >= 2 {print $1 " " $2}' "$TOPO_STATE/ident/$n/hostkey.pub") && [ -n "$pin" ] \
+      || { tlog "identity $n state incomplete or invalid; nothing published"; rm -rf "$t"; return 1; }
+    jq -n -S --arg name "$n" --argjson uid "$uid" --arg gen "$gen" --arg host "hjb-$n-$uid.$NSB.svc" --arg pin "$pin" \
+      --rawfile ak "$t/ak.$i" --rawfile relay "$TOPO_STATE/ident/$n/relay" \
+      '{name: $name, uid: $uid, gen: $gen, authorized_keys: ($ak | split("\n") | map(select(length > 0))), relay_key: $relay,
+        backend_host: $host, backend_pin: $pin}' > "$t/id.$i" || { rm -rf "$t"; return 1; }
+    parts+=("$t/id.$i")
+  done < "$t/list"
+  [ "$i" -ge 1 ] || { rm -rf "$t"; return 1; }
+  jq -s -S -c --arg schema "$BUNDLE_SCHEMA" --rawfile hk "$FRONT_DIR/hostkey" '{schema: $schema, host_key: $hk, identities: .}' "${parts[@]}" > "$t/bundle.json" \
+    && topo_validate_bundle "$t/bundle.json" && cp "$t/bundle.json" "$out" || { rm -rf "$t"; return 1; }
+  rm -rf "$t"
+}
+
+bundle_sum() { sha256sum "$1" | cut -c1-48; }   # 48 hex chars: fits a label value (<= 63)
+
+# Published state: prints "<secret>=<sum>" lines for every front-labelled Secret (empty = nothing published). API errors are failures.
+topo_published() {
+  kc get secrets -n "$NSF" -l hoss.dev/front=true -o 'jsonpath={range .items[*]}{.metadata.name}{"="}{.metadata.labels.hoss\.dev/bundle}{"\n"}{end}'
+}
+
+# The ONE front publication: whole snapshot, applied atomically as a single Secret object. Called only after the old snapshot was
+# withdrawn and the old front + all backends verified gone (or when nothing was published).
+topo_publish_bundle() {   # file sum
+  secret_apply "$NSF" "$BUNDLE_SECRET" "hoss.dev/front=true hoss.dev/bundle=$2" --from-file=bundle.json="$1" || return 1
+  [ "$(topo_published)" = "$BUNDLE_SECRET=$2" ] || { tlog "published bundle not verified"; return 1; }
+}
+
+# Reconcile desired state: finish pending removals, then (only if the snapshot changed or a retry is pending) withdraw + recycle front and
+# ALL backends, re-create backends, wait ready, and publish the new snapshot LAST. `front/dirty` is durable retry intent: written before the
+# first withdrawal of a change and cleared only after the new snapshot is published and verified. Unchanged => no teardown, no republish.
+topo_apply_all() {   # global guard first; committed pending adds are retired only after a verified publication
+  topo_guard || return 1
+  topo_apply_core || return 1
+  TORN=0   # published: any later teardown in this process must be a real, new one
+  topo_retire_adds || return 1
+  topo_retire_rots
+}
+# Every identity carrying a recorded server grant must still have >= TTL_MIN of remaining validity and an unregressed clock. Seam identities
+# (no cred.state) are unaffected. Any unreadable state fails closed.
+topo_creds_publishable() {   # names...
+  local n cs ex iss m
+  for n in "$@"; do
+    cs=$TOPO_STATE/ident/$n/cred.state
+    # re-classify at THIS last check: only a confirmed fixture (explicit marker, no cred.state) is skipped; lost/ambiguous production state fails
+    m=$(topo_ident_mode "$TOPO_STATE/ident/$n") || { tlog "identity $n: neither production credential state nor an explicit fixture marker at the final check; nothing published"; return 1; }
+    [ "$m" = prod ] || continue
+    { [ -f "$cs" ] && [ ! -L "$cs" ] && ex=$(pend_get "$cs" server_expiry_wall) && iss=$(pend_get "$cs" issued_wall) \
+      && [[ $ex =~ ^[0-9]+$ ]] && [[ $iss =~ ^[0-9]+$ ]]; } || { tlog "credential state of $n unreadable"; return 1; }
+    topo_remaining_ok "$ex" "$iss" || { tlog "credential of $n: validity insufficient for publication"; return 1; }
+  done
+}
+# Explicit identity kind. A production identity has a regular cred.state and NO fixture marker; a fixture-seam identity has the
+# `fixture` marker (written only by topo_add) and no cred.state. Anything else (missing/unreadable state, both, symlinks) is neither:
+# missing production state NEVER implies a fixture. Prints prod|fixture.
+topo_ident_mode() {   # identdir
+  local cs=$1/cred.state fx=$1/fixture
+  if [ -e "$cs" ] || [ -L "$cs" ]; then
+    { [ -f "$cs" ] && [ ! -L "$cs" ] && [ ! -e "$fx" ] && [ ! -L "$fx" ]; } || return 1
+    echo prod; return 0
+  fi
+  { [ -f "$fx" ] && [ ! -L "$fx" ]; } || return 1
+  echo fixture
+}
+
+# Delivered-credential gate (plan §4.5), run in the SHARED publication path after readiness for EVERY production identity of the snapshot
+# (add, seed, rotation, recovery, republication after an unrelated change). It checks the credential Secret as DELIVERED to the backend
+# (hjb-cred-<uid>), not the mint scratch: exact ownership labels, token/CA readable and well-formed, delivered CA == trusted cluster CA,
+# then through a private tokenFile kubeconfig (never argv): the expected epoch-qualified ServiceAccount username and an own Ready node read.
+# Missing, inconsistent, unreadable or inconclusive evidence refuses. $1 = root-private scratch dir (caller removes it); $2 = identity name.
+topo_deliver_check() {   # scratch name
+  local s=$1 n=$2 d=$TOPO_STATE/ident/$2 uid led op ep want lab b64 who ok=0 ph=state
+  uid=$(cat "$d/uid" 2>/dev/null) && led=$(cat "$d/ledger" 2>/dev/null) && op=$(cat "$d/op" 2>/dev/null) && ep=$(topo_rot_cur_epoch "$d") \
+    && [[ $uid =~ ^[1-9][0-9]{4,9}$ ]] && [[ $led =~ ^[0-9a-f]{32}$ ]] && [[ $op =~ ^[0-9a-f]{24}$ ]] || { tlog "delivered credential of $n: phase=$ph identity state unreadable; nothing published"; return 1; }
+  want="system:serviceaccount:$NSB:op-$uid-e$ep"
+  ph=secret   # ONE read of the delivered Secret: ownership, token and CA come from the same snapshot (no credential on argv or in logs)
+  vcap_begin "$s"   # ONE elapsed window for this identity's whole delivered check (Secret read, token/CA, identity, node read)
+  b64=$(vcap_call kc get secret "hjb-cred-$uid" -n "$NSB" -o json) && [ -n "$b64" ] \
+    && jq -e --arg l "$led" --arg o "$op" '.kind == "Secret" and (.metadata.labels["hoss.dev/ledger"] == $l) and (.metadata.labels["hoss.dev/op"] == $o)' <<<"$b64" >/dev/null 2>&1 \
+    || { tlog "delivered credential of $n: phase=$ph Secret absent, unreadable or not owned by this identity; nothing published"; return 1; }
+  ph=token
+  jq -j '.data.token // empty' <<<"$b64" 2>/dev/null | base64 -d > "$s/token" 2>/dev/null \
+    && chmod 0600 "$s/token" && [ -s "$s/token" ] && [ "$(wc -c < "$s/token")" -le 8192 ] && grep -Eq '^[A-Za-z0-9._~+/=-]{20,8192}$' "$s/token" \
+    || { b64=; tlog "delivered credential of $n: phase=$ph token missing or malformed; nothing published"; return 1; }
+  ph=ca
+  jq -j '.data["ca.crt"] // empty' <<<"$b64" 2>/dev/null | base64 -d > "$s/dca.crt" 2>/dev/null && [ -s "$s/dca.crt" ] && cmp -s "$s/dca.crt" "$s/ca.crt" \
+    || { b64=; tlog "delivered credential of $n: phase=$ph delivered CA missing or differs from the trusted cluster CA; nothing published"; return 1; }
+  b64=
+  printf 'apiVersion: v1\nkind: Config\nclusters:\n- name: hoss\n  cluster:\n    server: %s\n    certificate-authority: %s\nusers:\n- name: op\n  user:\n    tokenFile: %s\ncontexts:\n- name: hoss\n  context:\n    cluster: hoss\n    user: op\ncurrent-context: hoss\n' \
+    "$API_SERVER" "$s/ca.crt" "$s/token" > "$s/deliver.kubeconfig" && chmod 0600 "$s/deliver.kubeconfig" || return 1
+  UKC=$s/deliver.kubeconfig
+  ph=identity
+  while :; do
+    who=$(vcap_call uc auth whoami -o 'jsonpath={.status.userInfo.username}') || who=
+    if [ -n "$who" ] && [ "$who" != "$want" ]; then tlog "delivered credential of $n: phase=$ph authenticates as the wrong identity; nothing published"; return 1; fi
+    if [ "$who" = "$want" ] && vcap_call uc get nodes --no-headers | grep -Eq '[[:space:]]Ready([,[:space:]]|$)'; then ok=1; break; fi
+    vcap_more || break
+    vcap_sleep
+  done
+  [ "$ok" = 1 ] || { tlog "delivered credential of $n: phase=identity/node-read not confirmed within ${VALIDATE_WAIT}s; nothing published"; return 1; }
+}
+# every production identity, ONE trusted CA fetch, scratch removed on every path (token/kubeconfig never outlive each identity's check)
+topo_deliver_gate() {   # scratch names...
+  local s=$1 n m ca rc=0 anyprod=0; shift
+  for n in "$@"; do
+    m=$(topo_ident_mode "$TOPO_STATE/ident/$n") || { tlog "identity $n: neither production credential state nor an explicit fixture marker; nothing published"; return 1; }
+    [ "$m" != prod ] || anyprod=1
+  done
+  [ "$anyprod" = 1 ] || return 0   # fixture-only snapshot: no delivered credential to check
+  vcap_begin "$s"
+  while :; do
+    ca=$(vcap_call kc get configmap kube-root-ca.crt -n "$NSB" -o 'jsonpath={.data.ca\.crt}') || ca=
+    [ -n "$ca" ] && break
+    vcap_more || break
+    vcap_sleep
+  done
+  { [ -n "$ca" ] && [ "${#ca}" -le 16384 ] && grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$ca" && ! grep -q 'PRIVATE KEY' <<<"$ca"; } \
+    || { tlog "trusted cluster CA unavailable or malformed; nothing published"; return 1; }
+  printf '%s\n' "$ca" > "$s/ca.crt" || return 1
+  for n in "$@"; do
+    m=$(topo_ident_mode "$TOPO_STATE/ident/$n") || { rc=1; tlog "identity $n: state changed during validation; nothing published"; break; }
+    [ "$m" = prod ] || continue
+    topo_deliver_check "$s" "$n" || rc=1
+    rm -f "$s/token" "$s/dca.crt" "$s/deliver.kubeconfig"
+    [ "$rc" -eq 0 ] || break
+  done
+  rm -f "$s/token" "$s/dca.crt" "$s/deliver.kubeconfig" "$s/ca.crt"
+  return $rc
+}
+
+topo_apply_core() {
+  local d n fail=0 t sum cur chg=0 df=$FRONT_DIR/dirty
+  local -a names=()
+  topo_finish_pending || return 1   # normally a no-op: the guard already finished withdrawals (TORN is set by it)
+  mkdir -p "$FRONT_DIR" && chmod 0700 "$FRONT_DIR" || return 1
+  rm -rf "$TOPO_STATE"/.tmp-* "$FRONT_DIR"/.tmp-* "$FRONT_DIR"/.new-* 2>/dev/null  # stale scratch from an interrupted run (the lock is held)
+  for d in "$TOPO_STATE"/ident/*/; do [ -d "$d" ] || continue; names+=("$(basename "$d")"); done
+  [ "${#names[@]}" -le "$MAX_IDENTITIES" ] || { tlog "more than $MAX_IDENTITIES identities"; return 1; }
+  # Fail safe on credential expiry (no refresh exists in this slice): an identity whose recorded server expiry has passed (or whose
+  # cred.state is unreadable) is never (re)published as Ready. Seam identities carry no cred.state and are not affected.
+  local cs ex now m
+  for n in "${names[@]}"; do
+    cs=$TOPO_STATE/ident/$n/cred.state
+    m=$(topo_ident_mode "$TOPO_STATE/ident/$n") || { tlog "identity $n has neither production credential state nor an explicit fixture marker; nothing published"; return 1; }
+    [ "$m" = prod ] || continue
+    { [ -f "$cs" ] && [ ! -L "$cs" ] && ex=$(pend_get "$cs" server_expiry_wall) && [[ $ex =~ ^[0-9]+$ ]] && now=$(topo_now) && [[ $now =~ ^[0-9]+$ ]]; } \
+      || { tlog "credential state of $n unreadable; nothing published"; return 1; }
+    [ "$ex" -gt "$now" ] || { tlog "credential of $n expired at epoch $ex; nothing published (run: rotate $n)"; return 1; }
+  done
+  cur=$(topo_published) || { tlog "cannot read the published front bundle; nothing changed"; return 1; }
+  if [ "${#names[@]}" -eq 0 ]; then   # zero identities: no admission and no (invalid, empty) bundle
+    if [ -n "$cur" ] || [ -e "$df" ]; then
+      { : > "$df" && sync; } || return 1
+      [ "$TORN" = 1 ] || topo_teardown_all || return 1
+    fi
+    rm -f "$df"; return 0
+  fi
+  t=$(mktemp -d "$FRONT_DIR/.tmp-XXXXXX") || return 1
+  topo_build_bundle "$t/bundle.json" || { rm -rf "$t"; tlog "bundle build failed: nothing published"; return 1; }
+  sum=$(bundle_sum "$t/bundle.json") || { rm -rf "$t"; return 1; }
+  if [ "$cur" != "$BUNDLE_SECRET=$sum" ] || [ -e "$df" ]; then
+    chg=1
+    { : > "$df" && sync; } || { rm -rf "$t"; tlog "cannot persist retry intent"; return 1; }
+    if [ "$TORN" != 1 ]; then topo_teardown_all || { rm -rf "$t"; tlog "withdrawal incomplete: nothing published; retry pending"; return 1; }; fi
+  fi
+  for n in "${names[@]}"; do topo_apply_backend "$n" || { tlog "backend apply failed for $n"; fail=$((fail+1)); }; done
+  [ "$fail" -eq 0 ] || { rm -rf "$t"; tlog "backend apply phase failed: nothing published"; return 1; }
+  for n in "${names[@]}"; do backend_ready "$n" || { tlog "backend $n not ready"; fail=$((fail+1)); }; done
+  [ "$fail" -eq 0 ] || { rm -rf "$t"; tlog "backends not ready: nothing published"; return 1; }
+  if [ "$chg" -eq 1 ]; then
+    # Readiness waits are sequential and can take minutes: recheck the server-issued validity (and clock regression) IMMEDIATELY before any
+    # publication/restoration. Failure leaves the front withdrawn (fail closed, retry intent kept); no rotation exists to repair it.
+    # Delivered-credential gate for every production identity (§4.5), then the final all-identity validity check immediately before publication.
+    mkdir -m 0700 "$t/dlv" || { rm -rf "$t"; return 1; }
+    topo_deliver_gate "$t/dlv" "${names[@]}" || { rm -rf "$t"; tlog "delivered-credential gate failed: nothing published or restored; retry pending"; return 1; }
+    topo_creds_publishable "${names[@]}" || { rm -rf "$t"; tlog "credential validity insufficient after readiness: nothing published; retry pending"; return 1; }
+    topo_publish_bundle "$t/bundle.json" "$sum" || { rm -rf "$t"; tlog "bundle publication failed; retry pending"; return 1; }
+    topo_front_restore || { rm -rf "$t"; tlog "front replicas not restored; retry pending"; return 1; }
+    { rm -f "$df" && sync; } || { rm -rf "$t"; return 1; }
+  fi
+  rm -rf "$t"
+}
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# #83 slice 1A: versioned ledger, monotonic UID allocation, pending-add journal, recovery. See docs/appliance/JUMPBOX-INSTALLATION-PLAN.md
+# §2, §3.0, §3.1. Rotation (slice 1C, below) is driven by the global guard; an unusable rotation record or orphan private rotation state
+# makes the guard fail closed. NOT implemented here (later slices): seed producer, global pass watchdog, installer activation. The `add` UID argument is a TEMPORARY
+# compatibility seam: a numeric UID is an explicit caller-chosen value (still refused when reserved anywhere); `auto` lets the controller
+# allocate max(counter, highest reservation+1). The Secret here is still built from caller-supplied token/CA files.
+# ---------------------------------------------------------------------------------------------------------------------------------
+LEDGER_VERSION=per-identity/v1
+rand_hex() {   # nbytes
+  if [ -r /proc/sys/kernel/random/uuid ]; then tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-"$(($1 * 2))"
+  else od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; fi
+}
+
+# durable atomic file write: temp in the same dir, barrier, rename, barrier. Content from stdin.
+durable_write() {   # path
+  local p=$1 t; t="$p.tmp.$$"
+  { cat > "$t" && sync && mv -f "$t" "$p" && sync; } || { rm -f "$t"; return 1; }
+}
+
+topo_ledger_id() { cat "$TOPO_STATE/ledger.id"; }
+
+# Create (fresh state only) or validate the versioned ledger. Unversioned legacy state, a bad version or a bad id => refuse (return 1).
+topo_ledger_init() {
+  local v id e
+  mkdir -p "$TOPO_STATE" && chmod 0700 "$TOPO_STATE" || return 1
+  if [ -e "$TOPO_STATE/ledger.version" ] || [ -L "$TOPO_STATE/ledger.version" ]; then
+    { [ -f "$TOPO_STATE/ledger.version" ] && [ ! -L "$TOPO_STATE/ledger.version" ]; } && v=$(cat "$TOPO_STATE/ledger.version") || { tlog "ledger version unreadable; refusing"; return 1; }
+    [ "$v" = "$LEDGER_VERSION" ] || { tlog "unknown ledger version; refusing"; return 1; }
+    { [ -f "$TOPO_STATE/ledger.id" ] && [ ! -L "$TOPO_STATE/ledger.id" ]; } && id=$(cat "$TOPO_STATE/ledger.id") && [[ $id =~ ^[0-9a-f]{32}$ ]] \
+      || { tlog "ledger id missing or corrupt; refusing"; return 1; }
+    mkdir -p "$TOPO_STATE/ident" "$TOPO_STATE/pending" "$TOPO_STATE/aborted" && chmod 0700 "$TOPO_STATE/ident" "$TOPO_STATE/pending" "$TOPO_STATE/aborted" || return 1
+    return 0
+  fi
+  # no version: only a state with NO ledger-relevant content may be initialised; anything else is legacy/unknown and is never adopted
+  for e in ident next-uid pending aborted ledger.id; do
+    if [ -e "$TOPO_STATE/$e" ] || [ -L "$TOPO_STATE/$e" ]; then
+      if [ "$e" = ident ] && [ -d "$TOPO_STATE/ident" ] && [ ! -L "$TOPO_STATE/ident" ] && [ -z "$(ls -A "$TOPO_STATE/ident")" ]; then continue; fi
+      tlog "unversioned/legacy topology state found ($e); refusing to adopt it"; return 1
+    fi
+  done
+  id=$(rand_hex 16) && [ "${#id}" -eq 32 ] || return 1
+  mkdir -p "$TOPO_STATE/ident" "$TOPO_STATE/pending" "$TOPO_STATE/aborted" && chmod 0700 "$TOPO_STATE/ident" "$TOPO_STATE/pending" "$TOPO_STATE/aborted" || return 1
+  # id first, version LAST: a crash in between leaves "unversioned + ledger.id" => refused, never half-trusted
+  printf '%s\n' "$id" | durable_write "$TOPO_STATE/ledger.id" && printf '%s\n' "$LEDGER_VERSION" | durable_write "$TOPO_STATE/ledger.version" || return 1
+}
+
+# Full ledger validation + highest UID. Every record in ident/* (active), .removed-* tombstones, aborted/*, pending/*.add must be readable,
+# well formed and bound to THIS ledger id with a valid operation id; nothing unknown is tolerated (no repair/adoption). Prints the highest
+# UID (0 when none). Per UID the ONLY legitimate overlap is ONE pending add plus ONE other record of the SAME operation and name
+# (committed identity, removal tombstone, or aborted marker: the crash windows rename-before-phase-ack, removal-absorption and
+# aborted-persisted-before-intent-disposal). Any other repeat (two pendings, two non-pending records, different op or name) is two
+# DISTINCT operations sharing a UID => refuse. .new-* staging is covered by its pending record.
+# return 0 ok, 2 unusable (refuse)
+topo_reserved_max() {
+  local d b v max=0 f n o l g led kind
+  local -A skind=() sop=() sname=()
+  led=$(topo_ledger_id) && [[ $led =~ ^[0-9a-f]{32}$ ]] || { tlog "ledger id unreadable; refusing"; return 2; }
+  _reg() {   # uid kind op name : record one reservation; 0 ok, 1 conflict
+    local u=$1 k=$2 op=$3 nm=$4
+    if [ -z "${skind[$u]:-}" ]; then skind[$u]=$k; sop[$u]=$op; sname[$u]=$nm; return 0; fi
+    { [ "${skind[$u]}" != both ] && { [ "${skind[$u]}" = pending ] || [ "$k" = pending ]; } && [ "${skind[$u]}" != "$k" ] \
+      && [ "${sop[$u]}" = "$op" ] && [ "${sname[$u]}" = "$nm" ]; } || return 1
+    skind[$u]=both
+  }
+  for d in "$TOPO_STATE"/ident/* "$TOPO_STATE"/ident/.[!.]*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    b=$(basename "$d")
+    case "$b" in .new-*) continue;; esac
+    { [ -d "$d" ] && [ ! -L "$d" ]; } || { tlog "unexpected non-directory in identity state: $b"; return 2; }
+    case "$b" in
+      .removed-*) kind=tomb; n=${b#.removed-}; n=${n%%.*};;
+      .*) tlog "unknown record in identity state: $b; refusing"; return 2;;
+      *) kind=active; n=$b;;
+    esac
+    { [[ $n =~ $NAME_RE ]] && ! [[ $n =~ $RESERVED_RE ]]; } || { tlog "identity state name invalid: $b"; return 2; }
+    [ -f "$d/uid" ] && [ ! -L "$d/uid" ] && v=$(cat "$d/uid") || { tlog "identity state unreadable: $b"; return 2; }
+    [[ $v =~ ^[1-9][0-9]{4,9}$ ]] || { tlog "identity state corrupt: $b"; return 2; }
+    { [ -f "$d/op" ] && [ ! -L "$d/op" ] && o=$(cat "$d/op") && [[ $o =~ ^[0-9a-f]{24}$ ]] \
+      && [ -f "$d/ledger" ] && [ ! -L "$d/ledger" ] && l=$(cat "$d/ledger") && [ "$l" = "$led" ]; } \
+      || { tlog "identity state $b lacks a valid operation/ledger marker; refusing"; return 2; }
+    if [ -e "$d/absorbed-add" ]; then
+      { [ -f "$d/absorbed-add" ] && [ ! -L "$d/absorbed-add" ] && [ "$(pend_get "$d/absorbed-add" op 2>/dev/null)" = "$o" ] \
+        && [ "$(pend_get "$d/absorbed-add" uid 2>/dev/null)" = "$v" ]; } || { tlog "absorbed add record of $b inconsistent; refusing"; return 2; }
+    fi
+    _reg "$v" "$kind" "$o" "$n" || { tlog "duplicate uid $v across conflicting ledger records ($b); refusing"; return 2; }
+    [ "$v" -le "$max" ] || max=$v
+  done
+  for f in "$TOPO_STATE"/aborted/*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    b=$(basename "$f")
+    { [ -f "$f" ] && [ ! -L "$f" ] && [[ $b =~ ^[1-9][0-9]{4,9}$ ]]; } || { tlog "aborted record corrupt: $b"; return 2; }
+    { l=$(pend_get "$f" ledger) && o=$(pend_get "$f" op) && n=$(pend_get "$f" name) && [ "$l" = "$led" ] && [[ $o =~ ^[0-9a-f]{24}$ ]] \
+      && [[ $n =~ $NAME_RE ]]; } || { tlog "aborted record $b body invalid or from another ledger; refusing"; return 2; }
+    _reg "$b" aborted "$o" "$n" || { tlog "duplicate uid $b across conflicting ledger records (aborted); refusing"; return 2; }
+    [ "$b" -le "$max" ] || max=$b
+  done
+  for f in "$TOPO_STATE"/pending/*.add; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    b=$(basename "$f")
+    { [ -f "$f" ] && [ ! -L "$f" ] && n=$(pend_get "$f" name) && v=$(pend_get "$f" uid) && o=$(pend_get "$f" op) && l=$(pend_get "$f" ledger) \
+      && g=$(pend_get "$f" gen) && [ "$b" = "$n.add" ] && [[ $n =~ $NAME_RE ]] && [[ $v =~ ^[1-9][0-9]{4,9}$ ]] && [[ $o =~ ^[0-9a-f]{24}$ ]] \
+      && [[ $g =~ ^[0-9a-f]{24}$ ]] && [[ $(pend_get "$f" keysha) =~ ^[0-9a-f]{64}$ ]] && [[ $(pend_get "$f" phase) =~ ^A[0-9]$ ]]; } \
+      || { tlog "pending record unreadable or corrupt: $b"; return 2; }
+    [ "$l" = "$led" ] || { tlog "pending add $b belongs to another ledger; refusing"; return 2; }
+    if grep -q '^seed_src=' "$f"; then   # seed provenance, when present, must name exactly this identity
+      [ "$(pend_get "$f" seed_src 2>/dev/null)" = "$n" ] || { tlog "pending add $b has inconsistent seed provenance; refusing"; return 2; }
+    fi
+    _reg "$v" pending "$o" "$n" || { tlog "duplicate uid $v across conflicting ledger records (identity conflicts with another operation: $b); refusing"; return 2; }
+    [ "$v" -le "$max" ] || max=$v
+  done
+  printf '%s\n' "$max"
+}
+
+# the single validation barrier (used by the guard): any unusable record refuses
+topo_ledger_validate() { topo_reserved_max >/dev/null || return 1; }
+
+pend_get() {   # file key  -> value of key=value line (exactly one)
+  local n; n=$(grep -c "^$2=" "$1") || return 1
+  [ "$n" = 1 ] || return 1
+  sed -n "s/^$2=//p" "$1"
+}
+
+# next allocatable uid = max(valid counter, highest reservation + 1, 20001). A missing/corrupt counter is repaired upward from the
+# (fully readable) ledger; a valid counter is never lowered. Prints the value; return 1 refuse.
+topo_next_uid() {
+  local m c=0 raw nx
+  m=$(topo_reserved_max) || return 1
+  if [ -e "$TOPO_STATE/next-uid" ] || [ -L "$TOPO_STATE/next-uid" ]; then
+    { [ -f "$TOPO_STATE/next-uid" ] && [ ! -L "$TOPO_STATE/next-uid" ]; } && raw=$(cat "$TOPO_STATE/next-uid") 2>/dev/null || raw=bad
+    if [[ $raw =~ ^[1-9][0-9]{4,9}$ ]]; then c=$raw; else tlog "uid counter corrupt: repairing from the ledger"; c=0; fi
+  fi
+  nx=$((m + 1)); [ "$c" -le "$nx" ] || nx=$c
+  [ "$nx" -ge 20001 ] || nx=20001
+  [ "$nx" -ne 65534 ] || nx=65535   # reserved (nobody): valid_ident refuses it, so never offer it; the counter then advances past it
+  [ "$nx" -le 3999999999 ] || { tlog "uid space exhausted; refusing (never wraps or reuses)"; return 1; }
+  printf '%s\n' "$nx"
+}
+
+# A uid is reserved by ANY ledger record (active, .removed-*, aborted, pending). 0 = free, 1 = reserved, 2 = state unusable (refuse).
+topo_uid_reserved() {   # uid
+  local d v b f
+  topo_reserved_max >/dev/null || return 2   # full validation first: an invalid ledger is never consulted piecemeal
+  for d in "$TOPO_STATE"/ident/* "$TOPO_STATE"/ident/.[!.]*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    b=$(basename "$d")
+    case "$b" in .new-*) continue;; esac
+    { [ -d "$d" ] && [ ! -L "$d" ]; } || { tlog "unexpected non-directory in identity state: $b"; return 2; }
+    [ -f "$d/uid" ] && [ ! -L "$d/uid" ] && v=$(cat "$d/uid") || { tlog "identity state unreadable: $b"; return 2; }
+    [[ $v =~ ^[1-9][0-9]{4,9}$ ]] || { tlog "identity state corrupt: $b"; return 2; }
+    [ "$v" != "$1" ] || return 1
+  done
+  [ -e "$TOPO_STATE/aborted/$1" ] && return 1
+  for f in "$TOPO_STATE"/pending/*.add; do
+    [ -e "$f" ] || continue
+    v=$(pend_get "$f" uid) || { tlog "pending record unreadable"; return 2; }
+    [ "$v" != "$1" ] || return 1
+  done
+  topo_reserved_max >/dev/null || return 2
+  return 0
+}
+
+# durable counter advance to > uid; never lowers a valid counter
+topo_counter_advance() {   # uid
+  local nx; nx=$(topo_next_uid) || return 1
+  [ "$nx" -gt "$1" ] || nx=$(($1 + 1))
+  printf '%s\n' "$nx" | durable_write "$TOPO_STATE/next-uid"
+}
+
+# pending record: key=value, rewritten atomically. fields: ledger op name uid gen keysha phase
+#   Producer extras (mode epoch sa crb sa_uid crb_uid) are nonsecret key=value lines: carried over from the existing record on every phase
+#   rewrite, or set from $PEND_EXTRA (newline separated) when the record is first written.
+pend_write() {   # name ledger op uid gen keysha phase
+  local f=$TOPO_STATE/pending/$1.add ex=${PEND_EXTRA:-}
+  if [ -z "$ex" ] && [ -f "$f" ]; then ex=$(grep -E '^(mode|epoch|sa|crb|sa_uid|crb_uid|seed_src)=' "$f" || true); fi
+  { printf 'ledger=%s\nop=%s\nname=%s\nuid=%s\ngen=%s\nkeysha=%s\nphase=%s\n' "$2" "$3" "$1" "$4" "$5" "$6" "$7"
+    [ -z "$ex" ] || printf '%s\n' "$ex"; } | durable_write "$f"
+}
+# durable single-key update of a pending record (adds or replaces key)
+pend_extra() {   # name key value
+  local f=$TOPO_STATE/pending/$1.add
+  [[ $2 =~ ^(sa_uid|crb_uid)$ ]] && [[ $3 =~ ^[0-9a-f-]{8,64}$ ]] || return 1
+  { grep -v "^$2=" "$f" || true; printf '%s=%s\n' "$2" "$3"; } | durable_write "$f"
+}
+
+# exact ownership labels on every cluster object the add creates before commit
+own_labels() { printf 'hoss.dev/ledger=%s hoss.dev/op=%s' "$1" "$2"; }
+own_selector() { printf 'hoss.dev/ledger=%s,hoss.dev/op=%s' "$1" "$2"; }
+
+# A pre-existing predictable Secret is acceptable only when it carries exactly this ledger+operation. Unknown API outcome => refuse.
+topo_secret_provenance() {   # uid ledger op : 0 absent-or-ours, 1 foreign/unknown
+  local lab
+  if ! lab=$(kc get secret "hjb-cred-$1" -n "$NSB" --ignore-not-found -o 'jsonpath={.metadata.labels.hoss\.dev/ledger}/{.metadata.labels.hoss\.dev/op}'); then
+    tlog "cannot query Secret hjb-cred-$1 (outcome unknown); refusing"; return 1
+  fi
+  [ -z "$lab" ] || [ "$lab" = "$2/$3" ] || { tlog "Secret hjb-cred-$1 exists with other ownership; refusing to touch it"; return 1; }
+}
+
+# Delete ONLY objects bearing this exact ledger+operation labels (selector delete; kubectl has no UID precondition flag), then verify
+# none remain. Any API error => not verified (keep intent).
+topo_cleanup_owned() {   # ledger op uid [mode [sa_uid crb_uid]]
+  local sel out; sel=$(own_selector "$1" "$2")
+  if [ "${4:-}" = prod ]; then
+    topo_sweep_secrets "$sel" || return 1     # production: API-enforced UID-precondition deletes (retain intent on conflict)
+  else
+    kc delete secret -n "$NSB" -l "$sel" --ignore-not-found >/dev/null || { tlog "cannot delete owned Secret (outcome unknown)"; return 1; }
+    out=$(kc get secrets -n "$NSB" -l "$sel" -o name) || { tlog "cannot verify owned Secret absent"; return 1; }
+    [ -z "$out" ] || { tlog "owned Secret still present"; return 1; }
+  fi
+  if [ "${4:-}" = prod ]; then topo_cleanup_prod_objs "$1" "$2" "$3" "${5:-}" "${6:-}" || return 1; fi
+  out=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$3" -o name) || { tlog "cannot verify no pod for uid $3"; return 1; }
+  [ -z "$out" ] || { tlog "unexpected pod for uncommitted uid $3; refusing to abandon it"; return 1; }
+}
+
+# tombstone (dir) of THIS operation, if any: prints its path
+topo_tombstone_for_op() {   # name op
+  local d
+  for d in "$TOPO_STATE"/ident/.removed-"$1".*; do
+    [ -d "$d" ] && [ -f "$d/op" ] && [ "$(cat "$d/op")" = "$2" ] && { printf '%s\n' "$d"; return 0; }
+  done
+  return 1
+}
+
+# Removal wins: durably absorb a matching pending add (any phase, incl. committed with incomplete publication) into the tombstone.
+topo_absorb_add() {   # name tombstone
+  local f=$TOPO_STATE/pending/$1.add
+  [ -e "$f" ] || return 0
+  { mv -T -n "$f" "$2/absorbed-add" && [ ! -e "$f" ] && sync; } || { tlog "cannot absorb pending add into removal"; return 1; }
+}
+
+# Resolve every pending add BEFORE anything publishes (guard step 2). Order per record: removal wins; committed match => barrier + keep
+# (retired after publication verified); conflicting identity => refuse; else verified precommit rollback -> aborted/<uid> -> dispose.
+topo_recover_adds() {
+  local f n uid op led gen phase t id idop iduid rc=0
+  for f in "$TOPO_STATE"/pending/*.add; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    { [ -f "$f" ] && [ ! -L "$f" ]; } && n=$(pend_get "$f" name) && uid=$(pend_get "$f" uid) && op=$(pend_get "$f" op) && led=$(pend_get "$f" ledger) \
+      && gen=$(pend_get "$f" gen) && phase=$(pend_get "$f" phase) && [ "$(basename "$f")" = "$n.add" ] \
+      && valid_ident "$n" "$uid" && [[ $op =~ ^[0-9a-f]{24}$ ]] && [[ $phase =~ ^A[0-9]$ ]] || { tlog "pending add record corrupt: $(basename "$f"); refusing"; return 1; }
+    [ "$led" = "$(topo_ledger_id)" ] || { tlog "pending add belongs to another ledger; refusing"; return 1; }
+    if t=$(topo_tombstone_for_op "$n" "$op"); then
+      tlog "removal supersedes pending add for $n"; topo_absorb_add "$n" "$t" || return 1; continue
+    fi
+    id=$TOPO_STATE/ident/$n
+    if [ -e "$id" ] || [ -L "$id" ]; then
+      { [ -d "$id" ] && [ ! -L "$id" ] && [ -f "$id/op" ] && [ -f "$id/uid" ]; } && idop=$(cat "$id/op") && iduid=$(cat "$id/uid") || { tlog "identity $n unreadable; refusing"; return 1; }
+      if [ "$idop" = "$op" ] && [ "$iduid" = "$uid" ] && [ "$(cat "$id/gen" 2>/dev/null)" = "$gen" ] && [ "$(cat "$id/ledger" 2>/dev/null)" = "$led" ]; then
+        # actual rename commit wins a lost phase acknowledgement; a failed barrier is retried and MUST succeed before admission/publication
+        sync || { tlog "commit persistence barrier failed for $n; not admitting"; return 1; }
+        if [ "$phase" != A6 ]; then pend_write "$n" "$led" "$op" "$uid" "$gen" "$(pend_get "$f" keysha)" A6 || return 1; fi
+        continue
+      fi
+      tlog "identity $n conflicts with pending add (different operation/uid); refusing (never rolled back)"; return 1
+    fi
+    # precommit: no committed match
+    topo_cleanup_owned "$led" "$op" "$uid" "$(pend_get "$f" mode 2>/dev/null || true)" "$(pend_get "$f" sa_uid 2>/dev/null || true)" \
+      "$(pend_get "$f" crb_uid 2>/dev/null || true)" || { tlog "rollback of $n unverified; intent retained, nothing published"; return 1; }
+    { printf 'ledger=%s\nop=%s\nname=%s\n' "$led" "$op" "$n" | durable_write "$TOPO_STATE/aborted/$uid"; } || { tlog "cannot persist aborted reservation"; return 1; }
+    for t in "$TOPO_STATE"/ident/.new-*; do
+      [ -d "$t" ] && [ -f "$t/op" ] && [ "$(cat "$t/op")" = "$op" ] && rm -rf "$t"
+    done
+    { rm -f "$f" && sync; } || { tlog "cannot dispose pending record"; return 1; }
+    tlog "rolled back uncommitted add of $n (uid $uid stays reserved)"
+  done
+  return $rc
+}
+
+# after a verified publication, committed pending adds are complete (A8)
+topo_retire_adds() {
+  local f n op id
+  for f in "$TOPO_STATE"/pending/*.add; do
+    [ -e "$f" ] || continue
+    n=$(pend_get "$f" name) && op=$(pend_get "$f" op) || return 1
+    id=$TOPO_STATE/ident/$n
+    [ -f "$id/op" ] && [ "$(cat "$id/op")" = "$op" ] || continue
+    { rm -f "$f" && sync; } || { tlog "cannot retire pending add for $n"; return 1; }
+  done
+}
+
+# Interrupted durable_write leftovers (controller-owned `<dest>.tmp.<pid>`, created and renamed under the held lock): removed BEFORE the
+# full-ledger scan so they are never mistaken for authoritative reservations. Scope is exactly the known generated names; the
+# authoritative destination and any pending intent are untouched, and anything else (unknown names, non-regular files) is NOT purged and
+# stays subject to validation (refused).
+topo_clean_atomic_tmp() {
+  local f b
+  local sc_re='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?\.tmp\.[0-9]+$'
+  local ab_re='^[1-9][0-9]{4,9}\.tmp\.[0-9]+$' pe_re='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?\.(add|rot)\.tmp\.[0-9]+$' nu_re='^next-uid\.tmp\.[0-9]+$'
+  for f in "$TOPO_STATE"/aborted/*.tmp.* "$TOPO_STATE"/pending/*.add.tmp.* "$TOPO_STATE"/pending/*.rot.tmp.* "$TOPO_STATE"/next-uid.tmp.* \
+           "$TOPO_STATE"/pending-private/*/*.tmp.* "$TOPO_STATE"/ident/*/*.tmp.* "$TOPO_STATE"/seed.consumed/*.tmp.*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    b=$(basename "$f")
+    case "$f" in
+      "$TOPO_STATE"/aborted/*) [[ $b =~ $ab_re ]] || continue;;
+      "$TOPO_STATE"/seed.consumed/*) [[ $b =~ $sc_re ]] || continue;;
+      "$TOPO_STATE"/pending/*) [[ $b =~ $pe_re ]] || continue;;
+      "$TOPO_STATE"/pending-private/*) [[ $b =~ ^(revoked\.ckpt|old-epoch\.token)\.tmp\.[0-9]+$ ]] || continue;;
+      "$TOPO_STATE"/ident/*) [[ $b =~ ^(cred\.state|cred\.epoch|sa\.uid|crb\.uid)\.tmp\.[0-9]+$ ]] || continue;;
+      *) [[ $b =~ $nu_re ]] || continue;;
+    esac
+    { [ -f "$f" ] && [ ! -L "$f" ]; } || { tlog "atomic-write temporary $b is not a regular file; refusing"; return 1; }
+    rm -f "$f" || { tlog "cannot remove interrupted atomic-write temporary $b"; return 1; }
+  done
+  sync
+}
+
+# Pure ledger/provenance gate: no cluster call, no recovery, no mutation beyond controller-owned temp cleanup. Required before ANY
+# destructive step including a removal tombstone.
+topo_guard_ledger() {
+  topo_ledger_init || return 1
+  local sp   # root-private credential scratch of an interrupted run (the lock is held); this run's own scratch is kept
+  for sp in "$TOPO_STATE"/.tmp-*; do [ -e "$sp" ] || continue; [ "$sp" = "${SCR:-}" ] || rm -rf "$sp"; done
+  topo_clean_atomic_tmp || return 1
+  topo_ledger_validate || { tlog "ledger validation failed: nothing admitted, published or mutated"; return 1; }
+}
+
+topo_rot_present() { ls "$TOPO_STATE"/pending/*.rot >/dev/null 2>&1 || ls -d "$TOPO_STATE"/pending-private/* >/dev/null 2>&1; }
+
+# Global guard, in this order: (1) valid ledger; (2) finish/verify pending-removal WITHDRAWAL (route, front, all backends) so an unrelated
+# failing add recovery or rotation intent can never strand a removed identity's live route; (3) admission gates (rotation intent, pending
+# add recovery). Any failure => nothing admitted or published.
+topo_guard() {
+  # TORN is deliberately NOT reset here: within one locked entry a verified withdrawal (finish_pending / rotation) stays valid across the
+  # repeated guards of reconcile -> add -> apply_all, because nothing is republished until topo_apply_all succeeds (it resets TORN).
+  topo_guard_ledger || return 1
+  topo_finish_pending || { tlog "pending removal not fully finished: nothing admitted or published"; return 1; }
+  topo_guard_admit
+}
+
+topo_guard_admit() {
+  ROT_PENDING=0
+  if topo_rot_present; then
+    # Global pending-rotation barrier: every entry first validates and drives the durable rotation record (plan §4.4). Any unusable record,
+    # unverified revocation or unfinished step => nothing admitted or published. A record that is committed (R6) but not yet published
+    # stays present until a verified publication; add/rotate (which would admit new state) refuse while it does (ROT_PENDING).
+    topo_rot_recover || { tlog "rotation/revocation intent present and not completed: nothing admitted or published"; return 1; }
+    ! topo_rot_present || ROT_PENDING=1
+  fi
+  topo_recover_adds || return 1
+  topo_ledger_validate || { tlog "ledger validation failed after recovery; refusing"; return 1; }
+  # orphan staging (no pending record owns it; it holds only local keys, no cluster effect)
+  local t op
+  for t in "$TOPO_STATE"/ident/.new-*; do
+    [ -d "$t" ] || continue
+    op=$(cat "$t/op" 2>/dev/null) || op=
+    if [ -z "$op" ] || ! grep -qs "^op=$op$" "$TOPO_STATE"/pending/*.add 2>/dev/null; then rm -rf "$t"; fi
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# #83 slice 1B: trusted initial credential producer (plan §3.1 A3-A5, §4.2, §4.3, §4.5). `add NAME AUTHORIZED_KEYS` is the ONLY production
+# entry; it allocates the UID itself, creates the epoch-1 ServiceAccount + ClusterRoleBinding with exact ownership labels, captures the
+# TokenRequest response in root-private scratch, enforces the ACTUAL server expiry bounds, runs the API identity/admission gate with the
+# credential that will really be delivered, and only then writes the Secret and commits. NOT here (later slices): rotation, token-rejection
+# proof/R3c checkpoints, seed, systemd/installer activation, watchdog, audit policy. Credentials expire after the granted lifetime and
+# nothing refreshes them: an expired credential blocks publication (fail safe); "revoked" is never claimed.
+# ---------------------------------------------------------------------------------------------------------------------------------
+TTL_REQUEST=${HOSS_TOPO_TTL_REQUEST:-3600}      # lead default: keep the one-hour request
+SKEW=120; CADENCE=600; WORKBUDGET=1020           # reconcile cadence (10 min timer) and derived whole-operation work budget (plan §6.1)
+TTL_MIN=$((CADENCE + WORKBUDGET + 2 * SKEW))     # a grant that cannot cover cadence + bounded work + clock margin is refused
+VALIDATE_WAIT=${HOSS_TOPO_VALIDATE_WAIT:-60}
+API_SERVER=${HOSS_TOPO_API_SERVER:-https://127.0.0.1:6443}
+topo_now() { date +%s; }
+# operator-identity client: a minimal root-private kubeconfig ($UKC) only; the admin KUBECONFIG is stripped from the environment.
+declare -F uc >/dev/null || uc() { env -u KUBECONFIG timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl --kubeconfig "$UKC" "$@" 9>&-; }
+
+# ---- local ELAPSED validation cap (plan §4.5). One window of VALIDATE_WAIT seconds per gate: every call is clamped to the time left (a
+# wedged call is stopped by the timeout that owns it), every retry sleep is clamped, and a call that finishes AFTER the deadline is rejected
+# even if it succeeded. VALIDATE_WAIT=0 keeps the fixture semantics: exactly one unclamped attempt. This is NOT the global pass watchdog.
+VCLK_BAD=9000000000000000   # sentinel printed when the clock cannot be read (far beyond any real ms epoch)
+# The cap measures ELAPSED time on the Linux MONOTONIC uptime clock (/proc/uptime, 10 ms resolution, treated conservatively as such), never
+# wall time: a wall-clock step cannot shorten or extend a window. Wall time (topo_now) is used for credential expiry only.
+declare -F vup_read >/dev/null || vup_read() { local l; IFS= read -r -n 64 l < /proc/uptime 2>/dev/null || [ -n "$l" ] || return 1; printf '%s' "$l"; }
+vnow_ms() {   # never fails the caller: an unreadable/malformed/oversized reading yields the sentinel, which every user treats as "deadline passed"
+  local l
+  l=$(vup_read 2>/dev/null) || l=
+  # "SECONDS.CC IDLE.CC": at most 12 integer digits, exactly two fractional digits, bounded length; anything else is rejected
+  if [[ $l =~ ^([0-9]{1,12})\.([0-9]{2})[[:space:]][0-9]{1,14}\.[0-9]{2}[[:space:]]*$ ]]; then
+    echo $((10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]} * 10))
+  else echo "$VCLK_BAD"; fi
+}
+# A failed clock read LATCHES the window as expired in a file under V_DIR (a plain variable would be lost inside command substitutions such
+# as vcap_call's), so the clock coming back later can never revive the original deadline and permit another attempt. Fail closed.
+vclk_latch() { : > "$V_DIR/.clockbad" 2>/dev/null; return 0; }
+vclk_bad() { [ -e "$V_DIR/.clockbad" ]; }
+# Monotonic state: the last accepted reading lives in $V_DIR/.clkstate (initialised ONLY by vcap_begin; a file because command
+# substitutions lose variables). A missing/corrupt state file after begin, or a reading below the last one, latches failure (fail closed).
+vcap_now() {   # prints a valid ms time; returns 1 (and latches) when the clock is unreadable, regressing or its state is gone
+  local n last
+  vclk_bad && return 1
+  n=$(vnow_ms)
+  if [ "$n" -ge "$VCLK_BAD" ]; then vclk_latch; return 1; fi
+  IFS= read -r -n 20 last < "$V_DIR/.clkstate" 2>/dev/null || [ -n "${last:-}" ] || { vclk_latch; return 1; }
+  [[ $last =~ ^[0-9]{1,15}$ ]] || { vclk_latch; return 1; }
+  if [ "$n" -lt "$((10#$last))" ]; then vclk_latch; return 1; fi
+  printf '%s\n' "$n" > "$V_DIR/.clkstate.new" 2>/dev/null && mv -f "$V_DIR/.clkstate.new" "$V_DIR/.clkstate" 2>/dev/null || { vclk_latch; return 1; }
+  echo "$n"
+}
+vcap_begin() {   # private_dir : output scratch (may hold credential JSON; created 0600 by umask 077, always removed)
+  local n
+  V_DIR=$1; V_CAP=$VALIDATE_WAIT; rm -f "$V_DIR/.clockbad" "$V_DIR/.clkstate" "$V_DIR/.clkstate.new" 2>/dev/null
+  if [ "$V_CAP" -gt 0 ]; then
+    n=$(vnow_ms)
+    if [ "$n" -lt "$VCLK_BAD" ] && printf '%s\n' "$n" > "$V_DIR/.clkstate" 2>/dev/null; then V_END=$((n + VALIDATE_WAIT * 1000 - 10))   # one 10 ms tick reserved: a reading is only +-1 tick, so a finish at the nominal deadline is ambiguous and rejected
+    else V_END=0; vclk_latch; fi   # unreadable clock / no state: window already expired
+  else V_END=0; fi
+}
+vcap_more() {   # another attempt is allowed (never with a zero wait, never after a clock failure)
+  local n; [ "$V_CAP" -gt 0 ] || return 1; vclk_bad && return 1
+  n=$(vcap_now) || return 1; [ "$n" -lt "$V_END" ]
+}
+vcap_sleep() {   # <= 1 s, never past the deadline; no sleep once the clock has failed
+  local n l; vclk_bad && return 0; n=$(vcap_now) || return 0
+  l=$((V_END - n)); [ "$l" -gt 0 ] || return 0; [ "$l" -le 1000 ] || l=1000
+  sleep "$(printf '%d.%03d' $((l / 1000)) $((l % 1000)))"
+}
+# Run a command with stdout captured; 124 = cap hit (or finished late: output discarded). stdout is re-emitted only for an in-time result.
+# Ownership (plan §6.1): the call is SYNCHRONOUS. The bound is the production kc/uc's own `timeout`, whose child it owns and which signals
+# that child's group; this helper never guesses or signals PIDs. The per-call limit handed down is min(configured K, remaining window
+# rounded up to whole seconds): it never exceeds K. (`timeout -k 5` inside kc/uc may add its kill grace; a result that lands after the
+# deadline is rejected below, so the gate still fails closed.) No polling, so fast calls pay no delay.
+vcap_call() {   # cmd...
+  local f rc left k=${HOSS_KC_TIMEOUT:-60} t kms fr
+  if [ "$V_CAP" -le 0 ]; then "$@" 2>/dev/null; return; fi
+  # Configured per-call bound K: positive decimal seconds, 1 ms resolution (extra fractional digits truncated). An unset/empty value
+  # means 60. Anything else (non-numeric, zero, negative) is REJECTED before the call runs: it is never silently replaced by a larger bound.
+  if [[ $k =~ ^([0-9]+)(\.([0-9]*))?$ ]]; then
+    fr=${BASH_REMATCH[3]}000; kms=$((10#${BASH_REMATCH[1]} * 1000 + 10#${fr:0:3}))
+  else kms=0; fi
+  [ "$kms" -gt 0 ] || { tlog "HOSS_KC_TIMEOUT='$k' is not a positive number of seconds; refusing (no silent default)"; return 1; }
+  vclk_bad && return 124
+  left=$(vcap_now) || return 124
+  left=$((V_END - left)); [ "$left" -gt 0 ] || return 124
+  [ "$left" -lt "$kms" ] || left=$kms           # min(remaining window, K) in ms; never exceeds K, fractional values preserved
+  t=$(printf '%d.%03d' $((left / 1000)) $((left % 1000)))
+  f=$(mktemp "$V_DIR/.v-XXXXXX") || return 1
+  HOSS_KC_TIMEOUT=$t "$@" >"$f" 2>/dev/null 9>&-; rc=$?
+  if vclk_bad || ! fr=$(vcap_now) || [ "$fr" -gt "$V_END" ]; then rm -f "$f"; return 124; fi
+  cat "$f"; rm -f "$f"; return $rc
+}
+
+# 0 = absent or exactly ours (ledger+op labels), 1 = foreign / unknown outcome. kind name ns|- ledger op
+topo_obj_prov() {
+  local lab; local -a nsa=()
+  [ "$3" = - ] || nsa=(-n "$3")
+  if ! lab=$(kc get "$1" "$2" ${nsa[@]+"${nsa[@]}"} --ignore-not-found -o 'jsonpath={.metadata.labels.hoss\.dev/ledger}/{.metadata.labels.hoss\.dev/op}'); then
+    tlog "cannot query $1 $2 (outcome unknown); refusing"; return 1
+  fi
+  [ -z "$lab" ] || [ "$lab" = "$4/$5" ] || { tlog "$1 $2 exists with other ownership; refusing to touch it"; return 1; }
+}
+
+# UID-aware named deletion: refuses (return 1) when the live object's UID differs from the recorded one; verifies absence.
+topo_del_by_uid() {   # kind name ns|- expected_uid
+  local cur; local -a nsa=()
+  [ "$3" = - ] || nsa=(-n "$3")
+  cur=$(kc get "$1" "$2" ${nsa[@]+"${nsa[@]}"} --ignore-not-found -o 'jsonpath={.metadata.uid}') || { tlog "cannot query $1 $2"; return 1; }
+  [ -n "$cur" ] || return 0
+  [ "$cur" = "$4" ] || { tlog "$1 $2 has a different UID than recorded; not ours, refusing to delete"; return 1; }
+  # The delete itself is API-enforced: DeleteOptions.preconditions.uid makes the server refuse (409) if the object was replaced between
+  # the check above and the delete, so a replacement can never be removed by this sequence.
+  local uri body rc=0
+  [[ $4 =~ ^[0-9a-f-]{8,64}$ ]] && [[ $2 =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || { tlog "invalid recorded UID or name for $1; refusing"; return 1; }
+  case "$1" in
+    serviceaccount) uri="/api/v1/namespaces/$NSB/serviceaccounts/$2";;
+    secret) uri="/api/v1/namespaces/$NSB/secrets/$2";;
+    clusterrolebinding) uri="/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/$2";;
+    *) tlog "no UID-precondition delete for $1; refusing"; return 1;;
+  esac
+  body=$(mktemp) || return 1
+  printf '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"%s"}}\n' "$4" > "$body" || { rm -f "$body"; return 1; }
+  kc delete --raw "$uri" -f "$body" >/dev/null 2>&1 || rc=1
+  rm -f "$body"
+  cur=$(kc get "$1" "$2" ${nsa[@]+"${nsa[@]}"} --ignore-not-found -o 'jsonpath={.metadata.uid}') || { tlog "cannot verify $1 $2 absent"; return 1; }
+  if [ -n "$cur" ]; then
+    [ "$cur" = "$4" ] || { tlog "$1 $2 was replaced by a different UID; left untouched"; return 1; }
+    tlog "cannot delete $1 $2 (precondition or API failure)"; return 1
+  fi
+  return 0
+}
+
+# selector sweep of this ledger's SA/bindings (covers a crash after the API create but before the UID was recorded) + verify none remain
+topo_sweep_sel() {   # selector
+  local out l nm u
+  # enumerate owned objects WITH their UIDs, then delete each by UID precondition (never an unconditional selector delete)
+  l=$(kc get clusterrolebinding -l "$1" -o 'jsonpath={range .items[*]}{.metadata.name} {.metadata.uid}{"\n"}{end}') || { tlog "cannot list owned bindings"; return 1; }
+  while read -r nm u; do
+    [ -n "$nm" ] || continue
+    topo_del_by_uid clusterrolebinding "$nm" - "$u" || return 1
+  done <<<"$l"
+  l=$(kc get serviceaccount -n "$NSB" -l "$1" -o 'jsonpath={range .items[*]}{.metadata.name} {.metadata.uid}{"\n"}{end}') || { tlog "cannot list owned ServiceAccounts"; return 1; }
+  while read -r nm u; do
+    [ -n "$nm" ] || continue
+    topo_del_by_uid serviceaccount "$nm" "$NSB" "$u" || return 1
+  done <<<"$l"
+  out=$(kc get clusterrolebinding -l "$1" -o name) || { tlog "cannot verify owned bindings absent"; return 1; }
+  [ -z "$out" ] || { tlog "owned bindings still present"; return 1; }
+  out=$(kc get serviceaccount -n "$NSB" -l "$1" -o name) || { tlog "cannot verify owned ServiceAccounts absent"; return 1; }
+  [ -z "$out" ] || { tlog "owned ServiceAccounts still present"; return 1; }
+}
+
+# Credential Secrets of one ledger+operation, deleted by UID precondition (an owned name replaced by a foreign object is never removed).
+topo_sweep_secrets() {   # selector
+  local out l nm u
+  l=$(kc get secrets -n "$NSB" -l "$1" -o 'jsonpath={range .items[*]}{.metadata.name} {.metadata.uid}{"\n"}{end}') || { tlog "cannot list owned Secrets"; return 1; }
+  while read -r nm u; do
+    [ -n "$nm" ] || continue
+    topo_del_by_uid secret "$nm" "$NSB" "$u" || return 1
+  done <<<"$l"
+  out=$(kc get secrets -n "$NSB" -l "$1" -o name) || { tlog "cannot verify owned Secrets absent"; return 1; }
+  [ -z "$out" ] || { tlog "owned Secret still present"; return 1; }
+}
+
+topo_cleanup_prod_objs() {   # ledger op uid [sa_uid [crb_uid]]  (precommit rollback)
+  [ -z "${4:-}" ] || topo_del_by_uid serviceaccount "op-$3-e1" "$NSB" "$4" || return 1
+  [ -z "${5:-}" ] || topo_del_by_uid clusterrolebinding "hoss-op-$3-e1" - "$5" || return 1
+  topo_sweep_sel "$(own_selector "$1" "$2")"
+}
+
+# removal: every epoch of THIS ledger's identity (labels ledger+uid), the recorded epoch-1 objects first by recorded UID
+topo_delete_epoch_objs() {   # ledger uid sa_uid crb_uid [epoch]
+  local e=${5:-1}
+  topo_del_by_uid serviceaccount "op-$2-e$e" "$NSB" "$3" || return 1
+  topo_del_by_uid clusterrolebinding "hoss-op-$2-e$e" - "$4" || return 1
+  topo_sweep_sel "hoss.dev/ledger=$1,hoss.dev/uid=$2"
+}
+
+topo_prod_labels() {   # led op uid [epoch]
+  printf '    hoss.dev/ledger: "%s"\n    hoss.dev/op: "%s"\n    hoss.dev/uid: "%s"\n    hoss.dev/epoch: "%s"\n' "$1" "$2" "$3" "${4:-1}"
+}
+
+# Server grant bounds. $1 = expiry epoch, $2 = issued epoch. Returns 0 ok.
+topo_grant_ok() {
+  local granted=$(($1 - $2))
+  [ "$granted" -le $((TTL_REQUEST + SKEW)) ] || { tlog "granted lifetime ${granted}s exceeds the maximum $((TTL_REQUEST + SKEW))s; rejected"; return 1; }
+  [ "$granted" -ge "$TTL_MIN" ] || { tlog "granted lifetime ${granted}s is below the minimum ${TTL_MIN}s; rejected"; return 1; }
+}
+# remaining server-issued validity, rechecked immediately before admission
+topo_remaining_ok() {   # expiry issued
+  local now; now=$(topo_now) && [[ $now =~ ^[0-9]+$ ]] || return 1
+  [ "$now" -ge $((${2} - SKEW)) ] || { tlog "clock regressed since the grant; refusing admission"; return 1; }
+  [ $(($1 - now)) -ge "$TTL_MIN" ] || { tlog "remaining credential validity $(($1 - now))s is below the minimum ${TTL_MIN}s; refusing admission"; return 1; }
+}
+
+# Capture the TokenRequest response into root-private scratch ($SCR/resp.json), validate its shape, extract token (0600 file) and expiry.
+# The token never enters argv/env/logs. Sets MINT_EXP (expiry epoch) and MINT_ISSUED.
+topo_mint() {   # uid [epoch]
+  local ets
+  kc create token "op-$1-e${2:-1}" -n "$NSB" --duration="${TTL_REQUEST}s" -o json > "$SCR/resp.json" || { tlog "TokenRequest failed"; return 1; }
+  chmod 0600 "$SCR/resp.json" || return 1
+  jq -e '(.status | type == "object") and (.status.token | type == "string" and length >= 20 and length <= 8192 and test("\\A[A-Za-z0-9._~+/=-]+\\z"))
+         and (.status.expirationTimestamp | type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z\\z"))' \
+    "$SCR/resp.json" >/dev/null 2>&1 || { tlog "TokenRequest response malformed (missing/invalid token or expirationTimestamp)"; return 1; }
+  MINT_ISSUED=$(topo_now) && [[ $MINT_ISSUED =~ ^[0-9]+$ ]] || return 1
+  { jq -j '.status.token' "$SCR/resp.json" > "$SCR/token" && chmod 0600 "$SCR/token" && [ -s "$SCR/token" ]; } || { tlog "cannot extract token"; return 1; }
+  ets=$(jq -r '.status.expirationTimestamp' "$SCR/resp.json") && MINT_EXP=$(date -u -d "$ets" +%s 2>/dev/null) && [[ $MINT_EXP =~ ^[0-9]+$ ]] \
+    || { tlog "unparseable expirationTimestamp"; return 1; }
+  rm -f "$SCR/resp.json"
+}
+
+# §4.5 gate, for the credential that will actually be delivered ($SCR/token + $SCR/ca.crt). Bounded retry only for propagation.
+topo_gate() {   # uid [epoch]
+  local uid=$1 want="system:serviceaccount:$NSB:op-$1-e${2:-1}" who ok=0
+  UKC=$SCR/user.kubeconfig
+  printf 'apiVersion: v1\nkind: Config\nclusters:\n- name: hoss\n  cluster:\n    server: %s\n    certificate-authority: %s\nusers:\n- name: op\n  user:\n    tokenFile: %s\ncontexts:\n- name: hoss\n  context:\n    cluster: hoss\n    user: op\ncurrent-context: hoss\n' \
+    "$API_SERVER" "$SCR/ca.crt" "$SCR/token" > "$UKC" && chmod 0600 "$UKC" || return 1
+  kc get --raw /readyz >/dev/null || { tlog "API not ready; nothing published"; return 1; }
+  kc get nodes --no-headers 2>/dev/null | grep -Eq '[[:space:]]Ready([,[:space:]]|$)' || { tlog "no Ready node; nothing published"; return 1; }
+  vcap_begin "$SCR"
+  while :; do
+    who=$(vcap_call uc auth whoami -o 'jsonpath={.status.userInfo.username}') || who=
+    if [ -n "$who" ] && [ "$who" != "$want" ]; then tlog "credential authenticates as the wrong identity; refusing"; return 1; fi
+    if [ "$who" = "$want" ] && vcap_call uc get nodes --no-headers | grep -Eq '[[:space:]]Ready([,[:space:]]|$)'; then ok=1; break; fi
+    vcap_more || break
+    vcap_sleep
+  done
+  [ "$ok" = 1 ] || { tlog "own-identity or node-read validation failed within ${VALIDATE_WAIT}s; nothing published"; return 1; }
+}
+
+topo_add_prod() {   # name authorized_keys   (production entry; the caller supplies NO token, CA or UID)
+  local rc
+  mkdir -p "$TOPO_STATE" && chmod 0700 "$TOPO_STATE" || return 1
+  SCR=$(mktemp -d "$TOPO_STATE/.tmp-XXXXXX") || return 1
+  topo_add_prod_run "$@"; rc=$?
+  rm -rf "$SCR"
+  return $rc
+}
+
+# failure after the intent exists: try the verified precommit rollback now; if it cannot be verified the intent stays for the next invocation
+topo_prod_fail() {
+  tlog "$1"
+  topo_recover_adds >/dev/null 2>&1 || tlog "rollback not verified; intent retained for the next invocation (nothing published)"
+  return 1
+}
+
+topo_add_prod_run() {
+  local n=$1 ak=$2 uid t gen cnt out led op ksha sa crb sauid crbuid issued exp
+  [[ $n =~ $NAME_RE ]] && ! [[ $n =~ $RESERVED_RE ]] || { tlog "invalid identity"; return 1; }
+  [ -s "$ak" ] || { tlog "missing authorized_keys input"; return 1; }
+  topo_norm_keys "$ak" >/dev/null || { tlog "authorized_keys must hold 1..16 unique plain ssh-ed25519/ssh-rsa keys (no options); refusing"; return 1; }
+  [[ $TTL_REQUEST =~ ^[0-9]+$ ]] && [[ $VALIDATE_WAIT =~ ^[0-9]+$ ]] && [ "$TTL_REQUEST" -ge "$TTL_MIN" ] || { tlog "TTL constants invalid; refusing"; return 1; }
+  topo_guard || return 1
+  [ "$ROT_PENDING" = 0 ] || { tlog "rotation/revocation intent present (committed, publication pending): nothing admitted; run reconcile"; return 1; }
+  [ ! -e "$TOPO_STATE/ident/$n" ] || { tlog "identity $n exists"; return 1; }
+  [ ! -e "$TOPO_STATE/pending/$n.add" ] || { tlog "a pending add exists for $n"; return 1; }
+  cnt=$(find "$TOPO_STATE/ident" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l) || return 1
+  [ "$cnt" -lt "$MAX_IDENTITIES" ] || { tlog "capacity: $MAX_IDENTITIES identities"; return 1; }
+  uid=$(topo_next_uid) || return 1
+  valid_ident "$n" "$uid" || { tlog "invalid identity"; return 1; }
+  topo_uid_reserved "$uid"; case $? in 0) ;; 1) tlog "uid $uid is already reserved; refusing"; return 1;; *) return 1;; esac
+  out=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o name) || { tlog "cannot query pods for uid $uid; refusing"; return 1; }
+  [ -z "$out" ] || { tlog "uid $uid still has a pod"; return 1; }
+  led=$(topo_ledger_id) && op=$(rand_hex 12) && gen=$(rand_hex 12) && [ "${#op}" -eq 24 ] && [ "${#gen}" -eq 24 ] || return 1
+  ksha=$(topo_norm_keys "$ak" | sha256sum | cut -c1-64) || return 1
+  sa="op-$uid-e1"; crb="hoss-op-$uid-e1"
+  topo_secret_provenance "$uid" "$led" "$op" || return 1
+  topo_obj_prov serviceaccount "$sa" "$NSB" "$led" "$op" && topo_obj_prov clusterrolebinding "$crb" - "$led" "$op" || return 1
+  # reject pre-existing objects outright: only absent is acceptable for a NEW operation (an object with our labels cannot pre-exist it)
+  [ -z "$(kc get serviceaccount "$sa" -n "$NSB" --ignore-not-found -o name)" ] && [ -z "$(kc get clusterrolebinding "$crb" --ignore-not-found -o name)" ] \
+    || { tlog "ServiceAccount/binding for uid $uid already exist; refusing"; return 1; }
+  # A0: durable intent (reserves the uid; names the owned objects) BEFORE the first side effect
+  local pex; pex=$(printf 'mode=prod\nepoch=1\nsa=%s\ncrb=%s' "$sa" "$crb")
+  [ -z "$SEED_SRC" ] || pex=$(printf '%s\nseed_src=%s' "$pex" "$SEED_SRC")   # seed provenance is part of the A0 intent itself
+  PEND_EXTRA=$pex pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A0 \
+    || { tlog "cannot persist add intent; nothing created"; return 1; }
+  topo_counter_advance "$uid" || { tlog "cannot advance uid counter; intent retained"; return 1; }
+  t=$(mktemp -d "$TOPO_STATE/ident/.new-XXXXXX") || return 1
+  # the operation id is written FIRST so rollback can always recognise (and remove) this staging directory, even after a partial write
+  { printf '%s\n' "$op" > "$t/op" && ssh-keygen -q -t ed25519 -N '' -C "hoss-relay-$uid" -f "$t/relay" && ssh-keygen -q -t ed25519 -N '' -C "hoss-backend-$uid" -f "$t/hostkey" \
+    && topo_norm_keys "$ak" > "$t/authorized_keys" && printf '%s\n' "$uid" > "$t/uid" && printf '%s\n' "$gen" > "$t/gen" \
+    && printf '%s\n' "$led" > "$t/ledger" && printf '1\n' > "$t/cred.epoch"; } >/dev/null \
+    || { tlog "staging failed; intent retained for recovery"; return 1; }
+  # A3: exact-labelled SA + binding, created (never applied over an existing object); the server UIDs are recorded after the create
+  { printf 'apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: %s\n  namespace: %s\n  labels:\n' "$sa" "$NSB"; topo_prod_labels "$led" "$op" "$uid"
+    printf 'automountServiceAccountToken: false\n'; } > "$SCR/sa.yaml" || return 1
+  { printf 'apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: %s\n  labels:\n' "$crb"; topo_prod_labels "$led" "$op" "$uid"
+    printf 'roleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: hoss-operator\nsubjects:\n- kind: ServiceAccount\n  name: %s\n  namespace: %s\n' "$sa" "$NSB"; } > "$SCR/crb.yaml" || return 1
+  kc create -f "$SCR/sa.yaml" >/dev/null || { tlog "ServiceAccount create outcome unknown/failed; intent retained for recovery"; return 1; }
+  sauid=$(kc get serviceaccount "$sa" -n "$NSB" -o 'jsonpath={.metadata.uid}') && [ -n "$sauid" ] && pend_extra "$n" sa_uid "$sauid" \
+    || { tlog "cannot record the ServiceAccount UID; intent retained (recovered by ownership labels)"; return 1; }
+  kc create -f "$SCR/crb.yaml" >/dev/null || { tlog "binding create outcome unknown/failed; intent retained for recovery"; return 1; }
+  crbuid=$(kc get clusterrolebinding "$crb" -o 'jsonpath={.metadata.uid}') && [ -n "$crbuid" ] && pend_extra "$n" crb_uid "$crbuid" \
+    || { tlog "cannot record the binding UID; intent retained (recovered by ownership labels)"; return 1; }
+  topo_obj_prov serviceaccount "$sa" "$NSB" "$led" "$op" && topo_obj_prov clusterrolebinding "$crb" - "$led" "$op" || return 1
+  printf '%s\n' "$sauid" > "$t/sa.uid" && printf '%s\n' "$crbuid" > "$t/crb.uid" || return 1
+  pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A3 || return 1
+  # A4: CA, TokenRequest capture, server-grant bounds, API identity/admission gate on the credential to be delivered
+  local ca
+  vcap_begin "$SCR"
+  while :; do
+    ca=$(vcap_call kc get configmap kube-root-ca.crt -n "$NSB" -o 'jsonpath={.data.ca\.crt}') || ca=
+    [ -n "$ca" ] && break
+    vcap_more || break
+    vcap_sleep
+  done
+  { [ -n "$ca" ] && [ "${#ca}" -le 16384 ] && grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$ca" && ! grep -q 'PRIVATE KEY' <<<"$ca"; } \
+    || { topo_prod_fail "cluster CA unavailable or malformed; nothing published"; return 1; }
+  printf '%s\n' "$ca" > "$SCR/ca.crt" || return 1
+  topo_mint "$uid" || { topo_prod_fail "credential mint failed; nothing published"; return 1; }
+  issued=$MINT_ISSUED; exp=$MINT_EXP
+  topo_grant_ok "$exp" "$issued" || { topo_prod_fail "grant outside the allowed bounds"; return 1; }
+  topo_gate "$uid" || { topo_prod_fail "API identity gate failed"; return 1; }
+  topo_remaining_ok "$exp" "$issued" || { topo_prod_fail "credential validity insufficient before admission"; return 1; }
+  printf 'issued_wall=%s\nserver_expiry_wall=%s\ngranted_seconds=%s\n' "$issued" "$exp" "$((exp - issued))" > "$t/cred.state" || return 1
+  pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A4 || return 1
+  # A5: Secret from the gated scratch files (paths only on argv), exact ownership labels
+  secret_apply "$NSB" "hjb-cred-$uid" "hoss.dev/uid=$uid $(own_labels "$led" "$op")" --from-file=token="$SCR/token" --from-file=ca.crt="$SCR/ca.crt" \
+    --from-file=relay.pub="$t/relay.pub" --from-file=hostkey="$t/hostkey" --from-file=authorized_keys="$t/authorized_keys" \
+    || { topo_prod_fail "credential Secret create outcome unknown/failed"; return 1; }
+  pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A5 || return 1
+  # immediately before admission (the commit): the actual remaining validity is checked again
+  topo_remaining_ok "$exp" "$issued" || { topo_prod_fail "credential validity insufficient at the commit point"; return 1; }
+  { sync && mv -T -n "$t" "$TOPO_STATE/ident/$n" && [ ! -e "$t" ]; } || { tlog "commit rename failed; intent retained for recovery"; return 1; }
+  sync || { tlog "post-commit barrier failed; intent retained, not admitted"; return 1; }
+  pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A6 || { tlog "phase ack failed; recovery will see the committed identity"; return 1; }
+  rm -rf "$SCR/token" "$SCR/user.kubeconfig"
+  [ "$NOAPPLY" != 1 ] || return 0   # seed pass: committed (A6) and journaled; the caller publishes once for the whole set
+  topo_apply_all
+}
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# #83 slice 1C: explicit `rotate NAME` + resumable durable credential-epoch transaction (plan §4.4 R0-R7). The identity's uid, home, gen and
+# SSH keys never change; only the ServiceAccount/binding/token epoch does, and an epoch identity (op-<uid>-e<N>) is never reused.
+#   pending/<name>.rot  nonsecret key=value record (atomic rewrites): ledger op rop name uid gen from to phase from_sa_uid from_crb_uid
+#                       to_started to_sa_uid to_crb_uid.  op = the identity's operation id, rop = this rotation's operation id.
+#   pending-private/<rop>/old-epoch.token   root-private OLD credential proof (0600 in a 0700 dir), captured BEFORE any mutation
+#   pending-private/<rop>/revoked.ckpt      nonsecret rejection checkpoint, written durably BEFORE the proof is unlinked
+# Phases: R0 intent (proof captured), R1 proof captured, R2 whole front + ALL backends withdrawn and verified, old binding+SA deleted by
+# recorded server UID (precondition), R3 explicit old-token rejection (HTTP 401, or TokenReview authenticated:false without an error;
+# 403/timeout/network never count) -> checkpoint -> proof unlinked, R4 mint epoch E+1 (grant/lifetime/identity/node-read gates, Secret,
+# atomic cred.state commit), R6 committed; the record and private directory are retired only after a VERIFIED publication of the whole
+# bundle. Every failure retains the intent; every phase resumes from the durable record under the single state lock (reconcile).
+# Not here: batch/scheduled rotation, a rotation-pass watchdog, installer/systemd activation, real-API evidence.
+# ---------------------------------------------------------------------------------------------------------------------------------
+ROT_PENDING=0
+rot_file() { printf '%s/pending/%s.rot' "$TOPO_STATE" "$1"; }
+rot_pdir() { printf '%s/pending-private/%s' "$TOPO_STATE" "$1"; }
+rot_proof() { printf '%s/old-epoch.token' "$(rot_pdir "$R_rop")"; }
+rot_ckpt() { printf '%s/revoked.ckpt' "$(rot_pdir "$R_rop")"; }
+
+# the identity directory (active, else an open removal tombstone) a record is bound to by name + operation
+topo_rot_ident_dir() {   # name op
+  local d=$TOPO_STATE/ident/$1
+  if [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/op" ] && [ "$(cat "$d/op")" = "$2" ]; then printf '%s\n' "$d"; return 0; fi
+  topo_tombstone_for_op "$1" "$2"
+}
+
+# Strictly parse + validate pending/<name>.rot into R_* globals. Anything unexpected => 1 (never interpreted, never mutated).
+topo_rot_load() {   # name
+  local n=$1 f d
+  f=$(rot_file "$n")
+  { [[ $n =~ $NAME_RE ]] && [ -f "$f" ] && [ ! -L "$f" ]; } || return 1
+  R_led=$(pend_get "$f" ledger) && R_op=$(pend_get "$f" op) && R_rop=$(pend_get "$f" rop) && R_nm=$(pend_get "$f" name) \
+    && R_uid=$(pend_get "$f" uid) && R_gen=$(pend_get "$f" gen) && R_from=$(pend_get "$f" from) && R_to=$(pend_get "$f" to) \
+    && R_phase=$(pend_get "$f" phase) && R_fsa=$(pend_get "$f" from_sa_uid) && R_fcrb=$(pend_get "$f" from_crb_uid) \
+    && R_started=$(pend_get "$f" to_started) && R_tsa=$(pend_get "$f" to_sa_uid) && R_tcrb=$(pend_get "$f" to_crb_uid) || return 1
+  [ "$R_nm" = "$n" ] && [ "$R_led" = "$(topo_ledger_id)" ] && valid_ident "$n" "$R_uid" || return 1
+  [[ $R_op =~ ^[0-9a-f]{24}$ ]] && [[ $R_rop =~ ^[0-9a-f]{24}$ ]] && [[ $R_gen =~ ^[0-9a-f]{24}$ ]] || return 1
+  [[ $R_from =~ ^[1-9][0-9]{0,5}$ ]] && [[ $R_to =~ ^[1-9][0-9]{0,5}$ ]] && [ "$R_to" -gt "$R_from" ] || return 1
+  [[ $R_phase =~ ^R(0|1|2|3|4|6|7)$ ]] && [[ $R_started =~ ^[01]$ ]] || return 1
+  [[ $R_fsa =~ ^[0-9a-f-]{8,64}$ ]] && [[ $R_fcrb =~ ^[0-9a-f-]{8,64}$ ]] && [[ $R_tsa =~ ^([0-9a-f-]{8,64}|-)$ ]] && [[ $R_tcrb =~ ^([0-9a-f-]{8,64}|-)$ ]] || return 1
+  d=$(topo_rot_ident_dir "$n" "$R_op") || return 1
+  [ ! -e "$d/cleaned" ] && [ -f "$d/uid" ] && [ "$(cat "$d/uid")" = "$R_uid" ] && [ -f "$d/gen" ] && [ "$(cat "$d/gen")" = "$R_gen" ] \
+    && [ -f "$d/ledger" ] && [ "$(cat "$d/ledger")" = "$R_led" ] || return 1
+  R_dir=$d
+}
+
+# atomic rewrite of the whole record from the R_* globals
+rot_put() {
+  printf 'ledger=%s\nop=%s\nrop=%s\nname=%s\nuid=%s\ngen=%s\nfrom=%s\nto=%s\nphase=%s\nfrom_sa_uid=%s\nfrom_crb_uid=%s\nto_started=%s\nto_sa_uid=%s\nto_crb_uid=%s\n' \
+    "$R_led" "$R_op" "$R_rop" "$R_nm" "$R_uid" "$R_gen" "$R_from" "$R_to" "$R_phase" "$R_fsa" "$R_fcrb" "$R_started" "$R_tsa" "$R_tcrb" \
+    | durable_write "$(rot_file "$R_nm")"
+}
+
+# every rotation record parses and is bound to a ledger identity (or its open tombstone); every private dir belongs to a record
+topo_rot_validate_all() {
+  local f n d
+  local -A rops=()
+  for f in "$TOPO_STATE"/pending/*.rot; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    n=$(basename "$f"); n=${n%.rot}
+    topo_rot_load "$n" || { tlog "rotation record $n.rot is unusable (corrupt, foreign ledger or unbound to an identity)"; return 1; }
+    rops[$R_rop]=1
+  done
+  for d in "$TOPO_STATE"/pending-private/*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    { [ -d "$d" ] && [ ! -L "$d" ] && [ -n "${rops[$(basename "$d")]:-}" ]; } || { tlog "orphan or unexpected private rotation state: $(basename "$d")"; return 1; }
+  done
+  return 0
+}
+
+rot_scratch() {   # root-private scratch (the lock is held); ROT_SCR_OWN=1 when created here
+  ROT_SCR_OWN=0
+  { [ -n "${SCR:-}" ] && [ -d "$SCR" ]; } && return 0
+  SCR=$(mktemp -d "$TOPO_STATE/.tmp-XXXXXX") && ROT_SCR_OWN=1
+}
+rot_scratch_end() { if [ "${ROT_SCR_OWN:-0}" = 1 ]; then rm -rf "$SCR"; SCR=; ROT_SCR_OWN=0; fi; }
+
+# matching nonsecret checkpoint of THIS rotation (ledger, operation, name, uid, from_epoch)
+topo_rot_ckpt_ok() {
+  local c; c=$(rot_ckpt)
+  { [ -f "$c" ] && [ ! -L "$c" ]; } || return 1
+  [ "$(pend_get "$c" ledger 2>/dev/null)" = "$R_led" ] && [ "$(pend_get "$c" operation 2>/dev/null)" = "$R_rop" ] \
+    && [ "$(pend_get "$c" name 2>/dev/null)" = "$R_nm" ] && [ "$(pend_get "$c" uid 2>/dev/null)" = "$R_uid" ] \
+    && [ "$(pend_get "$c" from_epoch 2>/dev/null)" = "$R_from" ] && [[ $(pend_get "$c" verified_at 2>/dev/null) =~ ^[0-9]+$ ]]
+}
+topo_rot_have_evidence() {   # the old-credential proof is present, or a matching checkpoint proves its rejection
+  local p; p=$(rot_proof)
+  topo_rot_ckpt_ok && return 0
+  { [ -f "$p" ] && [ ! -L "$p" ] && [ -s "$p" ]; }
+}
+
+topo_fetch_ca() {   # -> $SCR/ca.crt
+  local ca
+  vcap_begin "$SCR"
+  while :; do
+    ca=$(vcap_call kc get configmap kube-root-ca.crt -n "$NSB" -o 'jsonpath={.data.ca\.crt}') || ca=
+    [ -n "$ca" ] && break
+    vcap_more || break
+    vcap_sleep
+  done
+  { [ -n "$ca" ] && [ "${#ca}" -le 16384 ] && grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$ca" && ! grep -q 'PRIVATE KEY' <<<"$ca"; } \
+    || { tlog "cluster CA unavailable or malformed"; return 1; }
+  printf '%s\n' "$ca" > "$SCR/ca.crt"
+}
+topo_write_kubeconfig() {   # out tokenfile   (token by file path only; never argv)
+  printf 'apiVersion: v1\nkind: Config\nclusters:\n- name: hoss\n  cluster:\n    server: %s\n    certificate-authority: %s\nusers:\n- name: op\n  user:\n    tokenFile: %s\ncontexts:\n- name: hoss\n  context:\n    cluster: hoss\n    user: op\ncurrent-context: hoss\n' \
+    "$API_SERVER" "$SCR/ca.crt" "$2" > "$1" && chmod 0600 "$1"
+}
+
+# R0: capture the current delivered credential as the root-private old-credential proof, before any mutation
+topo_rot_capture() {
+  local pd p b64 who want="system:serviceaccount:$NSB:op-$R_uid-e$R_from"
+  pd=$(rot_pdir "$R_rop"); p=$(rot_proof)
+  mkdir -p "$TOPO_STATE/pending-private" && chmod 0700 "$TOPO_STATE/pending-private" && mkdir -p "$pd" && chmod 0700 "$pd" || return 1
+  { [ -f "$p" ] && [ ! -L "$p" ] && [ -s "$p" ]; } && return 0   # already captured (crash before the phase write)
+  topo_secret_provenance "$R_uid" "$R_led" "$R_op" || return 1
+  b64=$(kc get secret "hjb-cred-$R_uid" -n "$NSB" -o 'jsonpath={.data.token}') && [ -n "$b64" ] \
+    || { tlog "cannot read the current credential (the old-credential proof); rotation refused before any mutation"; return 1; }
+  printf '%s' "$b64" | base64 -d 2>/dev/null | durable_write "$p"
+  { [ -f "$p" ] && [ -s "$p" ] && [ "$(wc -c < "$p")" -le 8192 ] && grep -Eq '^[A-Za-z0-9._~+/=-]{20,8192}$' "$p"; } \
+    || { rm -f "$p"; tlog "current credential is not a usable token; rotation refused before any mutation"; return 1; }
+  # sanity (does not require the old token to still be valid): it must not authenticate as a DIFFERENT identity
+  if topo_fetch_ca && topo_write_kubeconfig "$SCR/old.kubeconfig" "$p"; then
+    UKC=$SCR/old.kubeconfig
+    who=$(uc auth whoami -o 'jsonpath={.status.userInfo.username}' 2>/dev/null) || who=
+    [ -z "$who" ] || [ "$who" = "$want" ] || { rm -f "$p"; tlog "current credential authenticates as another identity; rotation refused"; return 1; }
+    rm -f "$SCR/old.kubeconfig"
+  fi
+  sync
+}
+
+# independent API-side rejection signal: TokenReview of the old token, authenticated false and no review error
+topo_tokenreview_rejected() {   # proof file
+  local out rc
+  jq -n --rawfile t "$1" '{apiVersion: "authentication.k8s.io/v1", kind: "TokenReview", spec: {token: ($t | rtrimstr("\n"))}}' > "$SCR/tr.json" 2>/dev/null || return 1
+  chmod 0600 "$SCR/tr.json" || return 1
+  out=$(kc create -f "$SCR/tr.json" -o json 2>/dev/null); rc=$?
+  rm -f "$SCR/tr.json"
+  [ "$rc" -eq 0 ] && jq -e '.kind == "TokenReview" and (.status | type == "object") and ((.status.authenticated // false) == false) and ((.status.error // "") == "")' <<<"$out" >/dev/null 2>&1
+}
+# Explicit rejection ONLY: HTTP 401 (never 403, timeout or network failure), or a successful TokenReview reporting not-authenticated.
+topo_old_rejected() {   # proof file
+  local i out rc
+  topo_write_kubeconfig "$SCR/old.kubeconfig" "$1" || return 1
+  UKC=$SCR/old.kubeconfig
+  for ((i = 0; i < VALIDATE_WAIT || i == 0; i++)); do
+    out=$(uc get nodes --no-headers 2>&1); rc=$?
+    if [ "$rc" -ne 0 ]; then
+      if grep -Eqi 'unauthorized|must be logged in' <<<"$out" && ! grep -qi 'forbidden' <<<"$out"; then rm -f "$SCR/old.kubeconfig"; return 0; fi
+      if topo_tokenreview_rejected "$1"; then rm -f "$SCR/old.kubeconfig"; return 0; fi
+    fi
+    [ "$i" -ge $((VALIDATE_WAIT - 1)) ] || sleep 1
+  done
+  rm -f "$SCR/old.kubeconfig"
+  tlog "old credential rejection NOT confirmed (still accepted, 403, timeout or network failure): revocation is not claimed"; return 1
+}
+
+# R3/R3c: explicit rejection -> durable checkpoint -> only then unlink the proof. Missing proof without a MATCHING checkpoint blocks.
+topo_rot_confirm() {
+  local p c; p=$(rot_proof); c=$(rot_ckpt)
+  if topo_rot_ckpt_ok; then { rm -f "$p" && sync; } || return 1; return 0; fi
+  if [ -e "$c" ] || [ -L "$c" ]; then tlog "revocation checkpoint does not match this rotation: BLOCKED (nothing minted or published)"; return 1; fi
+  { [ -f "$p" ] && [ ! -L "$p" ] && [ -s "$p" ]; } || { tlog "old-credential proof missing and no matching revocation checkpoint: BLOCKED (nothing minted or published)"; return 1; }
+  topo_fetch_ca || return 1
+  topo_old_rejected "$p" || return 1
+  printf 'ledger=%s\noperation=%s\nname=%s\nuid=%s\nfrom_epoch=%s\nverified_at=%s\n' "$R_led" "$R_rop" "$R_nm" "$R_uid" "$R_from" "$(topo_now)" | durable_write "$c" \
+    && topo_rot_ckpt_ok || { tlog "cannot persist the revocation checkpoint; proof kept"; return 1; }
+  { rm -f "$p" && sync; } || { tlog "cannot unlink the old-credential proof"; return 1; }
+}
+
+topo_rot_withdraw() {   # whole front + ALL backends withdrawn and verified gone; durable republication intent
+  [ "$TORN" = 1 ] || topo_teardown_all || { tlog "withdrawal incomplete: no revocation attempted"; return 1; }
+  TORN=1
+  mkdir -p "$FRONT_DIR" && chmod 0700 "$FRONT_DIR" && { : > "$FRONT_DIR/dirty" && sync; } || return 1
+}
+
+topo_rot_delete_old() {   # old binding first, then the ServiceAccount: by recorded server UID (API precondition); foreign/replaced objects refuse
+  local sa="op-$R_uid-e$R_from" crb="hoss-op-$R_uid-e$R_from" out
+  topo_del_by_uid clusterrolebinding "$crb" - "$R_fcrb" || return 1
+  topo_del_by_uid serviceaccount "$sa" "$NSB" "$R_fsa" || return 1
+  topo_sweep_sel "hoss.dev/ledger=$R_led,hoss.dev/uid=$R_uid,hoss.dev/epoch=$R_from" || return 1
+  out=$(kc get serviceaccount "$sa" -n "$NSB" --ignore-not-found -o name) && [ -z "$out" ] || { tlog "old ServiceAccount still present"; return 1; }
+  out=$(kc get clusterrolebinding "$crb" --ignore-not-found -o name) && [ -z "$out" ] || { tlog "old binding still present"; return 1; }
+}
+
+topo_rot_cur_epoch() {   # identdir
+  local e
+  e=$(pend_get "$1/cred.state" epoch 2>/dev/null) || e=$(cat "$1/cred.epoch" 2>/dev/null) || return 1
+  [[ $e =~ ^[1-9][0-9]{0,5}$ ]] && printf '%s\n' "$e"
+}
+# cred.state (one atomic file) is the commit; the derived files are recomputed from it idempotently (also by recovery)
+topo_rot_derive() {   # identdir
+  local d=$1 e s c
+  e=$(pend_get "$d/cred.state" epoch) && s=$(pend_get "$d/cred.state" sa_uid) && c=$(pend_get "$d/cred.state" crb_uid) \
+    && [[ $e =~ ^[1-9][0-9]{0,5}$ ]] && [[ $s =~ ^[0-9a-f-]{8,64}$ ]] && [[ $c =~ ^[0-9a-f-]{8,64}$ ]] || return 1
+  printf '%s\n' "$s" | durable_write "$d/sa.uid" && printf '%s\n' "$c" | durable_write "$d/crb.uid" && printf '%s\n' "$e" | durable_write "$d/cred.epoch"
+}
+
+# Delete the recorded target-epoch objects (R_tcrb/R_tsa receipts) by UID precondition, binding first. '-' = no receipt yet (the caller's
+# label sweep covers unreceipted leftovers). A live object with a different UID makes this fail: it is not ours and is left untouched.
+topo_rot_del_target() {
+  [ "$R_tcrb" = - ] || topo_del_by_uid clusterrolebinding "hoss-op-$R_uid-e$R_to" - "$R_tcrb" || return 1
+  [ "$R_tsa" = - ] || topo_del_by_uid serviceaccount "op-$R_uid-e$R_to" "$NSB" "$R_tsa" || return 1
+}
+
+# R4: mint epoch E+1. FORBIDDEN before the rejection checkpoint exists and the proof is gone.
+topo_rot_issue() {
+  local d=$R_dir uid=$R_uid cur sa crb out issued exp
+  { topo_rot_ckpt_ok && [ ! -e "$(rot_proof)" ] && [ ! -L "$(rot_proof)" ]; } || { tlog "mint forbidden: no verified old-credential rejection checkpoint"; return 1; }
+  cur=$(topo_rot_cur_epoch "$d") || { tlog "current credential epoch unreadable"; return 1; }
+  if [ "$cur" = "$R_to" ]; then topo_rot_derive "$d" || return 1; return 0; fi   # already committed (crash after the commit)
+  [ "$cur" = "$R_from" ] || { tlog "credential epoch $cur matches neither rotation endpoint; refusing"; return 1; }
+  if [ "$R_started" = 1 ]; then   # a previous attempt may have left epoch objects: delete by UID, then NEVER reuse that epoch number
+    topo_rot_del_target || return 1   # every durable UID receipt first (precondition delete; a replaced object refuses and is preserved)
+    topo_sweep_sel "hoss.dev/ledger=$R_led,hoss.dev/uid=$uid,hoss.dev/epoch=$R_to" || return 1
+    R_to=$((R_to + 1)); R_started=0; R_tsa=-; R_tcrb=-
+    rot_put || return 1
+  fi
+  R_started=1; rot_put || return 1   # durable BEFORE the first create
+  sa="op-$uid-e$R_to"; crb="hoss-op-$uid-e$R_to"
+  out=$(kc get serviceaccount "$sa" -n "$NSB" --ignore-not-found -o name) && [ -z "$out" ] || { tlog "ServiceAccount $sa exists or cannot be queried; refusing"; return 1; }
+  out=$(kc get clusterrolebinding "$crb" --ignore-not-found -o name) && [ -z "$out" ] || { tlog "binding $crb exists or cannot be queried; refusing"; return 1; }
+  { printf 'apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: %s\n  namespace: %s\n  labels:\n' "$sa" "$NSB"; topo_prod_labels "$R_led" "$R_op" "$uid" "$R_to"
+    printf 'automountServiceAccountToken: false\n'; } > "$SCR/sa.yaml" || return 1
+  { printf 'apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: %s\n  labels:\n' "$crb"; topo_prod_labels "$R_led" "$R_op" "$uid" "$R_to"
+    printf 'roleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: hoss-operator\nsubjects:\n- kind: ServiceAccount\n  name: %s\n  namespace: %s\n' "$sa" "$NSB"; } > "$SCR/crb.yaml" || return 1
+  kc create -f "$SCR/sa.yaml" >/dev/null || { tlog "ServiceAccount create outcome unknown/failed; intent retained (leftovers are swept by UID on retry)"; return 1; }
+  R_tsa=$(kc get serviceaccount "$sa" -n "$NSB" -o 'jsonpath={.metadata.uid}') && [[ $R_tsa =~ ^[0-9a-f-]{8,64}$ ]] && rot_put \
+    || { R_tsa=-; tlog "cannot record the new ServiceAccount UID; intent retained"; return 1; }
+  kc create -f "$SCR/crb.yaml" >/dev/null || { tlog "binding create outcome unknown/failed; intent retained"; return 1; }
+  R_tcrb=$(kc get clusterrolebinding "$crb" -o 'jsonpath={.metadata.uid}') && [[ $R_tcrb =~ ^[0-9a-f-]{8,64}$ ]] && rot_put \
+    || { R_tcrb=-; tlog "cannot record the new binding UID; intent retained"; return 1; }
+  topo_obj_prov serviceaccount "$sa" "$NSB" "$R_led" "$R_op" && topo_obj_prov clusterrolebinding "$crb" - "$R_led" "$R_op" || return 1
+  topo_fetch_ca || return 1
+  topo_mint "$uid" "$R_to" || { tlog "credential mint failed"; return 1; }
+  issued=$MINT_ISSUED; exp=$MINT_EXP
+  topo_grant_ok "$exp" "$issued" || return 1
+  topo_gate "$uid" "$R_to" || { tlog "API identity gate failed for the new epoch"; return 1; }
+  topo_remaining_ok "$exp" "$issued" || { tlog "new credential validity insufficient before admission"; return 1; }
+  topo_secret_provenance "$uid" "$R_led" "$R_op" || return 1
+  secret_apply "$NSB" "hjb-cred-$uid" "hoss.dev/uid=$uid $(own_labels "$R_led" "$R_op")" --from-file=token="$SCR/token" --from-file=ca.crt="$SCR/ca.crt" \
+    --from-file=relay.pub="$d/relay.pub" --from-file=hostkey="$d/hostkey" --from-file=authorized_keys="$d/authorized_keys" \
+    || { tlog "credential Secret rewrite outcome unknown/failed; intent retained"; return 1; }
+  topo_remaining_ok "$exp" "$issued" || { tlog "new credential validity insufficient at the commit point"; return 1; }
+  printf 'epoch=%s\nsa_uid=%s\ncrb_uid=%s\nissued_wall=%s\nserver_expiry_wall=%s\ngranted_seconds=%s\n' "$R_to" "$R_tsa" "$R_tcrb" "$issued" "$exp" "$((exp - issued))" \
+    | durable_write "$d/cred.state" || { tlog "cannot commit the new epoch; intent retained"; return 1; }
+  topo_rot_derive "$d" || { tlog "committed epoch derived files not written; recovery repeats them"; return 1; }
+  rm -f "$SCR/token" "$SCR/user.kubeconfig" "$SCR/ca.crt"
+}
+
+# Drive one rotation of an ACTIVE identity as far as it can go (R_* loaded). Any failure keeps the durable intent.
+topo_rot_drive() {   # name
+  local n=$1
+  topo_rot_load "$n" || return 1
+  [ "$R_dir" = "$TOPO_STATE/ident/$n" ] || return 1
+  if [ "$R_phase" = R0 ]; then topo_rot_capture || return 1; R_phase=R1; rot_put || return 1; fi
+  if [ "$R_phase" != R6 ]; then topo_rot_have_evidence || { tlog "old-credential proof missing and no matching revocation checkpoint: BLOCKED"; return 1; }; fi
+  if [ "$R_phase" = R1 ]; then topo_rot_withdraw || return 1; R_phase=R2; rot_put || return 1; fi
+  if [ "$R_phase" = R2 ]; then topo_rot_withdraw || return 1; topo_rot_delete_old || return 1; R_phase=R3; rot_put || return 1; fi
+  if [ "$R_phase" = R3 ]; then topo_rot_confirm || return 1; R_phase=R4; rot_put || return 1; fi
+  if [ "$R_phase" = R4 ]; then topo_rot_issue || return 1; R_phase=R6; rot_put || return 1; fi
+  return 0
+}
+
+# guard step 3: validate every record, then resume each (single lock held by the caller)
+topo_rot_recover() {
+  local f n rc=0
+  topo_rot_validate_all || return 1
+  rot_scratch || return 1
+  for f in "$TOPO_STATE"/pending/*.rot; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f"); n=${n%.rot}
+    topo_rot_drive "$n" || { tlog "rotation of $n not completed (intent retained)"; rc=1; break; }
+  done
+  rot_scratch_end
+  return $rc
+}
+
+# after a VERIFIED publication of the whole bundle: committed rotations are complete; drop the private directory, then the record
+topo_retire_rots() {
+  local f n cur
+  for f in "$TOPO_STATE"/pending/*.rot; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f"); n=${n%.rot}
+    topo_rot_load "$n" && [ "$R_phase" = R6 ] && cur=$(topo_rot_cur_epoch "$R_dir") && [ "$cur" = "$R_to" ] || { tlog "rotation of $n not complete; record kept"; return 1; }
+    { rm -rf "$(rot_pdir "$R_rop")" && sync && rm -f "$f" && sync; } || { tlog "cannot retire rotation record of $n"; return 1; }
+  done
+}
+
+# Plain removal (no rotation pending): bind a removal record (phase R0) to the tombstone, capture the current delivered credential as the
+# root-private proof (read-only; before any deletion), advance to R1. A record already present must be bound to THIS tombstone (else
+# block); R0 is re-captured (never treated as "nothing captured"). Later phases are driven by topo_rot_finish_removed.
+topo_rm_prove() {   # name tombstone
+  local n=$1 d=$2 cur rc=0
+  { [ ! -L "$d/sa.uid" ] && [ ! -L "$d/crb.uid" ] && [ -f "$d/crb.uid" ] && [ -f "$d/op" ] && [ ! -L "$d/op" ] && [ -f "$d/gen" ] && [ -f "$d/ledger" ]; } || return 1
+  mkdir -p "$TOPO_STATE/pending" && chmod 0700 "$TOPO_STATE/pending" || return 1
+  rot_scratch || return 1
+  if [ -e "$(rot_file "$n")" ] || [ -L "$(rot_file "$n")" ]; then
+    { topo_rot_load "$n" && [ "$R_dir" = "$d" ]; } || { tlog "a rotation/revocation record for $n is not bound to this tombstone"; rc=1; }
+  else
+    cur=$(topo_rot_cur_epoch "$d") \
+      && R_led=$(cat "$d/ledger") && R_op=$(cat "$d/op") && R_rop=$(rand_hex 12) && R_nm=$n && R_uid=$(cat "$d/uid") && R_gen=$(cat "$d/gen") \
+      && R_from=$cur && R_to=$((cur + 1)) && R_phase=R0 && R_fsa=$(cat "$d/sa.uid") && R_fcrb=$(cat "$d/crb.uid") && R_started=0 && R_tsa=- && R_tcrb=- \
+      && rot_put && topo_rot_load "$n" && [ "$R_dir" = "$d" ] || rc=1
+  fi
+  if [ "$rc" -eq 0 ] && [ "$R_phase" = R0 ]; then topo_rot_capture && R_phase=R1 && rot_put || rc=1; fi
+  # The record's proof covers only the epoch it was made for (R_from). The credential actually DELIVERED now may be a later committed
+  # epoch (R6, or R4 with a lost acknowledgement), so it is captured separately, durably, BEFORE any Secret/object is deleted.
+  if [ "$rc" -eq 0 ]; then topo_rm_cur_capture || rc=1; fi
+  rm -f "$SCR/old.kubeconfig" "$SCR/ca.crt" "$SCR/cur.token"
+  rot_scratch_end
+  return $rc
+}
+
+# --- removal proof of the credential actually delivered (committed epoch), independent of the rotation record's phase/from-epoch ---------
+rm_cur_tok() { printf '%s/rm-cur.token' "$(rot_pdir "$R_rop")"; }
+rm_cur_same() { printf '%s/rm-cur.same' "$(rot_pdir "$R_rop")"; }   # delivered token == the rotation proof (verified by that proof's own confirmation)
+rm_cur_ckpt() { printf '%s/rm-cur.ckpt' "$(rot_pdir "$R_rop")"; }
+# nonsecret checkpoint bound to ledger, THIS record's operation, name, uid and the committed epoch of the tombstone's cred.state
+topo_rm_cur_ckpt_ok() {
+  local c cur; c=$(rm_cur_ckpt)
+  { [ -f "$c" ] && [ ! -L "$c" ]; } || return 1
+  cur=$(topo_rot_cur_epoch "$R_dir") || return 1
+  [ "$(pend_get "$c" ledger 2>/dev/null)" = "$R_led" ] && [ "$(pend_get "$c" operation 2>/dev/null)" = "$R_rop" ] \
+    && [ "$(pend_get "$c" name 2>/dev/null)" = "$R_nm" ] && [ "$(pend_get "$c" uid 2>/dev/null)" = "$R_uid" ] \
+    && [ "$(pend_get "$c" verified_epoch 2>/dev/null)" = "$cur" ] && [[ $(pend_get "$c" verified_at 2>/dev/null) =~ ^[0-9]+$ ]]
+}
+topo_rm_cur_covered() {
+  local t s; t=$(rm_cur_tok); s=$(rm_cur_same)
+  topo_rm_cur_ckpt_ok && return 0
+  { [ -f "$t" ] && [ ! -L "$t" ] && [ -s "$t" ]; } && return 0
+  { [ -f "$s" ] && [ ! -L "$s" ]; }
+}
+topo_rm_cur_capture() {   # R_* loaded, SCR set; read-only on the cluster
+  local pd p t b64
+  [ "$R_phase" != R7 ] || return 0   # terminal state already durable: evidence is only being disposed
+  topo_rm_cur_covered && return 0
+  pd=$(rot_pdir "$R_rop"); p=$(rot_proof); t=$SCR/cur.token
+  mkdir -p "$TOPO_STATE/pending-private" && chmod 0700 "$TOPO_STATE/pending-private" && mkdir -p "$pd" && chmod 0700 "$pd" || return 1
+  topo_secret_provenance "$R_uid" "$R_led" "$R_op" || return 1
+  b64=$(kc get secret "hjb-cred-$R_uid" -n "$NSB" -o 'jsonpath={.data.token}') && [ -n "$b64" ] \
+    || { tlog "cannot read the delivered credential for removal; objects kept, removal pending (revocation not claimed)"; return 1; }
+  printf '%s' "$b64" | base64 -d > "$t" 2>/dev/null && chmod 0600 "$t" \
+    && [ -s "$t" ] && [ "$(wc -c < "$t")" -le 8192 ] && grep -Eq '^[A-Za-z0-9._~+/=-]{20,8192}$' "$t" \
+    || { rm -f "$t"; tlog "delivered credential is not a usable token; removal pending"; return 1; }
+  if [ -f "$p" ] && [ ! -L "$p" ] && cmp -s "$t" "$p"; then
+    printf 'same\n' | durable_write "$(rm_cur_same)" || { rm -f "$t"; return 1; }
+  else
+    durable_write "$(rm_cur_tok)" < "$t" || { rm -f "$t" "$(rm_cur_tok)"; return 1; }
+  fi
+  rm -f "$t"
+}
+# After every epoch's objects are deleted: the delivered credential must be explicitly rejected (own checkpoint), never inferred.
+topo_rm_cur_confirm() {   # R_* loaded, SCR set
+  local t c; t=$(rm_cur_tok); c=$(rm_cur_ckpt)
+  if topo_rm_cur_ckpt_ok; then { rm -f "$t" && sync; } || return 1; return 0; fi
+  if [ -e "$c" ] || [ -L "$c" ]; then tlog "current-credential checkpoint does not match this committed epoch: BLOCKED"; return 1; fi
+  if [ -f "$(rm_cur_same)" ] && [ ! -L "$(rm_cur_same)" ]; then
+    topo_rot_ckpt_ok || { tlog "delivered credential equals the rotation proof but its rejection checkpoint is missing: BLOCKED"; return 1; }
+    return 0
+  fi
+  { [ -f "$t" ] && [ ! -L "$t" ] && [ -s "$t" ]; } || { tlog "delivered-credential proof missing and no matching checkpoint: BLOCKED (removal pending)"; return 1; }
+  topo_fetch_ca || return 1
+  topo_old_rejected "$t" || return 1
+  printf 'ledger=%s\noperation=%s\nname=%s\nuid=%s\nverified_epoch=%s\nverified_at=%s\n' "$R_led" "$R_rop" "$R_nm" "$R_uid" "$(topo_rot_cur_epoch "$R_dir")" "$(topo_now)" \
+    | durable_write "$c" && topo_rm_cur_ckpt_ok || { tlog "cannot persist the current-credential checkpoint; proof kept"; return 1; }
+  { rm -f "$t" && sync; } || return 1
+}
+
+# Removal supersedes rotation: all epochs' objects are already deleted by the caller; the old-token rejection must still be proven
+# (proof or matching checkpoint) before the record is disposed and the tombstone may be marked cleaned.
+topo_rot_finish_removed() {   # name tombstone
+  local n=$1 d=$2 p rc=0
+  topo_rot_load "$n" || { tlog "rotation record of removed identity $n unusable: tombstone kept"; return 1; }
+  [ "$R_dir" = "$d" ] || return 0   # bound to a re-added identity of the same name: not this tombstone's
+  p=$(rot_proof)
+  rot_scratch || return 1
+  if [ "$R_phase" = R6 ] || [ "$R_phase" = R7 ]; then :   # R7 = terminal removal state already durable: evidence disposal may be redone
+  elif [ "$R_phase" = R0 ] && [ ! -e "$p" ] && ! topo_rot_ckpt_ok; then :   # nothing was captured or mutated yet
+  else topo_rot_confirm || rc=1; fi
+  # The credential actually delivered (committed epoch) needs its OWN verified rejection; an older epoch's checkpoint is never proof for it.
+  if [ "$rc" -eq 0 ] && [ "$R_phase" != R7 ]; then topo_rm_cur_confirm || rc=1; fi
+  rot_scratch_end
+  [ "$rc" -eq 0 ] || return 1
+  # Persist the terminal state in the record BEFORE any evidence (proof/checkpoint directory) is deleted: an interruption between the
+  # directory deletion and the record deletion then recovers as R7 instead of blocking forever on evidence that was legitimately disposed.
+  if [ "$R_phase" != R7 ]; then R_phase=R7; rot_put || { tlog "cannot persist terminal removal state; evidence kept"; return 1; }; fi
+  # Durable terminal RECEIPT in the tombstone (non-secret, bound to ledger/op/name/uid/rop/from-epoch) BEFORE the last resumable record is
+  # lost: an interruption after the record/proof disposal but before `revoked` then recovers from the receipt instead of trying a fresh
+  # capture (which can never succeed once the objects are gone).
+  topo_rm_receipt_put "$n" "$d" || { tlog "cannot persist the removal receipt; evidence kept"; return 1; }
+  # Persist the private-directory removal BEFORE unlinking the record: a power loss can then never leave an orphan proof directory with
+  # no record (which would block validation). On any failure the record and receipt stay, and recovery repeats the disposal.
+  { rm -rf "$(rot_pdir "$R_rop")" && sync && rm -f "$(rot_file "$n")" && sync; } || { tlog "cannot dispose the rotation record of removed identity $n; record and receipt kept"; return 1; }
+}
+
+# Terminal removal receipt (`rm.receipt` inside the tombstone). Written only after rejection was verified (or provably nothing was captured).
+topo_rm_receipt_put() {   # name tombstone  (uses R_* of the loaded record)
+  local ve; ve=$(topo_rot_cur_epoch "$2") || return 1
+  printf 'ledger=%s\nop=%s\nname=%s\nuid=%s\nrop=%s\nfrom_epoch=%s\nverified_epoch=%s\n' "$R_led" "$R_op" "$R_nm" "$R_uid" "$R_rop" "$R_from" "$ve" | durable_write "$2/rm.receipt" \
+    && topo_rm_receipt_ok "$1" "$2"
+}
+topo_rm_receipt_ok() {   # name tombstone : receipt exists and is bound to THIS tombstone's ledger/op/name/uid
+  local f=$2/rm.receipt
+  { [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$2/ledger" ] && [ -f "$2/op" ] && [ -f "$2/uid" ]; } || return 1
+  [ "$(pend_get "$f" ledger 2>/dev/null)" = "$(cat "$2/ledger")" ] && [ "$(pend_get "$f" op 2>/dev/null)" = "$(cat "$2/op")" ] \
+    && [ "$(pend_get "$f" name 2>/dev/null)" = "$1" ] && [ "$(pend_get "$f" uid 2>/dev/null)" = "$(cat "$2/uid")" ] \
+    && [[ $(pend_get "$f" rop 2>/dev/null) =~ ^[0-9a-f]{24}$ ]] \
+    && [[ $(pend_get "$f" verified_epoch 2>/dev/null) =~ ^[1-9][0-9]{0,5}$ ]] \
+    && [ "$(pend_get "$f" verified_epoch 2>/dev/null)" = "$(topo_rot_cur_epoch "$2" 2>/dev/null)" ]   # the committed epoch actually verified
+}
+
+# 0 = nothing blocks a new explicit rotation of $1. Another identity's rotation that is COMMITTED (R6, current epoch == target) is complete as
+# far as revocation goes and only awaits whole-bundle publication; it must not deadlock the explicit repair of a different expired identity
+# (that publication may itself be blocked by the very identity being repaired). Any other record, or any private dir not owned by such a
+# committed record, still blocks (one in-flight revocation at a time). This admits no new identity: add/reconcile keep their barriers.
+topo_rot_other_blocking() {   # name
+  local f m d cur
+  local -A ok=()
+  for f in "$TOPO_STATE"/pending/*.rot; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    m=$(basename "$f"); m=${m%.rot}
+    [ "$m" != "$1" ] || continue
+    topo_rot_load "$m" && [ "$R_phase" = R6 ] && cur=$(topo_rot_cur_epoch "$R_dir") && [ "$cur" = "$R_to" ] || return 1
+    ok[$R_rop]=1
+  done
+  for d in "$TOPO_STATE"/pending-private/*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    [ -n "${ok[$(basename "$d")]:-}" ] || return 1
+  done
+  return 0
+}
+
+# 0 only when pending/<name>.add is a regular, single-record journal at phase A6 of THIS ledger whose name/op/uid/gen exactly match the
+# committed identity directory, and no removal tombstone claims that operation. Pure read; never mutates.
+topo_rotate_add_committed() {   # name identdir
+  local n=$1 d=$2 f=$TOPO_STATE/pending/$1.add
+  { [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$d/op" ] && [ -f "$d/uid" ] && [ -f "$d/gen" ] && [ -f "$d/ledger" ]; } || return 1
+  [ "$(pend_get "$f" name 2>/dev/null)" = "$n" ] && [ "$(pend_get "$f" phase 2>/dev/null)" = A6 ] \
+    && [ "$(pend_get "$f" ledger 2>/dev/null)" = "$(topo_ledger_id)" ] && [ "$(pend_get "$f" ledger 2>/dev/null)" = "$(cat "$d/ledger")" ] \
+    && [ "$(pend_get "$f" op 2>/dev/null)" = "$(cat "$d/op")" ] && [ "$(pend_get "$f" uid 2>/dev/null)" = "$(cat "$d/uid")" ] \
+    && [ "$(pend_get "$f" gen 2>/dev/null)" = "$(cat "$d/gen")" ] || return 1
+  ! topo_tombstone_for_op "$n" "$(cat "$d/op")" >/dev/null || return 1
+}
+
+# explicit root-admin rotation of ONE identity (batch/scheduled rotation is deferred: a single rotation may be pending)
+topo_rotate() {   # name
+  local n=$1 d f k cur
+  [[ $n =~ $NAME_RE ]] || { tlog "no such identity"; return 1; }
+  topo_guard || return 1
+  d=$TOPO_STATE/ident/$n
+  { [ -d "$d" ] && [ ! -L "$d" ]; } || { tlog "no such identity"; return 1; }
+  f=$(rot_file "$n")
+  if [ -e "$f" ]; then   # the guard already drove it as far as possible; a committed (R6) one is complete as far as revocation goes
+    topo_rot_load "$n" && [ "$R_phase" = R6 ] || { tlog "a rotation of $n is already pending: run reconcile"; return 1; }
+    { rm -rf "$(rot_pdir "$R_rop")" && sync && rm -f "$f" && sync; } || return 1
+  fi
+  topo_rot_other_blocking "$n" || { tlog "another rotation/revocation intent is pending: one rotation at a time; run reconcile"; return 1; }
+  # A pending add blocks rotation UNLESS it is the journal of the actual, durably committed (A6) identity of this very name: then its
+  # credential may need explicit repair (e.g. it expired before publication). The journal is left untouched (retired only by a verified
+  # publication); anything incomplete, conflicting or uncommitted is never repairable here (the guard above already refused conflicts).
+  if [ -e "$TOPO_STATE/pending/$n.add" ] || [ -L "$TOPO_STATE/pending/$n.add" ]; then
+    topo_rotate_add_committed "$n" "$d" || { tlog "a pending add exists for $n that is not a validated committed identity; not repairable"; return 1; }
+  fi
+  for k in uid op gen ledger sa.uid crb.uid cred.state cred.epoch relay.pub hostkey authorized_keys; do
+    { [ -f "$d/$k" ] && [ ! -L "$d/$k" ]; } || { tlog "identity $n has no production credential state ($k); rotation unsupported"; return 1; }
+  done
+  cur=$(topo_rot_cur_epoch "$d") || return 1
+  R_led=$(cat "$d/ledger") && R_op=$(cat "$d/op") && R_rop=$(rand_hex 12) && R_nm=$n && R_uid=$(cat "$d/uid") && R_gen=$(cat "$d/gen") \
+    && R_from=$cur && R_to=$((cur + 1)) && R_phase=R0 && R_fsa=$(cat "$d/sa.uid") && R_fcrb=$(cat "$d/crb.uid") && R_started=0 && R_tsa=- && R_tcrb=- || return 1
+  rot_put || { tlog "cannot persist the rotation intent; nothing changed"; return 1; }
+  topo_rot_load "$n" || { tlog "rotation intent failed validation"; return 1; }
+  topo_apply_all
+}
+
+topo_add() {   # name uid|auto token ca authorized_keys   -- FIXTURE SEAM ONLY (CLI requires HOSS_TOPO_FIXTURE_SEAM=1)
+  local n=$1 uid=$2 tok=$3 ca=$4 ak=$5 t gen cnt out led op ksha
+  [[ $n =~ $NAME_RE ]] && ! [[ $n =~ $RESERVED_RE ]] || { tlog "invalid identity"; return 1; }
+  [ -s "$tok" ] && [ -s "$ca" ] && [ -s "$ak" ] || { tlog "missing token/ca/authorized_keys input"; return 1; }
+  topo_norm_keys "$ak" >/dev/null || { tlog "authorized_keys must hold 1..16 unique plain ssh-ed25519/ssh-rsa keys (no options); refusing"; return 1; }
+  mkdir -p "$TOPO_STATE" && chmod 0700 "$TOPO_STATE" || return 1
+  topo_guard || return 1
+  [ "$ROT_PENDING" = 0 ] || { tlog "rotation/revocation intent present (committed, publication pending): nothing admitted; run reconcile"; return 1; }
+  [ ! -e "$TOPO_STATE/ident/$n" ] || { tlog "identity $n exists"; return 1; }
+  [ ! -e "$TOPO_STATE/pending/$n.add" ] || { tlog "a pending add exists for $n"; return 1; }
+  topo_finish_pending || return 1
+  cnt=$(find "$TOPO_STATE/ident" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l) || return 1
+  [ "$cnt" -lt "$MAX_IDENTITIES" ] || { tlog "capacity: $MAX_IDENTITIES identities"; return 1; }
+  if [ "$uid" = auto ]; then uid=$(topo_next_uid) || return 1; fi   # allocator never yields an inadmissible id
+  valid_ident "$n" "$uid" || { tlog "invalid identity"; return 1; }
+  topo_uid_reserved "$uid"; case $? in 0) ;; 1) tlog "uid $uid is already reserved by an active, pending, aborted or retired identity; refusing"; return 1;; *) return 1;; esac
+  out=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o name) || { tlog "cannot query pods for uid $uid; refusing"; return 1; }
+  [ -z "$out" ] || { tlog "uid $uid still has a pod"; return 1; }
+  led=$(topo_ledger_id) && op=$(rand_hex 12) && gen=$(rand_hex 12) && [ "${#op}" -eq 24 ] && [ "${#gen}" -eq 24 ] || return 1
+  ksha=$(topo_norm_keys "$ak" | sha256sum | cut -c1-64) || return 1
+  topo_secret_provenance "$uid" "$led" "$op" || return 1
+  # A0: the durable intent (reserves the uid by itself) BEFORE the first side effect; A1: counter advance (a crash between is harmless)
+  pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A0 || { tlog "cannot persist add intent; nothing created"; return 1; }
+  topo_counter_advance "$uid" || { tlog "cannot advance uid counter; intent retained"; return 1; }
+  t=$(mktemp -d "$TOPO_STATE/ident/.new-XXXXXX") || return 1
+  { ssh-keygen -q -t ed25519 -N '' -C "hoss-relay-$uid" -f "$t/relay" && ssh-keygen -q -t ed25519 -N '' -C "hoss-backend-$uid" -f "$t/hostkey" \
+    && topo_norm_keys "$ak" > "$t/authorized_keys" && printf '%s\n' "$uid" > "$t/uid" && printf '%s\n' "$gen" > "$t/gen" \
+    && printf '%s\n' "$op" > "$t/op" && printf '%s\n' "$led" > "$t/ledger" && printf 'fixture-seam\n' > "$t/fixture"; } >/dev/null \
+    || { tlog "staging failed; intent retained for recovery"; return 1; }
+  # A5: the Secret carries the exact ownership labels; a crash/timeout after this is recovered by label, never by name alone
+  secret_apply "$NSB" "hjb-cred-$uid" "hoss.dev/uid=$uid $(own_labels "$led" "$op")" --from-file=token="$tok" --from-file=ca.crt="$ca" \
+    --from-file=relay.pub="$t/relay.pub" --from-file=hostkey="$t/hostkey" --from-file=authorized_keys="$t/authorized_keys" \
+    || { tlog "credential Secret create outcome unknown/failed; intent retained for recovery"; return 1; }
+  pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A5 || return 1
+  # A6 commit: no-clobber atomic rename, then the post-rename barrier. A visible commit is never rolled back; if the barrier or the phase
+  # write fails the intent stays and recovery retries the barrier before anything is admitted/published.
+  { sync && mv -T -n "$t" "$TOPO_STATE/ident/$n" && [ ! -e "$t" ]; } || { tlog "commit rename failed; intent retained for recovery"; return 1; }
+  sync || { tlog "post-commit barrier failed; intent retained, not admitted"; return 1; }
+  pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A6 || { tlog "phase ack failed; recovery will see the committed identity"; return 1; }
+  # The new identity changes the front snapshot: apply_all withdraws the old one, recycles front + ALL backends, then publishes (A7);
+  # the pending record is retired only after verified publication (A8). A failure here is retried by the next reconcile.
+  topo_apply_all
+}
+
+topo_remove() {   # name
+  local n=$1 gone
+  [[ $n =~ $NAME_RE ]] || { tlog "no such identity"; return 1; }
+  topo_guard_ledger || return 1   # ledger validation ONLY before the tombstone: unrelated add recovery / rotation gates must not block removal
+  [ -d "$TOPO_STATE/ident/$n" ] || { tlog "no such identity"; return 1; }
+  ident_field "$n" uid >/dev/null || return 1
+  # 1. withdraw from desired state (rename, no new space). The un-cleaned .removed dir IS the durable recovery intent: it keeps the
+  #    uid reserved (never reused) and is finished by every add/reconcile before anything can be published.
+  # Unique tombstone (pid + time + random) and no-clobber rename: a retained cleaned tombstone from a reused PID can never swallow the
+  # live identity (mv would otherwise nest it inside the existing directory, hiding it from teardown).
+  gone="$TOPO_STATE/ident/.removed-$n.$$.$(date +%s%N).$RANDOM"
+  { [ ! -e "$gone" ] && [ ! -L "$gone" ]; } || { tlog "tombstone name collision; refusing"; return 1; }
+  { mv -T -n "$TOPO_STATE/ident/$n" "$gone" && [ ! -e "$TOPO_STATE/ident/$n" ] && [ -f "$gone/uid" ] && sync; } || { tlog "cannot withdraw $n"; return 1; }
+  # Removal wins over a pending add of THIS operation (even A6-committed with incomplete publication): absorb it into the tombstone
+  # durably before anything else so recovery can never complete it forward. (Crash before this: recovery matches the tombstone's op.)
+  if [ -f "$TOPO_STATE/pending/$n.add" ] && [ -f "$gone/op" ] && [ "$(pend_get "$TOPO_STATE/pending/$n.add" op 2>/dev/null)" = "$(cat "$gone/op")" ]; then
+    topo_absorb_add "$n" "$gone" || return 1
+  fi
+  # 2-4. topo_apply_all first finishes ALL pending removals (recycle front + ALL backends, verify gone, drop identity objects,
+  #      write `cleaned`), then re-applies the rest; any failure leaves the intent pending and nothing published.
+  topo_apply_all || { tlog "removal of $n pending: nothing published; rerun reconcile after fixing"; return 1; }
+}
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# #83 first-boot seed onboarding + durable consumption (plan §3.5). Runs ONLY inside `reconcile` (topo_reconcile), under the one lock the
+# public entry already holds: nothing here takes a lock or calls a public entry. Installer staging and scheduling are NOT wired (deferred).
+#   $TOPO_STATE/seed/<name>/authorized_keys   root-private PUBLIC keys, staged by the (future) installer; only this one file per entry
+#   $TOPO_STATE/seed.consumed/<name>          permanent key=value marker: ledger name key_sha256 uid gen op source consumed_at. NEVER deleted
+#                                             (not by remove, not by anything here); a different ledger id or any malformed field refuses.
+# Rule per seed (ordered): (1) a marker, a committed identity of that name, or removal history (.removed-<name>.*) means CONSUMED: the
+# missing marker is persisted from that validated history, THEN the entry is deleted; no add, no key change, whatever the staged keys are.
+# (2) otherwise the guard (run first by reconcile and again by every onboarding) has already finished/rolled back every pending add and
+# removal, so no unresolved attempt exists; a verified-rolled-back attempt left only aborted/<uid> (never proof of onboarding): the seed is
+# retried with a FRESH uid. (3) onboarding is topo_add_prod with seed_src=<name> journaled in the A0 intent; NOAPPLY stops it after A6.
+# (4) after the A6 commit: marker (durable) -> seed entry deleted (durable). Publication happens ONCE afterwards (topo_apply_all).
+# Partial pass: seeds are processed in name order and committed one by one (each commit durable + journaled + consumed). The first failure
+# stops the pass with non-zero status BEFORE any publication; earlier commits stay (pending A6 records) and are published, with
+# everything else, by the next reconcile. There is NO all-or-nothing claim across seeds. Capacity/shape/key problems refuse before any
+# cluster effect and before any marker is written.
+# ---------------------------------------------------------------------------------------------------------------------------------
+SEED_NAMES=()
+SEED_EMPTY=()
+topo_seed_scan() {
+  SEED_NAMES=(); SEED_EMPTY=()
+  local d b f cont lst
+  local -a ents=()
+  [ -e "$SEED_DIR" ] || [ -L "$SEED_DIR" ] || return 0
+  { [ -d "$SEED_DIR" ] && [ ! -L "$SEED_DIR" ]; } || { tlog "seed state is not a plain directory; refusing"; return 1; }
+  # Enumerate with NUL-terminated records so every actual entry name (including whitespace/newline-only names) keeps its boundaries and is
+  # validated below; nothing is filtered or sanitized. The list goes through a root-private file so that the status of find AND sort AND
+  # mapfile is checked (pipefail is on): an enumeration error FAILS the pass, never reads as "empty".
+  lst=$(mktemp "$TOPO_STATE/.tmp-seedscan-XXXXXX") || { tlog "cannot create the seed enumeration scratch; refusing"; return 1; }
+  if ! { find "$SEED_DIR" -mindepth 1 -maxdepth 1 -printf '%f\0' | LC_ALL=C sort -z > "$lst"; } || ! mapfile -d '' -t ents < "$lst"; then
+    rm -f "$lst"; tlog "cannot enumerate the seed directory; refusing"; return 1
+  fi
+  rm -f "$lst"
+  for b in "${ents[@]}"; do
+    d=$SEED_DIR/$b
+    { [ -d "$d" ] && [ ! -L "$d" ] && [[ $b =~ $NAME_RE ]] && ! [[ $b =~ $RESERVED_RE ]]; } || { tlog "unknown or malformed seed entry '$b'; refusing"; return 1; }
+    f=$d/authorized_keys
+    cont=$(find "$d" -mindepth 1 -maxdepth 1 -printf 'x') || { tlog "cannot enumerate seed entry '$b'; refusing"; return 1; }
+    # interrupted retirement: authorized_keys already deleted, directory not yet. Accepted ONLY when a consumption marker of that exact name
+    # exists (validated by the pass before anything is deleted); an empty entry without a marker stays a strict refusal.
+    if [ -z "$cont" ] && [ -f "$SEEDC/$b" ] && [ ! -L "$SEEDC/$b" ]; then SEED_EMPTY+=("$b"); continue; fi
+    { [ -f "$f" ] && [ ! -L "$f" ] && [ "$cont" = x ]; } || { tlog "seed entry '$b' must hold exactly one regular authorized_keys file; refusing"; return 1; }
+    topo_norm_keys "$f" >/dev/null || { tlog "seed entry '$b': authorized_keys must hold 1..16 unique plain ssh-ed25519/ssh-rsa keys (no options); refusing"; return 1; }
+    SEED_NAMES+=("$b")
+  done
+  # interrupted (empty) entries occupy staging slots too: they count against the limit exactly like staged ones
+  [ $(( ${#SEED_NAMES[@]} + ${#SEED_EMPTY[@]} )) -le "$MAX_IDENTITIES" ] || { tlog "more than $MAX_IDENTITIES seed entries; refusing"; return 1; }
+}
+
+topo_seed_markers_validate() {
+  local led f b
+  [ -e "$SEEDC" ] || [ -L "$SEEDC" ] || return 0
+  { [ -d "$SEEDC" ] && [ ! -L "$SEEDC" ]; } || { tlog "seed.consumed is not a plain directory; refusing"; return 1; }
+  led=$(topo_ledger_id) || return 1
+  for f in "$SEEDC"/* "$SEEDC"/.[!.]*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    b=$(basename "$f")
+    { [ -f "$f" ] && [ ! -L "$f" ] && [[ $b =~ $NAME_RE ]] && [ "$(pend_get "$f" ledger 2>/dev/null)" = "$led" ] && [ "$(pend_get "$f" name 2>/dev/null)" = "$b" ] \
+      && [[ $(pend_get "$f" key_sha256 2>/dev/null) =~ ^[0-9a-f]{64}$ ]] && [[ $(pend_get "$f" uid 2>/dev/null) =~ ^[1-9][0-9]{4,9}$ ]] \
+      && [[ $(pend_get "$f" gen 2>/dev/null) =~ ^[0-9a-f]{24}$ ]] && [[ $(pend_get "$f" op 2>/dev/null) =~ ^[0-9a-f]{24}$ ]] \
+      && [[ $(pend_get "$f" source 2>/dev/null) =~ ^(commit|history|tombstone)$ ]] && [[ $(pend_get "$f" consumed_at 2>/dev/null) =~ ^[0-9]+$ ]]; } \
+      || { tlog "seed consumption marker '$b' is corrupt or from another ledger; refusing"; return 1; }
+  done
+}
+
+# committed/removal history of a name -> H_uid H_gen H_op H_src. 0 found, 1 none, 2 unreadable/corrupt (refuse)
+topo_seed_hist() {   # name
+  local n=$1 d x f pf jf js
+  H_uid=; H_gen=; H_op=; H_src=; H_ksha=
+  d=$TOPO_STATE/ident/$n
+  if [ -e "$d" ] || [ -L "$d" ]; then
+    { [ -d "$d" ] && [ ! -L "$d" ]; } || return 2
+    H_src=history
+  else
+    d=
+    for x in "$TOPO_STATE"/ident/.removed-"$n".*; do
+      [ -e "$x" ] || [ -L "$x" ] || continue
+      { [ -d "$x" ] && [ ! -L "$x" ]; } || return 2
+      d=$x; break
+    done
+    [ -n "$d" ] || return 1
+    H_src=tombstone
+  fi
+  for f in uid gen op authorized_keys; do [ -f "$d/$f" ] && [ ! -L "$d/$f" ] || return 2; done
+  # the marker digest is rebuilt from the COMMITTED public keys of this history (never from newly staged keys)
+  H_ksha=$(topo_norm_keys "$d/authorized_keys" | sha256sum | cut -c1-64) && [[ $H_ksha =~ ^[0-9a-f]{64}$ ]] || return 2
+  H_uid=$(cat "$d/uid") && H_gen=$(cat "$d/gen") && H_op=$(cat "$d/op") || return 2
+  { [[ $H_uid =~ ^[1-9][0-9]{4,9}$ ]] && [[ $H_gen =~ ^[0-9a-f]{24}$ ]] && [[ $H_op =~ ^[0-9a-f]{24}$ ]]; } || return 2
+  pf=$TOPO_STATE/pending/$n.add
+  # committed-history consistency: the journal of THIS operation (still pending, or absorbed into the tombstone by a removal) recorded the
+  # normalized key digest at A0; it must equal the digest recomputed from the committed keys, else the history is inconsistent (refuse)
+  jf=
+  if [ -e "$pf" ] || [ -L "$pf" ]; then
+    { [ -f "$pf" ] && [ ! -L "$pf" ]; } || return 2
+    [ "$(pend_get "$pf" op 2>/dev/null)" != "$H_op" ] || jf=$pf
+  fi
+  if [ -z "$jf" ] && { [ -e "$d/absorbed-add" ] || [ -L "$d/absorbed-add" ]; }; then
+    { [ -f "$d/absorbed-add" ] && [ ! -L "$d/absorbed-add" ]; } || return 2
+    [ "$(pend_get "$d/absorbed-add" op 2>/dev/null)" != "$H_op" ] || jf=$d/absorbed-add
+  fi
+  if [ -n "$jf" ]; then
+    js=$(pend_get "$jf" keysha 2>/dev/null) && [[ $js =~ ^[0-9a-f]{64}$ ]] && [ "$js" = "$H_ksha" ] \
+      || { tlog "seed $n: journaled key digest disagrees with the committed keys; refusing"; return 2; }
+  fi
+  if [ "$H_src" = history ] && [ -f "$pf" ] && [ "$(pend_get "$pf" seed_src 2>/dev/null)" = "$n" ] && [ "$(pend_get "$pf" op 2>/dev/null)" = "$H_op" ]; then H_src=commit; fi
+  return 0
+}
+
+topo_seed_retire() {   # name : delete the (already consumed) seed entry durably
+  # a successful durability barrier first: a marker whose rename succeeded but whose final sync failed must be on disk before any deletion
+  { sync && rm -rf "${SEED_DIR:?}/${1:?}" && sync; } || { tlog "cannot delete consumed seed entry $1; it stays and is retried"; return 1; }
+}
+
+# persist the marker from the validated history in H_*, THEN delete the entry. Never overwrites a marker.
+topo_seed_consume() {   # name
+  local n=$1 ksha led
+  topo_seed_hist "$n" || { tlog "seed $n: committed/removal history unreadable; seed retained"; return 1; }
+  ksha=$H_ksha; led=$(topo_ledger_id) && [ -n "$ksha" ] || return 1
+  if [ ! -e "$SEEDC/$n" ] && [ ! -L "$SEEDC/$n" ]; then
+    { mkdir -p "$SEEDC" && chmod 0700 "$SEEDC" \
+      && printf 'ledger=%s\nname=%s\nkey_sha256=%s\nuid=%s\ngen=%s\nop=%s\nsource=%s\nconsumed_at=%s\n' "$led" "$n" "$ksha" "$H_uid" "$H_gen" "$H_op" "$H_src" "$(topo_now)" \
+         | durable_write "$SEEDC/$n"; } || { tlog "cannot persist the consumption marker for seed $n; seed retained for retry"; return 1; }
+  fi
+  topo_seed_markers_validate || return 1
+  topo_seed_retire "$n"
+}
+
+topo_seed_pass() {
+  local n cnt rc
+  local -a marked=() hist=() todo=()
+  topo_seed_scan || return 1
+  [ "${#SEED_NAMES[@]}" -gt 0 ] || [ "${#SEED_EMPTY[@]}" -gt 0 ] || return 0
+  topo_seed_markers_validate || return 1
+  # classification, history consistency and capacity are read-only: every refusal below happens before any marker, any deletion (including
+  # retirement of interrupted empty entries), cluster call or UID reservation
+  for n in "${SEED_NAMES[@]}"; do
+    if [ -e "$SEEDC/$n" ]; then marked+=("$n"); continue; fi
+    topo_seed_hist "$n"; rc=$?
+    case $rc in 0) hist+=("$n");; 1) todo+=("$n");; *) tlog "seed $n: history unreadable/corrupt/inconsistent; refusing"; return 1;; esac
+  done
+  cnt=$(find "$TOPO_STATE/ident" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l) || return 1
+  [ $((cnt + ${#todo[@]})) -le "$MAX_IDENTITIES" ] || { tlog "seed capacity: $cnt identities + ${#todo[@]} new seeds exceed $MAX_IDENTITIES; nothing onboarded"; return 1; }
+  for n in "${SEED_EMPTY[@]}"; do topo_seed_retire "$n" || return 1; done   # proven interrupted retirement (validated marker): finish it
+  for n in "${marked[@]}"; do topo_seed_retire "$n" || return 1; done
+  for n in "${hist[@]}"; do topo_seed_consume "$n" || return 1; done
+  [ "${#todo[@]}" -gt 0 ] || return 0
+  if [ "$ROT_PENDING" != 0 ]; then
+    tlog "rotation/revocation intent committed but unpublished: seed onboarding deferred to the next reconcile (nothing admitted)"
+    return 0
+  fi
+  for n in "${todo[@]}"; do
+    SEED_SRC=$n; NOAPPLY=1
+    topo_add_prod "$n" "$SEED_DIR/$n/authorized_keys"; rc=$?
+    SEED_SRC=; NOAPPLY=0
+    [ "$rc" -eq 0 ] || { tlog "seed onboarding of $n failed: seed retained, nothing published in this pass (earlier commits of this pass stay journaled and publish on the next reconcile)"; return 1; }
+    topo_seed_consume "$n" || return 1
+  done
+}
+
+# public `reconcile`: guard, seed pass (commits only, no publication), then ONE coherent publication of everything.
+topo_reconcile() {
+  topo_guard || return 1
+  topo_seed_pass || return 1
+  topo_apply_all
+}
+
+# ONE host-wide bounded lock, taken once per public entry (add/remove/reconcile) and held across validation + uid reservation,
+# pending-removal recovery, durable state mutation and cluster publication. Internal functions never take it (no nested-lock
+# deadlock). Fail closed: if the lock cannot be created/acquired within LOCK_WAIT seconds nothing runs. It is released when the
+# subshell (and so fd 9) ends.
+topo_locked() {   # cmd args...
+  (
+    [[ $LOCK_WAIT =~ ^[0-9]+$ ]] || { tlog "invalid lock wait"; exit 1; }
+    command -v flock >/dev/null 2>&1 || { tlog "flock unavailable; refusing"; exit 1; }
+    mkdir -p "$TOPO_STATE" && chmod 0700 "$TOPO_STATE" || { tlog "cannot create state dir"; exit 1; }
+    [ ! -L "$TOPO_STATE/.lock" ] || { tlog "lock path is a symlink; refusing"; exit 1; }
+    exec 9>>"$TOPO_STATE/.lock" || { tlog "cannot open state lock"; exit 1; }
+    flock -w "$LOCK_WAIT" 9 || { tlog "could not acquire the topology state lock within ${LOCK_WAIT}s"; exit 1; }
+    "$@"
+  )
+}
+
+if [ "${HOSS_TOPO_SOURCE_ONLY:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
+case "${1:-}" in
+  add) shift
+    if [ $# -eq 2 ]; then topo_locked topo_add_prod "$@"
+    elif [ $# -eq 5 ] && [ "${HOSS_TOPO_FIXTURE_SEAM:-}" = 1 ]; then topo_locked topo_add "$@"
+    elif [ $# -eq 5 ]; then tlog "caller-supplied token/CA/UID is a FIXTURE-ONLY seam (HOSS_TOPO_FIXTURE_SEAM=1); production usage: add NAME AUTHORIZED_KEYS"; exit 64
+    else tlog "usage: add NAME AUTHORIZED_KEYS"; exit 64; fi;;
+  remove) shift; [ $# -eq 1 ] || { tlog "usage: remove NAME"; exit 64; }; topo_locked topo_remove "$1";;
+  rotate) shift; [ $# -eq 1 ] || { tlog "usage: rotate NAME"; exit 64; }; topo_locked topo_rotate "$1";;
+  reconcile) topo_locked topo_reconcile;;
+  *) tlog "usage: add|remove|rotate|reconcile"; exit 64;;
+esac
