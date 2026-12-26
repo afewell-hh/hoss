@@ -595,6 +595,126 @@ class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
         self.assertEqual(self.guard.start(self.lifetime("lt3", "ok"), lambda: invoked.append(1)), (None, "budget"))
         self.assertEqual(invoked, [])
 
+    def admit_relay(self, lt):
+        """Admit ONE real benign pipe-controlled relay on `lt`'s own Broker (three real pipe ends, real framing) and return its handles.
+        Registers bounded owned cleanup (only this broker's child) that runs even when an assertion fails."""
+        import signal
+        from types import SimpleNamespace
+        owned, client = set(), []
+
+        def closefd(fd):
+            if fd in owned:
+                owned.discard(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        def cleanup():
+            for s in client:
+                s.close()
+            for fd in list(owned):
+                closefd(fd)
+            end = time.monotonic() + L.STEP
+            while lt.b.children and time.monotonic() < end:
+                lt.b.poll(0.02)
+            for rec in list(lt.b.children.values()):
+                lt.b._killpg(rec, signal.SIGKILL)
+            end = time.monotonic() + L.STEP
+            while lt.b.children and time.monotonic() < end:
+                lt.b.poll(0.02)
+        self.addCleanup(cleanup)
+        pairs = [os.pipe(), os.pipe(), os.pipe()]
+        for pr in pairs:
+            owned.update(pr)
+        child_ends = [pairs[0][0], pairs[1][1], pairs[2][1]]
+        mine = [pairs[0][1], pairs[1][0], pairs[2][0]]          # stdin write end, stdout read end, stderr read end
+        cs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.append(cs)
+        cs.settimeout(L.STEP)
+        cs.connect(lt.relay_path)
+        try:
+            self.B.send_request(cs, json.dumps({"v": 1, "cmd": None, "tty": False}).encode(), child_ends)
+        finally:
+            for fd in child_ends:
+                closefd(fd)
+        self.assertTrue(self.pump(lt, lambda: len(lt.b.children) == 1), "the relay was never admitted by the real broker")
+        reader = self.B.ReplyReader(cs)
+        self.assertEqual(reader.read(L.STEP), {"ok": True})
+        self.assertEqual(L.Lines(mine[1]).get(L.STEP), {"up": True})
+        rec = next(iter(lt.b.children.values()))
+        me = os.getuid()
+        self.assertEqual(lt.b.adm.live, {me: {rec.token}})
+        return SimpleNamespace(rec=rec, me=me, reader=reader, cs=cs, mine=mine, closefd=closefd)
+
+    def test_relay_finishes_cooperatively_before_worker_collection_then_two_failed_lifetimes_retire_in_sequence(self):
+        """Complementary ordering to the case above: the relay completes FIRST (exit 0, token and child gone) while the failed worker's
+        adopted descendant is still held; early retirement is refused for the missing failed-worker evidence; only after release+collect
+        and the lifetime's own receipt/quiescence/teardown does the outer guard retire. Twice, in one OuterGuard (two-start cap)."""
+        done = []
+        for lid in ("lt1", "lt2"):
+            if done:                                              # successor is built only after the predecessor was fully retired
+                prev = done[-1]
+                self.assertEqual((prev.b.listener.fileno(), prev.receipts.ls.fileno()), (-1, -1))
+            lt = self.relay_lifetime(lid, "fail")
+            self.run_failed(lid, "fail", lt=lt)                   # failing worker started through the guard, descendant held + adopted
+            res = lt.res
+            relay = self.admit_relay(lt)
+            rec, me = relay.rec, relay.me
+            # (1) cooperative relay completion by the broker while the descendant is STILL held (no probing of reaped pids)
+            relay.closefd(relay.mine[0])
+            self.assertTrue(self.pump(lt, lambda: not lt.b.children and not lt.b.adm.live), "broker did not complete the relay")
+            self.assertEqual(relay.reader.read(L.STEP), {"exit": 0})
+            self.assertEqual(L.Lines(relay.mine[1]).get(L.STEP), {"bye": True})
+            self.assertIsNone(relay.reader.read(L.STEP))
+            self.assertNotIn(rec.pid, lt.b.children)
+            self.assertNotIn(rec.token, lt.b.adm.live.get(me, set()))
+            self.assertEqual(lt.b.adm.live, {})
+            self.assertEqual((len(lt.b.children), len(lt.b.pending), len(lt.b._pst)), (0, 0, 0))
+            self.assertEqual(self.ppid(lt.gpid), lt.sup_pid)     # descendant still held and adopted (live, so not reusable)
+            self.assertEqual(lt.table.held(), 1)
+            self.assertFalse(self.collected(lt))
+            # (2) early retirement refused for the missing failed-worker evidence; guard unchanged
+            before = (self.guard.held, self.guard.starts, list(self.guard.events))
+            ok, why = self.guard.retire(lt, res, teardown=True)
+            self.assertFalse(ok)
+            self.assertIn("no exact failed_worker_cleanup_observed evidence", why)
+            self.assertEqual((self.guard.held, self.guard.starts, list(self.guard.events)), before)
+            self.assertIs(self.guard.held, lt)
+            self.assertNotEqual((lt.b.listener.fileno(), lt.receipts.ls.fileno()), (-1, -1))   # refusal tore nothing down
+            # (3) release + collect, then the lifetime's own independent receipt, exact failed cleanup and quiescence
+            self.release_and_collect(lt)
+            self.assertTrue(lt.receipts.ok())
+            self.assertTrue(lt.table.failed_worker_cleanup_observed(res))
+            self.assertEqual((res.outcome, res.cleanup), ("worker_failed", "clean"))
+            self.assertIsNone(res.exit_ok)
+            self.assertIsNotNone(res.poisoned)
+            self.assertEqual(OuterGuard.quiescence(lt), [])
+            self.assertEqual(lt.table.held(), 1)
+            ok, why = self.guard.retire(lt, res, teardown=True)
+            self.assertEqual((ok, why), (True, []))
+            self.assertEqual((lt.b.listener.fileno(), lt.receipts.ls.fileno()), (-1, -1))
+            self.assertEqual(lt.table.held(), 1)                  # production reservation still poisoned and held
+            self.assertIsNotNone(res.poisoned)
+            done.append(lt)
+        lt1, lt2 = done
+        self.assertEqual(self.guard.events, [("start", "lt1"), ("retire", "lt1"), ("start", "lt2"), ("retire", "lt2")])
+        self.assertEqual(self.guard.starts, BUDGET)
+        self.assertLess(lt1.t_end, lt2.t_start)
+        # distinct tables, reservations and receipt channels; both original reservations remain poisoned and held
+        self.assertIsNot(lt1.table, lt2.table)
+        self.assertIsNot(lt1.res, lt2.res)
+        self.assertIsNot(lt1.receipts, lt2.receipts)
+        self.assertNotEqual((lt1.receipts.path, lt1.token), (lt2.receipts.path, lt2.token))
+        for lt in (lt1, lt2):
+            self.assertEqual(lt.table.held(), 1)
+            self.assertIsNotNone(lt.res.poisoned)
+            self.assertIsNone(lt.res.exit_ok)
+        # no third starter
+        invoked = []
+        self.assertEqual(self.guard.start(self.lifetime("lt3", "ok"), lambda: invoked.append(1)), (None, "budget"))
+        self.assertEqual((invoked, self.guard.starts), ([], BUDGET))
+
     def test_teardown_failure_keeps_guard_held_and_blocks_second_starter(self):
         lt1 = self.run_failed("lt1", "fail")
         self.release_and_collect(lt1)
