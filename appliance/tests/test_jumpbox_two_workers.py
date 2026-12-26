@@ -285,10 +285,38 @@ class OuterGuard:
             r.append("no exact independent positive worker receipt")
         return r
 
-    def retire(self, lt, res, kind="failed"):
+    @staticmethod
+    def teardown(lt):
+        """Model the actual end of a private lifetime: bounded REAL Broker.shutdown of its own quiescent broker, then close its receipt
+        listener and owned peer. Returns why it is not fully torn down (empty == torn down). Never edits the table or the evidence."""
+        res = lt.res
+        before = (lt.table.held(), res.poisoned, res.outcome, res.exit_ok, lt.receipts.ok(), lt.table.failed_worker_cleanup_observed(res))
+        lt.b.shutdown(deadline=L.STEP)
+        lt.receipts.close()
+        if lt.peer is not None:
+            lt.peer.close()
+        r = []
+        if lt.b.listener.fileno() != -1:
+            r.append("broker listener still open")
+        if lt.receipts.ls.fileno() != -1 or os.path.exists(lt.receipts.path):
+            r.append("receipt listener still open")
+        if lt.peer is not None and lt.peer.fileno() != -1:
+            r.append("owned peer still open")
+        if lt.b.children or lt.b.pending or lt.b._pst or lt.b.adm.live or lt.b._rmap() or lt.b.collector.pending():
+            r.append("broker still has work or report/collector entries")
+        after = (lt.table.held(), res.poisoned, res.outcome, res.exit_ok, lt.receipts.ok(), lt.table.failed_worker_cleanup_observed(res))
+        if after != before:
+            r.append("teardown changed reservation or receipt evidence")
+        return r
+
+    def retire(self, lt, res, kind="failed", teardown=False):
         why = self.reasons(lt, res, kind)
         if why:
             return False, why
+        if teardown:                        # only after every evidence check passed, while still held
+            why = self.teardown(lt)
+            if why:
+                return False, why
         self.held = None
         lt.t_end = time.monotonic()
         self.events.append(("retire", lt.lid))
@@ -539,9 +567,13 @@ class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
         self.assertIsNone(reader.read(L.STEP))                   # broker closed the control connection after the exact completion
         self.assertEqual((len(lt1.b.children), len(lt1.b.pending), len(lt1.b._pst), len(lt1.b.adm.live)), (0, 0, 0, 0))
         self.assertEqual(OuterGuard.quiescence(lt1), [])
-        # (7) only now may the first lifetime retire; its reservation stays poisoned and held
-        ok, why = self.guard.retire(lt1, res1)
+        # (7) only now may the first lifetime retire, by finishing its teardown first; its reservation stays poisoned and held
+        self.assertNotEqual(lt1.b.listener.fileno(), -1)         # idle but still open until teardown
+        self.assertNotEqual(lt1.receipts.ls.fileno(), -1)
+        ok, why = self.guard.retire(lt1, res1, teardown=True)
         self.assertEqual((ok, why), (True, []))
+        self.assertEqual((lt1.b.listener.fileno(), lt1.receipts.ls.fileno()), (-1, -1))   # both closed BEFORE the successor starts
+        self.assertEqual(self.guard.events, [("start", "lt1"), ("retire", "lt1")])
         self.assertEqual(lt1.table.held(), 1)
         self.assertIsNotNone(res1.poisoned)
         # (8) the second, clean lifetime under the unchanged two-start bound
@@ -562,6 +594,23 @@ class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
         invoked = []
         self.assertEqual(self.guard.start(self.lifetime("lt3", "ok"), lambda: invoked.append(1)), (None, "budget"))
         self.assertEqual(invoked, [])
+
+    def test_teardown_failure_keeps_guard_held_and_blocks_second_starter(self):
+        lt1 = self.run_failed("lt1", "fail")
+        self.release_and_collect(lt1)
+        res1 = lt1.res
+        lt1.b.shutdown = lambda deadline=None: None             # injected failure: the listeners stay open
+        lt2 = self.lifetime("lt2", "ok")
+        ok, why = self.guard.retire(lt1, res1, teardown=True)
+        self.assertFalse(ok)
+        self.assertIn("broker listener still open", why)
+        self.assertIs(self.guard.held, lt1)
+        self.assertEqual(self.guard.events, [("start", "lt1")])  # no retirement event
+        invoked = []
+        self.assertEqual(self.guard.start(lt2, lambda: invoked.append(1)), (None, "held"))
+        self.assertEqual((invoked, self.guard.starts), ([], 1))  # no second starter, bound unchanged
+        self.assertEqual(lt1.table.held(), 1)                    # first slot still held
+        self.assertIsNotNone(res1.poisoned)
 
     # ---- negative controls: every one stays held ------------------------------------------------------------------------------------
     def neg(self, mode, expect):
