@@ -653,6 +653,24 @@ class InetdFixtureLogic(unittest.TestCase):
     def dblob(self, *lines):
         return ("".join(l + "\n" for l in lines)).encode()
 
+    LIVE_CALL = "_o[1].is_live(_o[2])"
+
+    def assertNoPrivateLive(self, s):
+        """The one required public call occurs exactly once; with exactly that expression removed no '_live' may remain."""
+        self.assertEqual(s.count(self.LIVE_CALL), 1, "the public is_live call must occur exactly once")
+        self.assertNotIn("_live", s.replace(self.LIVE_CALL, ""), "private _live access or other use")
+
+    def test_live_check_allows_only_the_single_public_call(self):
+        ok = "x = 1\nif " + self.LIVE_CALL + ":\n    pass\n"
+        self.assertNoPrivateLive(ok)
+        for label, bad in (("private access", ok + "y = table._live\n"),
+                           ("duplicate call", ok + "z = " + self.LIVE_CALL + "\n"),
+                           ("missing call", "x = 1\n"),
+                           ("private on same line", ok + "w = _o[1]._live(_o[2])\n")):
+            with self.subTest(label):
+                with self.assertRaises(AssertionError):
+                    self.assertNoPrivateLive(bad)
+
     def test_diag_wrappers_observe_only_and_call_the_originals(self):
         I = self.rt()
         s = I.AUX_REPLACEMENT
@@ -661,8 +679,9 @@ class InetdFixtureLogic(unittest.TestCase):
             self.assertIn("return " + orig_call if not orig_call.startswith("_poll0") else orig_call, s, orig_call)
         # nothing in the observation may signal, wait, reap, release, retry or sleep
         for forbidden in ("waitpid", "os.kill", "killpg", "_reap(", "_report_drop", "_try_free", "time.sleep", "settimeout", "setblocking",
-                          "table.reserve(", "_live", "poisoned ="):
+                          "table.reserve(", "poisoned ="):
             self.assertNotIn(forbidden, s, forbidden)
+        self.assertNoPrivateLive(s)
         # the release/reap code of the production broker is the same bytes in the instrumented copy (only the three guarded edits differ)
         new = I.instrumented_broker_text()
         self.assertEqual(new.count("def _try_free"), 1)
