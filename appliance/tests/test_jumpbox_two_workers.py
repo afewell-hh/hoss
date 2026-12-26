@@ -53,39 +53,78 @@ class Receipts:
         except OSError:
             pass
 
+    MAX_FRAME = 512
+
+    def judge(self, uid, data):
+        """One complete stream (EOF seen, within bounds): exactly ONE newline-terminated JSON record and nothing else."""
+        if len(data) > self.MAX_FRAME or data.count(b"\n") != 1 or not data.endswith(b"\n"):
+            return None, False
+        try:
+            m = json.loads(data[:-1].decode())
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return None, False
+        good = (uid == os.getuid() and isinstance(m, dict) and set(m) == RECEIPT_KEYS and m["v"] == 1 and m["done"] is True
+                and m["attempt"] == self.token and m["lifetime"] == self.lid)
+        return m, good
+
     def drain(self, window=0.4):
+        """ONE absolute monotonic deadline covers accepts, every read and the teardown. Each connection must deliver exactly one
+        bounded newline-terminated record followed by EOF; anything else (trailing bytes, a second record in any read, an incomplete
+        frame, an open writer at the deadline, oversize) is invalid evidence. Fragmented delivery is fine. Connections are served
+        concurrently so one stalled writer cannot starve another."""
+        import selectors
         end = time.monotonic() + window
-        while True:
-            left = end - time.monotonic()
-            if left <= 0:
-                return
-            import select
-            if not select.select([self.ls], [], [], min(left, 0.05))[0]:
-                continue
-            try:
-                c, _ = self.ls.accept()
-            except OSError:
-                continue
-            try:
-                c.settimeout(1.0)
-                uid = struct.unpack("3i", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
-                data = b""
-                while b"\n" not in data and len(data) < 512:
-                    d = c.recv(256)
-                    if not d:
-                        break
-                    data += d
-                try:
-                    m = json.loads(data.split(b"\n")[0].decode())
-                except (ValueError, UnicodeDecodeError):
-                    m = None
-                good = (uid == os.getuid() and isinstance(m, dict) and set(m) == RECEIPT_KEYS and m["v"] == 1 and m["done"] is True
-                        and m["attempt"] == self.token and m["lifetime"] == self.lid)
-                (self.valid if good else self.bad).append(m)
-            except OSError:
+        sel = selectors.DefaultSelector()
+        conns = {}                                   # socket -> [uid, bytearray]
+        sel.register(self.ls, selectors.EVENT_READ, "accept")
+        try:
+            while True:
+                left = end - time.monotonic()
+                if left <= 0:
+                    break
+                for key, _ in sel.select(min(left, 0.05)):
+                    if key.data == "accept":
+                        try:
+                            c, _a = self.ls.accept()
+                            c.setblocking(False)
+                            uid = struct.unpack("3i", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+                        except OSError:
+                            self.bad.append(None)
+                            continue
+                        conns[c] = [uid, bytearray()]
+                        sel.register(c, selectors.EVENT_READ, "conn")
+                        continue
+                    c = key.fileobj
+                    uid, buf = conns[c]
+                    try:
+                        d = c.recv(256)
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    except OSError:
+                        d = None
+                    if d is None:
+                        self.bad.append(None)
+                    elif d:
+                        buf += d
+                        if len(buf) > self.MAX_FRAME:
+                            self.bad.append(None)
+                        else:
+                            continue
+                    else:                              # EOF
+                        m, good = self.judge(uid, bytes(buf))
+                        (self.valid if good else self.bad).append(m)
+                    sel.unregister(c)
+                    del conns[c]
+                    c.close()
+        finally:
+            for c in list(conns):                      # deadline reached: incomplete / open-writer streams are invalid evidence
                 self.bad.append(None)
-            finally:
+                try:
+                    sel.unregister(c)
+                except (KeyError, ValueError):
+                    pass
                 c.close()
+            sel.close()
 
     def ok(self):
         return (len(self.valid) == 1 and not self.bad
@@ -371,6 +410,105 @@ class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
 
     def test_duplicate_receipt_stays_held(self):
         self.neg("dup", "no exact independent positive worker receipt")
+
+    # ---- single-stream exact-one receipt contract (private fixture streams, benign) ---------------------------------------------------
+    def stream(self, lt, chunks, gap=0.0, close=True):
+        """Connect to lt's private receipt endpoint (same uid) and send the chunks, optionally leaving the writer open."""
+        import threading
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(s.close)
+        s.connect(lt.receipts.path)
+
+        def run():
+            try:
+                for i, c in enumerate(chunks):
+                    if i and gap:
+                        time.sleep(gap)
+                    s.sendall(c)
+                if close:
+                    s.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 5)
+        return s
+
+    def rec(self, lt, **over):
+        m = {"v": 1, "attempt": lt.token, "lifetime": lt.lid, "done": True}
+        m.update(over)
+        return (json.dumps(m) + "\n").encode()
+
+    def probe(self, chunks, gap=0.0, close=True, window=0.6):
+        lt = self.lifetime("p%d" % len(self.lts), "ok")
+        self.stream(lt, chunks(lt), gap, close)
+        t0 = time.monotonic()
+        lt.receipts.drain(window)
+        return lt, time.monotonic() - t0
+
+    def test_single_stream_exactly_one_record_then_eof_is_accepted_even_fragmented(self):
+        lt, _ = self.probe(lambda lt: [self.rec(lt)])
+        self.assertTrue(lt.receipts.ok())
+        lt, _ = self.probe(lambda lt: [self.rec(lt)[:7], self.rec(lt)[7:30], self.rec(lt)[30:]], gap=0.05)
+        self.assertTrue(lt.receipts.ok(), (lt.receipts.valid, lt.receipts.bad))
+
+    def test_single_stream_second_record_or_trailing_bytes_is_invalid(self):
+        for label, mk, gap in (("two records one write", lambda lt: [self.rec(lt) + self.rec(lt)], 0.0),
+                               ("second record in a later read", lambda lt: [self.rec(lt), self.rec(lt)], 0.1),
+                               ("trailing garbage", lambda lt: [self.rec(lt) + b"x"], 0.0),
+                               ("trailing garbage later", lambda lt: [self.rec(lt), b"x"], 0.1),
+                               ("blank line after", lambda lt: [self.rec(lt) + b"\n"], 0.0),
+                               ("leading bytes", lambda lt: [b"\n" + self.rec(lt)], 0.0)):
+            with self.subTest(label):
+                lt, _ = self.probe(mk, gap)
+                self.assertFalse(lt.receipts.ok(), label)
+                self.assertEqual(lt.receipts.valid, [], label)       # the whole stream is rejected, not just its tail
+                self.assertTrue(lt.receipts.bad, label)
+
+    def test_single_stream_incomplete_oversize_and_open_writer_are_invalid_and_bounded(self):
+        for label, mk, close in (("incomplete then EOF", lambda lt: [self.rec(lt)[:-1]], True),
+                                 ("empty stream", lambda lt: [b""], True),
+                                 ("oversize", lambda lt: [b"a" * 4096 + b"\n"], True),
+                                 ("valid record but writer left open", lambda lt: [self.rec(lt)], False),
+                                 ("incomplete and writer left open", lambda lt: [self.rec(lt)[:10]], False),
+                                 ("no newline, open", lambda lt: [b"a" * 300], False)):
+            with self.subTest(label):
+                lt, dt = self.probe(mk, close=close, window=0.5)
+                self.assertFalse(lt.receipts.ok(), label)
+                self.assertEqual(lt.receipts.valid, [], label)
+                self.assertTrue(lt.receipts.bad, label)
+                self.assertLess(dt, 0.9, "drain must end at its absolute deadline, reads and teardown included: " + label)
+
+    def test_stalled_writer_does_not_starve_a_valid_stream_and_deadline_holds(self):
+        lt = self.lifetime("starve", "ok")
+        self.stream(lt, [b"{"], close=False)                       # accepted first, never completes
+        self.stream(lt, [self.rec(lt)])
+        t0 = time.monotonic()
+        lt.receipts.drain(0.5)
+        self.assertLess(time.monotonic() - t0, 0.9)
+        self.assertEqual(len(lt.receipts.valid), 1)
+        self.assertEqual(len(lt.receipts.bad), 1)
+        self.assertFalse(lt.receipts.ok())                         # the invalid stream still poisons the evidence
+
+    def test_invalid_single_stream_evidence_keeps_guard_held_despite_completed_cleanup(self):
+        for label, mk, close in (("trailing record", lambda lt: [self.rec(lt) + self.rec(lt)], True),
+                                 ("open writer", lambda lt: [self.rec(lt)], False)):
+            with self.subTest(label):
+                self.guard = OuterGuard(self.lts)
+                tag = label.replace(" ", "_")
+                lt = self.run_failed("g_" + tag, "none")           # no genuine receipt: only the rogue stream exists
+                self.stream(lt, mk(lt), close=close)
+                self.release_and_collect(lt)
+                self.assertTrue(lt.table.failed_worker_cleanup_observed(lt.res))   # cleanup fully evidenced
+                self.assertEqual(lt.res.cleanup, "clean")
+                ok, why = self.guard.retire(lt, lt.res)
+                self.assertFalse(ok, label)
+                self.assertIn("no exact independent positive worker receipt", why)
+                self.assertIs(self.guard.held, lt)
+                invoked = []
+                nxt = self.lifetime("after_g_" + tag, "ok")
+                self.assertEqual(self.guard.start(nxt, lambda: invoked.append(1)), (None, "held"))
+                self.assertEqual(invoked, [])
 
     def test_setup_and_exec_failure_stay_held(self):
         self.neg("setup_fail", "no exact independent positive worker receipt")
