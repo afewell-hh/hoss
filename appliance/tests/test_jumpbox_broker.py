@@ -1158,6 +1158,7 @@ class RelayStatusLoss(unittest.TestCase):
     def run_reap(self, b, peek_exact=None, peek_all=None, wp_err=(), wid_err=(), st=None):
         """peek_exact: pids whose P_PID peek reports exit; wid_err: pids whose P_PID peek raises; wp_err: pids whose waitpid raises."""
         self.waits, self.sigs = [], []
+        collected, polls = set(), [0]      # strict bound: a mocked generic peek can never spin forever
 
         def waitid(idtype, _id, opts):
             if idtype == os.P_PID:
@@ -1166,14 +1167,19 @@ class RelayStatusLoss(unittest.TestCase):
                     raise ChildProcessError
                 return self.R(_id) if _id in (peek_exact or ()) else None
             self.waits.append(("waitid_all",))
-            return self.R(peek_all) if peek_all else None
+            polls[0] += 1
+            if polls[0] > 5:
+                raise AssertionError("generic peek polled more than 5 times in one pass (unbounded loop)")
+            # a successfully collected pid is no longer reported; a lost (never collected) pid repeats if polled again
+            return self.R(peek_all) if peek_all and peek_all not in collected else None
 
         def waitpid(pid, opts):
             self.waits.append(("waitpid", pid))
             if pid in wp_err:
                 raise ChildProcessError
+            collected.add(pid)
             return pid, (st if st is not None else 0)
-        with mock.patch.object(B.os, "waitid", waitid), mock.patch.object(B.os, "waitpid", waitpid), \
+        with mock.patch.object(B.os, "waitid", waitid, create=True), mock.patch.object(B.os, "waitpid", waitpid, create=True), \
                 mock.patch.object(B.os, "killpg", lambda pid, sig: self.sigs.append((pid, sig))):
             b._reap()
 
@@ -1228,7 +1234,8 @@ class RelayStatusLoss(unittest.TestCase):
         self.run_reap(b, wid_err={501})
         self.assertNotIn(501, b.children)
         self.run_reap(b, peek_all=501)                 # a later pass's fresh peek of the number is unowned orphan evidence
-        self.assertIn(("waitpid", 501), self.waits)
+        self.assertEqual([w for w in self.waits if w[0] == "waitpid"], [("waitpid", 501)])   # reaped exactly once
+        self.assertEqual(len([w for w in self.waits if w[0] == "waitid_all"]), 2)            # one hit, then none: finite
 
     def test_shutdown_after_loss_makes_no_wait_or_signal_for_lost_identity(self):
         b = self.make()
