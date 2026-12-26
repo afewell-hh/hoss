@@ -3164,9 +3164,30 @@ class WorkerFixtureTeardown(unittest.TestCase):
         time.sleep(60)
 
     def test_successful_run_closes_everything_and_signals_nothing(self):
+        # A genuinely successful run needs a real exec of the cooperative fixed child (exit 0). A returning callback is NOT success:
+        # it is WORKER_STDIO_RETURNED (96), covered separately below.
+        ops = _RecOps()
+        self.backstop(ops)
+        argv = (sys.executable, "-I", "-c", _AFF_CHILD)
+
+        def inner(aff_w):
+            self.B.exec_fixed(argv + (str(aff_w), "0", "exit"))()
+        r = run_worker_case(self.B, inner, ops=ops)
+        self.assertTrue(r["complete"])
+        self.assertFalse(r["killed"])
+        self.assertEqual(classify_exec_evidence(r["err"], r["aff"], r["status"], r["pid"], r["complete"]), (EXEC_OK, 0))
+        self.assertEqual(ops.kills, [])
+        self.assert_all_closed(ops)
+        self.assertEqual(len(ops.closed), len(set(ops.closed)))
+        self.assert_reaped(r["pid"])
+
+    def test_callback_return_is_worker_stdio_returned_not_success(self):
         ops = _RecOps()
         self.backstop(ops)
         r = run_worker_case(self.B, lambda w: None, ops=ops)
+        self.assertTrue(r["complete"])
+        self.assertEqual(os.WEXITSTATUS(r["status"]), self.B.WORKER_STDIO_RETURNED)
+        self.assertEqual(classify_exec_evidence(r["err"], r["aff"], r["status"], r["pid"], r["complete"]), (EXEC_FAIL, 96))
         self.assertEqual(ops.kills, [])
         self.assert_all_closed(ops)
         self.assertEqual(len(ops.closed), len(set(ops.closed)))
@@ -3381,6 +3402,224 @@ class StdioWorkerExecEvidence(unittest.TestCase):
             self.case(self.exec_inner(0))
             self.case(lambda aff_w: None)
         self.assertEqual(count(), before)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# TEST-ONLY experiment: what can a supervisor OBSERVE when it launches a fixed benign UNMODIFIED child directly with subprocess.Popen
+# (no wrapper process, no cooperation marker from the executable)? Run in a forked, single-threaded, owned "supervisor" context.
+# Three separately recorded layers: (1) constructor outcome, (2) the exact waitpid status of the one owned child, (3) cleanup.
+# Findings the tests pin down:
+#   * Popen raising OSError (exec failed, errno relayed by the child over CPython's CLOEXEC error pipe) and SubprocessError (a Python
+#     exception in preexec_fn) are AFFIRMATIVE pre-exec failures.
+#   * Popen RETURNING proves nothing about exec: CPython treats EOF on the error pipe as success, and EOF also happens when the child
+#     dies (signal or os._exit) between fork and exec. Such a death is observation-identical to a program that exits/gets killed itself.
+#     A reliable exec-vs-pre-exec-death distinction is therefore IMPOSSIBLE from Popen + exit status alone; the verdict never claims it.
+# LIMITS: Linux/CPython fork+exec semantics only; the pre-exec death is injected through preexec_fn (stand-in for any pre-exec death);
+# no session, release rule or exit-code exception (255 etc.) is defined or implied here. Everything ambiguous or incomplete is "held".
+# ---------------------------------------------------------------------------------------------------------------------------------
+import subprocess as _sp  # noqa: E402
+
+
+def _direct_supervisor(B, argv, fault, deadline, wfd):
+    """Runs ONLY in a freshly forked process; reports one JSON line on wfd and _exits. Never returns into unittest."""
+    rc = 70
+    try:
+        if not B._set_subreaper():
+            os._exit(70)
+        sa, sb = socket.socketpair()
+        limits = B.limits_pre(B.OP_NPROC, B.OP_NOFILE)
+
+        def boom(*_):
+            raise OSError("injected limit failure")
+
+        def pre():
+            if fault == "setup_raise":
+                boom()
+            if fault == "die_kill":
+                os.kill(os.getpid(), signal.SIGKILL)       # dies BEFORE exec, after fork
+            if fault == "die_exit0":
+                os._exit(0)
+            if fault == "die_exit7":
+                os._exit(7)
+            limits()                                       # the existing worker-only limits, applied pre-exec in the child only
+        rep = {"ctor": None, "errno": None, "pid": None, "status": None, "timed_out": False, "remaining": None, "cleanup_error": None}
+        proc = None
+        try:
+            proc = _sp.Popen(list(argv), stdin=sb, stdout=sb, stderr=None, close_fds=True, env={"PATH": "/usr/bin:/bin", "LANG": "C"},
+                             preexec_fn=pre, shell=False)
+            rep["ctor"], rep["pid"] = "returned", proc.pid
+        except _sp.SubprocessError:
+            rep["ctor"] = "preexec_error"
+        except OSError as e:
+            rep["ctor"], rep["errno"] = "oserror", e.errno
+        sa.close(); sb.close()
+        if proc is not None:
+            end = time.monotonic() + deadline
+            while rep["status"] is None:
+                got, st = os.waitpid(proc.pid, os.WNOHANG)
+                if got == proc.pid:
+                    rep["status"] = st
+                    proc.returncode = os.waitstatus_to_exitcode(st)   # Popen must never wait for this pid itself
+                elif time.monotonic() >= end:
+                    rep["timed_out"] = True
+                    os.kill(proc.pid, signal.SIGKILL)
+                    stop = time.monotonic() + 5.0
+                    while rep["status"] is None and time.monotonic() < stop:
+                        got, st = os.waitpid(proc.pid, os.WNOHANG)
+                        if got == proc.pid:
+                            rep["status"] = st
+                        else:
+                            time.sleep(0.01)
+                    break
+                else:
+                    time.sleep(0.01)
+        extra = 0
+        while True:                                        # subreaper: anything else adopted would be an extra live/leaked worker
+            try:
+                got, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if got == 0:
+                rep["cleanup_error"] = "unreaped child remains"
+                break
+            extra += 1
+        rep["remaining"] = extra
+        os.write(wfd, (json.dumps(rep) + "\n").encode())
+        rc = 0
+    finally:
+        os._exit(rc)
+
+
+def observe_direct(B, argv, fault=None, deadline=5.0):
+    """Fork one owned supervisor, collect its one-line report (bounded), reap it exactly once. Returns the report dict."""
+    r, w = os.pipe2(os.O_CLOEXEC)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(r)
+            _direct_supervisor(B, argv, fault, deadline, w)
+        finally:
+            os._exit(70)
+    os.close(w)
+    try:
+        data, complete = _read_to_eof(r, time.monotonic() + deadline + 15, buf_max=4096)
+    finally:
+        os.close(r)
+        got = None
+        stop = time.monotonic() + 10.0
+        while got != pid and time.monotonic() < stop:
+            try:
+                got, sst = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                got = pid
+                sst = None
+            if got != pid:
+                time.sleep(0.01)
+        if got != pid:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            raise RuntimeError("supervisor did not finish within its bound")
+    if not complete or sst != 0:
+        raise RuntimeError("supervisor report incomplete or supervisor failed (status %r)" % (sst,))
+    return json.loads(data.decode())
+
+
+def direct_observation(rep):
+    """What a supervisor may CONCLUDE. Tuple (layer-1 ctor, layer-2 exact status class). Never an exec claim for a returned Popen."""
+    st = rep["status"]
+    if st is None:
+        cls = None
+    elif os.WIFEXITED(st):
+        cls = ("exit", os.WEXITSTATUS(st))
+    elif os.WIFSIGNALED(st):
+        cls = ("signal", os.WTERMSIG(st))
+    else:
+        cls = ("other", st)
+    return (rep["ctor"], rep["errno"], cls, rep["timed_out"])
+
+
+def direct_verdict(rep):
+    """(kind, exec_proven). exec_proven is True for NO outcome: affirmative failures prove exec did NOT happen; a returned Popen is
+    only 'spawned_unproven'. Everything except an affirmative pre-exec failure stays held (no session success is ever inferred)."""
+    if rep["ctor"] == "oserror":
+        return ("exec_failed_affirmative", False)
+    if rep["ctor"] == "preexec_error":
+        return ("preexec_setup_failed_affirmative", False)
+    if rep["timed_out"] or rep["status"] is None:
+        return ("held_incomplete", False)
+    return ("spawned_unproven", False)
+
+
+@unittest.skipUnless(LINUX, "Linux-only fork/exec/subreaper evidence")
+class DirectPopenObservability(unittest.TestCase):
+    """TEST-ONLY: observation limits of a direct Popen of a fixed benign child with no cooperation from the executable."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.B = _load_broker()
+        assert os.path.isabs(sys.executable)
+        cls.PY = sys.executable
+
+    def py(self, code):
+        return (self.PY, "-I", "-c", code)
+
+    def run_case(self, argv, fault=None, deadline=5.0):
+        rep = observe_direct(self.B, argv, fault, deadline)
+        self.assertEqual(rep["remaining"], 0)                      # layer 3: nothing extra adopted/left, owned child reaped exactly once
+        self.assertIsNone(rep["cleanup_error"])
+        if rep["pid"] is not None:
+            with self.assertRaises(ChildProcessError):             # the supervisor-side reap is done; not ours any more in any case
+                os.waitpid(rep["pid"], os.WNOHANG)
+        return rep
+
+    def test_normal_exit_zero_and_nonzero_are_exact_but_unproven(self):
+        ok = self.run_case(self.py("raise SystemExit(0)"))
+        bad = self.run_case(self.py("raise SystemExit(7)"))
+        self.assertEqual(direct_observation(ok), ("returned", None, ("exit", 0), False))
+        self.assertEqual(direct_observation(bad), ("returned", None, ("exit", 7), False))
+        for r in (ok, bad):
+            self.assertEqual(direct_verdict(r), ("spawned_unproven", False))
+
+    def test_missing_executable_is_an_affirmative_exec_failure(self):
+        r = self.run_case(("/nonexistent/hoss-no-such-worker",))
+        self.assertEqual((r["ctor"], r["errno"], r["pid"], r["status"]), ("oserror", errno.ENOENT, None, None))
+        self.assertEqual(direct_verdict(r), ("exec_failed_affirmative", False))
+
+    def test_injected_preexec_setup_failure_is_affirmative(self):
+        r = self.run_case(self.py("raise SystemExit(0)"), fault="setup_raise")
+        self.assertEqual((r["ctor"], r["pid"], r["status"]), ("preexec_error", None, None))   # CPython reaped that child itself
+        self.assertEqual(direct_verdict(r), ("preexec_setup_failed_affirmative", False))
+
+    def test_signal_death_after_exec_is_exact_but_unproven(self):
+        r = self.run_case(self.py("import os, signal; os.kill(os.getpid(), signal.SIGKILL)"))
+        self.assertEqual(direct_observation(r), ("returned", None, ("signal", signal.SIGKILL), False))
+        self.assertEqual(direct_verdict(r), ("spawned_unproven", False))
+
+    def test_timeout_is_held_incomplete_and_reaped(self):
+        r = self.run_case(self.py("import time; time.sleep(60)"), deadline=0.5)
+        self.assertTrue(r["timed_out"])
+        self.assertEqual(direct_observation(r)[2], ("signal", signal.SIGKILL))   # cleanup kill; says nothing about the child's own outcome
+        self.assertEqual(direct_verdict(r), ("held_incomplete", False))
+
+    def test_pre_exec_death_is_indistinguishable_from_program_outcomes(self):
+        # THE LIMIT, shown executably: a child that died before exec makes Popen RETURN, and the exact wait result equals that of a
+        # real program that exited / killed itself. No field of the observation differs, so no rule can tell them apart.
+        pairs = (("die_exit0", self.py("raise SystemExit(0)")), ("die_exit7", self.py("raise SystemExit(7)")),
+                 ("die_kill", self.py("import os, signal; os.kill(os.getpid(), signal.SIGKILL)")))
+        for fault, real_argv in pairs:
+            with self.subTest(fault):
+                pre_death = self.run_case(self.py("raise SystemExit(99)"), fault=fault)   # the program would have exited 99 had it run
+                real = self.run_case(real_argv)
+                self.assertEqual(pre_death["ctor"], "returned")                              # constructor "succeeded" despite no exec
+                self.assertEqual(direct_observation(pre_death), direct_observation(real))
+                self.assertEqual(direct_verdict(pre_death), direct_verdict(real))
+                self.assertEqual(direct_verdict(pre_death), ("spawned_unproven", False))
+
+    def test_no_outcome_ever_claims_proven_exec(self):
+        cases = [(self.py("raise SystemExit(0)"), None), (("/nonexistent/x",), None), (self.py("pass"), "setup_raise"),
+                 (self.py("pass"), "die_kill")]
+        for argv, fault in cases:
+            self.assertFalse(direct_verdict(self.run_case(argv, fault))[1])
 
 
 if __name__ == "__main__":
