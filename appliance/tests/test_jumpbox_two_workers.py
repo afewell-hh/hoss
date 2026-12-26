@@ -165,6 +165,18 @@ sys.exit(0 if mode == "ok" else 3)
 
 NO_DESCENDANT = ("ok", "setup_fail", "exec_fail")
 
+# Fixed benign relay child for the real-relay case: announces itself on its stdout pipe, blocks on its stdin pipe until EOF (the
+# cooperative release), says goodbye and exits 0. A hard alarm is only the deadline backstop.
+RELAY_IMAGE = r'''
+import os, signal, sys
+signal.alarm(%d)
+os.write(1, b'{"up": true}\n')
+while os.read(0, 64):
+    pass
+os.write(1, b'{"bye": true}\n')
+sys.exit(0)
+''' % (2 * L.GRAND_LIFETIME)
+
 
 def _boom():
     raise OSError("fixture limit failure")
@@ -330,9 +342,9 @@ class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
         r = lt.res
         return r.outcome == "worker_failed" and r.cleanup is not None and r not in lt.b._rmap()
 
-    def run_failed(self, lid, mode):
+    def run_failed(self, lid, mode, lt=None):
         """Start a failing worker (descendant held), prove it is held, then release + collect fully. Returns lt (evidence delivered)."""
-        lt = self.lifetime(lid, mode)
+        lt = lt or self.lifetime(lid, mode)
         out, why = self.launch(lt)
         self.assertIsNone(why)
         res, w2 = out
@@ -409,6 +421,147 @@ class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
         invoked = []
         out, why3 = self.guard.start(lt3, lambda: invoked.append(1))
         self.assertEqual((out, why3, invoked, self.guard.starts), (None, "budget", [], BUDGET))
+
+    # ---- a REAL outstanding relay on the lifetime's own Broker blocks outer retirement (fixture association only) -------------------------
+    def relay_lifetime(self, lid, mode):
+        """Like lifetime(), but the lifetime's OWN Broker owns a real private AF_UNIX listener, so a real relay can be admitted on it."""
+        self.table = self.B.ConnectionReservations(1)
+        path = os.path.join(self.tmp, lid + ".relay.sock")
+        ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socks.append(ls)                                  # closed by the base cleanup
+        ls.bind(path)
+        ls.listen(4)
+        me = os.getuid()
+        self.b = self.B.Broker(path, lambda uid, cmd, tty: [os.path.realpath(sys.executable), "-I", "-c", RELAY_IMAGE],
+                               lambda uid: uid == me, min_uid=0, listener=ls, collector=self.B.SupervisorCollector(self.table))
+        self.brokers.append(self.b)
+        lt = Lifetime(lid, mode, self.b, self.table, self.tmp)
+        lt.relay_path = path
+        self.addCleanup(lt.receipts.close)
+        self.lts.append(lt)
+        return lt
+
+    def test_real_outstanding_relay_blocks_retirement_after_failed_worker_cleanup_until_cooperative_release(self):
+        import select
+        import signal
+        owned = set()
+
+        def closefd(fd):
+            if fd in owned:
+                owned.discard(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        lt1 = self.relay_lifetime("lt1", "fail")
+        client = []
+
+        def relay_cleanup():                                    # runs even when an assertion fails; only this broker's owned child
+            for s in client:
+                s.close()
+            for fd in list(owned):
+                closefd(fd)                                     # EOF on the child's stdin releases it cooperatively
+            end = time.monotonic() + L.STEP
+            while lt1.b.children and time.monotonic() < end:
+                lt1.b.poll(0.02)
+            for rec in list(lt1.b.children.values()):
+                lt1.b._killpg(rec, signal.SIGKILL)
+            end = time.monotonic() + L.STEP
+            while lt1.b.children and time.monotonic() < end:
+                lt1.b.poll(0.02)
+        self.addCleanup(relay_cleanup)
+
+        # (1) the first lifetime's failing worker is started through the guard, its descendant held and adopted
+        self.run_failed("lt1", "fail", lt=lt1)
+        res1 = lt1.res
+        # (2) a REAL relay is admitted on lifetime one's own Broker BEFORE the worker completes (three real pipe ends, real framing)
+        pairs = [os.pipe(), os.pipe(), os.pipe()]
+        for pr in pairs:
+            owned.update(pr)
+        child_ends = [pairs[0][0], pairs[1][1], pairs[2][1]]
+        mine = [pairs[0][1], pairs[1][0], pairs[2][0]]          # stdin write end, stdout read end, stderr read end
+        cs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.append(cs)
+        cs.settimeout(L.STEP)
+        cs.connect(lt1.relay_path)
+        try:
+            self.B.send_request(cs, json.dumps({"v": 1, "cmd": None, "tty": False}).encode(), child_ends)
+        finally:
+            for fd in child_ends:
+                closefd(fd)
+        self.assertTrue(self.pump(lt1, lambda: len(lt1.b.children) == 1), "the relay was never admitted by the real broker")
+        reader = self.B.ReplyReader(cs)
+        self.assertEqual(reader.read(L.STEP), {"ok": True})
+        up = L.Lines(mine[1]).get(L.STEP)
+        self.assertEqual(up, {"up": True})                       # the benign child really runs
+        # (3) child tracked and its admission token live
+        rec = next(iter(lt1.b.children.values()))
+        me = os.getuid()
+        self.assertEqual(rec.uid, me)
+        self.assertEqual(lt1.b.adm.live, {me: {rec.token}})
+        self.assertEqual(lt1.b.adm.count(me), 1)
+        # (4) complete failed-worker evidence + receipt, delivered while the relay stays outstanding
+        self.release_and_collect(lt1)
+        self.assertEqual((res1.outcome, res1.cleanup), ("worker_failed", "clean"))
+        self.assertTrue(lt1.table.failed_worker_cleanup_observed(res1))
+        self.assertTrue(lt1.receipts.ok())
+        self.assertFalse(lt1.b.collector.owns(lt1.sup_pid))
+        self.assertEqual(lt1.b.collector.pending(), 0)
+        self.assertNotIn(res1, lt1.b._rmap())
+        self.assertIsNone(res1.exit_ok)
+        self.assertIsNotNone(res1.poisoned)
+        self.assertEqual(lt1.table.held(), 1)
+        # the relay survived all of that: still tracked, token still live, no completion reply
+        self.assertEqual(list(lt1.b.children.values()), [rec])
+        self.assertEqual(lt1.b.adm.live, {me: {rec.token}})
+        # (5) outer retirement is refused SPECIFICALLY because of the relay work; nothing else changes
+        lt2 = self.lifetime("lt2", "ok")
+        before = (self.guard.held, self.guard.starts, list(self.guard.events))
+        ok, why = self.guard.retire(lt1, res1)
+        self.assertFalse(ok)
+        self.assertEqual(sorted(why), ["broker has live relay admissions", "broker still tracks relay children"])
+        self.assertEqual((self.guard.held, self.guard.starts, list(self.guard.events)), before)
+        self.assertIs(self.guard.held, lt1)
+        self.assertEqual(before[1:], (1, [("start", "lt1")]))
+        invoked = []
+        self.assertEqual(self.guard.start(lt2, lambda: invoked.append(1)), (None, "held"))
+        self.assertEqual((invoked, self.guard.starts, lt2.res), ([], 1, None))
+        self.assertEqual(lt1.table.held(), 1)
+        self.assertIsNotNone(res1.poisoned)
+        self.assertEqual(list(lt1.b.children.values()), [rec])   # still alive and tracked after the refusal
+        self.assertEqual(reader.buf, b"")
+        self.assertEqual(select.select([cs], [], [], 0)[0], [])  # control socket open, no completion reply yet
+        # (6) cooperative release: EOF on the child's stdin; the broker itself completes the relay
+        closefd(mine[0])
+        self.assertTrue(self.pump(lt1, lambda: not lt1.b.children and not lt1.b.adm.live), "broker did not complete the relay")
+        self.assertEqual(reader.read(L.STEP), {"exit": 0})
+        self.assertEqual(L.Lines(mine[1]).get(L.STEP), {"bye": True})
+        self.assertIsNone(reader.read(L.STEP))                   # broker closed the control connection after the exact completion
+        self.assertEqual((len(lt1.b.children), len(lt1.b.pending), len(lt1.b._pst), len(lt1.b.adm.live)), (0, 0, 0, 0))
+        self.assertEqual(OuterGuard.quiescence(lt1), [])
+        # (7) only now may the first lifetime retire; its reservation stays poisoned and held
+        ok, why = self.guard.retire(lt1, res1)
+        self.assertEqual((ok, why), (True, []))
+        self.assertEqual(lt1.table.held(), 1)
+        self.assertIsNotNone(res1.poisoned)
+        # (8) the second, clean lifetime under the unchanged two-start bound
+        out, why2 = self.launch(lt2)
+        self.assertIsNone(why2)
+        res2, w2 = out
+        self.assertIsNone(w2)
+        self.assertIsNot(res1, res2)
+        self.assertTrue(self.pump(lt2, lambda: lt2.table.held() == 0))
+        self.assertTrue(self.pump(lt2, lambda: lt2.b.collector.pending() == 0))
+        lt2.receipts.drain()
+        self.assertEqual((res2.exit_ok, res2.terminal, res2.poisoned), (True, "clean", None))
+        ok, why = self.guard.retire(lt2, res2, "clean")
+        self.assertEqual((ok, why), (True, []))
+        self.assertEqual(self.guard.events, [("start", "lt1"), ("retire", "lt1"), ("start", "lt2"), ("retire", "lt2")])
+        self.assertEqual(self.guard.starts, BUDGET)
+        self.assertEqual(lt1.table.held(), 1)                    # first reservation still poisoned and held
+        invoked = []
+        self.assertEqual(self.guard.start(self.lifetime("lt3", "ok"), lambda: invoked.append(1)), (None, "budget"))
+        self.assertEqual(invoked, [])
 
     # ---- negative controls: every one stays held ------------------------------------------------------------------------------------
     def neg(self, mode, expect):
