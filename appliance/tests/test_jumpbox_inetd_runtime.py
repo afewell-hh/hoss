@@ -60,7 +60,7 @@ EVIDENCE_PATH = "/run/hoss/inetd-evidence"
 DIAG_PATH = "/run/hoss/inetd-diag"
 WS_PATH = "/run/hoss/inetd-wstatus"
 VERSION = 1
-DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz", "sx", "fc", "ro", "qz"}
+DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz", "sx", "fc", "ro", "qz", "ra"}
 WS_KEYS = {"v", "event", "n", "bin"}
 # fixed supervisor exit meaning (SUP_OK / SUP_WORKER_FAILED / SUP_WORKER_SIGNALED / SUP_REPORT / anything else)
 DIAG_SX = ("none", "ok", "worker_failed", "worker_signaled", "report", "other")
@@ -76,7 +76,13 @@ MAX_WS_BLOB = MAX_WS_RECORD * MAX_WS_RECORDS
 # cycle, table and live reservation, held()==1, the table's own failed_worker_cleanup_observed(res) is True now, fc and ro are 1, and all tracked
 # broker work is drained (collector pending 0, report map empty, no children, no pending requests/_pst, no live admission, no stop/shutdown).
 # Observation only; unavailable or inconsistent state is 0. It infers nothing (no 255 exception, retirement, ancestry or reuse).
-DIAG_BOOLS = ("pl", "rd", "drop", "tr", "trc", "eof", "lost", "fc", "ro", "qz")
+# "ra": 1 iff the original Broker._request registered EXACTLY ONE new tracked child on that connection, inside this exact open cycle/table/
+# reservation, with no relay tracked before it, a live admission token, and the front uid expected for this cycle's fixture operator
+# (cycle 1 -> 20002, cycle 2 -> 20001; peer-derived by the broker, no new peer query), AND the SAME record/pid/uid/token/cycle then went through
+# the original _finish exactly once with ro true and its removal/release confirmed against the SAVED pid/uid/token. Any missing, stale, ambiguous
+# or repeated admission/finish, wrong identity or changed state is 0. Relay evidence only: never SSH ancestry, worker completion, retirement
+# or reuse authority. Never emits a raw pid/uid/token.
+DIAG_BOOLS = ("pl", "rd", "drop", "tr", "trc", "eof", "lost", "fc", "ro", "qz", "ra")
 DIAG_TAGS = ("started", "poll", "report_event", "terminal_report", "channel_eof", "exit", "lost", "relay_done")
 DIAG_EX = ("none", "zero", "nonzero", "signaled", "other")
 DIAG_PZ = ("none", "ambiguous_start", "bad_report", "abnormal_exit", "status_lost", "eof_no_report", "other")
@@ -141,10 +147,13 @@ _AUX_LINES = (
     "    except Exception:",
     "        pass",
     "_rq = {'seen': 0}   # per-cycle count of observed Broker._finish entries (not emitted)",
+    "_adm = {'cnt': 0, 'amb': False, 'rec': None, 'sv': None}   # per-cycle relay-admission observation (never emitted raw)",
+    "_EXP = {1: 20002, 2: 20001}   # expected front uid per cycle: cycle 1 operator op2, cycle 2 operator op1 (fixture constants)",
     "def _dg_reset():",
     "    _cn.clear()",
     "    _rq['seen'] = 0",
-    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none', 'sx': 'none', 'fc': 0, 'ro': 0, 'qz': 0})",
+    "    _adm.update({'cnt': 0, 'amb': False, 'rec': None, 'sv': None})",
+    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none', 'sx': 'none', 'fc': 0, 'ro': 0, 'qz': 0, 'ra': 0})",
     "_dg_reset()",
     "_re0 = b._report_event",
     "def _re(res):",
@@ -271,12 +280,22 @@ _AUX_LINES = (
     "and status == 0 and _cyc_ok(_o))",
     "    except Exception:",
     "        _tok, _ent = None, False",
+    # ra: the SAME exact record/pid/uid/token/cycle that Broker._request registered (saved immutable copies), exactly one admission, no ambiguity
+    "    _sv = None",
+    "    try:",
+    "        _sv = _adm['sv']",
+    "        _ra_ent = (_adm['cnt'] == 1 and _adm['amb'] is False and _adm['rec'] is rec and _sv is not None and _o is not None "
+    "and _sv[0] == rec.pid and _sv[1] == rec.uid and _sv[2] is rec.token and _sv[3] == _o[0] and _EXP.get(_o[0]) == rec.uid)",
+    "    except Exception:",
+    "        _ra_ent = False",
     "    if _cur > 1:",
     "        _cn['ro'] = 0   # repeated observation is ambiguous: an earlier positive is not retained",
+    "        _cn['ra'] = 0",
     "    try:",
     "        _res = _fin0(rec, status)",
     "    except BaseException:",
     "        _cn['ro'] = 0",
+    "        _cn['ra'] = 0",
     "        _snap('relay_done')",
     "        raise",
     "    try:",
@@ -284,9 +303,47 @@ _AUX_LINES = (
     "and b.children.get(rec.pid) is None and _tok not in b.adm.live.get(rec.uid, ()) and _cyc_ok(_o)) else 0",
     "    except Exception:",
     "        _cn['ro'] = 0",
+    "    try:",
+    "        _cn['ra'] = 1 if (_cur == 1 and _cn.get('ro') == 1 and _ra_ent is True and b.children.get(_sv[0]) is None "
+    "and _sv[2] not in b.adm.live.get(_sv[1], ()) and _cyc_ok(_o)) else 0",
+    "    except Exception:",
+    "        _cn['ra'] = 0",
     "    _snap('relay_done')",
     "    return _res",
     "b._finish = _fin",
+    # ra admission side: observe ONLY the outcome of the ORIGINAL Broker._request (also across fragmented requests: calls that register
+    # nothing change nothing). Same argument, result and exceptions; no peer query, no new state read beyond the tracked tables.
+    "_rq0 = b._request",
+    "def _req(conn):",
+    "    _o = _cyc.get('o')",
+    "    try:",
+    "        _pre = dict(b.children)",
+    "        _pre_ok = _cyc_ok(_o)",
+    "    except Exception:",
+    "        _pre, _pre_ok = None, False",
+    "    try:",
+    "        return _rq0(conn)",
+    "    finally:",
+    "        try:",
+    "            if _pre is None:",
+    "                _adm['amb'] = True",
+    "            else:",
+    "                _new = [r for p, r in b.children.items() if _pre.get(p) is not r]",
+    "                if _new:",
+    "                    _adm['cnt'] += 1",
+    "                    _r = _new[0]",
+    "                    _good = (_pre_ok is True and len(_pre) == 0 and len(_new) == 1 and _adm['cnt'] == 1 and _cyc_ok(_o) "
+    "and getattr(_r, 'conn', None) is conn and type(_r.pid) is int and _o[0] in _EXP and _r.uid == _EXP[_o[0]] "
+    "and _r.token in b.adm.live.get(_r.uid, ()) and len(b.adm.live) == 1 and len(b.adm.live.get(_r.uid, ())) == 1 "
+    "and conn not in getattr(b, '_pst', {}) and conn not in getattr(b, 'pending', {}))",
+    "                    if _good:",
+    "                        _adm['rec'] = _r",
+    "                        _adm['sv'] = (_r.pid, _r.uid, _r.token, _o[0])",
+    "                    else:",
+    "                        _adm['amb'] = True",
+    "        except Exception:",
+    "            _adm['amb'] = True",
+    "b._request = _req",
     "b._candidate_stream_attach_inet(_lsn, _starter)",
 )
 AUX_REPLACEMENT = ("\n" + " " * 8).join(_AUX_LINES)
