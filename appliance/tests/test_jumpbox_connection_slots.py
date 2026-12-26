@@ -507,8 +507,13 @@ class TaskAccounting(unittest.TestCase):
 from collections import Counter
 
 
-def units_total(costs, units, budget=BUDGET):
-    """Task total over explicit per-role UNITS (ctl is added once). Unknown/missing cost with >=1 unit is UNPROVEN, never zero."""
+OUTSIDE = "outside_bundle_descendant"     # marker reason: a live descendant the bundle accounting does not cover
+
+
+def units_total(costs, units, budget=BUDGET, outside=0):
+    """Task total over explicit per-role UNITS (ctl is added once). Unknown/missing cost with >=1 unit is UNPROVEN, never zero.
+    outside > 0 = live descendants (unknown or late unregistered named) with no role/cost in the bundles: the total is UNPROVEN
+    (None); known_lower_bound keeps only the accounted subtotal and is NOT a bound on the whole fleet."""
     u = Counter(units)
     u["ctl"] = 1
     known, unproven = 0, []
@@ -522,6 +527,8 @@ def units_total(costs, units, budget=BUDGET):
             unproven.append(role)
         else:
             known += n * cost
+    if outside > 0:
+        unproven.append(OUTSIDE)
     if unproven:
         return Result(known, None, tuple(sorted(unproven)), "unproven")
     return Result(known, known, (), "fits" if known <= budget else "exceeds")
@@ -601,11 +608,22 @@ class BundleLedger:
             c.update(role for n, role in v["names"].items() if n in self.s.tasks[t[0]])
         return c
 
+    def outside_count(self, tok=None):
+        """Live descendants of ledger tokens that no bundle accounts for: unnamed unknowns plus named tasks absent from the bundle
+        (late unregistered). The Slots table tracks them (release refuses), so the ledger must not call the fleet proven."""
+        n = 0
+        for t, v in self.b.items():
+            if tok is not None and t != tok:
+                continue
+            i = t[0]
+            n += self.s.unknown[i] + sum(1 for x in self.s.tasks[i] if x not in v["names"])
+        return n
+
     def reserved_total(self, costs):
-        return units_total(costs, self.reserved_units())
+        return units_total(costs, self.reserved_units(), outside=self.outside_count())
 
     def live_total(self, costs):
-        return units_total(costs, self.live_units())
+        return units_total(costs, self.live_units(), outside=self.outside_count())
 
 
 class IndependentReap(unittest.TestCase):
@@ -664,8 +682,11 @@ class IndependentReap(unittest.TestCase):
         L.exit(t, names[-1])
         s.descendant(t)                                         # an unattributable descendant appears
         self.assertFalse(L.complete(t))
-        self.assertEqual(L.reserved_total(HYP).total, before)
+        r = L.reserved_total(HYP)                               # held reservation stays as a lower bound, but the fleet is unproven
+        self.assertEqual((r.verdict, r.total, r.known_lower_bound), ("unproven", None, before))
+        self.assertIn(OUTSIDE, r.unproven)
         s.account_unknown(t)
+        self.assertEqual(L.reserved_total(HYP).total, before)
         self.assertTrue(L.complete(t))
         self.assertEqual(L.reserved_total(HYP).total, before - 6)
 
@@ -766,6 +787,97 @@ class IndependentReap(unittest.TestCase):
                 self.assertEqual(L.reserved_total(costs).verdict, "unproven")
                 self.assertEqual(L.live_total(costs).verdict, "unproven")
         self.assertEqual(L.reserved_total(HYP).verdict, "fits")   # the known-cost scenario is conditional on HYP only
+
+
+class OutsideBundleDescendants(unittest.TestCase):
+    """A live descendant that Slots tracks but the bundle does not count makes whole-fleet sufficiency UNPROVEN (never fits)."""
+
+    def test_lead_repro_unknown_descendant_is_unproven_not_fits(self):
+        s = Slots(1)
+        L = BundleLedger(s)
+        t = L.admit()
+        costs = dict(HYP, ctl=221)                              # 221 + 3 = 224 would "fit" if the fourth task were ignored
+        self.assertEqual(L.live_total(costs).verdict, "fits")
+        s.descendant(t)                                         # fourth live task: unknown, outside the bundle
+        self.assertEqual(s.live_tasks(), 4)
+        for r in (L.live_total(costs), L.reserved_total(costs)):
+            self.assertEqual((r.verdict, r.total, r.known_lower_bound), ("unproven", None, 224))
+            self.assertIn(OUTSIDE, r.unproven)
+        L.disconnect(t)
+        for n in L.live_names(t):
+            L.exit(t, n)
+        r = L.live_total(costs)                                 # all named tasks gone, the unknown one still is not
+        self.assertEqual((r.verdict, r.total, r.known_lower_bound), ("unproven", None, 221))
+        self.assertFalse(L.complete(t))
+        self.assertEqual(L.reserved_total(costs).verdict, "unproven")   # reservation still held
+        s.account_unknown(t)
+        self.assertEqual(L.live_total(costs).total, 221)
+        self.assertEqual(L.reserved_total(costs).total, 224)
+        self.assertTrue(L.complete(t))
+        self.assertEqual(L.reserved_total(costs).total, 221)
+
+    def test_late_unregistered_named_descendant_is_unproven(self):
+        s = Slots(1)
+        L = BundleLedger(s)
+        t = L.admit()
+        s.descendant(t, "late-named")                           # named in Slots, absent from the ledger bundle
+        self.assertEqual(L.outside_count(), 1)
+        for r in (L.live_total(HYP), L.reserved_total(HYP)):
+            self.assertEqual((r.verdict, r.total), ("unproven", None))
+            self.assertIn(OUTSIDE, r.unproven)
+        L.disconnect(t)
+        for n in L.live_names(t):
+            L.exit(t, n)
+        self.assertFalse(L.complete(t))                         # the late task still holds the slot
+        self.assertEqual(L.live_total(HYP).verdict, "unproven")
+        s.reap(t, "late-named")                                 # recovery only after it is accounted
+        self.assertEqual(L.outside_count(), 0)
+        self.assertEqual(L.live_total(HYP).total, 4)
+        self.assertTrue(L.complete(t))
+
+    def test_missing_costs_and_outside_reasons_both_reported(self):
+        s = Slots(1)
+        L = BundleLedger(s)
+        t = L.admit()
+        s.descendant(t)
+        r = L.live_total(dict(HYP, supervisor=None))
+        self.assertEqual((r.verdict, r.total), ("unproven", None))
+        self.assertIn("supervisor", r.unproven)
+        self.assertIn(OUTSIDE, r.unproven)
+        s.account_unknown(t)
+        r = L.live_total(dict(HYP, supervisor=None))
+        self.assertEqual(r.unproven, ("supervisor",))
+
+    def test_independent_sibling_drains_while_other_is_unproven(self):
+        s = Slots(2)
+        L = BundleLedger(s)
+        a, b = L.admit(channels=1, relays=1), L.admit(channels=1, relays=1)
+        s.descendant(a)                                         # only a has an outstanding unknown
+        self.assertEqual((L.outside_count(a), L.outside_count(b)), (1, 0))
+        self.assertTrue(L.drain(b) is True)                     # b drains fully and releases its own bundle
+        self.assertIn(a, L.b)
+        self.assertEqual(L.reserved_total(HYP).verdict, "unproven")
+        self.assertEqual(L.reserved_total(HYP).known_lower_bound, 4 + 6)
+        L.disconnect(a)
+        for n in L.live_names(a):
+            L.exit(a, n)
+        self.assertFalse(L.complete(a))
+        s.account_unknown(a)
+        self.assertEqual(L.reserved_total(HYP).total, 4 + 6)    # proven again only once accounted
+        self.assertTrue(L.complete(a))
+        self.assertEqual(L.reserved_total(HYP).total, 4)
+
+    def test_stale_token_descendant_is_not_counted_on_the_new_bundle(self):
+        s = Slots(1)
+        L = BundleLedger(s)
+        old = L.admit()
+        self.assertTrue(L.drain(old))
+        new = L.admit()
+        s.descendant(old)                                       # stale token: ignored by Slots, so nothing outside the new bundle
+        s.descendant(old, "ghost")
+        self.assertEqual(L.outside_count(), 0)
+        self.assertEqual(L.live_total(HYP).total, 4 + 3)
+        self.assertIn(new, L.b)
 
 
 if __name__ == "__main__":
