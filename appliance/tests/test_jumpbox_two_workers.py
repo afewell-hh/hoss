@@ -839,6 +839,158 @@ class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
         caller_socket_intact()
         self.assertLess(time.monotonic(), deadline)
 
+    def test_two_failed_lifetimes_each_serve_a_real_relay_on_one_stable_unix_path_and_one_inet_listener(self):
+        """MODEL ONLY. Two successive benign FAILED lifetimes through ONE caller-owned 127.0.0.1 listener, each ALSO serving a real
+        cooperative relay on the SAME private Unix pathname inside the fixture's tmp dir. Each lifetime's Broker (and so its Unix listener,
+        created by the real Broker._listen) is built on demand INSIDE the guard-admitted starter; the successor's broker/endpoint never
+        exists while the predecessor is held. While a relay is still active after worker collection, retirement and the successor refuse and
+        the original endpoint stays intact. Only after relay completion + the lifetime's own exact receipt, failed_worker_cleanup_observed,
+        collected supervisor and quiescence does the real shutdown tear down and the successor build. No SSH, no production wiring; no exit
+        code, relay observation or log authorizes anything; no numeric pid is probed after a reap."""
+        deadline = time.monotonic() + L.GRAND_LIFETIME - 8
+        left = lambda: max(0.05, deadline - time.monotonic())
+        me = os.getuid()
+        path = os.path.join(self.tmp, "stable.relay.sock")
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socks.append(tcp)                                   # owned cleanup registered before any fallible step
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen(4)
+        tcp.settimeout(2.5)
+        addr, fd0 = tcp.getsockname(), tcp.fileno()
+        entries, attaches, built = [], [], []
+
+        def caller_socket_intact():
+            self.assertEqual((tcp.fileno(), tcp.getsockname()), (fd0, addr))
+            self.assertEqual(tcp.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 1)
+
+        def connect_tcp():
+            c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.peers.append(c)                                 # registered before connect
+            c.settimeout(min(L.STEP, left()))
+            c.connect(addr)
+            return c
+
+        def new_lifetime(lid):
+            lt = Lifetime(lid, "fail", None, None, self.tmp)     # no broker, table or relay endpoint exists yet
+            self.addCleanup(lt.receipts.close)
+            return lt
+
+        def attach(lt):
+            def real():
+                table = self.B.ConnectionReservations(1)
+                b = self.B.Broker(path, lambda uid, cmd, tty: [os.path.realpath(sys.executable), "-I", "-c", RELAY_IMAGE],
+                                  lambda uid: uid == me, min_uid=0, collector=self.B.SupervisorCollector(table))   # real _listen on `path`
+                self.socks.append(b.listener)                    # owned cleanup registered immediately after creation
+                self.brokers.append(b)
+                lt.b, lt.table, lt.relay_path = b, table, path
+                self.lts.append(lt)
+                built.append(lt.lid)
+                inner = self.B.make_supervisor_spawn(make_worker(self.B, lt.receipts.path, lt.token, lt.lid, lt.mode))
+
+                def starter(res, conn, report):
+                    lt.res = res
+                    entries.append({"lid": lt.lid, "held": lt.table.held(), "guard_held": self.guard.held is lt,
+                                    "events": list(self.guard.events), "starts": self.guard.starts})
+                    return inner(res, conn, report)
+                attaches.append(lt.lid)
+                b._candidate_stream_attach_inet(tcp, starter)
+            return self.guard.start(lt, real)
+
+        lt1, lt2, lt3 = (new_lifetime(n) for n in ("lt1", "lt2", "lt3"))
+        self.assertFalse(os.path.lexists(path))                  # the stable endpoint is not precreated
+        for lt, nxt in ((lt1, lt2), (lt2, lt3)):
+            n0 = len(entries)
+            self.assertIsNone(lt.b)
+            self.assertEqual(tcp.gettimeout(), 2.5)
+            caller_socket_intact()
+            out, why = attach(lt)
+            self.assertEqual((why, attaches[-1], built[-1]), (None, lt.lid, lt.lid))
+            self.assertIs(lt.b._stream, tcp)
+            st = os.stat(path)
+            ident = (st.st_dev, st.st_ino)
+            self.assertTrue(__import__("stat").S_ISSOCK(st.st_mode))
+            self.assertEqual(len(entries), n0)
+            self.assertEqual(lt.table.held(), 0)
+            c = connect_tcp()
+            lt.peer, lt.lines = c, L.Lines(c.fileno())
+            self.assertTrue(self.pump(lt, lambda: len(entries) == n0 + 1, left()), "no real start through the real poll")
+            e = entries[-1]
+            self.assertEqual((e["lid"], e["held"], e["guard_held"], e["starts"]), (lt.lid, 1, True, n0 + 1))
+            self.assertEqual(e["events"][-1], ("start", lt.lid))
+            self.assertTrue(self.pump(lt, lambda: lt.res.supervisor is not None, left()))
+            res = lt.res
+            lt.sup_pid = res.supervisor.pid
+            g = lt.lines.get(L.STEP)["gpid"]
+            lt.gpid = g
+            self.assertTrue(self.pump(lt, lambda: self.ppid(g) == lt.sup_pid), "descendant not adopted by the supervisor")
+            # a fresh real relay is admitted on THIS lifetime's broker via the stable pathname
+            relay = self.admit_relay(lt)
+            rec = relay.rec
+            # worker collection + exact evidence arrive while the relay stays active
+            self.release_and_collect(lt)
+            self.assertTrue(lt.receipts.ok())
+            self.assertTrue(lt.table.failed_worker_cleanup_observed(res))
+            self.assertEqual((res.outcome, res.cleanup), ("worker_failed", "clean"))
+            self.assertIsNone(res.exit_ok)
+            self.assertIsNotNone(res.poisoned)
+            self.assertEqual(list(lt.b.children.values()), [rec])
+            self.assertEqual(lt.b.adm.live, {me: {rec.token}})
+            # retirement and the successor refuse; the original endpoint and attachment stay intact
+            before = (self.guard.held, self.guard.starts, list(self.guard.events))
+            ok, why = self.guard.retire(lt, res, teardown=True)
+            self.assertFalse(ok)
+            self.assertEqual(sorted(why), ["broker has live relay admissions", "broker still tracks relay children"])
+            self.assertEqual((self.guard.held, self.guard.starts, list(self.guard.events)), before)
+            invoked = []
+            self.assertEqual(self.guard.start(nxt, lambda: invoked.append(1)), (None, "held"))
+            self.assertEqual((invoked, nxt.b, nxt.res, len(built)), ([], None, None, n0 + 1))
+            st = os.stat(path)
+            self.assertEqual((st.st_dev, st.st_ino), ident)
+            self.assertNotEqual(lt.b.listener.fileno(), -1)
+            self.assertIs(lt.b._stream, tcp)
+            self.assertNotEqual(lt.receipts.ls.fileno(), -1)
+            caller_socket_intact()
+            # cooperative relay completion by the broker itself
+            relay.closefd(relay.mine[0])
+            self.assertTrue(self.pump(lt, lambda: not lt.b.children and not lt.b.adm.live), "broker did not complete the relay")
+            self.assertEqual(relay.reader.read(L.STEP), {"exit": 0})
+            self.assertEqual(L.Lines(relay.mine[1]).get(L.STEP), {"bye": True})
+            self.assertIsNone(relay.reader.read(L.STEP))
+            self.assertEqual(OuterGuard.quiescence(lt), [])
+            self.assertEqual(lt.table.held(), 1)
+            ok, why = self.guard.retire(lt, res, teardown=True)
+            self.assertEqual((ok, why), (True, []))
+            # real shutdown: relay listener and receipt listener closed, intake detached, caller socket and timeout restored
+            self.assertEqual((lt.b.listener.fileno(), lt.receipts.ls.fileno()), (-1, -1))
+            self.assertIsNone(lt.b._stream)
+            self.assertEqual(tcp.gettimeout(), 2.5)
+            caller_socket_intact()
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.peers.append(probe)
+            probe.settimeout(min(L.STEP, left()))
+            with self.assertRaises(OSError):                     # the old endpoint no longer serves anything
+                probe.connect(path)
+            self.assertEqual(lt.table.held(), 1)
+            self.assertIsNotNone(res.poisoned)
+        lt1_, lt2_ = lt1, lt2
+        self.assertEqual(self.guard.events, [("start", "lt1"), ("retire", "lt1"), ("start", "lt2"), ("retire", "lt2")])
+        self.assertEqual((self.guard.starts, attaches, built, [x["lid"] for x in entries]), (BUDGET, ["lt1", "lt2"], ["lt1", "lt2"], ["lt1", "lt2"]))
+        self.assertLess(lt1_.t_end, lt2_.t_start)
+        self.assertIsNot(lt1_.b, lt2_.b)
+        self.assertIsNot(lt1_.b.listener, lt2_.b.listener)
+        self.assertIsNot(lt1_.table, lt2_.table)
+        self.assertIsNot(lt1_.res, lt2_.res)
+        for lt in (lt1_, lt2_):
+            self.assertEqual(lt.table.held(), 1)
+            self.assertTrue(lt.table.is_live(lt.res))
+            self.assertIsNotNone(lt.res.poisoned)
+            self.assertIsNone(lt.res.exit_ok)
+        invoked = []
+        self.assertEqual(self.guard.start(lt3, lambda: invoked.append(1)), (None, "budget"))
+        self.assertEqual((invoked, self.guard.starts, lt3.b, lt3.res, len(entries)), ([], BUDGET, None, None, 2))
+        caller_socket_intact()
+        self.assertLess(time.monotonic(), deadline)
+
     def test_teardown_failure_keeps_guard_held_and_blocks_second_starter(self):
         lt1 = self.run_failed("lt1", "fail")
         self.release_and_collect(lt1)
