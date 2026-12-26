@@ -2913,48 +2913,141 @@ def _read_to_eof(fd, end, buf_max=256):
             return data, False
 
 
-def run_worker_case(B, inner, kw=None, conn_closed=False, silent=False, deadline=10.0, child_args=None):
-    """Fork ONE owned child that runs the real make_stdio_worker over one end of a private socketpair, then collect. Returns a dict with
-    SEPARATE worker outcome ('status') and collection evidence ('err','aff','complete'). Always reaps the child; closes every fd it opened."""
-    a, b = socket.socketpair()
-    err_r, err_w = os.pipe2(os.O_CLOEXEC)
-    aff_r, aff_w = os.pipe()
-    os.set_inheritable(aff_w, True)
-    os.set_inheritable(aff_r, False)
-    pid = os.fork()
-    if pid == 0:                                         # ---- child: never returns into unittest
-        rc = 70
-        try:
-            os.close(err_r); os.close(aff_r); a.close()
-            if silent:
-                os._exit(95)                             # exits with a worker-looking code but reports NOTHING
-            if conn_closed:
-                b.close()
+class _Ops:
+    """Seams for every OS call the fixture makes, so tests can inject failures deterministically. Production use is plain os/socket."""
 
-            def run():
-                os.write(err_w, b"ENTER\n")
-                inner(aff_w)
-            worker = B.make_stdio_worker(run, **(kw or {}))
+    def socketpair(self):
+        return socket.socketpair()
+
+    def pipe2(self, flags):
+        return os.pipe2(flags)
+
+    def pipe(self):
+        return os.pipe()
+
+    def fork(self):
+        return os.fork()
+
+    def waitpid(self, pid, flags):
+        return os.waitpid(pid, flags)
+
+    def kill(self, pid, sig):
+        os.kill(pid, sig)
+
+    def close(self, fd):
+        os.close(fd)
+
+
+def run_worker_case(B, inner, kw=None, conn_closed=False, silent=False, deadline=10.0, child_args=None, ops=None):
+    """Fork ONE owned child that runs the real make_stdio_worker over one end of a private socketpair, then collect. Returns a dict with
+    SEPARATE worker outcome ('status') and collection evidence ('err','aff','complete').
+    Exception-safe: every endpoint acquired is closed exactly once even if acquisition, fork or collection fails; a live owned child is
+    killed and reaped (bounded) on any exceptional exit; nothing is signalled after the child was reaped, after ECHILD, or once ownership
+    is lost; the original error stays visible (cleanup problems are raised chained FROM it) and incomplete cleanup fails closed."""
+    ops = ops or _Ops()
+    a = b = None
+    fds = {}                                             # name -> fd still owned (popped when closed: never closed twice)
+    st = {"pid": None, "owned": False}
+
+    def reap(flags):
+        try:
+            got, status_ = ops.waitpid(st["pid"], flags)
+        except ChildProcessError:
+            st["owned"] = False                          # ECHILD: ownership lost; never signal this pid again
+            raise
+        if got == st["pid"]:
+            st["owned"] = False
+        return got, status_
+
+    def cleanup():
+        problems = []
+        for n in list(fds):
+            fd = fds.pop(n)
             try:
-                rc = worker(b)
-            except BaseException:
-                rc = 97
-            os.write(err_w, b"RET:%d\n" % rc)
-        finally:
-            os._exit(rc)
-    # ---- parent
-    os.close(err_w); os.close(aff_w); b.close()
-    end = time.monotonic() + deadline
-    status, killed, err, aff, complete = None, False, b"", b"", False
+                ops.close(fd)
+            except OSError as e:
+                problems.append("close %s: %s" % (n, e))
+        for sock in (a, b):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError as e:
+                    problems.append("socket close: %s" % e)
+        if st["owned"]:
+            try:
+                reap(os.WNOHANG)                         # may already be a zombie: reap first, never signal a finished child
+            except OSError:
+                pass                                     # ECHILD clears ownership inside reap()
+            if st["owned"]:
+                try:
+                    ops.kill(st["pid"], signal.SIGKILL)  # unreaped (alive or zombie): the pid cannot have been reused
+                except ProcessLookupError:
+                    pass
+                except OSError as e:
+                    problems.append("kill: %s" % e)
+                stop = time.monotonic() + 5.0
+                while st["owned"] and time.monotonic() < stop:
+                    try:
+                        reap(os.WNOHANG)
+                    except OSError:
+                        pass
+                    if st["owned"]:
+                        time.sleep(0.01)
+            if st["owned"]:
+                problems.append("owned child %s not reaped" % st["pid"])
+        return problems
+
     try:
+        a, b = ops.socketpair()
+        fds["err_r"], fds["err_w"] = ops.pipe2(os.O_CLOEXEC)
+        fds["aff_r"], fds["aff_w"] = ops.pipe()
+        os.set_inheritable(fds["aff_w"], True)
+        os.set_inheritable(fds["aff_r"], False)
+        err_r, err_w, aff_r, aff_w = fds["err_r"], fds["err_w"], fds["aff_r"], fds["aff_w"]
+        pid = ops.fork()
+        if pid == 0:                                     # ---- child: never returns into unittest
+            rc = 70
+            try:
+                os.close(err_r); os.close(aff_r); a.close()
+                if silent:
+                    os._exit(95)                         # exits with a worker-looking code but reports NOTHING
+                if conn_closed:
+                    b.close()
+
+                def run():
+                    os.write(err_w, b"ENTER\n")
+                    inner(aff_w)
+                worker = B.make_stdio_worker(run, **(kw or {}))
+                try:
+                    rc = worker(b)
+                except BaseException:
+                    rc = 97
+                os.write(err_w, b"RET:%d\n" % rc)
+            finally:
+                os._exit(rc)
+        st["pid"], st["owned"] = pid, True
+        # ---- parent
+        for n in ("err_w", "aff_w"):
+            ops.close(fds.pop(n))
+        b.close()
+        end = time.monotonic() + deadline
+        status, killed, err, aff, complete = None, False, b"", b"", False
         while status is None:
-            got, st = os.waitpid(pid, os.WNOHANG)
+            got, stt = reap(os.WNOHANG)
             if got == pid:
-                status = st
+                status = stt
             elif time.monotonic() >= end:
                 killed = True
-                os.kill(pid, signal.SIGKILL)
-                status = os.waitpid(pid, 0)[1]           # owned cleanup; the status is recorded but the evidence is flagged incomplete
+                ops.kill(pid, signal.SIGKILL)
+                stop = time.monotonic() + 5.0            # bounded reap: never block forever on a child that cannot be collected
+                while status is None:
+                    got, stt = reap(os.WNOHANG)
+                    if got == pid:
+                        status = stt                     # owned cleanup; the status is recorded but the evidence is flagged incomplete
+                    elif time.monotonic() >= stop:
+                        raise OSError(errno.ETIMEDOUT, "killed child not reaped within bound")
+                    else:
+                        time.sleep(0.01)
             else:
                 time.sleep(0.01)
         # every writer was the (now reaped) child; remaining reads are bounded as well
@@ -2962,13 +3055,215 @@ def run_worker_case(B, inner, kw=None, conn_closed=False, silent=False, deadline
         err, c1 = _read_to_eof(err_r, end2)
         aff, c2 = _read_to_eof(aff_r, end2)
         complete = c1 and c2 and not killed
-    finally:
-        try:
-            os.waitpid(pid, os.WNOHANG)
-        except ChildProcessError:
-            pass
-        os.close(err_r); os.close(aff_r); a.close()
+    except BaseException as exc:
+        problems = cleanup()
+        if problems:
+            raise RuntimeError("fixture cleanup incomplete: " + "; ".join(problems)) from exc
+        raise
+    problems = cleanup()
+    if problems:
+        raise RuntimeError("fixture cleanup incomplete: " + "; ".join(problems))
     return {"pid": pid, "status": status, "err": err, "aff": aff, "complete": complete, "killed": killed}
+
+
+class _RecOps(_Ops):
+    """Recording ops: remembers every endpoint handed out and every signal requested; named calls can be made to fail once."""
+
+    def __init__(self, fail=None, sleeper=False):
+        self.fail, self.fds, self.pids, self.kills, self.closed = dict(fail or {}), [], [], [], []
+        self.sleeper = sleeper                           # fork seam: the child is a bounded sleeper that never enters worker code
+
+    def _maybe(self, name):
+        exc = self.fail.pop(name, None)
+        if exc is not None:
+            raise exc
+
+    def socketpair(self):
+        self._maybe("socketpair")
+        x, y = socket.socketpair()
+        self.fds += [x.fileno(), y.fileno()]
+        return x, y
+
+    def pipe2(self, flags):
+        self._maybe("pipe2")
+        r, w = os.pipe2(flags)
+        self.fds += [r, w]
+        return r, w
+
+    def pipe(self):
+        self._maybe("pipe")
+        r, w = os.pipe()
+        self.fds += [r, w]
+        return r, w
+
+    def fork(self):
+        self._maybe("fork")
+        pid = os.fork()
+        if pid == 0 and self.sleeper:
+            # deterministic owned child, independent of the fixture pipes (no EPIPE/ENTER race): sleep a bounded time, then _exit
+            try:
+                time.sleep(30)
+            finally:
+                os._exit(0)
+        if pid:
+            self.pids.append(pid)
+        return pid
+
+    def waitpid(self, pid, flags):
+        self._maybe("waitpid")
+        return os.waitpid(pid, flags)
+
+    def kill(self, pid, sig):
+        self.kills.append((pid, sig))
+        self._maybe("kill")
+        os.kill(pid, sig)
+
+    def close(self, fd):
+        self.closed.append(fd)
+        os.close(fd)
+
+
+@unittest.skipUnless(LINUX, "Linux-only fork/exec evidence")
+class WorkerFixtureTeardown(unittest.TestCase):
+    """TEST-ONLY: run_worker_case releases everything and never leaks or mis-signals a child, whatever fails and wherever."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.B = _load_broker()
+
+    @staticmethod
+    def open_fd(fd):
+        try:
+            os.fstat(fd)
+            return True
+        except OSError:
+            return False
+
+    def assert_all_closed(self, ops):
+        self.assertTrue(ops.fds)
+        self.assertEqual([fd for fd in ops.fds if self.open_fd(fd)], [], "descriptor leaked")
+
+    def backstop(self, ops):
+        """Independent safety net: kill/reap anything the fixture failed to (only pids this test forked)."""
+        def go():
+            for pid in ops.pids:
+                try:
+                    if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+                except (ChildProcessError, ProcessLookupError):
+                    pass
+        self.addCleanup(go)
+
+    def assert_reaped(self, pid):
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+
+    @staticmethod
+    def sleeper(aff_w):
+        time.sleep(60)
+
+    def test_successful_run_closes_everything_and_signals_nothing(self):
+        ops = _RecOps()
+        self.backstop(ops)
+        r = run_worker_case(self.B, lambda w: None, ops=ops)
+        self.assertEqual(ops.kills, [])
+        self.assert_all_closed(ops)
+        self.assertEqual(len(ops.closed), len(set(ops.closed)))
+        self.assert_reaped(r["pid"])
+
+    def test_acquisition_failures_close_what_was_acquired(self):
+        for stage in ("pipe2", "pipe"):
+            with self.subTest(stage):
+                ops = _RecOps({stage: OSError(errno.EMFILE, "injected " + stage)})
+                self.backstop(ops)
+                with self.assertRaises(OSError) as cm:
+                    run_worker_case(self.B, lambda w: None, ops=ops)
+                self.assertEqual(cm.exception.errno, errno.EMFILE)
+                self.assertEqual(ops.pids, [])
+                self.assert_all_closed(ops)
+
+    def test_fork_failure_closes_all_four_pipe_fds_and_the_socketpair(self):
+        ops = _RecOps({"fork": OSError(errno.EAGAIN, "injected fork")})
+        self.backstop(ops)
+        with self.assertRaises(OSError) as cm:
+            run_worker_case(self.B, lambda w: None, ops=ops)
+        self.assertEqual(cm.exception.errno, errno.EAGAIN)
+        self.assertEqual(len(ops.fds), 6)                 # 2 socket ends + 4 pipe ends were acquired
+        self.assert_all_closed(ops)
+        self.assertEqual(len(ops.closed), len(set(ops.closed)))   # no pipe endpoint closed twice
+
+    def test_first_collection_error_kills_and_reaps_the_owned_live_child(self):
+        ops = _RecOps({"waitpid": OSError(errno.EINTR, "injected wait")}, sleeper=True)
+        self.backstop(ops)
+        with self.assertRaises(OSError) as cm:
+            run_worker_case(self.B, self.sleeper, ops=ops)
+        self.assertEqual(cm.exception.errno, errno.EINTR)   # the original error stays the visible one
+        self.assertEqual(len(ops.pids), 1)
+        self.assert_reaped(ops.pids[0])
+        self.assertEqual(ops.kills, [(ops.pids[0], signal.SIGKILL)])
+        self.assert_all_closed(ops)
+        self.assertEqual(len(ops.closed), len(set(ops.closed)))
+
+    def test_lost_ownership_is_never_signalled(self):
+        ops = _RecOps({"waitpid": ChildProcessError(errno.ECHILD, "injected: not our child")}, sleeper=True)
+        self.backstop(ops)                                  # the real child is still alive here; only the backstop may touch it
+        with self.assertRaises(ChildProcessError):
+            run_worker_case(self.B, self.sleeper, ops=ops)
+        self.assertEqual(ops.kills, [])
+        self.assert_all_closed(ops)
+        self.assertEqual(os.waitpid(ops.pids[0], os.WNOHANG), (0, 0))   # untouched by the fixture
+
+    def test_incomplete_cleanup_fails_closed_with_original_error_chained(self):
+        # first collection raises EINTR (the cause); every later WNOHANG reports the child still live; the cleanup kill fails (EPERM)
+        ops = _RecOps({"kill": OSError(errno.EPERM, "injected kill")}, sleeper=True)
+        self.backstop(ops)
+        calls = []
+
+        def wait(pid, flags):
+            calls.append(flags)
+            if len(calls) == 1:
+                raise OSError(errno.EINTR, "injected wait")
+            return (0, 0)
+        ops.waitpid = wait
+        ticks = iter(range(1000, 10 ** 6))
+        with mock.patch.object(time, "monotonic", side_effect=lambda: float(next(ticks))):
+            with self.assertRaises(RuntimeError) as cm:
+                run_worker_case(self.B, self.sleeper, ops=ops)
+        self.assertIn("kill: ", str(cm.exception))
+        self.assertIn("not reaped", str(cm.exception))
+        cause = cm.exception.__cause__
+        self.assertIsInstance(cause, OSError)
+        self.assertEqual(cause.errno, errno.EINTR)                  # the first collection error, not the kill failure
+        self.assertEqual(len(ops.pids), 1)
+        self.assertEqual(ops.kills, [(ops.pids[0], signal.SIGKILL)])  # exactly one signal, at the owned pid, attempted once
+        self.assertGreater(len(calls), 2)                           # cleanup polled WNOHANG repeatedly, bounded by the fake clock
+        self.assert_all_closed(ops)
+
+    def test_timeout_reap_is_bounded(self):
+        # deadline passes -> fixture kills the owned child; the child can never be observed as exited -> bounded, fails closed
+        ops = _RecOps(sleeper=True)
+        self.backstop(ops)
+        ops.waitpid = lambda pid, flags: (0, 0)
+        ticks = iter(range(1000, 10 ** 6))
+        with mock.patch.object(time, "monotonic", side_effect=lambda: float(next(ticks))):
+            with self.assertRaises(RuntimeError) as cm:
+                run_worker_case(self.B, self.sleeper, deadline=1.0, ops=ops)
+        self.assertIn("not reaped", str(cm.exception))
+        self.assertEqual(cm.exception.__cause__.errno, errno.ETIMEDOUT)
+        self.assertTrue(all(p == ops.pids[0] and s == signal.SIGKILL for p, s in ops.kills))
+        self.assertGreaterEqual(len(ops.kills), 1)
+        self.assert_all_closed(ops)
+
+    def test_timeout_with_real_reap_marks_evidence_incomplete(self):
+        ops = _RecOps(sleeper=True)
+        self.backstop(ops)
+        r = run_worker_case(self.B, self.sleeper, deadline=0.2, ops=ops)
+        self.assertTrue(r["killed"])
+        self.assertFalse(r["complete"])
+        self.assertEqual(ops.kills, [(ops.pids[0], signal.SIGKILL)])
+        self.assert_reaped(ops.pids[0])
+        self.assert_all_closed(ops)
 
 
 @unittest.skipUnless(LINUX, "Linux-only fork/exec evidence")
