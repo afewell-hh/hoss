@@ -9,9 +9,13 @@ report channel + supervisor/subreaper + benign worker). The guard enforces the f
 real starter, and retires a failed lifetime only when ALL of the following hold for the exact reservation of that lifetime's own table:
   1. the broker's exact failed_worker_cleanup_observed(res) (SUP_WORKER_FAILED status + the one clean frame judged through EOF),
   2. the exact supervisor reap (its collector no longer owns it, the pid is gone),
-  3. an INDEPENDENT positive completion receipt from the fixed worker on a separate private per-lifetime AF_UNIX channel (opened from inside the
-     worker after the descendant was forked, so the descendant never holds it; bound to the exact attempt token + lifetime id; duplicates and
-     mismatches reject), neither an exit code, nor an observation log, nor a client claim,
+  3. an INDEPENDENT positive completion receipt from a fixed benign Python image reached through the REAL make_stdio_worker(exec_fixed(...))
+     path (production descriptor setup + default limits; only the owned connection crosses exec as fds 0/1) on a separate private per-lifetime
+     AF_UNIX channel (opened AFTER exec and after the descendant was forked, so the descendant never holds it; bound to the exact attempt
+     token + lifetime id; duplicates and mismatches reject), neither an exit code, nor an observation log, nor a client claim. The setup and
+     exec failure controls are real (limits raise before run / execve of a nonexistent fixed path), not synthetic exit codes.
+  Reaping is judged only from exact owned evidence (reservation identity, collector ownership, broker map, terminal report/EOF); no numeric
+  pid is ever probed after a reap (a pid may be reused). The descendant adoption proof is taken only while the descendant is held.
   4. the reservation identity itself (object identity, never the generation number: both tables hand out generation 1).
 A clean report alone, waiting alone, or the receipt alone is never enough. Benign children only; bounded waits; only owned pids.
 """
@@ -20,6 +24,7 @@ import os
 import shutil
 import socket
 import struct
+import sys
 import tempfile
 import time
 import unittest
@@ -87,40 +92,57 @@ class Receipts:
                 and all(m["attempt"] == self.token and m["lifetime"] == self.lid for m in self.valid))
 
 
-def make_worker(path, token, lid, mode):
-    """Fixed benign worker (runs in the supervisor's forked worker; sees only fds 0/1/2 and conn). Modes:
-    ok (no descendant, receipt, exit 0) | fail (descendant, receipt, exit 3) | none (descendant, no receipt, exit 3) | wrong_token |
-    wrong_lifetime | dup (two receipts) | setup_fail / exec_fail (descendant, no receipt, exit 95 / 127)."""
-    def worker(conn):
-        conn.settimeout(None)
-        if mode != "ok":
-            g = os.fork()
-            if g == 0:                      # descendant: forked BEFORE the receipt channel exists, so it can never hold it
-                try:
-                    L.signal.alarm(L.GRAND_LIFETIME)
-                    conn.sendall((json.dumps({"gpid": os.getpid()}) + "\n").encode())
-                    conn.recv(16)
-                    os._exit(0)
-                finally:
-                    os._exit(98)
-        if mode in ("setup_fail", "exec_fail"):
-            return 95 if mode == "setup_fail" else 127
-        if mode == "none":
-            return 3
-        att = "0" * 16 if mode == "wrong_token" else token
-        lt = "other" if mode == "wrong_lifetime" else lid
-        msg = (json.dumps({"v": 1, "attempt": att, "lifetime": lt, "done": True}) + "\n").encode()
+# Fixed benign Python image, exec'd for real. No shell, no PATH search, nothing client-controlled: the fixed argv is
+# (sys.executable, -I, -c, IMAGE, mode, receipt-path, attempt-token, lifetime-id). The ONLY descriptors it inherits are 0/1/2 (the owned
+# fixture connection dup2'd by make_stdio_worker onto 0 and 1, plus the worker's stderr). The receipt channel is opened AFTER exec, and only
+# AFTER the optional descendant was forked, so a descendant can never hold it (sockets are also non-inheritable).
+IMAGE = r'''
+import json, os, signal, socket, sys
+mode, path, token, lid = sys.argv[1:5]
+if mode != "ok":
+    if os.fork() == 0:
         try:
-            for _ in range(2 if mode == "dup" else 1):
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.settimeout(2.0)
-                s.connect(path)
-                s.sendall(msg)
-                s.close()
-        except OSError:
-            return 99
-        return 0 if mode == "ok" else 3
-    return worker
+            signal.alarm(%d)
+            os.write(1, (json.dumps({"gpid": os.getpid()}) + "\n").encode())
+            os.read(0, 16)
+        finally:
+            os._exit(0)
+if mode == "none":
+    sys.exit(3)
+att = "0" * 16 if mode == "wrong_token" else token
+lt = "other" if mode == "wrong_lifetime" else lid
+msg = (json.dumps({"v": 1, "attempt": att, "lifetime": lt, "done": True}) + "\n").encode()
+try:
+    for _ in range(2 if mode == "dup" else 1):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(2.0)
+        s.connect(path)
+        s.sendall(msg)
+        s.close()
+except OSError:
+    sys.exit(99)
+sys.exit(0 if mode == "ok" else 3)
+''' % L.GRAND_LIFETIME
+
+NO_DESCENDANT = ("ok", "setup_fail", "exec_fail")
+
+
+def _boom():
+    raise OSError("fixture limit failure")
+
+
+def make_worker(B, path, token, lid, mode):
+    """Real production worker body make_stdio_worker(exec_fixed(...)) with production descriptor setup and default limits. Modes:
+    ok (no descendant, receipt, exit 0) | fail (descendant, receipt, exit 3) | none (descendant, no receipt, exit 3) | wrong_token |
+    wrong_lifetime | dup (two receipts) | setup_fail (the REAL setup path fails: limits raise, run never called, worker returns 95) |
+    exec_fail (the REAL execve of a nonexistent fixed path fails, worker returns 96). The last two have no descendant and no receipt."""
+    if mode == "exec_fail":
+        return B.make_stdio_worker(B.exec_fixed(("/nonexistent/hoss-fixture-image",)))
+    argv = (os.path.realpath(sys.executable), "-I", "-c", IMAGE, mode, path, token, lid)
+    run = B.exec_fixed(argv)
+    if mode == "setup_fail":
+        return B.make_stdio_worker(run, _limits=_boom)
+    return B.make_stdio_worker(run)
 
 
 class Lifetime:
@@ -169,16 +191,10 @@ class OuterGuard:
             if o is not lt and o.table.is_live(res):
                 r.append("reservation is live in another lifetime's table")
         if res is not None and res.supervisor is not None:
-            pid = res.supervisor.pid
-            if pid in lt.b.collector.pids() or lt.b.collector.pending():
+            # exact owned-handle evidence only (no probing of a possibly reused numeric pid): the collector, which alone waits on the
+            # exact child it spawned, no longer indexes this handle and has nothing pending; the broker no longer maps the reservation
+            if lt.b.collector.owns(res.supervisor.pid) or lt.b.collector.pending() or res in lt.b._rmap():
                 r.append("supervisor not exactly reaped")
-            try:
-                os.kill(pid, 0)
-                r.append("supervisor pid still exists")
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                r.append("supervisor pid exists")
         if kind == "failed":
             if not lt.table.failed_worker_cleanup_observed(res):
                 r.append("no exact failed_worker_cleanup_observed evidence")
@@ -227,7 +243,7 @@ class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
             invoked.append(1)
             a, p = socket.socketpair()
             self.peers.append(p)
-            res, why = lt.b.handoff_connection(a, self.B.make_supervisor_spawn(make_worker(lt.receipts.path, lt.token, lt.lid, lt.mode)))
+            res, why = lt.b.handoff_connection(a, self.B.make_supervisor_spawn(make_worker(self.B, lt.receipts.path, lt.token, lt.lid, lt.mode)))
             lt.res, lt.peer, lt.lines = res, p, L.Lines(p.fileno())
             if res is not None and res.supervisor is not None:
                 lt.sup_pid = res.supervisor.pid
@@ -255,16 +271,23 @@ class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
         self.assertIsNone(why)
         res, w2 = out
         self.assertIsNone(w2)
-        g = lt.lines.get(L.STEP)["gpid"]
-        lt.gpid = g
-        self.assertTrue(self.pump(lt, lambda: self.ppid(g) == lt.sup_pid), "descendant was not adopted by the supervisor")
+        lt.gpid = None
+        if lt.mode not in NO_DESCENDANT:
+            g = lt.lines.get(L.STEP)["gpid"]
+            lt.gpid = g
+            # adoption proof while the descendant is HELD (live, so the pid cannot be reused yet)
+            self.assertTrue(self.pump(lt, lambda: self.ppid(g) == lt.sup_pid), "descendant was not adopted by the supervisor")
         return lt
 
     def release_and_collect(self, lt):
-        lt.peer.sendall(b"release\n")
+        if lt.gpid is not None:
+            lt.peer.sendall(b"release\n")
         self.assertTrue(self.pump(lt, lambda: self.collected(lt)), "evidence never arrived")
         self.assertTrue(self.pump(lt, lambda: lt.b.collector.pending() == 0), "supervisor not reaped")
-        self.assertIsNone(self.ppid(lt.gpid))
+        # no numeric-pid probing after the reap: the exact collector no longer owns the handle and the broker's terminal evidence
+        # (supervisor terminal report with zero remaining children, judged through EOF) is the proof that the descendant is gone
+        self.assertFalse(lt.b.collector.owns(lt.sup_pid))
+        self.assertEqual(lt.res.cleanup, "clean")
         lt.receipts.drain()
 
     # ---- the main two-worker model --------------------------------------------------------------------------------------------------
@@ -316,8 +339,7 @@ class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
         # strict sequence, no overlap, no third start even though everything is free again
         self.assertEqual(self.guard.events, [("start", "lt1"), ("retire", "lt1"), ("start", "lt2"), ("retire", "lt2")])
         self.assertLess(lt1.t_end, lt2.t_start)
-        self.assertIsNone(self.ppid(lt1.gpid))
-        lt3 = self.lifetime("lt3", "ok")
+        lt3= self.lifetime("lt3", "ok")
         invoked = []
         out, why3 = self.guard.start(lt3, lambda: invoked.append(1))
         self.assertEqual((out, why3, invoked, self.guard.starts), (None, "budget", [], BUDGET))
