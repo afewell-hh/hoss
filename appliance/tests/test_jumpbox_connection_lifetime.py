@@ -2143,6 +2143,83 @@ class StreamIntakeThroughPoll(unittest.TestCase):
         self.assertTrue(self.pump(lambda: len(self.calls) == 2), "reuse after evidence failed")
         self.assertEqual(self.calls, [1, 1])
 
+    def test_failed_worker_stays_held_beside_live_and_reused_slots_through_poll(self):
+        """Two slots, three real benign starts (ok, fail, ok) through the real Broker.poll() stream path. One monotonic deadline below
+        GRAND_LIFETIME bounds the whole test, so no grandchild alarm can be what releases a slot."""
+        deadline = time.monotonic() + GRAND_LIFETIME - 8
+        left = lambda: max(0.05, deadline - time.monotonic())
+        starts, modes = [], iter(["ok", "fail", "ok"])
+        table = self.table = self.B.ConnectionReservations(2)
+        self.relay, self.stream = self.lsock("relay"), self.lsock("stream")
+
+        def trusted_starter(res, conn, report):
+            inner = self.B.make_supervisor_spawn(_lib_worker(next(modes)))
+            starts.append((res, table.held()))          # actual reservation identity + held count AT entry
+            return inner(res, conn, report)
+        self.b = self.B.Broker("unused", None, None, listener=self.relay, collector=self.B.SupervisorCollector(table),
+                               stream_listener=self.stream, stream_starter=trusted_starter)
+        self.brokers.append(self.b)
+
+        def eof(c):
+            ln = Lines(c.fileno())
+            return self.pump(lambda: ln.get(0.05) == "eof", left())
+        # A: live adopted descendant (wait for its handshake: worker frame, then grandchild frame)
+        ca = self.connect()
+        lna = Lines(ca.fileno())
+        self.assertTrue(self.pump(lambda: len(starts) == 1, left()), "A not started")
+        self.assertIsInstance(lna.get(left()), dict)
+        self.assertIn("gpid", lna.get(left()))
+        # B: worker exits 3
+        cb = self.connect()
+        self.assertTrue(self.pump(lambda: len(starts) == 2, left()), "B not started")
+        resA, resB = starts[0][0], starts[1][0]
+        self.assertIsNot(resA, resB)
+        self.assertTrue(self.pump(lambda: table.failed_worker_cleanup_observed(resB) and self.b.collector.pending() == 1, left()),
+                        "B was not collected with its clean frame judged while A is still pending")
+        self.assertTrue(self.pump(lambda: len(self.b._rmap()) == 1 and table.is_live(resA), left()), "B report channel not drained")
+        self.assertTrue(table.is_live(resA) and table.is_live(resB))
+        self.assertEqual(table.held(), 2)
+        # a further peer: refused with EOF, no starter call
+        cc = self.connect()
+        self.assertTrue(eof(cc))
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(table.held(), 2)
+        # release A only: exact clean retirement, B stays held
+        ca.sendall(b"release\n")
+        self.assertTrue(self.pump(lambda: not table.is_live(resA), left()), "A never retired")
+        self.assertTrue(table.is_live(resB))
+        self.assertEqual(table.held(), 1)
+        self.assertEqual(self.b.collector.pending(), 0)
+        self.assertIsNone(resA.poisoned)
+        self.assertEqual(resA.terminal, "clean")
+        self.assertIs(resA.exit_ok, True)
+        # C takes the one free slot with a fresh identity
+        cd = self.connect()
+        lnd = Lines(cd.fileno())
+        self.assertTrue(self.pump(lambda: len(starts) == 3, left()), "C not started")
+        resC = starts[2][0]
+        self.assertIsNot(resC, resA)
+        self.assertIsNot(resC, resB)
+        self.assertTrue(table.is_live(resC) and table.is_live(resB))
+        self.assertIsInstance(lnd.get(left()), dict)
+        self.assertIn("gpid", lnd.get(left()))
+        # another refusal while C lives
+        ce = self.connect()
+        self.assertTrue(eof(ce))
+        self.assertEqual(len(starts), 3)
+        self.assertEqual(table.held(), 2)
+        # finish C cleanly
+        cd.sendall(b"release\n")
+        self.assertTrue(self.pump(lambda: not table.is_live(resC), left()), "C never retired")
+        self.assertIsNone(resC.poisoned)
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0 and len(self.b._rmap()) == 0, left()))
+        self.assertEqual([h for _, h in starts], [1, 2, 2])
+        self.assertTrue(table.is_live(resB))
+        self.assertIsNotNone(resB.poisoned)
+        self.assertEqual(table.held(), 1)                       # only B retained
+        self.assertEqual(self.b.collector.pids(), [])
+        self.assertLess(time.monotonic(), deadline)
+
     def test_at_most_one_accept_per_poll(self):
         self.mk(2)
         self.connect(), self.connect()
