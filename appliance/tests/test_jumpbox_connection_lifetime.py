@@ -2220,6 +2220,82 @@ class StreamIntakeThroughPoll(unittest.TestCase):
         self.assertEqual(self.b.collector.pids(), [])
         self.assertLess(time.monotonic(), deadline)
 
+    def test_failed_worker_with_live_setsid_descendant_is_cleaned_only_after_its_release(self):
+        """Design 2.3 process-tree evidence: the failed worker (ordinary exit 3) leaves ONE live child in its own session. The child itself
+        affirms the new session and that its parent is now the exact supervisor (getppid compared with the collector's bound pid) before it
+        waits for the cooperative release. Real Broker.poll, SupervisorCollector, cap one, owned private Unix fixture; no mocks, no process
+        scan. One monotonic deadline below GRAND_LIFETIME; the grandchild alarm is only a backstop."""
+        deadline = time.monotonic() + GRAND_LIFETIME - 8
+        left = lambda: max(0.05, deadline - time.monotonic())
+        starts, wpids = [], []
+        table = self.table = self.B.ConnectionReservations(1)
+        self.relay, self.stream = self.lsock("relay"), self.lsock("stream")
+
+        def worker(conn):
+            conn.settimeout(None)
+            wpid = os.getpid()
+            conn.sendall((json.dumps({"worker": wpid}) + "\n").encode())
+            g = os.fork()
+            if g == 0:
+                try:
+                    signal.alarm(GRAND_LIFETIME)                 # backstop only
+                    os.setsid()
+                    end = time.monotonic() + STEP
+                    while os.getppid() == wpid and time.monotonic() < end:
+                        time.sleep(0.01)                         # adoption happens when the worker has exited
+                    conn.sendall((json.dumps({"newsession": os.getsid(0) == os.getpid(), "ppid": os.getppid(), "wpid": wpid}) + "\n").encode())
+                    conn.recv(16)                                # cooperative release (data or EOF)
+                    os._exit(0)
+                finally:
+                    os._exit(98)
+            return 3
+        inner = self.B.make_supervisor_spawn(worker)
+
+        def trusted_starter(res, conn, report):
+            starts.append((res, table.held()))
+            return inner(res, conn, report)
+        self.b = self.B.Broker("unused", None, None, listener=self.relay, collector=self.B.SupervisorCollector(table),
+                               stream_listener=self.stream, stream_starter=trusted_starter)
+        self.brokers.append(self.b)
+
+        c1 = self.connect()
+        ln = Lines(c1.fileno())
+        self.assertTrue(self.pump(lambda: len(starts) == 1, left()), "no start")
+        res = starts[0][0]
+        m1 = ln.get(left())
+        self.assertIsInstance(m1, dict, m1)
+        self.assertIn("worker", m1)
+        m2 = ln.get(left())
+        self.assertIsInstance(m2, dict, m2)
+        self.assertIs(m2.get("newsession"), True, m2)
+        sups = self.b.collector.pids()
+        self.assertEqual(len(sups), 1)
+        self.assertEqual(m2["ppid"], sups[0], "descendant not adopted by the exact bound supervisor")
+        self.assertNotEqual(m2["ppid"], m1["worker"])
+        # before release: nothing may be judged complete, nothing freed, nothing restarted
+        self.pump(lambda: False, 0.3)                            # bounded window in which premature evidence would appear
+        self.assertTrue(table.is_live(res))
+        self.assertEqual(table.held(), 1)
+        self.assertEqual(self.b.collector.pending(), 1)
+        self.assertFalse(table.failed_worker_cleanup_observed(res))
+        cx = self.connect()
+        lx = Lines(cx.fileno())
+        self.assertTrue(self.pump(lambda: lx.get(0.05) == "eof", left()), "second peer not refused")
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(table.held(), 1)
+        self.assertFalse(table.failed_worker_cleanup_observed(res))
+        # cooperative release: terminal collection, EOF-judged frame, drained report channel
+        c1.sendall(b"release\n")
+        self.assertTrue(self.pump(lambda: self.b.collector.pending() == 0 and len(self.b._rmap()) == 0, left()),
+                        "supervisor not collected / report channel not drained")
+        self.assertEqual(self.b.collector.pids(), [])
+        self.assertTrue(table.failed_worker_cleanup_observed(res))
+        self.assertTrue(table.is_live(res))
+        self.assertIsNotNone(res.poisoned)                       # original worker failure retained
+        self.assertEqual(table.held(), 1)                        # slot still held
+        self.assertEqual(len(starts), 1)                         # no replacement
+        self.assertLess(time.monotonic(), deadline)
+
     def test_disabled_inet_candidate_attach_through_real_poll_and_supervisor(self):
         """The unmodified DISABLED _candidate_stream_attach_inet on an ephemeral 127.0.0.1 listener, behind the real Broker.poll(), real
         SupervisorCollector and the benign real worker, cap one. One monotonic deadline below GRAND_LIFETIME bounds the whole test.
