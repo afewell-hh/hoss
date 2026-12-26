@@ -646,7 +646,7 @@ class InetdFixtureLogic(unittest.TestCase):
     def drec(n=1, tag="poll", held=1, pending=0, rmap=1, **kw):
         import json
         d = {"v": 1, "event": "diag", "n": n, "tag": tag, "held": held, "pending": pending, "rmap": rmap,
-             "pl": 1, "rd": 0, "drop": 0, "tr": 0, "trc": 0, "eof": 0, "ex": "none", "lost": 0, "pz": "none", "sx": "none", "fc": 0, "ro": 0}
+             "pl": 1, "rd": 0, "drop": 0, "tr": 0, "trc": 0, "eof": 0, "ex": "none", "lost": 0, "pz": "none", "sx": "none", "fc": 0, "ro": 0, "qz": 0}
         d.update(kw)
         return json.dumps(d)
 
@@ -720,7 +720,7 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(s["status"], "ok")
         self.assertEqual([(c["n"], c["category"]) for c in s["connections"]], [(1, "clean_release"), (2, "event_reads_missing")])
         for c in s["connections"]:
-            self.assertEqual(set(c), {"n", "category", "held", "pending", "rmap", "ex", "pz", "pl", "rd", "drop", "tr", "trc", "eof", "lost", "sx", "fc", "ro", "worker"})
+            self.assertEqual(set(c), {"n", "category", "held", "pending", "rmap", "ex", "pz", "pl", "rd", "drop", "tr", "trc", "eof", "lost", "sx", "fc", "ro", "qz", "worker"})
             self.assertTrue(all(type(c[k]) is bool for k in I.DIAG_BOOLS))
         many = self.dblob(*[self.drec(n, "started") for n in range(1, 13)])
         s = I.diag_summary(many)
@@ -1465,6 +1465,7 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertLess(j, next(k for k, l in enumerate(lines) if l.startswith("b._candidate_stream_attach_inet")))
         exec(compile("\n".join(lines[i:j + 1]) + "\n", "aux_fin", "exec"), ns)
         res, h = self._conn(B, t, ns, 4242)               # starter: per-cycle fields reset
+        self._qres, self._qh = res, h
         token = object()
         self.assertIsNone(b.adm.try_admit(20001, token))
         rec = types.SimpleNamespace(pid=555, uid=20001, token=token)
@@ -1489,6 +1490,135 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(self._ro(I2, path2), 1)
         ns2["_starter"](None, None, None)
         self.assertEqual(self._last(I2, path2)[2]["ro"], 0)
+
+    # ---- qz: broker quiescence observed on a COMPLETED poll of the same open cycle (actual injected _poll/_qz, offline, no process) ----------
+    def _qz_env(self, poll0=None, finish=True, fail=True):
+        """_ro_env (actual injected _fin/_cyc_ok/_qz on the REAL production table) plus the actual injected _poll wrapper."""
+        I, B, b, ns, path, rec = self._ro_env()
+        t, res, h = ns["_tb"], self._qres, self._qh
+        b.pending, b._pst, b._stop, b.polls = {}, {}, False, 0
+
+        def real_poll(timeout=0.1):
+            b.polls += 1
+        b.poll = poll0 or real_poll
+        lines = list(I._AUX_LINES)
+        i = next(k for k, l in enumerate(lines) if l.startswith("_poll0 = "))
+        j = next(k for k, l in enumerate(lines) if l == "b.poll = _poll")
+        exec(compile("\n".join(lines[i:j + 1]) + "\n", "aux_poll", "exec"), ns)
+        if fail:
+            self.assertFalse(t.terminal_report(res, h, self.FRAME))
+            self.assertFalse(t.channel_eof(res, h))
+            self.assertFalse(t.supervisor_exit(res, h, B.SUP_WORKER_FAILED << 8))
+        if finish:
+            b._finish(rec, 0)
+        return I, B, b, ns, path, rec, t, res
+
+    def test_qz_positive_only_when_all_tracked_work_is_drained_and_it_is_recomputed_each_poll(self):
+        I, B, b, ns, path, rec, t, res = self._qz_env()
+        b.poll()
+        r = self._last(I, path)[1]
+        self.assertEqual((r["tag"], r["qz"], r["fc"], r["ro"], r["held"], r["pending"], r["rmap"], r["pl"]), ("poll", 1, 1, 1, 1, 0, 0, 1))
+        self.assertEqual(b.polls, 1)                                        # the original poll ran exactly once, first
+        raw = pathlib.Path(path).read_bytes().splitlines()
+        self.assertTrue(all(len(l) <= I.MAX_DIAG_RECORD for l in raw))
+        self.assertEqual(I.parse_diag(pathlib.Path(path).read_bytes())[-1]["qz"], 1)
+        # outstanding work appears -> back to false on the next poll (never latched); drained again -> true again
+        b.children[9] = object()
+        b.poll()
+        self.assertEqual(self._last(I, path)[1]["qz"], 0)
+        del b.children[9]
+        b.poll()
+        self.assertEqual(self._last(I, path)[1]["qz"], 1)
+        self.assertTrue(t.is_live(res))                                     # observation only: nothing was freed
+
+    def test_qz_negatives_each_outstanding_item_or_stale_state(self):
+        def adm(b, B):
+            self.assertIsNone(b.adm.try_admit(20002, object()))
+
+        cases = {
+            "children": lambda b, ns, B: b.children.update({9: object()}),
+            "pending_request": lambda b, ns, B: b.pending.update({object(): 1}),
+            "pst": lambda b, ns, B: b._pst.update({object(): 1}),
+            "collector_pending": lambda b, ns, B: setattr(b.collector, "pending", lambda: 1),
+            "report_map": lambda b, ns, B: setattr(b, "_rmap", lambda: {1: 1}),
+            "live_admission": lambda b, ns, B: adm(b, B),
+            "stop": lambda b, ns, B: setattr(b, "_stop", True),
+            "shutdown": lambda b, ns, B: setattr(b, "_shut", True),
+            "stale_reservation": lambda b, ns, B: ns["_cyc"].update({"o": (1, ns["_tb"], object())}),
+            "stale_cycle_number": lambda b, ns, B: ns["_cyc"].update({"o": (7, ns["_tb"], ns["_st"]["res"])}),
+            "stale_table": lambda b, ns, B: ns["_cyc"].update({"o": (1, object(), ns["_st"]["res"])}),
+            "unavailable_state": lambda b, ns, B: setattr(b, "adm", None),
+            "inconsistent_state": lambda b, ns, B: setattr(b, "children", None),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label):
+                I, B, b, ns, path, rec, t, res = self._qz_env()
+                mutate(b, ns, B)
+                b.poll()
+                self.assertEqual(self._last(I, path)[1]["qz"], 0)
+        # not open / released: nothing positive is recorded
+        I, B, b, ns, path, rec, t, res = self._qz_env()
+        ns["_st"]["open"] = False
+        b.poll()
+        self.assertEqual(self._last(I, path)[1]["qz"], 0)
+
+    def test_qz_requires_fc_ro_and_the_tables_own_failed_cleanup(self):
+        for label, kw in (("no_failed_worker", dict(fail=False)), ("no_relay_completion", dict(finish=False))):
+            with self.subTest(label):
+                I, B, b, ns, path, rec, t, res = self._qz_env(**kw)
+                b.poll()
+                self.assertEqual(self._last(I, path)[1]["qz"], 0)
+        I, B, b, ns, path, rec, t, res = self._qz_env()
+        t.failed_worker_cleanup_observed = lambda r: False                  # the table's current answer, not the cached fc, decides
+        b.poll()
+        self.assertEqual(self._last(I, path)[1]["qz"], 0)
+
+    def test_qz_is_zero_for_a_raising_poll_and_never_stale(self):
+        I, B, b, ns, path, rec, t, res = self._qz_env()
+        b.poll()
+        self.assertEqual(self._last(I, path)[1]["qz"], 1)
+
+        def boom(timeout=0.1):
+            raise RuntimeError("x")
+        ns["_poll0"] = boom
+        with self.assertRaises(RuntimeError):
+            b.poll()
+        self.assertEqual(ns["_cn"]["qz"], 0)                                # reset before the original poll; not retained
+        ns["_starter"](None, None, None)                                    # a new connection starts at 0
+        self.assertEqual(self._last(I, path)[2]["qz"], 0)
+
+    def test_qz_edit_is_observation_only(self):
+        I = self.rt()
+        s = "\n".join(I._AUX_LINES)
+        q = s[s.index("def _qz():"):s.index("def _fin(rec, status):")]
+        for forbidden in ("waitpid", "os.kill", "killpg", "sleep", "settimeout", "setblocking", "_lose_relay", "release(", "pop(", "children[",
+                          "live[", "close(", "poison", "_finish", "retire"):
+            self.assertNotIn(forbidden, q, forbidden)
+        p = s[s.index("def _poll(timeout=0.1):"):s.index("b.poll = _poll")]
+        self.assertEqual(p.count("_poll0(timeout)"), 1)
+        self.assertLess(p.index("_cn['qz'] = 0"), p.index("_poll0(timeout)"))
+        self.assertLess(p.index("_poll0(timeout)"), p.index("_cn['qz'] = _qz()"))
+        self.assertIn("qz", I.DIAG_KEYS)
+        self.assertEqual(I.instrumented_broker_text().count("def _poll("), 1)
+
+    def test_qz_parser_is_strict_and_boundary_fits(self):
+        I = self.rt()
+        for v in (0, 1):
+            self.assertEqual(I.parse_diag_record(self.drec(1, "poll", qz=v))["qz"], v)
+        for bad in ('2', '-1', 'true', '"1"', 'null', '1.0', '[1]'):
+            with self.subTest(bad):
+                line = self.drec(1, "poll").replace('"qz": 0', '"qz": ' + bad)
+                self.assertEqual(I.diag_summary((line + "\n").encode()), {"status": "refused", "reason": "diag_record_schema"})
+        import json
+        d = json.loads(self.drec(1, "poll"))
+        del d["qz"]
+        self.assertEqual(I.diag_summary((json.dumps(d) + "\n").encode())["reason"], "diag_record_schema")
+        self.assertEqual(I.diag_summary((self.drec(1, "poll")[:-1] + ', "qz": 1}\n').encode())["status"], "refused")   # duplicate key
+        c = I.diag_summary(self.dblob(self.drec(1, "poll", qz=1)))["connections"][0]
+        self.assertIs(c["qz"], True)
+        worst = dict(json.loads(self.drec(1000, "terminal_report")), held=1000, pending=1000, rmap=1000, pl=1, rd=1, drop=1, tr=1, trc=1,
+                     eof=1, lost=1, ex="signaled", pz="ambiguous_start", sx="worker_signaled", fc=1, ro=1, qz=1)
+        self.assertLessEqual(len(json.dumps(worst, separators=(",", ":"))), I.MAX_DIAG_RECORD)   # 232 bytes by hand count; 256 kept
 
     def test_ro_stays_zero_for_nonzero_signaled_or_malformed_status(self):
         import signal
@@ -1703,7 +1833,7 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(I.diag_summary((self.drec(1, "exit", ro=1).replace('"event": "diag"', '"event": "diag", "x": 1') + "\n").encode())["status"], "refused")
         # longest schema combination, serialized exactly as the emitter does (compact), with newline accounting
         worst = dict(json.loads(self.drec(1000, "relay_done")), held=1000, pending=1000, rmap=1000, pl=1, rd=1, drop=1, tr=1, trc=1, eof=1,
-                     lost=1, ex="nonzero", pz="ambiguous_start", sx="worker_signaled", fc=1, ro=1)
+                     lost=1, ex="nonzero", pz="ambiguous_start", sx="worker_signaled", fc=1, ro=1, qz=1)
         for pz in I.DIAG_PZ:
             for tag in I.DIAG_TAGS:
                 for ex in I.DIAG_EX:
@@ -1736,7 +1866,7 @@ class InetdFixtureLogic(unittest.TestCase):
         # the worst-case record stays within the bound
         # the emitter writes COMPACT separators; measure the actual serialized boundary (with ro) rather than the spaced test helper
         worst = self.drec(1000, "terminal_report", held=1000, pending=1000, rmap=1000, pl=1, rd=1, drop=1, tr=1, trc=1, eof=1, lost=1,
-                          ex="nonzero", pz="abnormal_exit", sx="worker_signaled", fc=1, ro=1)
+                          ex="nonzero", pz="abnormal_exit", sx="worker_signaled", fc=1, ro=1, qz=1)
         compact = json.dumps(json.loads(worst), separators=(",", ":"))
         self.assertLessEqual(len(compact), I.MAX_DIAG_RECORD)
         self.assertEqual(I.parse_diag_record(compact)["fc"], 1)

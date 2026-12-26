@@ -60,7 +60,7 @@ EVIDENCE_PATH = "/run/hoss/inetd-evidence"
 DIAG_PATH = "/run/hoss/inetd-diag"
 WS_PATH = "/run/hoss/inetd-wstatus"
 VERSION = 1
-DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz", "sx", "fc", "ro"}
+DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz", "sx", "fc", "ro", "qz"}
 WS_KEYS = {"v", "event", "n", "bin"}
 # fixed supervisor exit meaning (SUP_OK / SUP_WORKER_FAILED / SUP_WORKER_SIGNALED / SUP_REPORT / anything else)
 DIAG_SX = ("none", "ok", "worker_failed", "worker_signaled", "report", "other")
@@ -72,7 +72,11 @@ MAX_WS_BLOB = MAX_WS_RECORD * MAX_WS_RECORDS
 # "fc": 1 iff the BROKER's own failed_worker_cleanup_observed(res) was True for THIS connection's exact reservation after the real callback
 # "ro": 1 iff the broker's ORIGINAL _finish returned normally for the exact tracked child with an exact zero normal exit, the child was
 # removed and the same live reservation released, exactly once this cycle (temporal association in this fixture only; see _fin)
-DIAG_BOOLS = ("pl", "rd", "drop", "tr", "trc", "eof", "lost", "fc", "ro")
+# "qz": recomputed on EVERY completed poll of the open cycle (reset to 0 before the original poll runs; never latched): 1 iff, for the same open
+# cycle, table and live reservation, held()==1, the table's own failed_worker_cleanup_observed(res) is True now, fc and ro are 1, and all tracked
+# broker work is drained (collector pending 0, report map empty, no children, no pending requests/_pst, no live admission, no stop/shutdown).
+# Observation only; unavailable or inconsistent state is 0. It infers nothing (no 255 exception, retirement, ancestry or reuse).
+DIAG_BOOLS = ("pl", "rd", "drop", "tr", "trc", "eof", "lost", "fc", "ro", "qz")
 DIAG_TAGS = ("started", "poll", "report_event", "terminal_report", "channel_eof", "exit", "lost", "relay_done")
 DIAG_EX = ("none", "zero", "nonzero", "signaled", "other")
 DIAG_PZ = ("none", "ambiguous_start", "bad_report", "abnormal_exit", "status_lost", "eof_no_report", "other")
@@ -140,7 +144,7 @@ _AUX_LINES = (
     "def _dg_reset():",
     "    _cn.clear()",
     "    _rq['seen'] = 0",
-    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none', 'sx': 'none', 'fc': 0, 'ro': 0})",
+    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none', 'sx': 'none', 'fc': 0, 'ro': 0, 'qz': 0})",
     "_dg_reset()",
     "_re0 = b._report_event",
     "def _re(res):",
@@ -224,9 +228,11 @@ _AUX_LINES = (
     "        _snap('started')",
     "_poll0 = b.poll",
     "def _poll(timeout=0.1):",
+    "    _cn['qz'] = 0   # never a stale positive: callbacks inside the original poll, and a raising poll, record 0",
     "    _poll0(timeout)",
     "    if _st['open']:",
     "        _cn['pl'] = 1",
+    "        _cn['qz'] = _qz()   # completed poll of the open cycle only",
     "        _snap('poll')",
     "    if _st['open'] and b.collector.table.held() == 0:",
     "        _st['open'] = False",
@@ -244,6 +250,17 @@ _AUX_LINES = (
     "and b.collector.table is _o[1] and _st.get('res') is _o[2] and _o[1].is_live(_o[2]) is True)",
     "    except Exception:",
     "        return False",
+    "def _qz():",
+    "    try:",
+    "        _o = _cyc.get('o')",
+    "        if not _cyc_ok(_o):",
+    "            return 0",
+    "        _t, _r = _o[1], _o[2]",
+    "        return 1 if (_t.held() == 1 and _t.failed_worker_cleanup_observed(_r) is True and _cn.get('fc') == 1 and _cn.get('ro') == 1 "
+    "and b.collector.pending() == 0 and len(b._rmap()) == 0 and len(b.children) == 0 and len(b.pending) == 0 and len(b._pst) == 0 "
+    "and len(b.adm.live) == 0 and b._stop is False and getattr(b, '_shut', False) is False) else 0",
+    "    except Exception:",
+    "        return 0",
     "def _fin(rec, status):",
     "    _rq['seen'] += 1",
     "    _cur = _rq['seen']",
