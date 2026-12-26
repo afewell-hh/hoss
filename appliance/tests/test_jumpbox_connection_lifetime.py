@@ -3926,5 +3926,518 @@ class DirectPopenObservability(unittest.TestCase):
             self.assertFalse(direct_verdict(self.run_case(argv, fault))[1])
 
 
+class _Attempt:
+    """One bound task-lifetime attempt of the fixture tracker. It holds ONLY raw evidence and the occupied/released lifetime state: there
+    is deliberately no 'success', 'ok' or worker-outcome label (the raw collected status is kept as an integer, never translated)."""
+
+    def __init__(self, seq, table, res, sup, owned):
+        self.start_seq, self.release_seq = seq, None
+        self.table, self.res, self.sup, self.owned = table, res, sup, owned
+        self.events = []                     # accepted-binding callbacks in the order they occurred: "report" / "exit"
+        self.frame, self.frames = None, 0    # None | "good" | "bad"
+        self.status, self.statuses = None, 0     # None | int (canonical only) | "bad"
+        self.worker_status = None            # the raw canonical wait status, exactly as collected
+        self.invalid = None                  # sticky reason: the attempt can then never turn over
+        self.state = "occupied"              # occupied | released
+        self.owned_at_release = None
+
+
+class TaskLifetimeTracker:
+    """TEST-ONLY fixture tracker of the OCCUPIED TASK BUDGET of supervisor trees, separate from any worker outcome. It is NOT production code,
+    never touches a ConnectionReservations table (it is only ever FED by wrappers around the real table callbacks, which delegate first
+    and stay unchanged), and can never free, credit, un-poison or modify anything: the inner failed reservation stays poisoned, held and
+    queryable. At most MAX_STARTS attempts ever, at most one occupied at a time.
+    An attempt is bound at start to the exact (table, reservation, supervisor handle) objects (identity, never numbers). It turns over only
+    when ALL of the following were captured, as the callbacks occurred:
+      (1) exactly ONE terminal report callback for it, equal to the exact clean frame (it only reaches the table after the broker's own
+          selector reader judged the stream through EOF);
+      (2) exactly ONE exit callback whose raw wait status is EXACTLY SUP_WORKER_FAILED << 8 (type int, no other bit);
+      (3) no invalidating event (duplicate, malformed, lost, noncanonical);
+      (4) the inner reservation is still live and poisoned (the tracker never sees it freed or succeeded);
+      (5) an independent probe of the owned work (collector entry, registered report channel, adopted descendants, supervisor process)
+          reports exactly zero.
+    Anything incoherent leaves the budget occupied for good (conservative)."""
+    MAX_STARTS = 2
+    MAX_REJECTS = 64
+
+    def __init__(self, broker_module):
+        self.B = broker_module
+        self.canon_report = broker_module.parse_report(broker_module.SUPERVISOR_FRAME)[0]
+        self.canon_status = broker_module.SUP_WORKER_FAILED << 8
+        self.attempts, self.rejected = [], []
+        self.occupied, self.released_total = 0, 0
+        self._seq = 0
+
+    def _reject(self, kind, detail=None):
+        if len(self.rejected) < self.MAX_REJECTS:
+            self.rejected.append((kind, detail))
+        return None
+
+    def start(self, table, res, sup, owned):
+        B = self.B
+        if len(self.attempts) >= self.MAX_STARTS:
+            return self._reject("limit")
+        if self.occupied:
+            return self._reject("overlap")
+        if type(table) is not B.ConnectionReservations or not callable(owned):
+            return self._reject("bad_binding")
+        if type(sup) is not B.SupervisorHandle or not table.is_live(res) or res.supervisor is not sup:
+            return self._reject("not_bound")
+        if any((a.table is table and a.res is res) or a.sup is sup for a in self.attempts):
+            return self._reject("already_bound")
+        self._seq += 1
+        att = _Attempt(self._seq, table, res, sup, owned)
+        self.attempts.append(att)
+        self.occupied += 1
+        return att
+
+    def _find(self, table, res, sup, kind):
+        for a in self.attempts:
+            if a.table is table and a.res is res and a.sup is sup:
+                if a.state != "occupied":
+                    return self._reject("stale_" + kind)
+                return a
+        return self._reject("unbound_" + kind)
+
+    def on_report(self, table, res, sup, report):
+        a = self._find(table, res, sup, "report")
+        if a is None:
+            return
+        a.events.append("report")
+        a.frames += 1
+        if a.frames > 1:
+            a.invalid = a.invalid or "duplicate_frame"
+            return
+        r, c = report, self.canon_report
+        good = (type(r) is dict and set(r) == set(c) and r.get("terminal") is True and r.get("clean") is True
+                and type(r.get("remaining_children")) is int and r["remaining_children"] == 0)
+        a.frame = "good" if good else "bad"
+        if not good:
+            a.invalid = a.invalid or "bad_frame"
+
+    def on_exit(self, table, res, sup, status):
+        a = self._find(table, res, sup, "exit")
+        if a is None:
+            return
+        a.events.append("exit")
+        a.statuses += 1
+        if a.statuses > 1:
+            a.invalid = a.invalid or "duplicate_status"
+            return
+        if type(status) is int and status == self.canon_status:
+            a.status, a.worker_status = status, status
+        else:
+            a.status = "bad"
+            a.invalid = a.invalid or "bad_status"
+
+    def on_lost(self, table, res, sup):
+        a = self._find(table, res, sup, "lost")
+        if a is not None:
+            a.invalid = a.invalid or "lost"
+
+    def settle(self, att):
+        """Turn the budget over iff every condition above holds NOW. Returns True exactly once per attempt, never again."""
+        if att is None or att.state != "occupied":
+            return False
+        if att.invalid or att.frame != "good" or type(att.status) is not int or att.status != self.canon_status:
+            return False
+        if not att.table.is_live(att.res) or att.res.poisoned is None or att.res.exit_ok is not None:
+            self._reject("incoherent")
+            return False
+        try:
+            n = att.owned()
+        except Exception as e:
+            self._reject("owned_probe_failed", type(e).__name__)
+            return False
+        if type(n) is not int or n != 0:
+            return False
+        self._seq += 1
+        att.state, att.owned_at_release, att.release_seq = "released", n, self._seq
+        self.occupied -= 1
+        self.released_total += 1
+        return True
+
+
+def _worker_3_with_held_descendant(conn):
+    """Benign worker: starts ONE descendant that blocks on `conn` (alarm lifetime backstop), then exits 3 (ordinary worker failure).
+    No completion receipt of any kind is written by the worker."""
+    conn.settimeout(None)
+    g = os.fork()
+    if g == 0:
+        try:
+            signal.alarm(GRAND_LIFETIME)
+            conn.sendall((json.dumps({"gpid": os.getpid()}) + "\n").encode())
+            conn.recv(16)
+            os._exit(0)
+        finally:
+            os._exit(98)
+    return 3
+
+
+@unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER and /proc are Linux primitives")
+class FailedWorkerTaskLifetime(LibrarySupervisorHandoff):
+    """Task-lifetime accounting of a FAILED worker's supervisor tree, separated from the worker outcome. The REAL Broker.poll, the real
+    isolated supervisor (subreaper, exact waits, one clean frame) and the real table run unchanged; the tracker is fed only by wrappers
+    that delegate to the real table callbacks first. The inner reservation stays poisoned and held in every case. Benign children only,
+    every wait bounded, cleanup is the inherited bounded owned cleanup. Measures task lifetime only: not exec proof, release
+    authorization, idle, UID or session ownership. FIXTURE evidence, not runtime acceptance."""
+
+    def setUp(self):
+        super().setUp()
+        self.canon = self.B.SUP_WORKER_FAILED << 8
+        self.rep = self.B.parse_report(self.B.SUPERVISOR_FRAME)[0]
+
+    def attach(self, tracker, table):
+        o_t, o_e = table.terminal_report, table.supervisor_exit
+
+        def t(res, source, report):
+            try:
+                return o_t(res, source, report)
+            finally:
+                tracker.on_report(table, res, source, report)
+
+        def e(res, supervisor, status):
+            try:
+                return o_e(res, supervisor, status)
+            finally:
+                tracker.on_exit(table, res, supervisor, status)
+        table.terminal_report, table.supervisor_exit = t, e
+
+    def adopt_tree(self, tracker):
+        res, why, ln, p = self.hand(_worker_3_with_held_descendant)
+        self.assertIsNone(why)
+        b, sup = self.b, res.supervisor
+        g = ln.get(STEP)["gpid"]
+        self.assertTrue(self.pump(lambda: self.ppid(g) == sup.pid), "descendant was not adopted by the supervisor")
+
+        def owned():
+            return (int(sup.pid in b.collector.pids()) + int(res in b._rmap()) + int(self.ppid(g) is not None)
+                    + int(os.path.exists(f"/proc/{sup.pid}")))
+        att = tracker.start(self.table, res, sup, owned)
+        self.assertIsNotNone(att, tracker.rejected)
+        self.attach(tracker, self.table)
+        return att, res, p, g, owned
+
+    def synthetic_tree(self):
+        """A process-free tree object (own table/reservation/handle), used only to ask the tracker for an additional start."""
+        t2 = self.B.ConnectionReservations(1)
+        h2 = self.B.SupervisorHandle(4243)
+        r2, why = t2.reserve(lambda r: h2)
+        self.assertIsNone(why)
+        return t2, r2, h2
+
+    def drive(self, tracker, order, during=None):
+        att, res, p, g, owned = self.adopt_tree(tracker)
+        table, b, sup = self.table, self.b, res.supervisor
+        self.assertEqual((tracker.occupied, table.held(), att.events), (1, 1, []))
+        self.assertGreater(owned(), 0)
+        self.pump(lambda: False, 0.5)                              # the child is held: nothing may turn over
+        self.assertFalse(tracker.settle(att))
+        self.assertEqual((tracker.occupied, self.ppid(g)), (1, sup.pid))
+        if during is not None:
+            during()
+        p.sendall(b"release\n")
+        end = time.monotonic() + STEP
+        while not _is_zombie(sup.pid) and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertTrue(_is_zombie(sup.pid), "supervisor did not finish")   # frame written + EOF ready, status NOT collected yet
+        self.assertEqual((tracker.settle(att), tracker.occupied, att.events), (False, 1, []))
+        if order == "frame_first":
+            b.poll(0)
+            self.assertEqual(att.events, ["report", "exit"])
+        else:
+            b._reap()
+            b._report_sweep()
+            self.assertEqual(att.events, ["exit"])
+            self.assertEqual((tracker.settle(att), tracker.occupied), (False, 1))   # status alone never turns the budget over
+            self.assertGreater(owned(), 0)                                           # original report channel still registered
+            b.poll(0)
+            self.assertEqual(att.events, ["exit", "report"])
+        self.assertTrue(self.pump(lambda: owned() == 0), "owned work never drained")
+        self.assertIsNone(self.ppid(g))
+        self.assertEqual(b.collector.pending(), 0)
+        self.assertTrue(tracker.settle(att))                      # only now, after full collection
+        self.assertEqual((att.state, att.owned_at_release, tracker.occupied, att.worker_status), ("released", 0, 0, self.canon))
+        # the inner failure is untouched: still live, poisoned, held, never credited, never labelled successful
+        self.assertEqual((table.held(), table.is_live(res)), (1, True))
+        self.assertIsNotNone(res.poisoned)
+        self.assertEqual((res.outcome, res.cleanup, res.exit_ok), ("worker_failed", "clean", None))
+        self.assertTrue(table.failed_worker_cleanup_observed(res))
+        a2, p2 = socket.socketpair()
+        self.peers.append(p2)
+        self.assertEqual(b.handoff_connection(a2, lambda *x: self.fail("started while held")), (None, "full"))
+        # never drops twice, and late/replayed evidence is stale
+        before = len(tracker.rejected)
+        self.assertFalse(tracker.settle(att))
+        tracker.on_exit(table, res, sup, self.canon)
+        tracker.on_report(table, res, sup, self.rep)
+        self.assertEqual([k for k, _ in tracker.rejected[before:]], ["stale_exit", "stale_report"])
+        self.assertEqual(tracker.occupied, 0)
+        return att
+
+    def test_budget_stays_occupied_while_child_held_and_turns_over_once_after_full_collection_either_order(self):
+        for order in ("frame_first", "status_first"):
+            with self.subTest(order):
+                self.new_broker(1)
+                tracker = TaskLifetimeTracker(self.B)
+                att = self.drive(tracker, order)
+                self.assertEqual((tracker.released_total, len(tracker.attempts)), (1, 1))
+                self.assertFalse([k for k in vars(att) if "succ" in k or k == "ok"])
+
+    def test_second_independent_tree_is_accounted_only_after_the_first_turned_over(self):
+        B = self.B
+        tracker = TaskLifetimeTracker(B)
+        self.new_broker(1)
+
+        def overlap():
+            t2, r2, h2 = self.synthetic_tree()
+            self.assertIsNone(tracker.start(t2, r2, h2, lambda: 0))
+            self.assertEqual((tracker.rejected[-1][0], len(tracker.attempts), tracker.occupied), ("overlap", 1, 1))
+        a1 = self.drive(tracker, "frame_first", during=overlap)
+        self.new_broker(1)                                         # an independent benign tree: new broker, table, supervisor
+        a2 = self.drive(tracker, "status_first")
+        self.assertIsNot(a1.sup, a2.sup)
+        self.assertIsNot(a1.table, a2.table)
+        self.assertGreater(a2.start_seq, a1.release_seq)           # accounted intervals are disjoint
+        self.assertEqual((tracker.released_total, len(tracker.attempts), tracker.occupied), (2, 2, 0))
+        t3, r3, h3 = self.synthetic_tree()
+        self.assertIsNone(tracker.start(t3, r3, h3, lambda: 0))   # hard limit of two starts, even when nothing is occupied
+        self.assertEqual((tracker.rejected[-1][0], len(tracker.attempts), tracker.occupied), ("limit", 2, 0))
+
+    def bare(self, tracker, owned=lambda: 0):
+        self.new_broker(1)
+        h = self.B.SupervisorHandle(4242)
+        res, why = self.table.reserve(lambda r: h)
+        self.assertIsNone(why)
+        att = tracker.start(self.table, res, h, owned)
+        self.assertIsNotNone(att, tracker.rejected)
+        return att, res, h
+
+    def synthetic(self, tracker):
+        """Real ReportChannel bound through the broker's own binding, read by the real selector reader on Broker.poll (judged through EOF)."""
+        self.new_broker(1)
+        b = self.b
+        h = self.B.SupervisorHandle(4242)
+        res, why = self.table.reserve(lambda r: h)
+        self.assertIsNone(why)
+        ch = self.B.ReportChannel()
+        self.addCleanup(ch.close)
+        os.set_blocking(ch.writer.fd, False)
+        b._bind_report(res, ch)
+        att = tracker.start(self.table, res, h, lambda: int(res in b._rmap()))
+        self.assertIsNotNone(att, tracker.rejected)
+        self.attach(tracker, self.table)
+        return att, res, h, ch
+
+    def test_frame_counts_only_when_judged_through_eof_and_both_orders_are_deterministic(self):
+        B = self.B
+        for first in ("status", "frame"):
+            with self.subTest(first):
+                tracker = TaskLifetimeTracker(B)
+                att, res, h, ch = self.synthetic(tracker)
+                if first == "status":
+                    self.table.supervisor_exit(res, h, self.canon)
+                    os.write(ch.writer.fd, B.SUPERVISOR_FRAME)     # exact frame, but the writer stays open: no EOF, nothing judged
+                    self.b.poll(0)
+                    self.assertEqual((att.events, att.frame, tracker.settle(att), tracker.occupied), (["exit"], None, False, 1))
+                    ch.writer.close()
+                    self.b.poll(0)
+                    self.assertEqual(att.events, ["exit", "report"])
+                else:
+                    os.write(ch.writer.fd, B.SUPERVISOR_FRAME)
+                    ch.writer.close()
+                    self.b.poll(0)
+                    self.assertEqual((att.events, tracker.settle(att), tracker.occupied), (["report"], False, 1))
+                    self.table.supervisor_exit(res, h, self.canon)
+                    self.assertEqual(att.events, ["report", "exit"])
+                self.assertEqual(self.b._rmap(), {})
+                self.assertTrue(tracker.settle(att))
+                self.assertFalse(tracker.settle(att))
+                self.assertEqual((tracker.occupied, tracker.released_total, self.table.held()), (0, 1, 1))
+                self.assertIsNotNone(res.poisoned)
+                self.assertTrue(self.table.failed_worker_cleanup_observed(res))
+
+    def test_malformed_noncanonical_duplicate_and_lost_evidence_never_turn_over(self):
+        B = self.B
+        good_rep, good_st = self.rep, self.canon
+        bad_reports = [{"invalid": "too_large"}, {"invalid": "io"}, dict(good_rep, extra=1), dict(good_rep, remaining_children=1),
+                       dict(good_rep, remaining_children=True), dict(good_rep, remaining_children="0"), dict(good_rep, terminal=1),
+                       dict(good_rep, clean=False), {}, None, [], B.SUPERVISOR_FRAME, "x"]
+        bad_statuses = [B.SUP_OK << 8, B.SUP_WORKER_SIGNALED << 8, B.SUP_SETUP << 8, B.SUP_REPORT << 8, B.SUP_DEADLINE << 8,
+                        B.SUP_EVIDENCE << 8, 255 << 8, 255, B.SUP_WORKER_FAILED, (B.SUP_WORKER_FAILED << 8) | 0x80,
+                        (B.SUP_WORKER_FAILED << 8) | 0x10000, -(B.SUP_WORKER_FAILED << 8), int(signal.SIGKILL), True,
+                        float(self.canon), str(self.canon), None, b"x"]
+        cases = [("report", r) for r in bad_reports] + [("status", s) for s in bad_statuses]
+        for kind, bad in cases:
+            for first in ("bad", "good"):
+                with self.subTest(kind=kind, bad=repr(bad)[:40], first=first):
+                    tracker = TaskLifetimeTracker(B)
+                    att, res, h = self.bare(tracker)
+                    if kind == "report":
+                        feeds = {"bad": lambda: tracker.on_report(self.table, res, h, bad),
+                                 "good": lambda: tracker.on_exit(self.table, res, h, good_st)}
+                    else:
+                        feeds = {"bad": lambda: tracker.on_exit(self.table, res, h, bad),
+                                 "good": lambda: tracker.on_report(self.table, res, h, good_rep)}
+                    feeds[first]()
+                    feeds["good" if first == "bad" else "bad"]()
+                    self.assertIsNotNone(att.invalid)
+                    self.assertFalse(tracker.settle(att))
+                    tracker.on_report(self.table, res, h, good_rep)      # a later good copy can never repair it
+                    tracker.on_exit(self.table, res, h, good_st)
+                    self.assertFalse(tracker.settle(att))
+                    self.assertEqual((tracker.occupied, tracker.released_total), (1, 0))
+        # duplicates, even byte-identical
+        for dup in ("report", "exit"):
+            tracker = TaskLifetimeTracker(B)
+            att, res, h = self.bare(tracker)
+            for _ in range(2 if dup == "report" else 1):
+                tracker.on_report(self.table, res, h, good_rep)
+            for _ in range(2 if dup == "exit" else 1):
+                tracker.on_exit(self.table, res, h, good_st)
+            self.assertEqual((att.invalid is not None, tracker.settle(att), tracker.occupied), (True, False, 1))
+        # lost evidence: only one piece, or a lost-supervisor event
+        tracker = TaskLifetimeTracker(B)
+        att, res, h = self.bare(tracker)
+        tracker.on_report(self.table, res, h, good_rep)
+        self.assertEqual((tracker.settle(att), tracker.occupied), (False, 1))
+        tracker = TaskLifetimeTracker(B)
+        att, res, h = self.bare(tracker)
+        tracker.on_exit(self.table, res, h, good_st)
+        self.assertEqual((tracker.settle(att), tracker.occupied), (False, 1))
+        tracker = TaskLifetimeTracker(B)
+        att, res, h = self.bare(tracker)
+        tracker.on_lost(self.table, res, h)
+        tracker.on_report(self.table, res, h, good_rep)
+        tracker.on_exit(self.table, res, h, good_st)
+        self.assertEqual((att.invalid, tracker.settle(att), tracker.occupied), ("lost", False, 1))
+        # evidence fed straight to the tracker while the real table never poisoned the reservation is incoherent
+        tracker = TaskLifetimeTracker(B)
+        att, res, h = self.bare(tracker)
+        tracker.on_report(self.table, res, h, good_rep)
+        tracker.on_exit(self.table, res, h, good_st)
+        self.assertFalse(tracker.settle(att))
+        self.assertEqual(tracker.rejected[-1][0], "incoherent")
+
+    def test_wrong_source_foreign_and_stale_evidence_is_refused_and_changes_nothing(self):
+        B = self.B
+        tracker = TaskLifetimeTracker(B)
+        att, res, h = self.bare(tracker)
+        self.attach(tracker, self.table)
+        h2 = B.SupervisorHandle(h.pid)                                  # same number, different object: not the owner
+        other = B.ConnectionReservations(1)
+        res2, _ = other.reserve(lambda r: h)                            # foreign table/reservation (even sharing the handle object)
+        tracker.on_report(self.table, res, h2, self.rep)
+        tracker.on_exit(self.table, res, h2, self.canon)
+        tracker.on_report(other, res2, h, self.rep)
+        tracker.on_exit(other, res2, h, self.canon)
+        tracker.on_exit(self.table, res2, h, self.canon)
+        tracker.on_report(None, None, None, self.rep)
+        tracker.on_exit(object(), object(), object(), self.canon)
+        self.assertEqual([k for k, _ in tracker.rejected], ["unbound_report", "unbound_exit", "unbound_report", "unbound_exit",
+                                                            "unbound_exit", "unbound_report", "unbound_exit"])
+        self.assertEqual((att.events, att.invalid, tracker.settle(att), tracker.occupied), ([], None, False, 1))
+        with self.assertRaises(ValueError):
+            self.table.supervisor_exit(res, h2, self.canon)             # the real table refuses it too, and records nothing
+        self.assertEqual((res.outcome, res.poisoned), (None, None))
+        self.assertEqual(att.events, [])
+        # the legitimate pair is unaffected by the refused foreign events
+        self.table.supervisor_exit(res, h, self.canon)
+        self.table.terminal_report(res, h, self.rep)
+        self.assertEqual(att.events, ["exit", "report"])
+        self.assertTrue(tracker.settle(att))
+        self.assertEqual((tracker.occupied, tracker.released_total, self.table.held()), (0, 1, 1))
+        n = len(tracker.rejected)
+        self.assertFalse(tracker.settle(att))
+        self.table.terminal_report(res, h, self.rep)                    # replayed after turnover: stale, nothing moves
+        self.assertEqual((tracker.rejected[n][0], tracker.occupied, tracker.released_total), ("stale_report", 0, 1))
+
+    def test_start_binding_refusals_and_hard_limit(self):
+        B = self.B
+        tracker = TaskLifetimeTracker(B)
+        t = B.ConnectionReservations(1)
+        h = B.SupervisorHandle(4242)
+        r, _ = t.reserve(lambda x: h)
+        for args, kind in (((object(), r, h, lambda: 0), "bad_binding"), ((t, r, h, None), "bad_binding"),
+                           ((t, r, B.SupervisorHandle(4242), lambda: 0), "not_bound"), ((t, object(), h, lambda: 0), "not_bound"),
+                           ((t, r, object(), lambda: 0), "not_bound")):
+            self.assertIsNone(tracker.start(*args))
+            self.assertEqual(tracker.rejected[-1][0], kind)
+        amb = B.ConnectionReservations(1)
+        ra, why = amb.reserve(lambda x: None)                            # ambiguous start: no bound supervisor
+        self.assertEqual(why, "ambiguous")
+        self.assertIsNone(tracker.start(amb, ra, h, lambda: 0))
+        self.assertEqual(tracker.rejected[-1][0], "not_bound")
+        freed = B.ConnectionReservations(1)
+        hf = B.SupervisorHandle(4244)
+        rf, _ = freed.reserve(lambda x: hf)
+        freed.terminal_report(rf, hf, self.rep)
+        self.assertTrue(freed.supervisor_exit(rf, hf, 0))               # legitimately freed: nothing left to account
+        self.assertIsNone(tracker.start(freed, rf, hf, lambda: 0))
+        self.assertEqual(tracker.rejected[-1][0], "not_bound")
+        self.assertEqual((len(tracker.attempts), tracker.occupied), (0, 0))
+        # a bound attempt, turned over, can never be re-bound; two starts maximum
+        att = tracker.start(t, r, h, lambda: 0)
+        self.assertIsNotNone(att)
+        self.attach(tracker, t)
+        t.supervisor_exit(r, h, self.canon)
+        t.terminal_report(r, h, self.rep)
+        self.assertTrue(tracker.settle(att))
+        self.assertIsNone(tracker.start(t, r, h, lambda: 0))
+        self.assertEqual(tracker.rejected[-1][0], "already_bound")
+        t2, r2, h2 = self.synthetic_tree()
+        att2 = tracker.start(t2, r2, h2, lambda: 0)
+        self.assertIsNotNone(att2)
+        self.assertEqual(len(tracker.attempts), 2)
+        t3 = B.ConnectionReservations(1)
+        h3 = B.SupervisorHandle(4245)
+        r3, _ = t3.reserve(lambda x: h3)
+        self.assertIsNone(tracker.start(t3, r3, h3, lambda: 0))
+        self.assertEqual((tracker.rejected[-1][0], len(tracker.attempts)), ("limit", 2))
+        self.attach(tracker, t2)
+        t2.supervisor_exit(r2, h2, self.canon)
+        t2.terminal_report(r2, h2, self.rep)
+        self.assertTrue(tracker.settle(att2))
+        self.assertIsNone(tracker.start(t3, r3, h3, lambda: 0))
+        self.assertEqual((tracker.rejected[-1][0], len(tracker.attempts), tracker.occupied, tracker.released_total), ("limit", 2, 0, 2))
+
+    def test_turnover_requires_independent_zero_owned_work_and_never_repeats(self):
+        for probe in (1, 2, True, "0", None, 0.0, -1):
+            with self.subTest(probe=repr(probe)):
+                box = [probe]
+                tracker = TaskLifetimeTracker(self.B)
+                att, res, h = self.bare(tracker, owned=lambda: box[0])
+                self.attach(tracker, self.table)
+                self.table.supervisor_exit(res, h, self.canon)
+                self.table.terminal_report(res, h, self.rep)
+                self.assertEqual((tracker.settle(att), tracker.occupied), (False, 1))
+                self.assertTrue(att.frame == "good" and att.status == self.canon and att.invalid is None)   # evidence alone is not enough
+                box[0] = 0
+                self.assertEqual((tracker.settle(att), tracker.occupied), (True, 0))
+                box[0] = 1
+                self.assertEqual((tracker.settle(att), tracker.occupied, tracker.released_total), (False, 0, 1))
+
+        def boom():
+            raise RuntimeError("probe failed")
+        tracker = TaskLifetimeTracker(self.B)
+        att, res, h = self.bare(tracker, owned=boom)
+        self.attach(tracker, self.table)
+        self.table.supervisor_exit(res, h, self.canon)
+        self.table.terminal_report(res, h, self.rep)
+        self.assertEqual((tracker.settle(att), tracker.occupied, tracker.rejected[-1][0]), (False, 1, "owned_probe_failed"))
+
+    def test_tracker_is_fixture_only_and_never_names_success(self):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        src = open(os.path.join(here, "jumpbox", "image", "hoss_broker.py")).read()
+        self.assertNotIn("TaskLifetimeTracker", src)
+        self.assertFalse([n for n in dir(TaskLifetimeTracker) + dir(_Attempt) if "success" in n.lower()])
+        self.assertEqual(TaskLifetimeTracker.MAX_STARTS, 2)
+
+
+for _n in dir(LibrarySupervisorHandoff):
+    if _n.startswith("test") and _n not in FailedWorkerTaskLifetime.__dict__:
+        setattr(FailedWorkerTaskLifetime, _n, None)                     # inherited scenarios are not re-run here
+
+
 if __name__ == "__main__":
     unittest.main()
