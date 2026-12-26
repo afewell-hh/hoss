@@ -646,7 +646,7 @@ class InetdFixtureLogic(unittest.TestCase):
     def drec(n=1, tag="poll", held=1, pending=0, rmap=1, **kw):
         import json
         d = {"v": 1, "event": "diag", "n": n, "tag": tag, "held": held, "pending": pending, "rmap": rmap,
-             "pl": 1, "rd": 0, "drop": 0, "tr": 0, "trc": 0, "eof": 0, "ex": "none", "lost": 0, "pz": "none", "sx": "none", "fc": 0}
+             "pl": 1, "rd": 0, "drop": 0, "tr": 0, "trc": 0, "eof": 0, "ex": "none", "lost": 0, "pz": "none", "sx": "none", "fc": 0, "ro": 0}
         d.update(kw)
         return json.dumps(d)
 
@@ -701,7 +701,7 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(s["status"], "ok")
         self.assertEqual([(c["n"], c["category"]) for c in s["connections"]], [(1, "clean_release"), (2, "event_reads_missing")])
         for c in s["connections"]:
-            self.assertEqual(set(c), {"n", "category", "held", "pending", "rmap", "ex", "pz", "pl", "rd", "drop", "tr", "trc", "eof", "lost", "sx", "fc", "worker"})
+            self.assertEqual(set(c), {"n", "category", "held", "pending", "rmap", "ex", "pz", "pl", "rd", "drop", "tr", "trc", "eof", "lost", "sx", "fc", "ro", "worker"})
             self.assertTrue(all(type(c[k]) is bool for k in I.DIAG_BOOLS))
         many = self.dblob(*[self.drec(n, "started") for n in range(1, 13)])
         s = I.diag_summary(many)
@@ -1427,6 +1427,207 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual((r["fc"], r["ex"], r["sx"], r["held"], r["trc"]), (0, "zero", "ok", 0, 1))
         self.assertEqual(I.categorize(r), "clean_release")
 
+    # ---- ro: observation of the broker-owned relay completion (wrapper around the ORIGINAL Broker._finish; offline, no process, no Docker) ----
+    def _ro_env(self, orig=None, children=True):
+        import types
+        I, B, t, ns, path = self._fc_env()
+        b = ns["b"]
+        b.children, b.adm, b.calls = {}, B.Admission(1, 1), []
+
+        def real_like(rec, status):                       # same effects as the production _finish on the broker state it touches
+            b.calls.append((rec, status))
+            b.children.pop(rec.pid, None)
+            b.adm.release(rec.uid, rec.token)
+            return "orig-result"
+        b._finish = orig or real_like
+        lines = list(I._AUX_LINES)
+        i = next(k for k, l in enumerate(lines) if l.startswith("_fin0 = "))
+        j = next(k for k, l in enumerate(lines) if l == "b._finish = _fin")
+        self.assertLess(j, next(k for k, l in enumerate(lines) if l.startswith("b._candidate_stream_attach_inet")))
+        exec(compile("\n".join(lines[i:j + 1]) + "\n", "aux_fin", "exec"), ns)
+        res, h = self._conn(B, t, ns, 4242)               # starter: per-cycle fields reset
+        token = object()
+        self.assertIsNone(b.adm.try_admit(20001, token))
+        rec = types.SimpleNamespace(pid=555, uid=20001, token=token)
+        if children:
+            b.children[555] = rec
+        return I, B, b, ns, path, rec
+
+    def _ro(self, I, path, n=1):
+        return self._last(I, path)[n]["ro"]
+
+    def test_ro_positive_only_after_exact_normal_zero_exit_removal_and_release(self):
+        I, B, b, ns, path, rec = self._ro_env()
+        self.assertEqual(self._ro(I, path), 0)                                      # nothing observed yet
+        self.assertEqual(b._finish(rec, 0), "orig-result")                          # result preserved
+        self.assertEqual(len(b.calls), 1)                                           # original called exactly once, same arguments
+        self.assertEqual(b.calls[0], (rec, 0))
+        self.assertEqual((self._ro(I, path), 555 in b.children, b.adm.count(20001)), (1, False, 0))
+        self.assertEqual(self._last(I, path)[1]["tag"], "relay_done")
+        # a new connection (starter) resets the per-cycle observation
+        I2, B2, b2, ns2, path2, rec2 = self._ro_env()
+        b2._finish(rec2, 0)
+        self.assertEqual(self._ro(I2, path2), 1)
+        ns2["_starter"](None, None, None)
+        self.assertEqual(self._last(I2, path2)[2]["ro"], 0)
+
+    def test_ro_stays_zero_for_nonzero_signaled_or_malformed_status(self):
+        import signal
+        for label, st in (("exit1", 1 << 8), ("exit255", 255 << 8), ("sigterm", int(signal.SIGTERM)), ("sigkill", int(signal.SIGKILL)),
+                          ("stopped", 0x137f), ("none", None), ("str", "0"), ("bool_false", False)):
+            with self.subTest(label):
+                I, B, b, ns, path, rec = self._ro_env()
+                try:
+                    b._finish(rec, st)
+                except Exception:
+                    pass
+                self.assertEqual(self._ro(I, path), 0)
+
+    def test_ro_requires_matching_tracked_child_and_live_reservation_at_entry(self):
+        import types
+        I, B, b, ns, path, rec = self._ro_env(children=False)                       # child is not tracked at entry
+        b._finish(rec, 0)
+        self.assertEqual((self._ro(I, path), len(b.calls)), (0, 1))                 # the original still ran once
+        I, B, b, ns, path, rec = self._ro_env()
+        b.children[555] = types.SimpleNamespace(pid=555, uid=20001, token=rec.token)   # a DIFFERENT object under the same pid
+        b._finish(rec, 0)
+        self.assertEqual(self._ro(I, path), 0)
+        I, B, b, ns, path, rec = self._ro_env()
+        b.adm.release(20001, rec.token)                                             # no live reservation for this child at entry
+        b._finish(rec, 0)
+        self.assertEqual(self._ro(I, path), 0)
+        I, B, b, ns, path, rec = self._ro_env()
+        b.adm.live[20001] = {object()}                                              # a live reservation, but not this child's token
+        b._finish(rec, 0)
+        self.assertEqual(self._ro(I, path), 0)
+
+    def test_ro_requires_removal_and_release_by_the_original(self):
+        for label, effect in (("child_kept", lambda b, rec: b.adm.release(rec.uid, rec.token)),
+                              ("not_released", lambda b, rec: b.children.pop(rec.pid, None)),
+                              ("neither", lambda b, rec: None)):
+            with self.subTest(label):
+                def lazy(rec, status, label=label, effect=effect):
+                    b.calls.append((rec, status))
+                    effect(b, rec)
+                    return "orig-result"
+                I, B, b, ns, path, rec = self._ro_env(orig=lazy)
+                self.assertEqual(b._finish(rec, 0), "orig-result")
+                self.assertEqual(self._ro(I, path), 0)
+
+    def test_ro_repeated_or_ambiguous_observation_never_retains_a_positive(self):
+        I, B, b, ns, path, rec = self._ro_env()
+        b._finish(rec, 0)
+        self.assertEqual(self._ro(I, path), 1)
+        b._finish(rec, 0)                                                           # second _finish in the same cycle
+        self.assertEqual((self._ro(I, path), len(b.calls)), (0, 2))
+        b._finish(rec, 0)                                                           # and it stays zero
+        self.assertEqual(self._ro(I, path), 0)
+
+    def test_ro_exception_from_the_original_propagates_unchanged_and_is_never_positive(self):
+        class Boom(Exception):
+            pass
+        err = Boom("x")
+
+        def raising(rec, status):
+            b.calls.append((rec, status))
+            raise err
+        I, B, b, ns, path, rec = self._ro_env(orig=raising)
+        with self.assertRaises(Boom) as cm:
+            b._finish(rec, 0)
+        self.assertIs(cm.exception, err)
+        self.assertEqual((self._ro(I, path), len(b.calls)), (0, 1))
+        # an exception after a recorded positive in the same cycle cannot leave the positive standing
+        I, B, b, ns, path, rec = self._ro_env()
+        b._finish(rec, 0)
+        b.calls.clear()
+        ns["_fin0"] = raising
+        with self.assertRaises(Boom):
+            b._finish(rec, 0)
+        self.assertEqual(self._ro(I, path), 0)
+        # BaseException (interrupt) also propagates
+        def interrupted(rec, status):
+            raise KeyboardInterrupt
+        I, B, b, ns, path, rec = self._ro_env(orig=interrupted)
+        with self.assertRaises(KeyboardInterrupt):
+            b._finish(rec, 0)
+        self.assertEqual(self._ro(I, path), 0)
+
+    def test_ro_observation_failure_is_swallowed_and_changes_nothing(self):
+        import types
+        I, B, b, ns, path, rec = self._ro_env()
+        bad = types.SimpleNamespace(pid=555, uid=20001)                              # no .token: the observation itself fails
+        b.children[555] = bad
+        calls = []
+        ns["_fin0"] = lambda r, s: (calls.append((r, s)), "orig-result")[1]
+        self.assertEqual(b._finish(bad, 0), "orig-result")
+        self.assertEqual((len(calls), self._ro(I, path)), (1, 0))
+        # a broken evidence descriptor (snapshot fails) does not change the result either
+        ns["_dg_fd"] = -1
+        self.assertEqual(b._finish(rec, 0), "orig-result")
+
+    def test_ro_lost_relay_without_finish_is_never_positive(self):
+        I, B, b, ns, path, rec = self._ro_env()
+        # _reap_owned -> _lose_relay (ChildProcessError) never calls _finish: only the starter record exists, ro is 0
+        self.assertEqual(self._ro(I, path), 0)
+        self.assertEqual(b.calls, [])
+        self.assertEqual(b.adm.count(20001), 1)                                     # slot stays held
+
+    def test_ro_wrapper_is_observation_only_and_failure_summary_carries_it(self):
+        I = self.rt()
+        s = I.AUX_REPLACEMENT
+        w = s[s.index("_fin0 = b._finish"):s.index("b._finish = _fin")]
+        self.assertEqual(w.count("_fin0(rec, status)"), 1)                          # original called exactly once
+        self.assertIn("return _res", w)
+        for forbidden in ("waitpid", "os.kill", "killpg", "sleep", "settimeout", "setblocking", "_lose_relay", "release(", "pop(", "children[",
+                          "live[", "close("):
+            self.assertNotIn(forbidden, w, forbidden)
+        self.assertEqual(I.instrumented_broker_text().count("def _finish("), 1)     # the production _finish bytes are not edited
+        self.assertIn("ro", I.DIAG_KEYS)
+        # failed worker with a completed owned relay: category/reason unchanged, the fixed observation is in the failure summary
+        held = dict(held=1, ex="nonzero", pz="abnormal_exit", sx="worker_failed", rd=1, drop=1, rmap=0)
+        for ro in (0, 1):
+            s1 = self.rec("starter", 1, 1)
+            blob = self.dblob(self.drec(1, "exit", ro=ro, **held))
+            T, err = self.drive_case(I, [s1], (0, b"op1\n", b"", []), diag=blob)
+            self.assertIsNotNone(err)
+            ev = T.ev["inetd"]
+            self.assertEqual((ev["ok"], ev["reason"]), (False, "no_release_after_readiness"))
+            c = ev["diag"]["connections"][0]
+            self.assertEqual((c["category"], c["ro"]), ("abnormal_exit", bool(ro)))
+
+    def test_ro_parser_is_strict_and_the_serialized_boundary_and_blob_fit(self):
+        I = self.rt()
+        import json
+        for v in (0, 1):
+            self.assertEqual(I.parse_diag_record(self.drec(1, "exit", ro=v))["ro"], v)
+        for bad in ('2', '-1', 'true', '"1"', 'null', '1.0', '[1]'):
+            with self.subTest(bad):
+                line = self.drec(1, "exit").replace('"ro": 0', '"ro": ' + bad)
+                self.assertEqual(I.diag_summary((line + "\n").encode()), {"status": "refused", "reason": "diag_record_schema"})
+        d = json.loads(self.drec(1, "exit"))
+        del d["ro"]
+        self.assertEqual(I.diag_summary((json.dumps(d) + "\n").encode())["reason"], "diag_record_schema")     # missing: strict refusal
+        self.assertEqual(I.diag_summary((self.drec(1, "exit")[:-1] + ', "ro": 1}\n').encode())["status"], "refused")   # duplicate key
+        self.assertEqual(I.diag_summary((self.drec(1, "exit", ro=1).replace('"event": "diag"', '"event": "diag", "x": 1') + "\n").encode())["status"], "refused")
+        # longest schema combination, serialized exactly as the emitter does (compact), with newline accounting
+        worst = dict(json.loads(self.drec(1000, "relay_done")), held=1000, pending=1000, rmap=1000, pl=1, rd=1, drop=1, tr=1, trc=1, eof=1,
+                     lost=1, ex="nonzero", pz="ambiguous_start", sx="worker_signaled", fc=1, ro=1)
+        for pz in I.DIAG_PZ:
+            for tag in I.DIAG_TAGS:
+                for ex in I.DIAG_EX:
+                    for sx in I.DIAG_SX:
+                        w = dict(worst, pz=pz, tag=tag, ex=ex, sx=sx)
+                        self.assertLessEqual(len(json.dumps(w, separators=(",", ":"))), I.MAX_DIAG_RECORD)
+        line = json.dumps(dict(worst, pz="abnormal_exit", tag="terminal_report"), separators=(",", ":"))
+        self.assertLessEqual(len(line), I.MAX_DIAG_RECORD)
+        blob = ((line + "\n") * I.MAX_DIAG_RECORDS).encode()
+        self.assertEqual(len(blob), (len(line) + 1) * I.MAX_DIAG_RECORDS)
+        self.assertLessEqual(len(blob), I.MAX_DIAG_BLOB)
+        self.assertEqual(len(I.parse_diag(blob)), I.MAX_DIAG_RECORDS)
+        self.assertEqual((I.MAX_DIAG_RECORD, I.MAX_DIAG_RECORDS, I.MAX_DIAG_BLOB), (256, 300, 76800))
+        with self.assertRaises(I.EvidenceError):
+            I.parse_diag(blob + b"x" * (I.MAX_DIAG_BLOB - len(blob) + 1))
+
     def test_fc_parser_summary_and_failure_reporting(self):
         I = self.rt()
         for v in (0, 1):
@@ -1441,10 +1642,13 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(I.diag_summary((json.dumps(d) + "\n").encode())["reason"], "diag_record_schema")      # missing field: strict refusal
         self.assertEqual(I.diag_summary((self.drec(1, "exit")[:-1] + ', "fc": 1}\n').encode())["status"], "refused")   # duplicate key
         # the worst-case record stays within the bound
+        # the emitter writes COMPACT separators; measure the actual serialized boundary (with ro) rather than the spaced test helper
         worst = self.drec(1000, "terminal_report", held=1000, pending=1000, rmap=1000, pl=1, rd=1, drop=1, tr=1, trc=1, eof=1, lost=1,
-                          ex="nonzero", pz="abnormal_exit", sx="worker_signaled", fc=1)
-        self.assertLessEqual(len(worst), I.MAX_DIAG_RECORD)
-        self.assertEqual(I.parse_diag_record(worst)["fc"], 1)
+                          ex="nonzero", pz="abnormal_exit", sx="worker_signaled", fc=1, ro=1)
+        compact = json.dumps(json.loads(worst), separators=(",", ":"))
+        self.assertLessEqual(len(compact), I.MAX_DIAG_RECORD)
+        self.assertEqual(I.parse_diag_record(compact)["fc"], 1)
+        self.assertEqual(I.parse_diag_record(compact)["ro"], 1)
         # reported as a plain bool in the sanitized summary; the failure reason and category are unchanged by it
         blob = self.dblob(self.drec(1, "exit", held=1, ex="nonzero", pz="abnormal_exit", sx="worker_failed", rd=1, drop=1, rmap=0, fc=1))
         s1 = self.rec("starter", 1, 1)

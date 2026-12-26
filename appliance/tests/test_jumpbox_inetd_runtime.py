@@ -60,7 +60,7 @@ EVIDENCE_PATH = "/run/hoss/inetd-evidence"
 DIAG_PATH = "/run/hoss/inetd-diag"
 WS_PATH = "/run/hoss/inetd-wstatus"
 VERSION = 1
-DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz", "sx", "fc"}
+DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz", "sx", "fc", "ro"}
 WS_KEYS = {"v", "event", "n", "bin"}
 # fixed supervisor exit meaning (SUP_OK / SUP_WORKER_FAILED / SUP_WORKER_SIGNALED / SUP_REPORT / anything else)
 DIAG_SX = ("none", "ok", "worker_failed", "worker_signaled", "report", "other")
@@ -70,8 +70,10 @@ MAX_WS_RECORD = 96
 MAX_WS_RECORDS = 64
 MAX_WS_BLOB = MAX_WS_RECORD * MAX_WS_RECORDS
 # "fc": 1 iff the BROKER's own failed_worker_cleanup_observed(res) was True for THIS connection's exact reservation after the real callback
-DIAG_BOOLS = ("pl", "rd", "drop", "tr", "trc", "eof", "lost", "fc")
-DIAG_TAGS = ("started", "poll", "report_event", "terminal_report", "channel_eof", "exit", "lost")
+# "ro": 1 iff the broker's ORIGINAL _finish returned normally for the exact tracked child with an exact zero normal exit, the child was
+# removed and the same live reservation released, exactly once this cycle (temporal association in this fixture only; see _fin)
+DIAG_BOOLS = ("pl", "rd", "drop", "tr", "trc", "eof", "lost", "fc", "ro")
+DIAG_TAGS = ("started", "poll", "report_event", "terminal_report", "channel_eof", "exit", "lost", "relay_done")
 DIAG_EX = ("none", "zero", "nonzero", "signaled", "other")
 DIAG_PZ = ("none", "ambiguous_start", "bad_report", "abnormal_exit", "status_lost", "eof_no_report", "other")
 MAX_DIAG_RECORD = 256
@@ -130,13 +132,15 @@ _AUX_LINES = (
     "            return",
     "        _dg['last'] = key",
     "        rec['tag'] = tag",
-    "        os.write(_dg_fd, (json.dumps(rec) + '\\n').encode())",
+    "        os.write(_dg_fd, (json.dumps(rec, separators=(',', ':')) + '\\n').encode())   # compact: keeps every line within MAX_DIAG_RECORD",
     "        _dg['w'] += 1",
     "    except Exception:",
     "        pass",
+    "_rq = {'seen': 0}   # per-cycle count of observed Broker._finish entries (not emitted)",
     "def _dg_reset():",
     "    _cn.clear()",
-    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none', 'sx': 'none', 'fc': 0})",
+    "    _rq['seen'] = 0",
+    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none', 'sx': 'none', 'fc': 0, 'ro': 0})",
     "_dg_reset()",
     "_re0 = b._report_event",
     "def _re(res):",
@@ -226,6 +230,36 @@ _AUX_LINES = (
     "        _st['open'] = False",
     "        _ev('released')",
     "b.poll = _poll",
+    # ro: observation of the broker-owned relay completion (Broker._finish) in THIS isolated one-slot fixture. Temporal association only:
+    # not SSH ancestry, not authorization, not permission to retire a slot. Positive only after the ORIGINAL returned normally with an exact
+    # zero normal exit, the exact tracked child removed and the same live reservation released, exactly once this cycle.
+    # An absent exact wait status goes through _lose_relay (never _finish), so absence stays 0. Exceptions propagate unchanged.
+    "_fin0 = b._finish",
+    "def _fin(rec, status):",
+    "    _rq['seen'] += 1",
+    "    _cur = _rq['seen']",
+    "    try:",
+    "        _tok = rec.token",
+    "        _ent = (b.children.get(rec.pid) is rec and _tok in b.adm.live.get(rec.uid, ()) and type(status) is int "
+    "and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0)",
+    "    except Exception:",
+    "        _tok, _ent = None, False",
+    "    if _cur > 1:",
+    "        _cn['ro'] = 0   # repeated observation is ambiguous: an earlier positive is not retained",
+    "    try:",
+    "        _res = _fin0(rec, status)",
+    "    except BaseException:",
+    "        _cn['ro'] = 0",
+    "        _snap('relay_done')",
+    "        raise",
+    "    try:",
+    "        _cn['ro'] = 1 if (_cur == 1 and _ent is True and _tok is not None and rec.token is _tok "
+    "and b.children.get(rec.pid) is None and _tok not in b.adm.live.get(rec.uid, ())) else 0",
+    "    except Exception:",
+    "        _cn['ro'] = 0",
+    "    _snap('relay_done')",
+    "    return _res",
+    "b._finish = _fin",
     "b._candidate_stream_attach_inet(_lsn, _starter)",
 )
 AUX_REPLACEMENT = ("\n" + " " * 8).join(_AUX_LINES)
