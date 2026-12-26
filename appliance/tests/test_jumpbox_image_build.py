@@ -2139,6 +2139,50 @@ class InetdFixtureLogic(unittest.TestCase):
             b._finish(b.children[700], 0)
         self.assertEqual(self._ra_last(I, path), 0)
 
+    def test_ra_request_raising_after_registration_is_never_credited(self):
+        class Boom(ValueError):
+            pass
+        err = Boom("after registration")
+        I, B, b, ns, path = self._ra_env()
+
+        def reg_then_raise(c):
+            self._ra_register(b, c, [(20002, 700)])
+            raise err
+        b.plan.append(reg_then_raise)
+        with self.assertRaises(Boom) as cm:
+            b._request(object())
+        self.assertIs(cm.exception, err)
+        self.assertEqual(ns["_adm"]["cnt"], 0)
+        b._finish(b.children[700], 0)
+        self.assertEqual(self._ra_last(I, path), 0)
+        self.assertEqual(self._last(I, path)[1]["tag"], "relay_done")
+
+    def test_ra_second_admission_in_cycle_invalidates_earlier_positive_immediately(self):
+        I, B, b, ns, path = self._ra_env(per=2, ids=1)
+        b.plan.append([(20002, 700)])
+        b._request(object())
+        b._finish(b.children[700], 0)
+        self.assertEqual(self._ra_last(I, path), 1)
+        b.plan.append([(20002, 701)])
+        b._request(object())
+        self.assertEqual((ns["_adm"]["cnt"], ns["_adm"]["amb"]), (2, True))
+        ns["_snap"]("poll")
+        self.assertEqual(self._ra_last(I, path), 0)
+        b._finish(b.children[701], 0)
+        self.assertEqual(self._ra_last(I, path), 0)
+
+    def test_ra_observation_error_invalidates_earlier_positive_immediately(self):
+        I, B, b, ns, path = self._ra_env()
+        b.plan.append([(20002, 700)])
+        b._request(object())
+        b._finish(b.children[700], 0)
+        self.assertEqual(self._ra_last(I, path), 1)
+        b.children = None
+        self.assertEqual(b._request(object()), "orig-req")
+        self.assertTrue(ns["_adm"]["amb"])
+        ns["_snap"]("poll")
+        self.assertEqual(self._ra_last(I, path), 0)
+
     def test_ra_observation_defect_is_swallowed_and_marks_ambiguous(self):
         I, B, b, ns, path = self._ra_env()
         b.children = None                                                            # observation itself cannot read the table
