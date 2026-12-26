@@ -262,6 +262,11 @@ def master_argv(client, ctl, front, user, key):
             "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR", "-p", "2200", "-M", "-N", "-f", "-S", ctl, "-T", "--", "%s@%s" % (user, front)]
 
 
+def remove_control_dir_argv(directory):
+    # A successful master shutdown leaves an empty, run-owned directory.
+    return ["sh", "-c", 'rmdir "$1" && test ! -e "$1" && echo GONE', "mux-cleanup", directory]
+
+
 def control_argv(client, ctl, front, user, op):
     return ["docker", "exec", client, "ssh", "-S", ctl, "-O", op, "--", "%s@%s" % (user, front)]
 
@@ -404,7 +409,7 @@ class MuxRuntime(L.LimitsRuntime):
 
         def run(kind):
             if kind == "rmdir":
-                argv = ["docker", "exec", cls.cl, "sh", "-c", "rm -rf -- '%s'; test ! -e '%s' && echo GONE" % (d, d)]
+                argv = ["docker", "exec", cls.cl, *remove_control_dir_argv(d)]
             else:
                 argv = control_argv(cls.cl, self.ctl, front, user, kind)
             r = self._sh(argv)
@@ -555,6 +560,18 @@ class MuxLogic(unittest.TestCase):
     def vt(self, exit_rc=0, ack=None, check_rc=255, err=None, dir_rc=0, gone=b"GONE\n"):
         return verify_teardown(self.CTL, exit_rc, self.ACK if ack is None else ack, check_rc, self.MISSING if err is None else err,
                                dir_rc, gone)
+
+    def test_directory_removal_must_succeed_before_absence_counts(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "control dir")
+            os.mkdir(path)
+            cmd = remove_control_dir_argv(path)
+            first = subprocess.run(cmd, capture_output=True, timeout=5)
+            self.assertEqual((first.returncode, first.stdout), (0, b"GONE\n"))
+            self.assertFalse(os.path.exists(path))
+            missing = subprocess.run(cmd, capture_output=True, timeout=5)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertEqual(missing.stdout, b"")
 
     def test_ambiguous_cleanup_fails_closed(self):
         self.assertEqual(self.vt(), self.OK)
@@ -793,6 +810,8 @@ class MuxLogic(unittest.TestCase):
     def test_line_reader_keeps_bytes_after_the_first_newline(self):
         r, w = os.pipe()
         try:
+            with self.assertRaises(MuxError):
+                Lines(r).line(0.3)
             os.write(w, b"UP-a\nop1\nDONE")
             ln = Lines(r)
             self.assertEqual((ln.line(2), ln.line(2)), (b"UP-a\n", b"op1\n"))
@@ -800,8 +819,6 @@ class MuxLogic(unittest.TestCase):
             os.close(w)
             w = None
             self.assertEqual(ln.rest(), b"DONE-a\n")
-            with self.assertRaises(MuxError):
-                Lines(os.pipe()[0]).line(0.3)
         finally:
             os.close(r)
             if w is not None:

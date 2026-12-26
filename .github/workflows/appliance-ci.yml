@@ -27,6 +27,11 @@ on:
         required: false
         default: false
         type: boolean
+      mux_runtime:
+        description: Check channel replacement over one connection in the isolated stock frontend fixture
+        required: false
+        default: false
+        type: boolean
       inetd_runtime:
         description: Check the candidate starter inside an isolated instrumented frontend
         required: false
@@ -387,6 +392,115 @@ jobs:
         with:
           name: hoss-limits-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/limits.json
+          if-no-files-found: error
+          retention-days: 3
+
+  jumpbox-mux-runtime:
+    name: jumpbox private mux diagnostic
+    if: github.event_name == 'workflow_dispatch' && inputs.mux_runtime
+    needs: appliance-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HOSS_MUX_RUN_ID: mux-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install frontend fixture tools
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml jq openssh-client util-linux
+          python3 --version
+          docker version
+          git rev-parse HEAD
+      - name: Check four simultaneous channels and one replacement on the same master
+        working-directory: appliance/tests
+        env:
+          HOSS_MUX_RUNTIME: '1'
+          HOSS_MUX_EVIDENCE: ${{ runner.temp }}/mux.json
+          HOSS_BROKER_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          HOSS_JUMPBOX_TEST_BASE: docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+          TMPDIR: ${{ runner.temp }}/mux-work
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 "$TMPDIR"
+          timeout --kill-after=30s 660s python3 - <<'PYTHON'
+          import os, pathlib, unittest
+          from test_jumpbox_mux_runtime import MuxRuntime
+
+          class Measured(MuxRuntime):
+              @classmethod
+              def _preflight(cls):
+                  super()._preflight()
+                  if not cls.CLEANUP_ARMED:
+                      raise RuntimeError("cleanup not armed")
+                  (pathlib.Path(os.environ["TMPDIR"]) / cls.run_id).touch(exist_ok=False)
+
+          suite = unittest.defaultTestLoader.loadTestsFromTestCase(Measured)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.testsRun != 1 or result.skipped:
+              raise SystemExit(1)
+          PYTHON
+          jq -e --arg fixture "$(sha256sum test_jumpbox_mux_runtime.py | cut -d' ' -f1)" --arg run "$HOSS_MUX_RUN_ID" --arg sha "$GITHUB_SHA" --arg base "$HOSS_BROKER_TEST_BASE" '
+            .source.sha == $sha and .source.sha_check == "matched" and .run_id == $run and .preflight.ok == true and
+            .tests == {"test_mux_four_channels_one_master_then_replace":"pass"} and .outcome == "pass" and .installed == false and
+            .context == {"stock":true,"instrumented":false} and .diagnostic.mux_runtime_sha256 == $fixture and
+            .packages.source_sha == $sha and .packages.base_ref == $base and .base == $base and
+            .packages.front_image_id == .front_image_id and (.front_image_id | test("^sha256:[a-f0-9]{64}$")) and
+            (.packages.packages | [.["openssh-server"], .["openssh-client-default"], .python3] |
+             all(.[]; [.version, .arch] | all(.[]; type == "string" and length > 0))) and
+            .mux.ok == true and .mux.identity == "op1" and .mux.exact_completion == true and
+            .mux.master_checks == 4 and .mux.master_stable == true and .mux.survivors_alive_after_replacement == true and
+            .mux.initial == 4 and .mux.channels == 5 and .mux.peak_concurrent == 4 and
+            .mux.replacement_attempts == 1 and .mux.replacements == 1 and
+            (.mux.session_ids | type == "array" and length == 5 and all(.[]; type == "number" and . >= 0 and . == floor)
+             and (.[:4] | unique | length) == 4 and (.[1:] | unique | length) == 4) and
+            .mux.retired_session_id_reused == (.mux.session_ids[0] == .mux.session_ids[4]) and
+            .mux.distinct_session_ids == (.mux.session_ids | unique | length) and
+            .mux_teardown.ok == true and .mux_teardown.exit_acknowledged == true and .mux_teardown.master_gone == true and .mux_teardown.path_gone == true and
+            .cleanup.containers_left == [] and .cleanup.images_left == [] and .cleanup.volumes_left == [] and
+            .cleanup.networks_left == [] and .cleanup.tmpdir_exists == false and .cleanup.query_failures == []' "$HOSS_MUX_EVIDENCE"
+      - name: Independently remove and verify only resources with the armed run label
+        if: always()
+        timeout-minutes: 3
+        run: |
+          set -uo pipefail
+          work="$RUNNER_TEMP/mux-work"
+          label="label=hossjb-front=$HOSS_MUX_RUN_ID"
+          failed=0
+          if [[ -f "$work/$HOSS_MUX_RUN_ID" ]]; then
+            for kind in container network volume image; do
+              list=(timeout 10 docker "$kind" ls -q --filter "$label")
+              if [[ "$kind" == container ]]; then list+=(-a); fi
+              if ids=$("${list[@]}"); then
+                if [[ -n "$ids" ]]; then
+                  flags=()
+                  if [[ "$kind" == container ]]; then flags=(-f -v); fi
+                  sort -u <<< "$ids" | xargs -r timeout 25 docker "$kind" rm "${flags[@]}" || failed=1
+                fi
+              else
+                failed=1
+              fi
+              left=$("${list[@]}") && [[ -z "$left" ]] || failed=1
+            done
+          else
+            echo "No successful preflight recorded. Docker cleanup disarmed."
+            failed=1
+          fi
+          rm -rf -- "$work" || failed=1
+          [[ ! -e "$work" ]] || failed=1
+          jq -n --arg sha "$GITHUB_SHA" --arg id "$HOSS_MUX_RUN_ID" --argjson failed "$failed" '{source:$sha,run_id:$id,cleanup_verified:($failed==0)}' > "$RUNNER_TEMP/mux-cleanup.json" || exit 1
+          [[ "$failed" == 0 ]]
+      - name: Retain sanitized mux evidence
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: hoss-mux-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/mux.json
+            ${{ runner.temp }}/mux-cleanup.json
           if-no-files-found: error
           retention-days: 3
 
