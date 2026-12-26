@@ -3926,6 +3926,9 @@ class DirectPopenObservability(unittest.TestCase):
             self.assertFalse(direct_verdict(self.run_case(argv, fault))[1])
 
 
+_REAL_FORK = os.fork                          # captured at import, before any test patches it
+
+
 class _Attempt:
     """One bound task-lifetime attempt of the fixture tracker. It holds ONLY raw evidence and the occupied/released lifetime state: there
     is deliberately no 'success', 'ok' or worker-outcome label (the raw collected status is kept as an integer, never translated)."""
@@ -3933,12 +3936,14 @@ class _Attempt:
     def __init__(self, seq, table, res, sup, owned):
         self.start_seq, self.release_seq = seq, None
         self.table, self.res, self.sup, self.owned = table, res, sup, owned
+        # the exact ORIGINAL objects, retained independently of the (mutable) working fields above; every identity decision uses these
+        self.orig_table, self.orig_res, self.orig_sup = table, res, sup
         self.events = []                     # accepted-binding callbacks in the order they occurred: "report" / "exit"
         self.frame, self.frames = None, 0    # None | "good" | "bad"
         self.status, self.statuses = None, 0     # None | int (canonical only) | "bad"
         self.worker_status = None            # the raw canonical wait status, exactly as collected
         self.invalid = None                  # sticky reason: the attempt can then never turn over
-        self.state = "occupied"              # occupied | released
+        self.state = "occupied"              # claimed (outer budget taken, not yet bound) | occupied | released | abandoned
         self.owned_at_release = None
 
 
@@ -3973,27 +3978,73 @@ class TaskLifetimeTracker:
             self.rejected.append((kind, detail))
         return None
 
-    def start(self, table, res, sup, owned):
+    def _binding_problem(self, table, res, sup, owned):
         B = self.B
+        if type(table) is not B.ConnectionReservations or not callable(owned):
+            return "bad_binding"
+        if type(sup) is not B.SupervisorHandle or not table.is_live(res) or res.supervisor is not sup:
+            return "not_bound"
+        # duplicate detection uses the RETAINED originals of every earlier attempt, never their mutable working fields
+        if any((a.orig_table is table and a.orig_res is res) or a.orig_sup is sup for a in self.attempts):
+            return "already_bound"
+        return None
+
+    def claim(self):
+        """Take the ONE bounded outer task claim BEFORE any supervisor is started. The budget is occupied from this call on; the claim is
+        later bound (without a gap or a second count) to the exact tree the handoff returned. None when refused (limit/overlap)."""
         if len(self.attempts) >= self.MAX_STARTS:
             return self._reject("limit")
         if self.occupied:
             return self._reject("overlap")
-        if type(table) is not B.ConnectionReservations or not callable(owned):
-            return self._reject("bad_binding")
-        if type(sup) is not B.SupervisorHandle or not table.is_live(res) or res.supervisor is not sup:
-            return self._reject("not_bound")
-        if any((a.table is table and a.res is res) or a.sup is sup for a in self.attempts):
-            return self._reject("already_bound")
         self._seq += 1
-        att = _Attempt(self._seq, table, res, sup, owned)
+        att = _Attempt(self._seq, None, None, None, None)
+        att.state = "claimed"
         self.attempts.append(att)
         self.occupied += 1
         return att
 
+    def bind(self, att, table, res, sup, owned):
+        """Bind a claim to the exact returned table/reservation/handle. occupied is NOT touched (no gap, no double count). A failed binding
+        leaves the claim occupied for good and sticky-invalid: it can never be settled or abandoned afterwards."""
+        if not self._owns(att) or att.state != "claimed" or att.orig_table is not None:
+            return self._reject("bad_claim")
+        why = self._binding_problem(table, res, sup, owned)
+        if why is not None:
+            att.invalid = att.invalid or "bind_failed"
+            return self._reject("bind_" + why)
+        att.orig_table, att.orig_res, att.orig_sup = table, res, sup
+        att.table, att.res, att.sup, att.owned = table, res, sup, owned
+        att.state = "occupied"
+        return att
+
+    def abandon(self, att, why, table):
+        """Return the claim ONLY for a definite no-child start failure (the handoff said no_child and its table holds nothing). Ambiguity,
+        any other outcome, a bound or already-invalid claim never returns credit."""
+        if not self._owns(att) or att.state != "claimed" or att.invalid or att.orig_table is not None:
+            self._reject("abandon_refused", "state")
+            return False
+        if why != "no_child" or type(table) is not self.B.ConnectionReservations or table.held() != 0:
+            self._reject("abandon_refused", why)
+            return False
+        att.state = "abandoned"
+        self.occupied -= 1
+        return True
+
+    def start(self, table, res, sup, owned):
+        """claim + bind in one step for an already started tree (no children are involved); refusals leave nothing claimed."""
+        if len(self.attempts) >= self.MAX_STARTS:
+            return self._reject("limit")
+        if self.occupied:
+            return self._reject("overlap")
+        why = self._binding_problem(table, res, sup, owned)
+        if why is not None:
+            return self._reject(why)
+        att = self.claim()
+        return self.bind(att, table, res, sup, owned)
+
     def _find(self, table, res, sup, kind):
         for a in self.attempts:
-            if a.table is table and a.res is res and a.sup is sup:
+            if a.orig_table is table and a.orig_res is res and a.orig_sup is sup and a.orig_table is not None:
                 if a.state != "occupied":
                     return self._reject("stale_" + kind)
                 return a
@@ -4052,8 +4103,13 @@ class TaskLifetimeTracker:
 
     def _coherent(self, att):
         """Exact binding to a live, poisoned, not-freed reservation of its own table, and the table's own matching observation."""
-        return (att.table.is_live(att.res) and att.res.supervisor is att.sup and att.res.poisoned is not None
-                and att.res.exit_ok is None and self.occupied >= 1)
+        return (att.orig_table.is_live(att.orig_res) and att.orig_res.supervisor is att.orig_sup and att.orig_res.poisoned is not None
+                and att.orig_res.exit_ok is None and self.occupied >= 1)
+
+    @staticmethod
+    def _same(att):
+        """The working fields are still the exact retained originals (all three, by identity)."""
+        return (att.orig_table is not None and att.table is att.orig_table and att.res is att.orig_res and att.sup is att.orig_sup)
 
     def settle(self, att):
         """Turn the budget over iff every condition above holds NOW. Returns True exactly once per attempt, never again. The attempt must be
@@ -4070,12 +4126,16 @@ class TaskLifetimeTracker:
             return False
         self._settling = True
         try:
+            if not self._same(att):                               # checked BEFORE the probe: a mismatch never calls it
+                att.invalid = att.invalid or "identity_mismatch"
+                self._reject("identity_mismatch")
+                return False
             if not self._evidence_ok(att):
                 return False
             if not self._coherent(att):
                 self._reject("incoherent")
                 return False
-            if not att.table.failed_worker_cleanup_observed(att.res):
+            if not att.orig_table.failed_worker_cleanup_observed(att.orig_res):
                 self._reject("cleanup_not_observed")
                 return False
             snap = (att.frames, att.statuses, tuple(att.events), att.invalid)
@@ -4087,10 +4147,14 @@ class TaskLifetimeTracker:
             if type(n) is not int or n != 0:
                 return False
             # recheck everything after the callback: it may have duplicated/lost evidence or changed ownership/binding
+            if not self._same(att):                               # and again after it returns
+                att.invalid = att.invalid or "identity_mismatch"
+                self._reject("identity_mismatch")
+                return False
             if not (self._owns(att) and att.state == "occupied"
                     and snap == (att.frames, att.statuses, tuple(att.events), att.invalid)
                     and self._evidence_ok(att) and self._coherent(att)
-                    and att.table.failed_worker_cleanup_observed(att.res)):
+                    and att.orig_table.failed_worker_cleanup_observed(att.orig_res)):
                 self._reject("changed_during_probe")
                 return False
             self._seq += 1
@@ -4161,19 +4225,78 @@ class FailedWorkerTaskLifetime(LibrarySupervisorHandoff):
                 tracker.on_eof(table, res, source)
         table.supervisor_lost, table.channel_eof = l, f
 
+    def gate(self, tracker, broker, spawn):
+        """The outer gate: the bounded claim is taken BEFORE the broker is asked to start anything. A refused claim closes the socket and
+        never reaches the broker (no starter, no fork, no inner allocation). Returns (claim, res, why, peer)."""
+        a, p = socket.socketpair()
+        self.peers.append(p)
+        claim = tracker.claim()
+        if claim is None:
+            a.close()
+            return None, None, "gate_refused", p
+        res, why = broker.handoff_connection(a, spawn)
+        return claim, res, why, p
+
+    def refuse_second(self, tracker):
+        """A second INDEPENDENT broker (own table/collector) asks the same gate while the first claim is occupied: refused with no starter
+        call, no fork, a closed socket and no inner allocation."""
+        ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socks.append(ls)
+        t2 = self.B.ConnectionReservations(1)
+        b2 = self.B.Broker("unused", None, None, listener=ls, collector=self.B.SupervisorCollector(t2))
+        self.brokers.append(b2)
+        starts, forks = [], []
+
+        def spy_fork():
+            forks.append(1)
+            return _REAL_FORK()
+
+        def spawn2(*a):
+            starts.append(a)
+            raise AssertionError("starter invoked for a refused claim")
+        occ, n = tracker.occupied, len(tracker.attempts)
+        self.assertGreaterEqual(occ, 1)
+        with mock.patch.object(os, "fork", spy_fork):
+            claim, res, why, p = self.gate(tracker, b2, spawn2)
+        self.assertEqual((claim, res, why, starts, forks), (None, None, "gate_refused", [], []))
+        self.assertEqual(tracker.rejected[-1][0], "overlap")
+        self.assertEqual((tracker.occupied, len(tracker.attempts)), (occ, n))
+        self.assertEqual((t2.held(), b2.collector.pending(), b2.collector.pids()), (0, 0, []))
+        self.assertEqual(Lines(p.fileno()).get(STEP), "eof")             # its socket was closed, never handed over
+
     def adopt_tree(self, tracker):
-        res, why, ln, p = self.hand(_worker_3_with_held_descendant)
+        entry, forks, box = [], [], {"g": None}
+        spawn0 = self.B.make_supervisor_spawn(_worker_3_with_held_descendant, None)
+
+        def spawn(res, conn, report):
+            # real starter entry: the inner reservation AND the outer claim are already both taken
+            entry.append((self.table.held(), tracker.occupied, self.table.is_live(res)))
+            self.refuse_second(tracker)
+            return spawn0(res, conn, report)
+
+        def fork_spy():
+            forks.append((self.table.held(), tracker.occupied))
+            return _REAL_FORK()
+        with mock.patch.object(os, "fork", fork_spy):
+            claim, res, why, p = self.gate(tracker, self.b, spawn)
+        self.assertIsNotNone(claim, tracker.rejected)
         self.assertIsNone(why)
+        self.assertEqual(entry, [(1, 1, True)])
+        self.assertTrue(forks and all(f == (1, 1) for f in forks), forks)   # every parent fork happened with inner held=1, outer=1
         b, sup = self.b, res.supervisor
-        g = ln.get(STEP)["gpid"]
-        self.assertTrue(self.pump(lambda: self.ppid(g) == sup.pid), "descendant was not adopted by the supervisor")
+        self.assertEqual(tracker.occupied, 1)
 
         def owned():
-            return (int(sup.pid in b.collector.pids()) + int(res in b._rmap()) + int(self.ppid(g) is not None)
+            g = box["g"]
+            return (int(sup.pid in b.collector.pids()) + int(res in b._rmap()) + int(g is not None and self.ppid(g) is not None)
                     + int(os.path.exists(f"/proc/{sup.pid}")))
-        att = tracker.start(self.table, res, sup, owned)
-        self.assertIsNotNone(att, tracker.rejected)
+        att = tracker.bind(claim, self.table, res, sup, owned)            # same claim, no gap, no second count
+        self.assertIs(att, claim)
+        self.assertEqual((tracker.occupied, len(tracker.attempts[-1:])), (1, 1))
         self.attach(tracker, self.table)
+        g = Lines(p.fileno()).get(STEP)["gpid"]
+        box["g"] = g
+        self.assertTrue(self.pump(lambda: self.ppid(g) == sup.pid), "descendant was not adopted by the supervisor")
         return att, res, p, g, owned
 
     def synthetic_tree(self):
@@ -4192,6 +4315,7 @@ class FailedWorkerTaskLifetime(LibrarySupervisorHandoff):
         self.pump(lambda: False, 0.5)                              # the child is held: nothing may turn over
         self.assertFalse(tracker.settle(att))
         self.assertEqual((tracker.occupied, self.ppid(g)), (1, sup.pid))
+        self.refuse_second(tracker)                                # incomplete collection: child still held
         if during is not None:
             during()
         p.sendall(b"release\n")
@@ -4200,6 +4324,7 @@ class FailedWorkerTaskLifetime(LibrarySupervisorHandoff):
             time.sleep(0.01)
         self.assertTrue(_is_zombie(sup.pid), "supervisor did not finish")   # frame written + EOF ready, status NOT collected yet
         self.assertEqual((tracker.settle(att), tracker.occupied, att.events), (False, 1, []))
+        self.refuse_second(tracker)                                # supervisor finished but nothing collected yet
         if order == "frame_first":
             b.poll(0)
             self.assertEqual(att.events, ["report", "exit"])
@@ -4209,11 +4334,13 @@ class FailedWorkerTaskLifetime(LibrarySupervisorHandoff):
             self.assertEqual(att.events, ["exit"])
             self.assertEqual((tracker.settle(att), tracker.occupied), (False, 1))   # status alone never turns the budget over
             self.assertGreater(owned(), 0)                                           # original report channel still registered
+            self.refuse_second(tracker)                                              # status collected, frame not yet judged
             b.poll(0)
             self.assertEqual(att.events, ["exit", "report"])
         self.assertTrue(self.pump(lambda: owned() == 0), "owned work never drained")
         self.assertIsNone(self.ppid(g))
         self.assertEqual(b.collector.pending(), 0)
+        self.refuse_second(tracker)                               # fully collected, zero owned work, but not yet settled
         self.assertTrue(tracker.settle(att))                      # only now, after full collection
         self.assertEqual((att.state, att.owned_at_release, tracker.occupied, att.worker_status), ("released", 0, 0, self.canon))
         # the inner failure is untouched: still live, poisoned, held, never credited, never labelled successful
@@ -4253,7 +4380,10 @@ class FailedWorkerTaskLifetime(LibrarySupervisorHandoff):
             self.assertEqual((tracker.rejected[-1][0], len(tracker.attempts), tracker.occupied), ("overlap", 1, 1))
         a1 = self.drive(tracker, "frame_first", during=overlap)
         self.new_broker(1)                                         # an independent benign tree: new broker, table, supervisor
+        # the first poisoned reservation is still held and live when the second benign tree is allowed to start
+        self.assertEqual((a1.table.held(), a1.table.is_live(a1.res), a1.res.poisoned is not None, tracker.occupied), (1, True, True, 0))
         a2 = self.drive(tracker, "status_first")
+        self.assertEqual((a1.table.held(), a1.table.is_live(a1.res)), (1, True))
         self.assertIsNot(a1.sup, a2.sup)
         self.assertIsNot(a1.table, a2.table)
         self.assertGreater(a2.start_seq, a1.release_seq)           # accounted intervals are disjoint
@@ -4261,8 +4391,113 @@ class FailedWorkerTaskLifetime(LibrarySupervisorHandoff):
         t3, r3, h3 = self.synthetic_tree()
         self.assertIsNone(tracker.start(t3, r3, h3, lambda: 0))   # hard limit of two starts, even when nothing is occupied
         self.assertEqual((tracker.rejected[-1][0], len(tracker.attempts), tracker.occupied), ("limit", 2, 0))
+        self.assertIsNone(tracker.claim())                         # the outer gate refuses a third claim too
+        self.assertEqual((tracker.rejected[-1][0], len(tracker.attempts), tracker.occupied), ("limit", 2, 0))
 
-    def bare(self, tracker, owned=lambda: 0):
+    def pair(self, probe_a=lambda: 0):
+        """Two fully evidenced, valid, bare attempts on two different trackers/tables (the REAL table callbacks delivered their evidence)."""
+        tA = TaskLifetimeTracker(self.B)
+        attA, resA, hA = self.ready(tA, probe_a)
+        tB = TaskLifetimeTracker(self.B)
+        attB, resB, hB = self.ready(tB, lambda: 0)
+        self.assertIsNot(attA.orig_table, attB.orig_table)
+        return tA, attA, resA, hA, tB, attB, resB, hB
+
+    def test_identity_swap_before_entry_never_calls_the_probe_or_releases(self):
+        calls = []
+        tA, attA, resA, hA, tB, attB, resB, hB = self.pair(lambda: calls.append("A") or 0)
+        tableA = attA.orig_table
+        attA.table, attA.res, attA.sup = attB.orig_table, resB, hB      # all three swapped to another valid, evidenced tuple
+        self.assertTrue(attB.orig_table.failed_worker_cleanup_observed(resB))   # the substitute is itself fully valid
+        self.assertFalse(tA.settle(attA))
+        self.assertEqual((calls, tA.occupied, tA.released_total, attA.state, attA.release_seq), ([], 1, 0, "occupied", None))
+        self.assertEqual(tA.rejected[-1][0], "identity_mismatch")
+        self.assertEqual((tableA.held(), tableA.is_live(resA), resA.poisoned is not None), (1, True, True))
+        self.assertEqual((tB.occupied, attB.state), (1, "occupied"))   # the other tree is untouched
+        attA.table, attA.res, attA.sup = tableA, resA, hA              # restoring it cannot repair a sticky mismatch
+        self.assertFalse(tA.settle(attA))
+        self.assertEqual((calls, tA.occupied, tA.released_total), ([], 1, 0))
+
+    def test_identity_swap_inside_the_probe_never_releases(self):
+        box, calls = [], []
+
+        def probe():
+            calls.append("A")
+            a, t, r, h = box
+            a.table, a.res, a.sup = t, r, h                             # swap to another fully evidenced valid tuple mid-callback
+            return 0
+        tA = TaskLifetimeTracker(self.B)
+        attA, resA, hA = self.ready(tA, probe)
+        tB = TaskLifetimeTracker(self.B)
+        attB, resB, hB = self.ready(tB, lambda: 0)
+        tableA = attA.orig_table
+        box += [attA, attB.orig_table, resB, hB]
+        self.assertFalse(tA.settle(attA))
+        self.assertEqual((calls, tA.occupied, tA.released_total, attA.state), (["A"], 1, 0, "occupied"))
+        self.assertEqual(tA.rejected[-1][0], "identity_mismatch")
+        self.assertEqual((attA.invalid, tA._settling), ("identity_mismatch", False))
+        self.assertEqual((tableA.held(), resA.poisoned is not None, tB.occupied), (1, True, 1))
+        attA.table, attA.res, attA.sup = tableA, resA, hA
+        self.assertFalse(tA.settle(attA))                              # sticky
+        self.assertEqual((calls, tA.occupied, tA.released_total), (["A"], 1, 0))
+
+    def test_identity_swap_after_a_valid_settlement_cannot_start_again(self):
+        tA = TaskLifetimeTracker(self.B)
+        attA, resA, hA = self.ready(tA, lambda: 0)
+        tableA = attA.orig_table
+        orig = (tableA, resA, hA)                                      # A's original tuple, saved
+        self.assertTrue(tA.settle(attA))
+        tB = TaskLifetimeTracker(self.B)
+        attB, resB, hB = self.ready(tB, lambda: 0)
+        attA.table, attA.res, attA.sup = attB.orig_table, resB, hB     # replace A's working fields with B's tuple
+        n = len(tA.attempts)
+        self.assertIsNone(tA.start(*orig, lambda: 0))                  # restart with A's ORIGINAL tuple: refused via the retained originals
+        self.assertEqual((tA.rejected[-1][0], len(tA.attempts), tA.occupied, tA.released_total), ("already_bound", n, 0, 1))
+        self.assertEqual((tableA.held(), tableA.is_live(resA)), (1, True))
+        before = len(tA.rejected)
+        tA.on_exit(tableA, resA, hA, self.canon)                       # late evidence for the original tuple is stale, not rebound
+        self.assertEqual(tA.rejected[before][0], "stale_exit")
+        self.assertEqual((tA.occupied, tA.released_total), (0, 1))
+
+    def test_definite_no_child_returns_the_claim_but_ambiguity_and_failed_binding_never_do(self):
+        B = self.B
+        # definite no-child: fork fails, nothing was created
+        tracker = TaskLifetimeTracker(B)
+        self.new_broker(1)
+        with mock.patch.object(os, "fork", side_effect=OSError(errno.EAGAIN, "fork")):
+            claim, res, why, p = self.gate(tracker, self.b, B.make_supervisor_spawn(_lib_worker("nochild")))
+        self.assertEqual((res, why, self.table.held(), tracker.occupied, claim.state), (None, "no_child", 0, 1, "claimed"))
+        self.assertFalse(tracker.abandon(claim, "ambiguous", self.table))   # wrong verdict
+        self.assertEqual((tracker.occupied, claim.state), (1, "claimed"))
+        self.assertTrue(tracker.abandon(claim, why, self.table))
+        self.assertEqual((tracker.occupied, claim.state, len(tracker.attempts)), (0, "abandoned", 1))
+        self.assertFalse(tracker.abandon(claim, why, self.table))            # never twice
+        self.assertEqual(tracker.occupied, 0)
+        # ambiguous starts (no child created): the starter raises, or returns no supervisor
+        for how in ("raises", "none"):
+            with self.subTest(how):
+                tr = TaskLifetimeTracker(B)
+                self.new_broker(1)
+
+                def spawn(r, c, w):
+                    if how == "raises":
+                        raise RuntimeError("ambiguous")
+                    return None
+                claim, res, why, p = self.gate(tr, self.b, spawn)
+                self.assertEqual((why, self.table.held(), tr.occupied), ("ambiguous", 1, 1))
+                self.assertFalse(tr.abandon(claim, why, self.table))
+                self.assertFalse(tr.abandon(claim, "no_child", self.table))  # a lying verdict is refused: the table still holds it
+                self.assertIsNone(tr.bind(claim, self.table, res, None, lambda: 0))   # failed binding: no supervisor
+                self.assertEqual((tr.occupied, claim.state, claim.invalid, tr.released_total), (1, "claimed", "bind_failed", 0))
+                self.assertFalse(tr.abandon(claim, "no_child", self.table))
+                self.assertFalse(tr.settle(claim))
+                self.assertEqual((tr.occupied, tr.released_total, self.table.held()), (1, 0, 1))
+        # a binding to the wrong tree after a REAL-shaped handoff also keeps the claim occupied for good
+        tr = TaskLifetimeTracker(B)
+        claim = tr.claim()
+        t2, r2, h2 = self.synthetic_tree()
+        self.assertIsNotNone(tr.bind(claim, t2, r2, h2, lambda: 0))
+        self.assertEqual((tr.bind(claim, t2, r2, h2, lambda: 0), tr.occupied), (None, 1))   # a bound claim can never be reboundself, tracker, owned=lambda: 0):
         self.new_broker(1)
         h = self.B.SupervisorHandle(4242)
         res, why = self.table.reserve(lambda r: h)
