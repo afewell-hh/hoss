@@ -1246,7 +1246,7 @@ class RelayStatusLoss(unittest.TestCase):
         b._stream_detach = lambda: None
         b._conflicts = lambda: set()
         self.waits.clear(); self.sigs.clear()
-        with mock.patch.object(B.os, "waitid", side_effect=AssertionError("no wait")), \
+        with mock.patch.object(B.os, "waitid", create=True, side_effect=AssertionError("no wait")), \
                 mock.patch.object(B.os, "waitpid", side_effect=AssertionError("no wait")), \
                 mock.patch.object(B.os, "killpg", side_effect=AssertionError("no signal")):
             b.shutdown(deadline=0.05)
