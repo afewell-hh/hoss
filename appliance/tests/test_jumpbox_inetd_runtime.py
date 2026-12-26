@@ -12,14 +12,15 @@ a restart, a real benign `id -un` as op1; and does each connection hold the rese
 
 Scope. Everything reuses the existing owned FrontRuntime fixture through LimitsRuntime's ownership preflight (unique run id, exact names and
 label, cleanup armed only after the full preflight, strict evidence, bounded cleanup and absence verification). The front image is built
-from an INSTRUMENTED COPY of the build context in which ONLY the copied hoss_broker.py differs (three exact-once guarded edits); the
+from an INSTRUMENTED COPY of the build context in which ONLY the copied hoss_broker.py differs (three exact-once guarded edits; the broker's socket
+family check is NOT rewritten: the copy calls the unmodified broker's internal, disabled Broker._candidate_stream_attach_inet); the
 repository files and the default fixtures are never modified:
-  1. the AF_UNIX-only check of Broker._stream_attach also accepts an AF_INET stream socket (so a TCP listener can feed the real intake);
+  1. (no source edit: the former family-check substitution was removed in favour of the explicit candidate attach method);
   2. in main_front the authentication-sshd start is REPLACED by a fixture-only TCP listener on 0.0.0.0:2200 inside the INTERNAL Docker
      network (no host mapping, no published port), an explicit SupervisorCollector(ConnectionReservations(1)), the actual
      _candidate_inetd_starter() wrapped only to record evidence, and a poll() wrapper that records the release; the reservation, report and
      reap semantics are the library's own and are not touched;
-  3. the fixture listener is closed when the broker's run loop ends.
+  (the AUX edit's replacement now attaches the listener through that method); 3. the fixture listener is closed when the broker's run loop ends.
 Staging, the control/path checks, PID 1, the transport limits, the sshd config, the image pins, confinement and the relay are unchanged.
 Evidence recorded by the broker (root-only 0600 file on the control volume), plain integers and enumerated names only (v=1):
   {"v":1,"event":"starter"|"released","n":<connection number>,"held":<reservations held>,"pending":<supervisors not yet collected>}.
@@ -32,7 +33,7 @@ seen, supervisor status lost), a fixed exit kind (none|zero|nonzero|signaled|oth
 The test summarizes it into inetd.json ("diag", on success AND failure) as ONE fixed category per connection: clean_release, event_reads_missing,
 collection_outstanding, report_stream_open, report_missing, report_failed, abnormal_exit, start_ambiguous, held_no_supervisor_evidence,
 released_without_full_evidence. Absent/empty/malformed observation becomes a fixed status; raw data, identifiers and logs never enter it.
-A THIRD root-only file (/run/hoss/inetd-wstatus) is written by the supervisor from a fourth guarded edit placed just before the
+A THIRD root-only file (/run/hoss/inetd-wstatus) is written by the supervisor from the third guarded edit placed just before the
 `if wstatus is None:` check of _collect_and_report: one record per connection (keyed by the test's connection sequence) with the already
 collected direct-worker wait status binned to zero|one|exit255|other_nonzero|sig_pipe|sig_term|sig_other|missing|invalid. The supervisor exit
 meaning is binned in the diag record ("sx": ok|worker_failed|worker_signaled|report|other). No cause is inferred from either.
@@ -89,12 +90,10 @@ INTENDED_CHANGED = ("hoss_broker.py",)
 SETTLE = 20           # seconds to wait for a release record after a completed benign session
 SECOND_TIMEOUT = 40   # one benign op1 session
 
-ANCHOR_STREAM = "s.family != socket.AF_UNIX or s.type != socket.SOCK_STREAM"
 ANCHOR_AUX = "b.start_aux(FRONT_SSHD, pre=limits_pre(OP_NPROC, OP_NOFILE))"
 ANCHOR_RUN = "    b.run()\n    return 70\n"
 ANCHOR_WS = "    if wstatus is None:\n        return SUP_EVIDENCE\n"
 
-STREAM_REPLACEMENT = "s.family not in (socket.AF_UNIX, socket.AF_INET) or s.type != socket.SOCK_STREAM"
 _AUX_LINES = (
     "_ev_fd = os.open(%r, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)   # DIAGNOSTIC (root, fixture only)" % EVIDENCE_PATH,
     "_lsn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)   # DIAGNOSTIC: fixture-only internal listener, replaces the authentication sshd",
@@ -227,7 +226,7 @@ _AUX_LINES = (
     "        _st['open'] = False",
     "        _ev('released')",
     "b.poll = _poll",
-    "b._stream_attach(_lsn, _starter)",
+    "b._candidate_stream_attach_inet(_lsn, _starter)",
 )
 AUX_REPLACEMENT = ("\n" + " " * 8).join(_AUX_LINES)
 # Observation only, inserted BEFORE the original `if wstatus is None:` check of _collect_and_report (the anchor text is kept verbatim after it):
@@ -281,7 +280,7 @@ def instrument(text, edits):
 
 
 def broker_edits():
-    return [(ANCHOR_STREAM, STREAM_REPLACEMENT), (ANCHOR_AUX, AUX_REPLACEMENT), (ANCHOR_WS, WS_REPLACEMENT), (ANCHOR_RUN, RUN_REPLACEMENT)]
+    return [(ANCHOR_AUX, AUX_REPLACEMENT), (ANCHOR_WS, WS_REPLACEMENT), (ANCHOR_RUN, RUN_REPLACEMENT)]
 
 
 def instrumented_broker_text():

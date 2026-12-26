@@ -173,9 +173,11 @@ class InetdFixtureLogic(unittest.TestCase):
         I = self.rt()
         with open(os.path.join(I.JB, "hoss_broker.py"), encoding="utf-8") as fh:
             text = fh.read()
-        for a in (I.ANCHOR_STREAM, I.ANCHOR_AUX, I.ANCHOR_RUN, I.ANCHOR_WS):
+        self.assertFalse(hasattr(I, "ANCHOR_STREAM") or hasattr(I, "STREAM_REPLACEMENT"))   # no family-check rewrite any more
+        self.assertEqual(len(I.broker_edits()), 3)
+        for a in (I.ANCHOR_AUX, I.ANCHOR_RUN, I.ANCHOR_WS):
             self.assertEqual(text.count(a), 1, a)
-        for a in (I.ANCHOR_STREAM, I.ANCHOR_AUX, I.ANCHOR_RUN, I.ANCHOR_WS):
+        for a in (I.ANCHOR_AUX, I.ANCHOR_RUN, I.ANCHOR_WS):
             with self.assertRaises(I.PatchError) as cm:
                 I.instrument(text.replace(a, "# drifted"), I.broker_edits())
             self.assertEqual(str(cm.exception), "anchor_not_unique")
@@ -213,33 +215,31 @@ class InetdFixtureLogic(unittest.TestCase):
             orig = fh.read()
         new = I.instrumented_broker_text()
         compile(new, "hoss_broker.py", "exec")
-        back = new.replace(I.RUN_REPLACEMENT, I.ANCHOR_RUN).replace(I.WS_REPLACEMENT, I.ANCHOR_WS).replace(I.AUX_REPLACEMENT, I.ANCHOR_AUX).replace(I.STREAM_REPLACEMENT, I.ANCHOR_STREAM)
+        back = new.replace(I.RUN_REPLACEMENT, I.ANCHOR_RUN).replace(I.WS_REPLACEMENT, I.ANCHOR_WS).replace(I.AUX_REPLACEMENT, I.ANCHOR_AUX)
         self.assertEqual(back, orig)                                         # nothing else changed: staging, checks, limits, config, relay
         self.assertEqual(new.count("b.start_aux("), 0)                       # the authentication sshd is not started in the copy
         self.assertEqual(orig.count("b.start_aux("), 1)
         for needle in ("_candidate_inetd_starter()", "ConnectionReservations(1)", "SupervisorCollector(", "('0.0.0.0', 2200)",
-                       "b._stream_attach(_lsn, _starter)", "_lsn.close()"):
+                       "b._candidate_stream_attach_inet(_lsn, _starter)", "_lsn.close()"):
             self.assertEqual(new.count(needle), orig.count(needle) + 1, needle)      # added exactly once by the instrumentation
         self.assertEqual(new.count("os.O_NOFOLLOW"), orig.count("os.O_NOFOLLOW") + 3)    # the two root-only evidence files
         self.assertNotIn("FRONT_SSHD, pre=", new)
 
     def _adapt_env(self):
-        """Loaded instrumented copy + production broker, with a fresh short relay socket path for EVERY build() call."""
+        """Loaded UNMODIFIED production broker (the instrumented copy is no longer needed for socket attach), with a fresh short relay
+        socket path for EVERY build() call. Ephemeral loopback only."""
         import importlib.util
         import socket
         I = self.rt()
         d = tempfile.mkdtemp(prefix="hossjb-inetd-mod-")
         self.addCleanup(shutil.rmtree, d, True)
-        p = os.path.join(d, "inst_broker.py")
-        with open(p, "w", encoding="utf-8") as fh:
-            fh.write(I.instrumented_broker_text())
 
         def load(name, path):
             spec = importlib.util.spec_from_file_location(name, path)
             m = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(m)
             return m
-        inst, prod = load("inetd_inst_broker", p), load("inetd_prod_broker", os.path.join(I.JB, "hoss_broker.py"))
+        inst, prod = None, load("inetd_prod_broker", os.path.join(I.JB, "hoss_broker.py"))
         count = [0]
 
         def sk(*a):
@@ -259,33 +259,140 @@ class InetdFixtureLogic(unittest.TestCase):
         return socket, d, inst, prod, sk, build
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "real listening-socket attach (SO_ACCEPTCONN) is a Linux case")
-    def test_stream_check_accepts_listening_tcp_in_the_instrumented_copy(self):
+    def test_candidate_inet_attach_registers_polls_and_restores_on_the_unmodified_broker(self):
+        # UNMODIFIED production module, ephemeral loopback only, benign no-child starter (raises StartFailedNoChild: slot freed, no process)
+        socket, d, inst, prod, sk, build = self._adapt_env()
+        b = build(prod, None)
+        tcp = sk(socket.AF_INET, socket.SOCK_STREAM)
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen(1)
+        tcp.settimeout(2.5)
+        seen = []
+
+        def starter(res, conn, report):
+            seen.append(b.collector.table.held())       # capacity must already be taken when the starter runs
+            raise prod.StartFailedNoChild("benign")
+        b._candidate_stream_attach_inet(tcp, starter)
+        self.assertIs(b._stream, tcp)
+        self.assertEqual(tcp.gettimeout(), 0.0)
+        cli = sk(socket.AF_INET, socket.SOCK_STREAM)
+        cli.connect(tcp.getsockname())
+        for _ in range(20):
+            b.poll(0.1)
+            if seen:
+                break
+        self.assertEqual(seen, [1])
+        self.assertEqual(b.collector.table.held(), 0)                          # definite no-child failure freed the slot
+        # stop, then one more ready connection and poll: detach restores the ORIGINAL timeout; the socket stays open and caller-owned
+        cli2 = sk(socket.AF_INET, socket.SOCK_STREAM)
+        cli2.connect(tcp.getsockname())
+        b.stop()
+        for _ in range(20):
+            b.poll(0.1)
+            if b._stream is None:
+                break
+        self.assertIsNone(b._stream)
+        self.assertEqual(tcp.gettimeout(), 2.5)
+        self.assertGreaterEqual(tcp.fileno(), 0)
+        self.assertEqual(seen, [1])                                            # no starter after stop
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "real listening-socket attach (SO_ACCEPTCONN) is a Linux case")
+    def test_candidate_inet_no_starter_when_capacity_is_held(self):
+        socket, d, inst, prod, sk, build = self._adapt_env()
+        b = build(prod, None)
+        tcp = sk(socket.AF_INET, socket.SOCK_STREAM)
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen(1)
+        calls = []
+
+        def starter(res, conn, report):
+            calls.append(1)
+            raise RuntimeError("ambiguous benign failure")                     # not StartFailedNoChild: the slot stays held
+        b._candidate_stream_attach_inet(tcp, starter)
+        for _ in range(2):
+            c = sk(socket.AF_INET, socket.SOCK_STREAM)
+            c.connect(tcp.getsockname())
+            for _ in range(10):
+                b.poll(0.1)
+        self.assertEqual(calls, [1])                                           # second connection: full, starter never invoked
+        self.assertEqual(b.collector.table.held(), 1)
+
+    def test_default_constructor_and_stream_attach_still_refuse_tcp_and_bad_candidates(self):
         socket, d, inst, prod, sk, build = self._adapt_env()
         tcp = sk(socket.AF_INET, socket.SOCK_STREAM)
         tcp.bind(("127.0.0.1", 0))
         tcp.listen(1)
-        build(inst, tcp)                                                       # accepted by the instrumented copy
-
-    def test_stream_check_is_adapted_in_the_copy_only(self):
-        # negative controls: all refused before any listening-socket probe, so they do not depend on the Linux-only positive attach
-        socket, d, inst, prod, sk, build = self._adapt_env()
-        tcp2 = sk(socket.AF_INET, socket.SOCK_STREAM)
-        tcp2.bind(("127.0.0.1", 0))
-        tcp2.listen(1)
         with self.assertRaises(TypeError):
-            build(prod, tcp2)                                                  # the production module still refuses it
+            build(prod, tcp)                                                   # ordinary constructor: AF_UNIX only
+        b = build(prod, None)
+        with self.assertRaises(TypeError):
+            b._stream_attach(tcp, lambda *a: None)                             # private AF_UNIX path unchanged
         udp = sk(socket.AF_INET, socket.SOCK_DGRAM)
+        unix_l = sk(socket.AF_UNIX, socket.SOCK_STREAM)
+        for bad in (udp, unix_l, object()):
+            with self.assertRaises(TypeError):
+                b._candidate_stream_attach_inet(bad, lambda *a: None)
         with self.assertRaises(TypeError):
-            build(inst, udp)                                                   # still stream-only
-        # the explicit-collector rule is intact in the copy
+            b._candidate_stream_attach_inet(tcp, None)                         # starter must be callable
+        unbound = sk(socket.AF_INET, socket.SOCK_STREAM)
+        if sys.platform.startswith("linux"):
+            with self.assertRaises(ValueError):
+                b._candidate_stream_attach_inet(unbound, lambda *a: None)      # not listening: the library never listens
+        self.assertIsNone(b._stream)
+        self.assertEqual(tcp.gettimeout(), None)                               # nothing touched
+        # explicit collector required
         lst = sk(socket.AF_UNIX, socket.SOCK_STREAM)
         lst.bind(os.path.join(d, "nocol.sock"))
         lst.listen(1)
-        tcp3 = sk(socket.AF_INET, socket.SOCK_STREAM)
-        tcp3.bind(("127.0.0.1", 0))
-        tcp3.listen(1)
+        nc = prod.Broker(None, lambda *a: [], lambda u: True, listener=lst)
+        self.addCleanup(nc.sel.close)
         with self.assertRaises(ValueError):
-            inst.Broker(None, lambda *a: [], lambda u: True, listener=lst, stream_listener=tcp3, stream_starter=lambda *a: None)
+            nc._candidate_stream_attach_inet(tcp, lambda *a: None)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "real listening-socket attach (SO_ACCEPTCONN) is a Linux case")
+    def test_candidate_inet_repeated_or_stopped_attach_refused_without_disturbing_the_first(self):
+        socket, d, inst, prod, sk, build = self._adapt_env()
+        b = build(prod, None)
+        first = sk(socket.AF_INET, socket.SOCK_STREAM)
+        first.bind(("127.0.0.1", 0))
+        first.listen(1)
+        first.settimeout(3.0)
+        second = sk(socket.AF_INET, socket.SOCK_STREAM)
+        second.bind(("127.0.0.1", 0))
+        second.listen(1)
+        second.settimeout(4.0)
+        st = lambda *a: None
+        b._candidate_stream_attach_inet(first, st)
+        with self.assertRaises(ValueError):
+            b._candidate_stream_attach_inet(second, st)                        # replacement refused
+        with self.assertRaises(ValueError):
+            b._candidate_stream_attach_inet(first, st)                         # repeated attach of the same socket refused
+        self.assertIs(b._stream, first)
+        self.assertEqual(first.gettimeout(), 0.0)                              # first registration intact
+        self.assertEqual(second.gettimeout(), 4.0)                             # refused socket untouched, not registered
+        self.assertEqual(len([k for k in b.sel.get_map().values() if k.data[0] == "stream"]), 1)
+        # stopped broker: refused, listener untouched
+        b2 = build(prod, None)
+        b2.stop()
+        with self.assertRaises(ValueError):
+            b2._candidate_stream_attach_inet(second, st)
+        self.assertIsNone(b2._stream)
+        self.assertEqual(second.gettimeout(), 4.0)
+        b3 = build(prod, None)
+        b3._shut = True
+        with self.assertRaises(ValueError):
+            b3._candidate_stream_attach_inet(second, st)
+        self.assertEqual(second.gettimeout(), 4.0)
+        # stop followed by poll restores the FIRST socket's original timeout
+        cli = sk(socket.AF_INET, socket.SOCK_STREAM)
+        cli.connect(first.getsockname())
+        b.stop()
+        for _ in range(20):
+            b.poll(0.1)
+            if b._stream is None:
+                break
+        self.assertIsNone(b._stream)
+        self.assertEqual(first.gettimeout(), 3.0)
 
     # ---- strict broker-side evidence -------------------------------------------------------------------------------------------------
     def test_evidence_parser_is_strict(self):

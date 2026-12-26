@@ -979,12 +979,26 @@ class Broker:
         closes the socket (the CALLER owns it, also on stop/shutdown/errors/construction failure) and never queues: at most ONE accept per
         poll() goes straight to handoff_connection(conn, starter). Requires an explicit SupervisorCollector. The relay listener is a
         different socket (same object or same underlying descriptor/inode is refused) and is unchanged."""
+        self._stream_register(s, starter, socket.AF_UNIX)
+
+    def _candidate_stream_attach_inet(self, s, starter):
+        """INTERNAL, DISABLED candidate (no production caller, no config/CLI, never called by main_front): attach an ALREADY listening
+        AF_INET SOCK_STREAM socket through exactly the same registration/one-accept/handoff/detach logic as the private AF_UNIX intake.
+        The constructor and _stream_attach stay AF_UNIX-only. Never binds/listens/closes; refuses a stopped/shut broker and replacing an
+        existing intake (the existing registration and its timeout are left untouched)."""
+        self._stream_register(s, starter, socket.AF_INET)
+
+    def _stream_register(self, s, starter, family):
+        if self._stop or getattr(self, "_shut", False):
+            raise ValueError("cannot attach a stream listener to a stopped or shut broker")
+        if self._stream is not None:
+            raise ValueError("a stream intake is already attached (replacement refused)")
         if self.collector is None:
             raise ValueError("a stream listener requires an explicit SupervisorCollector")
         if not callable(starter):
             raise TypeError("stream_starter must be callable: starter(res, conn, report)")
-        if not isinstance(s, socket.socket) or s.family != socket.AF_UNIX or s.type != socket.SOCK_STREAM:
-            raise TypeError("stream_listener must be an AF_UNIX SOCK_STREAM socket")
+        if not isinstance(s, socket.socket) or s.family != family or s.type != socket.SOCK_STREAM:
+            raise TypeError("stream_listener must be an %s SOCK_STREAM socket" % ("AF_UNIX" if family == socket.AF_UNIX else "AF_INET"))
         if s.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1:
             raise ValueError("stream_listener must already be listening (the library never binds or listens)")
         if s is self.listener or s.fileno() == self.listener.fileno():
