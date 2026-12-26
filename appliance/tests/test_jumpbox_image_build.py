@@ -226,7 +226,7 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertNotIn("FRONT_SSHD, pre=", new)
 
     def _adapt_env(self):
-        """Loaded UNMODIFIED production broker (the instrumented copy is no longer needed for socket attach), with a fresh short relay
+        """Load both the original and instrumented broker, with a fresh short relay
         socket path for EVERY build() call. Ephemeral loopback only."""
         import importlib.util
         import socket
@@ -239,7 +239,11 @@ class InetdFixtureLogic(unittest.TestCase):
             m = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(m)
             return m
-        inst, prod = None, load("inetd_prod_broker", os.path.join(I.JB, "hoss_broker.py"))
+        p = os.path.join(d, "inst_broker.py")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(I.instrumented_broker_text())
+        inst = load("inetd_inst_broker", p)
+        prod = load("inetd_prod_broker", os.path.join(I.JB, "hoss_broker.py"))
         count = [0]
 
         def sk(*a):
