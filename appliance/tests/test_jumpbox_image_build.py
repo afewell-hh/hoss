@@ -1923,7 +1923,7 @@ class InetdFixtureLogic(unittest.TestCase):
                 ("missing", "def _fc(res):\n    _tb.failed_worker_cleanup_observed(res)\ndef _qz():\n    pass\n"),
                 ("duplicate", good + "def _qz2():\n    _t.failed_worker_cleanup_observed(_r)\n"),
                 ("displaced", good.replace("def _qz():", "def _other():")),
-                ("keyword", good.replace("(res)", "(res, x=1)", 1)),
+                ("keyword", good.replace(".failed_worker_cleanup_observed(res)", ".failed_worker_cleanup_observed(res, x=1)", 1)),
                 ("extra arg", good.replace("(_r)", "(_r, 1)")),
                 ("wrong receiver", good.replace("_tb.", "_x.")),
                 ("alias", good + "_f = _t.failed_worker_cleanup_observed\n"),
