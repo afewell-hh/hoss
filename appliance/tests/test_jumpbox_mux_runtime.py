@@ -18,7 +18,9 @@ import json
 import os
 import re
 import select
+import shutil
 import subprocess
+import tempfile
 import time
 import unittest
 
@@ -37,7 +39,8 @@ CHANNELS = ("a", "b", "c", "d")
 REPLACEMENT = "e"
 OPEN_TIMEOUT = 40
 REPLACE_ATTEMPT_TIMEOUT = 15
-REPLACE_ATTEMPTS = 5
+TEARDOWN_POLLS = 10
+MISSING_SOCKET = b"No such file or directory"
 EXPECT_CHANNEL_COUNT = 5
 
 
@@ -123,13 +126,110 @@ def judge(master_pids, channels, three_alive):
             "survivors_alive_after_replacement": True, "identity": "op1", "exact_completion": True}
 
 
-def verify_teardown(check_rc, gone_out):
-    """Master gone = `-O check` fails with ssh's own 255 (control socket unusable), and the owned directory verifiably absent."""
-    if check_rc != 255:
+def verify_teardown(check_rc, check_err, dir_rc, gone_out):
+    """Master gone = `-O check` fails with ssh's own 255 AND names the specific missing control socket (a generic 255, or a refused
+    connection to a still-present socket, is NOT proof), and the owned directory removal/check succeeded and printed GONE."""
+    if check_rc != 255 or not isinstance(check_err, (bytes, bytearray)) or MISSING_SOCKET not in check_err:
         raise MuxError("teardown_master_not_verified_gone")
-    if gone_out != b"GONE\n":
+    if dir_rc != 0 or gone_out != b"GONE\n":
         raise MuxError("teardown_path_not_verified_gone")
     return {"master_gone": True, "path_gone": True}
+
+
+def teardown_sequence(run, sleep=time.sleep, polls=TEARDOWN_POLLS):
+    """run(kind) -> (rc, out, err) for kind in exit|check|rmdir. Asks the master to exit (result ignored: it may already be gone), then
+    polls `check` (bounded) until the control socket is specifically missing, then removes and verifies the owned directory."""
+    run("exit")
+    rc = err = None
+    for i in range(polls):
+        rc, _, err = run("check")
+        if rc == 255 and MISSING_SOCKET in err:
+            break
+        if i + 1 < polls:
+            sleep(0.5)
+    drc, dout, _ = run("rmdir")
+    return verify_teardown(rc, err, drc, dout)
+
+
+def reap(p):
+    """Bounded, idempotent: kill, wait, close every pipe handle. Never raises."""
+    try:
+        if p.poll() is None:
+            p.kill()
+        p.wait(5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for h in (p.stdin, p.stdout):
+        try:
+            if h is not None:
+                h.close()
+        except OSError:
+            pass
+
+
+def open_channel(argv, errp, tag, timeout, registry):
+    """Start one channel process, wait for its two ready lines and take same-master evidence. ANY failure after the spawn (timeout,
+    wrong identity, unparsable/direct-fallback debug output, anything else) reaps the process and closes its handles before re-raising
+    the ORIGINAL error."""
+    with open(errp, "wb") as ef:
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=ef)
+    registry.append(p)
+    try:
+        ch = {"tag": tag, "proc": p, "errp": errp, "lines": Lines(p.stdout.fileno()), "head": b""}
+        l1, l2 = ch["lines"].line(timeout), ch["lines"].line(timeout)
+        ch["head"] = l1 + l2
+        if ch["head"] != ("UP-%s\nop1\n" % tag).encode():
+            raise MuxError("channel_not_ready_as_op1")
+        ch["ready_at"] = time.monotonic()
+        ch["sid"] = parse_channel_debug(read_capped(errp))     # positive same-master evidence, taken while the channel is live
+        return ch
+    except BaseException:
+        reap(p)
+        raise
+
+
+def finish_channel(ch):
+    p = ch["proc"]
+    ch["close_at"] = time.monotonic()
+    try:
+        p.stdin.close()
+        ch["rc"] = p.wait(30)
+    except subprocess.TimeoutExpired:
+        reap(p)
+        raise MuxError("channel_close_timeout")
+    ch["done_at"] = time.monotonic()
+    ch["out"] = ch["head"] + ch["lines"].rest()
+    p.stdout.close()
+
+
+def require_exact(ch):
+    if ch.get("rc") != 0 or ch.get("out") != expected_out(ch["tag"]):
+        raise MuxError("closed_channel_not_exact")
+
+
+def orchestrate(io, state):
+    """The actual diagnostic sequence over an io object (real fixture or deterministic fake). The replacement 'e' is attempted exactly
+    ONCE and only after 'a' completed exactly; no retry: a failed attempt propagates its original MuxError untouched."""
+    chans, pids = [], []
+    state["chans"], state["attempts"] = chans, 0
+    io.start_master()
+    pids.append(io.check_master())
+    for t in CHANNELS:                                   # four simultaneous channels, ONE authentication
+        chans.append(io.open_channel(t, OPEN_TIMEOUT))
+    pids.append(io.check_master())
+    a = chans[0]
+    io.finish_channel(a)
+    require_exact(a)                                     # exact completion of 'a' BEFORE the replacement is attempted
+    state["attempts"] = 1
+    chans.append(io.open_channel(REPLACEMENT, REPLACE_ATTEMPT_TIMEOUT))
+    alive = all(io.is_alive(c) for c in chans[1:4])
+    pids.append(io.check_master())
+    for c in chans[1:]:
+        io.finish_channel(c)
+    pids.append(io.check_master())
+    summary = judge(pids, chans, alive)
+    summary["replacement_attempts"] = 1
+    return summary
 
 
 def master_argv(client, ctl, front, user, key):
@@ -250,57 +350,43 @@ class MuxRuntime(L.LimitsRuntime):
         if r.returncode != 0:
             raise MuxError("master_start_failed")
 
-    def _open(self, tag, timeout=OPEN_TIMEOUT):
-        cls, ctl = type(self), self.ctl
+    # io interface used by orchestrate()
+    def open_channel(self, tag, timeout=OPEN_TIMEOUT):
+        cls = type(self)
         user, front = self._dest()
         errp = os.path.join(cls.tmp, "mux-%s.err" % tag)
-        with open(errp, "wb") as ef:
-            p = subprocess.Popen(channel_argv(cls.cl, ctl, front, user, channel_cmd(tag)), stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, stderr=ef)
-        cls.procs.append(p)
-        ch = {"tag": tag, "proc": p, "errp": errp, "lines": Lines(p.stdout.fileno()), "head": b""}
-        try:
-            l1, l2 = ch["lines"].line(timeout), ch["lines"].line(timeout)
-        except MuxError:
-            p.kill()
-            p.wait(5)
-            raise
-        ch["head"] = l1 + l2
-        if ch["head"] != ("UP-%s\nop1\n" % tag).encode():
-            p.kill()
-            p.wait(5)
-            raise MuxError("channel_not_ready_as_op1")
-        ch["ready_at"] = time.monotonic()
-        ch["sid"] = parse_channel_debug(read_capped(errp))     # positive same-master evidence, taken while the channel is live
-        return ch
+        return open_channel(channel_argv(cls.cl, self.ctl, front, user, channel_cmd(tag)), errp, tag, timeout, self.mux_procs)
 
-    def _finish(self, ch):
-        p = ch["proc"]
-        ch["close_at"] = time.monotonic()
-        p.stdin.close()
-        try:
-            ch["rc"] = p.wait(30)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait(5)
-            raise MuxError("channel_close_timeout")
-        ch["done_at"] = time.monotonic()
-        ch["out"] = ch["head"] + ch["lines"].rest()
+    def finish_channel(self, ch):
+        finish_channel(ch)
+
+    def is_alive(self, ch):
+        return ch["proc"].poll() is None
+
+    def start_master(self):
+        self._start_master()
+
+    def check_master(self):
+        return self._check_master()
 
     def _teardown(self):
         cls = type(self)
         if not getattr(self, "ctl_made", False):
             return
         user, front = self._dest()
-        for p in list(cls.procs):
-            if p.poll() is None:
-                p.kill()
+        for p in list(self.mux_procs):
+            reap(p)
+        d = os.path.dirname(self.ctl)
+
+        def run(kind):
+            if kind == "rmdir":
+                argv = ["docker", "exec", cls.cl, "sh", "-c", "rm -rf -- '%s'; test ! -e '%s' && echo GONE" % (d, d)]
+            else:
+                argv = control_argv(cls.cl, self.ctl, front, user, kind)
+            r = self._sh(argv)
+            return r.returncode, r.stdout, r.stderr
         try:
-            self._sh(control_argv(cls.cl, self.ctl, front, user, "exit"))
-            chk = self._sh(control_argv(cls.cl, self.ctl, front, user, "check")).returncode
-            d = os.path.dirname(self.ctl)
-            g = self._sh(["docker", "exec", cls.cl, "sh", "-c", "rm -rf -- '%s'; test ! -e '%s' && echo GONE" % (d, d)])
-            res = verify_teardown(chk, g.stdout)
+            res = teardown_sequence(run)
         except (MuxError, subprocess.SubprocessError, OSError) as e:
             cls.ev["mux_teardown"] = {"ok": False, "reason": str(e) if isinstance(e, MuxError) else "teardown_command_failed"}
             self.fail("ambiguous master/control-path cleanup")
@@ -310,36 +396,14 @@ class MuxRuntime(L.LimitsRuntime):
         cls = type(self)
         self.ctl = ctl_path(cls.run_id)
         self.ctl_made = False
+        self.mux_procs = []
         self.addCleanup(self._teardown)
-        chans, pids, attempts = [], [], 0
+        state = {}
         try:
-            self._start_master()
-            pids.append(self._check_master())
-            for t in CHANNELS:                                   # four simultaneous channels, ONE authentication
-                chans.append(self._open(t))
-            pids.append(self._check_master())
-            a = chans[0]
-            self._finish(a)                                      # close one ...
-            rep = None
-            while rep is None:                                   # ... and replace it over the SAME master (bounded retries, counted)
-                attempts += 1
-                try:
-                    rep = self._open(REPLACEMENT, REPLACE_ATTEMPT_TIMEOUT)
-                except MuxError:
-                    if attempts >= REPLACE_ATTEMPTS:
-                        raise MuxError("replacement_never_succeeded")
-                    time.sleep(1)
-            chans.append(rep)
-            alive = all(c["proc"].poll() is None for c in chans[1:4])
-            pids.append(self._check_master())
-            for c in chans[1:]:
-                self._finish(c)
-            pids.append(self._check_master())
-            summary = judge(pids, chans, alive)
-            summary["replacement_attempts"] = attempts
-            cls.ev["mux"] = summary
-        except MuxError as e:
-            cls.ev["mux"] = {"ok": False, "reason": str(e), "channels_opened": len(chans), "replacement_attempts": attempts}
+            cls.ev["mux"] = orchestrate(self, state)
+        except MuxError as e:                                    # the ORIGINAL failure is what is recorded and reported
+            cls.ev["mux"] = {"ok": False, "reason": str(e), "channels_opened": len(state.get("chans", [])),
+                             "replacement_attempts": state.get("attempts", 0)}
             self.fail("mux diagnostic failed: %s" % e)
 
 
@@ -447,11 +511,158 @@ class MuxLogic(unittest.TestCase):
             with self.assertRaises(MuxError):
                 parse_master_pid(t)
 
+    MISSING = b"Control socket connect(/tmp/hossmux-x/c): No such file or directory\r\n"
+
     def test_ambiguous_cleanup_fails_closed(self):
-        self.assertEqual(verify_teardown(255, b"GONE\n"), {"master_gone": True, "path_gone": True})
-        for rc, out in ((0, b"GONE\n"), (None, b"GONE\n"), (125, b"GONE\n"), (255, b""), (255, b"GONE"), (255, b"GONE\nGONE\n")):
+        self.assertEqual(verify_teardown(255, self.MISSING, 0, b"GONE\n"), {"master_gone": True, "path_gone": True})
+        for args in ((0, self.MISSING, 0, b"GONE\n"), (None, self.MISSING, 0, b"GONE\n"), (125, self.MISSING, 0, b"GONE\n"),
+                     (255, b"", 0, b"GONE\n"),                                              # generic 255 is not proof
+                     (255, b"Control socket connect(/x): Connection refused\n", 0, b"GONE\n"),
+                     (255, None, 0, b"GONE\n"), (255, self.MISSING, 1, b"GONE\n"), (255, self.MISSING, None, b"GONE\n"),
+                     (255, self.MISSING, 0, b""), (255, self.MISSING, 0, b"GONE"), (255, self.MISSING, 0, b"GONE\nGONE\n")):
             with self.assertRaises(MuxError):
-                verify_teardown(rc, out)
+                verify_teardown(*args)
+
+    def test_teardown_sequence_orders_waits_and_is_bounded(self):
+        calls, sleeps = [], []
+        checks = iter([(0, b"Master running (pid=1)\n", b""), (255, b"", b"Control socket connect(/x): Connection refused\n"),
+                       (255, b"", self.MISSING)])
+
+        def run(kind):
+            calls.append(kind)
+            if kind == "check":
+                return next(checks)
+            return (0, b"GONE\n", b"") if kind == "rmdir" else (0, b"", b"")
+        self.assertEqual(teardown_sequence(run, sleep=sleeps.append), {"master_gone": True, "path_gone": True})
+        self.assertEqual(calls, ["exit", "check", "check", "check", "rmdir"])
+        self.assertEqual(len(sleeps), 2)
+        calls.clear()
+
+        def stuck(kind):
+            calls.append(kind)
+            return (0, b"Master running (pid=1)\n", b"") if kind == "check" else (0, b"GONE\n", b"")
+        with self.assertRaises(MuxError) as cm:
+            teardown_sequence(stuck, sleep=lambda s: None, polls=3)
+        self.assertEqual(str(cm.exception), "teardown_master_not_verified_gone")
+        self.assertEqual(calls.count("check"), 3)
+
+        def baddir(kind):
+            return (255, b"", self.MISSING) if kind == "check" else ((1, b"", b"") if kind == "rmdir" else (0, b"", b""))
+        with self.assertRaises(MuxError) as cm:
+            teardown_sequence(baddir, sleep=lambda s: None)
+        self.assertEqual(str(cm.exception), "teardown_path_not_verified_gone")
+
+    # ---- real child processes (sh) through the real open/finish/reap helpers: deterministic, no docker
+    def _errp(self):
+        d = tempfile.mkdtemp(prefix="muxunit-")
+        self.addCleanup(shutil.rmtree, d, True)
+        return os.path.join(d, "e")
+
+    def _chan_script(self, tag, stderr_text, ident="op1"):
+        return ["sh", "-c", "printf '%%s' '%s' >&2; echo UP-%s; echo %s; read x; echo DONE-%s" % (stderr_text, tag, ident, tag)]
+
+    def _assert_reaped(self, reg):
+        self.assertEqual(len(reg), 1)
+        p = reg[0]
+        self.assertIsNotNone(p.poll())
+        self.assertTrue(p.stdin.closed and p.stdout.closed)
+
+    def test_open_channel_success_then_finish_closes_handles(self):
+        reg = []
+        ch = open_channel(self._chan_script("a", "master session id: 2\n"), self._errp(), "a", 5, reg)
+        self.assertEqual((ch["sid"], ch["head"]), (2, b"UP-a\nop1\n"))
+        finish_channel(ch)
+        require_exact(ch)
+        self.assertTrue(reg[0].stdout.closed and reg[0].stdin.closed)
+        ch["out"] = b"UP-a\nop2\nDONE-a\n"
+        with self.assertRaises(MuxError) as cm:
+            require_exact(ch)
+        self.assertEqual(str(cm.exception), "closed_channel_not_exact")
+
+    def test_failed_opens_reap_and_preserve_the_original_error(self):
+        cases = (("unparsable_debug", self._chan_script("a", "nothing here\n"), "no_unique_master_session_id"),
+                 ("direct_fallback", self._chan_script("a", "Authenticated to x\nmaster session id: 2\n"), "direct_connection_fallback"),
+                 ("wrong_identity", self._chan_script("a", "master session id: 2\n", ident="op2"), "channel_not_ready_as_op1"),
+                 ("timeout", ["sh", "-c", "sleep 30"], "line_timeout"))
+        for name, argv, code in cases:
+            with self.subTest(name):
+                reg = []
+                with self.assertRaises(MuxError) as cm:
+                    open_channel(argv, self._errp(), "a", 1 if name == "timeout" else 5, reg)
+                self.assertEqual(str(cm.exception), code)
+                self._assert_reaped(reg)
+
+    def test_reap_is_idempotent_and_kills_running_child(self):
+        p = subprocess.Popen(["sh", "-c", "sleep 30"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        reap(p)
+        reap(p)
+        self.assertIsNotNone(p.poll())
+        self.assertTrue(p.stdin.closed and p.stdout.closed)
+
+    # ---- actual orchestration over a deterministic fake io
+    class FakeIO:
+        def __init__(self, fail_open=None, bad_a=False):
+            self.log, self.t, self.fail_open, self.bad_a, self.sid = [], 0.0, fail_open, bad_a, 1
+
+        def tick(self):
+            self.t += 1.0
+            return self.t
+
+        def start_master(self):
+            self.log.append("master")
+
+        def check_master(self):
+            self.log.append("check")
+            return 7
+
+        def open_channel(self, tag, timeout):
+            self.log.append("open-" + tag)
+            if tag == self.fail_open:
+                raise MuxError("line_timeout")
+            self.sid += 1
+            return {"tag": tag, "sid": self.sid, "ready_at": self.tick(), "rc": None, "out": None}
+
+        def finish_channel(self, ch):
+            self.log.append("finish-" + ch["tag"])
+            ch["close_at"] = self.tick()
+            ch["done_at"] = self.tick()
+            ch["rc"] = 1 if (self.bad_a and ch["tag"] == "a") else 0
+            ch["out"] = expected_out(ch["tag"])
+
+        def is_alive(self, ch):
+            return True
+
+    def test_orchestrate_happy_path_order_and_single_attempt(self):
+        io, st = self.FakeIO(), {}
+        s = orchestrate(io, st)
+        self.assertEqual(s["replacement_attempts"], 1)
+        self.assertEqual(io.log.index("finish-a") + 1, io.log.index("open-e"))
+        self.assertEqual(io.log.count("open-e"), 1)
+        self.assertEqual(io.log[0], "master")
+        self.assertEqual(s["distinct_session_ids"], 5)
+
+    def test_replacement_is_not_attempted_until_a_completed_exactly(self):
+        io, st = self.FakeIO(bad_a=True), {}
+        with self.assertRaises(MuxError) as cm:
+            orchestrate(io, st)
+        self.assertEqual(str(cm.exception), "closed_channel_not_exact")
+        self.assertNotIn("open-e", io.log)
+        self.assertEqual(st["attempts"], 0)
+
+    def test_failed_replacement_is_not_retried_and_keeps_original_failure(self):
+        io, st = self.FakeIO(fail_open="e"), {}
+        with self.assertRaises(MuxError) as cm:
+            orchestrate(io, st)
+        self.assertEqual(str(cm.exception), "line_timeout")
+        self.assertEqual(io.log.count("open-e"), 1)
+        self.assertEqual((st["attempts"], len(st["chans"])), (1, 4))
+
+    def test_failed_initial_open_stops_before_any_close(self):
+        io, st = self.FakeIO(fail_open="c"), {}
+        with self.assertRaises(MuxError):
+            orchestrate(io, st)
+        self.assertEqual([x for x in io.log if x.startswith(("finish", "open-d", "open-e"))], [])
+        self.assertEqual(len(st["chans"]), 2)
 
     def test_control_path_is_private_unique_and_bounded(self):
         self.assertEqual(ctl_path("mux-123-456789"), "/tmp/hossmux-mux-123-456789/c")
@@ -500,7 +711,8 @@ class MuxLogic(unittest.TestCase):
         self.assertEqual(own, ["test_mux_four_channels_one_master_then_replace"])
         self.assertEqual(MuxRuntime.RUN_PREFIX, "mux-")
         self.assertIs(MuxRuntime.CLEANUP_ARMED, False)
-        src = open(os.path.abspath(__file__)).read()
+        with open(os.path.abspath(__file__)) as fh:
+            src = fh.read()
         self.assertNotIn("patch_context_dir(", src.split("class MuxRuntime")[1].split("# Inherited cases")[0])
         self.assertNotIn("/proc", src.split("class MuxRuntime")[1].split("# Inherited cases")[0])     # no process probes
 
