@@ -342,5 +342,161 @@ class DeploymentConstants(unittest.TestCase):
         self.assertEqual(CEILING - FRONTEND_TASKS, 32)
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------
+# Proposal 4.2 conditional task equation, executable. PURE ARITHMETIC over EXPLICIT HYPOTHETICAL inputs; not a measurement, not a cap,
+# not a UID/idle decision, not enforcement. A cost of None (or missing) means UNKNOWN: it is never defaulted to zero, and any scenario
+# with at least one live unit of an unknown role is reported UNPROVEN (never "fits"). Every live task is counted in exactly ONE bucket.
+# ---------------------------------------------------------------------------------------------------------------------------------
+from collections import namedtuple
+
+BUDGET = FRONTEND_TASKS          # 224: the existing constant; this model adds no new cap
+ROLE_COSTS = ("ctl", "supervisor", "monitor", "preauth_child", "session", "chan_sh", "chan_front", "transport", "refusing_extra")
+COUNT_KEYS = ("pending", "admitted", "channels", "relays", "refusing", "held_admitted", "held_channels", "held_relays")
+Result = namedtuple("Result", "known_lower_bound total unproven verdict")
+
+
+def role_units(c):
+    """Units per role (task counts, NOT connection/channel states; a state maps to the roles it holds).
+    pending = connection before auth (supervisor + monitor + pre-auth child); admitted = authenticated connection
+    (supervisor + monitor + session), with or without channels; channels = every sh + hoss-front pair INCLUDING refused/unadmitted ones;
+    relays = admitted ssh transports (uid 19001); refusing = channels (already counted in `channels`) holding one EXTRA task while refused.
+    held_* = the same trees after disconnect/cancel but NOT yet reaped: they stay in capacity until reaped."""
+    for k in c:
+        if k not in COUNT_KEYS:
+            raise KeyError(k)
+    g = lambda k: c.get(k, 0)
+    live_conn = g("admitted") + g("held_admitted")
+    return {"ctl": 1, "supervisor": g("pending") + live_conn, "monitor": g("pending") + live_conn, "preauth_child": g("pending"),
+            "session": live_conn, "chan_sh": g("channels") + g("held_channels"), "chan_front": g("channels") + g("held_channels"),
+            "transport": g("relays") + g("held_relays"), "refusing_extra": g("refusing")}
+
+
+def task_total(costs, counts, budget=BUDGET):
+    for k in costs:
+        if k not in ROLE_COSTS:
+            raise KeyError(k)
+    known, unproven = 0, []
+    for role, n in role_units(counts).items():
+        if n == 0:
+            continue                    # zero live units contribute nothing, whatever the (possibly unknown) cost
+        cost = costs.get(role)          # missing OR None == unknown; never 0
+        if cost is None:
+            unproven.append(role)
+        else:
+            known += n * cost
+    if unproven:
+        return Result(known, None, tuple(sorted(unproven)), "unproven")
+    return Result(known, known, (), "fits" if known <= budget else "exceeds")
+
+
+def disconnect(counts):
+    """Disconnect alone MOVES one admitted connection to held_admitted; the caller moves its channels/relays. Totals are unchanged."""
+    c = dict(counts)
+    if c.get("admitted", 0) < 1:
+        raise ValueError("no admitted connection to disconnect")
+    c["admitted"] -= 1
+    c["held_admitted"] = c.get("held_admitted", 0) + 1
+    return c
+
+
+def reap(counts):
+    c = dict(counts)
+    c["held_admitted"] = c["held_channels"] = c["held_relays"] = 0
+    return c
+
+
+def headroom(costs, counts, role, budget=BUDGET):
+    """Largest integer per-unit cost of ONE role that still fits, other roles as given. None when unproven or the role has no live units."""
+    others = dict(costs)
+    others[role] = 0
+    r = task_total(others, counts, budget)
+    n = role_units(counts)[role]
+    if r.verdict == "unproven" or n == 0:
+        return None
+    return (budget - r.total) // n if r.total <= budget else -1
+
+
+# HAND-CHOSEN, UNMEASURED hypothetical inputs: 1 supervisor, 1 monitor, 1 pre-auth child, 1 session, sh + hoss-front, 1 transport, 4 control
+HYP = dict(ctl=4, supervisor=1, monitor=1, preauth_child=1, session=1, chan_sh=1, chan_front=1, transport=1, refusing_extra=1)
+SEPARATE = dict(admitted=32, channels=32, relays=32)            # 8 identities x 4 admitted relays, one per connection
+MULTIPLEXED = dict(admitted=8, channels=32, relays=32)          # the same 32 relays over one connection per identity
+
+
+class TaskAccounting(unittest.TestCase):
+    def test_hand_checked_separate_vs_multiplexed(self):
+        # separate: ctl 4 + 32*(sup+mon+session = 3) 96 + 32*(sh+front = 2) 64 + 32 transports = 196
+        self.assertEqual(task_total(HYP, SEPARATE).total, 4 + 96 + 64 + 32)
+        self.assertEqual(task_total(HYP, SEPARATE).total, 196)
+        # multiplexed: 4 + 8*3 + 64 + 32 = 124: the same 32 relays, different task count (relay state != task count)
+        self.assertEqual(task_total(HYP, MULTIPLEXED).total, 124)
+        self.assertEqual(SEPARATE["relays"], MULTIPLEXED["relays"])
+        self.assertEqual(task_total(HYP, SEPARATE).verdict, "fits")
+
+    def test_idle_no_channel_connections_still_cost_tasks(self):
+        self.assertEqual(task_total(HYP, dict(admitted=32)).total, 4 + 32 * 3)    # 100: zero channels/relays is not zero tasks
+
+    def test_pending_refused_and_overlap(self):
+        # 4 pending connections (sup + mon + pre-auth = 3 each) on top of 32 separate: 196 + 12 = 208
+        self.assertEqual(task_total(HYP, dict(SEPARATE, pending=4)).total, 208)
+        # k refused: authenticated (3) + a channel (2) + refusing extra (1) = 6 each, no transport. 196 + 24 = 220; with 5: 226
+        ref = lambda k: dict(admitted=32 + k, channels=32 + k, relays=32, refusing=k)
+        self.assertEqual((task_total(HYP, ref(4)).total, task_total(HYP, ref(4)).verdict), (220, "fits"))
+        self.assertEqual((task_total(HYP, ref(5)).total, task_total(HYP, ref(5)).verdict), (226, "exceeds"))
+        # still-retiring overlap: 8 held trees (3 + 2 + 1 = 6 each) alongside 32 new ones: 196 + 48 = 244
+        held = dict(SEPARATE, held_admitted=8, held_channels=8, held_relays=8)
+        self.assertEqual((task_total(HYP, held).total, task_total(HYP, held).verdict), (244, "exceeds"))
+
+    def test_disconnect_alone_never_subtracts_only_reap_does(self):
+        before = task_total(HYP, SEPARATE).total
+        c = disconnect(SEPARATE)
+        c["channels"] -= 1; c["held_channels"] = 1; c["relays"] -= 1; c["held_relays"] = 1   # the whole tree is held, not gone
+        self.assertEqual(task_total(HYP, c).total, before)
+        self.assertEqual(task_total(HYP, reap(c)).total, before - 6)
+
+    def test_boundary_224_vs_225(self):
+        # per separate session 3 + 2 + 1 = 6; 32 * 6 = 192; ctl 32 -> exactly 224 (fits); ctl 33 -> 225 (exceeds)
+        at, over = task_total(dict(HYP, ctl=32), SEPARATE), task_total(dict(HYP, ctl=33), SEPARATE)
+        self.assertEqual((at.total, at.verdict), (224, "fits"))
+        self.assertEqual((over.total, over.verdict), (225, "exceeds"))
+        self.assertEqual(CEILING - over.total, 31)
+        self.assertLess(CEILING - over.total, MIN_SPARE)
+
+    def test_remaining_per_role_allowance_for_32_separate_sessions(self):
+        # ctl 4: varying one 32-unit role, the rest total 164; 224 - 164 = 60; 60 // 32 = 1 task per unit of that role
+        for role in ("supervisor", "monitor", "session", "chan_sh", "chan_front", "transport"):
+            self.assertEqual(headroom(HYP, SEPARATE, role), 1, role)
+        # ctl 32: rest = 192, 32 left, 32 // 32 = 1 (no slack for any role to cost 2)
+        tight = dict(HYP, ctl=32)
+        self.assertEqual(headroom(tight, SEPARATE, "transport"), 1)
+        self.assertEqual(task_total(dict(tight, transport=2), SEPARATE).total, 256)
+        self.assertEqual(task_total(dict(tight, transport=2), SEPARATE).verdict, "exceeds")
+
+    def test_unknown_costs_are_unproven_never_zero(self):
+        for role in ("supervisor", "session", "chan_front", "transport", "ctl"):
+            r = task_total(dict(HYP, **{role: None}), SEPARATE)
+            self.assertEqual((r.verdict, r.total), ("unproven", None), role)
+            self.assertIn(role, r.unproven)
+        missing = {k: v for k, v in HYP.items() if k != "chan_sh"}
+        self.assertEqual(task_total(missing, SEPARATE).verdict, "unproven")
+        # an unknown role with ZERO live units does not affect a scenario; it is decisive once a unit exists
+        self.assertEqual(task_total(dict(HYP, preauth_child=None, refusing_extra=None), SEPARATE).verdict, "fits")
+        self.assertEqual(task_total(dict(HYP, preauth_child=None), dict(SEPARATE, pending=1)).unproven, ("preauth_child",))
+        self.assertIsNone(headroom(dict(HYP, session=None), SEPARATE, "transport"))
+
+    def test_inputs_are_validated(self):
+        with self.assertRaises(KeyError):
+            task_total(dict(HYP, bogus=1), SEPARATE)
+        with self.assertRaises(KeyError):
+            task_total(HYP, dict(SEPARATE, bogus=1))
+
+    def test_feasibility_assumptions(self):
+        # Hand-checked flips for the separate-32 case: control tasks (4 -> 32 is the limit), one extra task per connection or per channel
+        # (+32 each -> 228), and overlap from held/refused/pending trees. None of these is measured; all stay UNPROVEN until section 7.
+        self.assertEqual(task_total(dict(HYP, ctl=32), SEPARATE).verdict, "fits")
+        for role in ("supervisor", "chan_front", "transport"):
+            r = task_total(dict(HYP, **{role: 2}), SEPARATE)
+            self.assertEqual((r.total, r.verdict), (228, "exceeds"), role)
+
+
 if __name__ == "__main__":
     unittest.main()
