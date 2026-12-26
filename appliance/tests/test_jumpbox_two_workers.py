@@ -715,6 +715,130 @@ class TwoSequentialWorkersOneSlot(L.LibrarySupervisorHandoff):
         self.assertEqual(self.guard.start(self.lifetime("lt3", "ok"), lambda: invoked.append(1)), (None, "budget"))
         self.assertEqual((invoked, self.guard.starts), ([], BUDGET))
 
+    def test_two_failed_lifetimes_turn_over_one_caller_owned_inet_listener(self):
+        """MODEL ONLY. Two distinct benign FAILED lifetimes, sequentially, over ONE caller-owned ephemeral 127.0.0.1 listener (same open
+        socket and address throughout), one OuterGuard, budget two. Each fresh broker attaches the listener through the unmodified DISABLED
+        _candidate_stream_attach_inet, and Guard.start gates every attachment before the real starter can exist. The real poll accepts,
+        the real supervisor runs make_worker(fail). Retirement needs the lifetime's own exact receipt + failed_worker_cleanup_observed +
+        collection + quiescence; the real Broker.shutdown inside retire(teardown=True) must detach the intake, restore the caller's timeout
+        and leave the caller socket open and listening before the successor attaches. No exit code, relay observation or log authorizes
+        anything; no numeric pid is probed after a reap. Fixture only: no SSH, no external endpoint, no production wiring."""
+        deadline = time.monotonic() + L.GRAND_LIFETIME - 8
+        left = lambda: max(0.05, deadline - time.monotonic())
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socks.append(tcp)                                   # owned cleanup registered before any fallible step
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen(4)
+        tcp.settimeout(2.5)
+        addr, fd0 = tcp.getsockname(), tcp.fileno()
+        self.assertEqual(addr[0], "127.0.0.1")
+        entries, attaches = [], []
+
+        def caller_socket_intact():
+            self.assertEqual((tcp.fileno(), tcp.getsockname()), (fd0, addr))
+            self.assertEqual(tcp.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 1)
+
+        def connect():
+            c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.peers.append(c)                                 # registered before connect
+            c.settimeout(min(L.STEP, left()))
+            c.connect(addr)
+            return c
+
+        def attach(lt):
+            def real():
+                attaches.append(lt.lid)
+                inner = self.B.make_supervisor_spawn(make_worker(self.B, lt.receipts.path, lt.token, lt.lid, lt.mode))
+
+                def starter(res, conn, report):
+                    lt.res = res
+                    entries.append({"lid": lt.lid, "held": lt.table.held(), "guard_held": self.guard.held is lt,
+                                    "events": list(self.guard.events), "starts": self.guard.starts,
+                                    "others_down": all(o.b._stream is None and o.b.listener.fileno() == -1
+                                                       for o in self.lts if o is not lt and o.res is not None)})
+                    return inner(res, conn, report)
+                lt.b._candidate_stream_attach_inet(tcp, starter)
+            return self.guard.start(lt, real)
+
+        lt1, lt2, lt3 = (self.lifetime(n, "fail") for n in ("lt1", "lt2", "lt3"))
+        for lt, nxt in ((lt1, lt2), (lt2, lt3)):
+            n0 = len(entries)
+            self.assertIsNone(lt.b._stream)
+            self.assertEqual(tcp.gettimeout(), 2.5)              # original timeout intact before (re)attachment
+            caller_socket_intact()
+            out, why = attach(lt)
+            self.assertEqual((why, attaches[-1]), (None, lt.lid))
+            self.assertIs(lt.b._stream, tcp)
+            self.assertEqual(len(entries), n0)                   # attaching alone starts nothing
+            self.assertEqual(lt.table.held(), 0)
+            c = connect()
+            lt.peer, lt.lines = c, L.Lines(c.fileno())
+            self.assertTrue(self.pump(lt, lambda: len(entries) == n0 + 1, left()), "no real start through the real poll")
+            e = entries[-1]
+            self.assertEqual((e["lid"], e["held"], e["guard_held"], e["starts"], e["others_down"]), (lt.lid, 1, True, n0 + 1, True))
+            self.assertEqual(e["events"][-1], ("start", lt.lid))  # the guard had already admitted this lifetime BEFORE the starter ran
+            self.assertTrue(self.pump(lt, lambda: lt.res.supervisor is not None, left()))
+            res = lt.res
+            lt.sup_pid = res.supervisor.pid
+            g = lt.lines.get(L.STEP)["gpid"]
+            lt.gpid = g
+            self.assertTrue(self.pump(lt, lambda: self.ppid(g) == lt.sup_pid), "descendant not adopted by the supervisor")   # held, so live
+            # a second peer while held: closed without a second start
+            ln2 = L.Lines(connect().fileno())
+            self.assertTrue(self.pump(lt, lambda: ln2.get(0.05) == "eof", left()), "second peer not closed")
+            self.assertEqual((len(entries), lt.table.held()), (n0 + 1, 1))
+            # early retirement (teardown requested) and the successor are refused while the descendant is held; nothing torn down
+            before = (self.guard.held, self.guard.starts, list(self.guard.events))
+            ok, why = self.guard.retire(lt, res, teardown=True)
+            self.assertFalse(ok)
+            self.assertIn("no exact failed_worker_cleanup_observed evidence", why)
+            self.assertEqual((self.guard.held, self.guard.starts, list(self.guard.events)), before)
+            self.assertIs(lt.b._stream, tcp)
+            self.assertNotEqual((lt.b.listener.fileno(), lt.receipts.ls.fileno()), (-1, -1))
+            caller_socket_intact()
+            invoked = []
+            self.assertEqual(self.guard.start(nxt, lambda: invoked.append(1)), (None, "held"))
+            self.assertEqual((invoked, self.guard.starts, nxt.res, nxt.b._stream), ([], n0 + 1, None, None))
+            self.assertEqual(len(entries), n0 + 1)
+            # cooperative descendant release, then this lifetime's OWN exact evidence
+            self.release_and_collect(lt)
+            self.assertEqual([x["lid"] for x in entries].count(lt.lid), 1)   # exactly one real start for this lifetime
+            self.assertTrue(lt.receipts.ok())
+            self.assertTrue(lt.table.failed_worker_cleanup_observed(res))
+            self.assertEqual((res.outcome, res.cleanup), ("worker_failed", "clean"))
+            self.assertIsNone(res.exit_ok)
+            self.assertIsNotNone(res.poisoned)
+            self.assertEqual(OuterGuard.quiescence(lt), [])
+            self.assertEqual(lt.table.held(), 1)                 # production reservation still poisoned and held
+            self.assertIs(lt.b._stream, tcp)                     # intake still attached until the real shutdown
+            ok, why = self.guard.retire(lt, res, teardown=True)
+            self.assertEqual((ok, why), (True, []))
+            # the REAL shutdown detached the intake, restored the original timeout and left the caller socket open before reattachment
+            self.assertIsNone(lt.b._stream)
+            self.assertEqual(tcp.gettimeout(), 2.5)
+            caller_socket_intact()
+            self.assertEqual((lt.b.listener.fileno(), lt.receipts.ls.fileno()), (-1, -1))
+            self.assertEqual(lt.table.held(), 1)
+            self.assertIsNotNone(res.poisoned)
+        # strict sequence, one start each, same listener throughout, both original reservations poisoned and held
+        self.assertEqual(self.guard.events, [("start", "lt1"), ("retire", "lt1"), ("start", "lt2"), ("retire", "lt2")])
+        self.assertEqual((self.guard.starts, attaches, [x["lid"] for x in entries]), (BUDGET, ["lt1", "lt2"], ["lt1", "lt2"]))
+        self.assertLess(lt1.t_end, lt2.t_start)
+        self.assertIsNot(lt1.table, lt2.table)
+        self.assertIsNot(lt1.res, lt2.res)
+        self.assertNotEqual((lt1.receipts.path, lt1.token), (lt2.receipts.path, lt2.token))
+        for lt in (lt1, lt2):
+            self.assertEqual(lt.table.held(), 1)
+            self.assertTrue(lt.table.is_live(lt.res))
+            self.assertIsNotNone(lt.res.poisoned)
+            self.assertIsNone(lt.res.exit_ok)
+        # third guard start refuses (budget) without invoking the attachment
+        invoked = []
+        self.assertEqual(self.guard.start(lt3, lambda: invoked.append(1)), (None, "budget"))
+        self.assertEqual((invoked, self.guard.starts, lt3.res, lt3.b._stream, len(entries)), ([], BUDGET, None, None, 2))
+        caller_socket_intact()
+        self.assertLess(time.monotonic(), deadline)
+
     def test_teardown_failure_keeps_guard_held_and_blocks_second_starter(self):
         lt1 = self.run_failed("lt1", "fail")
         self.release_and_collect(lt1)
