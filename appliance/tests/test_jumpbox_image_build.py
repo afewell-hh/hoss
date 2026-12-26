@@ -1501,6 +1501,79 @@ class InetdFixtureLogic(unittest.TestCase):
         b._finish(rec, 0)
         self.assertEqual(self._ro(I, path), 0)
 
+    def _ro_zero_with(self, mutate, orig=None):
+        """Mutate the fixture cycle state before _finish; the original must still be called exactly once and ro must stay 0."""
+        I, B, b, ns, path, rec = self._ro_env(orig=orig)
+        mutate(I, B, b, ns, rec)
+        self.assertEqual(b._finish(rec, 0), "orig-result")
+        self.assertEqual(len(b.calls), 1)
+        self.assertEqual(self._ro(I, path), 0)
+
+    def test_ro_requires_the_open_cycle_and_its_exact_live_connection_reservation(self):
+        def closed(I, B, b, ns, rec): ns["_st"]["open"] = False
+        def no_res(I, B, b, ns, rec): del ns["_st"]["res"]
+        def junk_res(I, B, b, ns, rec): ns["_st"]["res"] = object()
+        def none_res(I, B, b, ns, rec): ns["_st"]["res"] = None
+        def bumped(I, B, b, ns, rec): ns["_st"]["n"] += 1                      # cycle number moved without a starter
+        def other_live(I, B, b, ns, rec):                                      # a different LIVE reservation of the same table
+            r2, why = b.collector.table.reserve(lambda r: B.SupervisorHandle(777))
+            self.assertIsNone(why)
+            ns["_st"]["res"] = r2
+        def swapped_pair(I, B, b, ns, rec):                                    # table AND reservation replaced together with a valid pair
+            t2 = B.ConnectionReservations(2)
+            r2, why = t2.reserve(lambda r: B.SupervisorHandle(778))
+            self.assertIsNone(why)
+            b.collector.table = t2
+            ns["_st"]["res"] = r2
+        def retired(I, B, b, ns, rec):                                         # the captured reservation is no longer live in its table
+            b.collector.table._live.clear()
+        for fn in (closed, no_res, junk_res, none_res, bumped, other_live, swapped_pair, retired):
+            with self.subTest(fn.__name__):
+                self._ro_zero_with(fn)
+
+    def test_ro_cycle_change_during_the_callback_is_never_positive(self):
+        for label, change in (("bump", lambda ns, b, B: ns["_st"].__setitem__("n", ns["_st"]["n"] + 1)),
+                              ("close", lambda ns, b, B: ns["_st"].__setitem__("open", False)),
+                              ("fresh_starter", lambda ns, b, B: ns["_starter"](b.collector.table.reserve(lambda r: B.SupervisorHandle(901))[0], None, None))):
+            with self.subTest(label):
+                holder = {}
+
+                def orig(rec, status, change=change):
+                    b, ns, B = holder["b"], holder["ns"], holder["B"]
+                    b.calls.append((rec, status))
+                    b.children.pop(rec.pid, None)
+                    b.adm.release(rec.uid, rec.token)
+                    change(ns, b, B)
+                    return "orig-result"
+                I, B, b, ns, path, rec = self._ro_env(orig=orig)
+                holder.update(b=b, ns=ns, B=B)
+                self.assertEqual(b._finish(rec, 0), "orig-result")
+                self.assertEqual(len(b.calls), 1)
+                last = self._last(I, path)
+                self.assertEqual(last[max(last)]["ro"], 0)
+
+    def test_ro_rejects_noncanonical_status_even_with_a_live_cycle(self):
+        for st in (65536, 1 << 20, True, 0.0):                                  # high bits are ignored by the wait macros; bool/float are not int
+            with self.subTest(repr(st)):
+                I, B, b, ns, path, rec = self._ro_env()
+                b._finish(rec, st)
+                self.assertEqual((self._ro(I, path), len(b.calls)), (0, 1))
+
+    def test_ro_fresh_starter_resets_the_captured_cycle_legitimately(self):
+        I, B, b, ns, path, rec = self._ro_env()
+        # a legitimate second connection: new reservation, starter captures a new (n, table, res); the previous cycle's capture is replaced
+        res2, h2 = self._conn(B, b.collector.table, ns, 4343)
+        import types
+        token2 = object()
+        b.children.pop(555)
+        b.adm.release(20001, rec.token)                                         # first connection's relay is gone
+        self.assertIsNone(b.adm.try_admit(20001, token2))
+        rec2 = types.SimpleNamespace(pid=556, uid=20001, token=token2)
+        b.children[556] = rec2
+        self.assertEqual(ns["_cyc"]["o"], (2, b.collector.table, res2))
+        self.assertEqual(b._finish(rec2, 0), "orig-result")
+        self.assertEqual(self._ro(I, path, n=2), 1)
+
     def test_ro_requires_removal_and_release_by_the_original(self):
         for label, effect in (("child_kept", lambda b, rec: b.adm.release(rec.uid, rec.token)),
                               ("not_released", lambda b, rec: b.children.pop(rec.pid, None)),

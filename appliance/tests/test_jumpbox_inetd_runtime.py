@@ -209,11 +209,13 @@ _AUX_LINES = (
     "        _fc(res)",
     "        _snap('lost')",
     "_tb.terminal_report, _tb.channel_eof, _tb.supervisor_exit, _tb.supervisor_lost = _tr, _eof, _ex, _lost",
+    "_cyc = {'o': None}",
     "def _starter(res, conn, report):",
     "    _st['n'] += 1",
     "    globals()['_DG_N'] = _st['n']   # inherited by the forked supervisor: the per-connection key of its worker-status record",
     "    _st['open'] = True",
     "    _st['res'] = res   # the exact reservation of THIS connection (fc is attributed only to it)",
+    "    _cyc['o'] = (_st['n'], b.collector.table, res)   # independent capture of (cycle number, table, reservation); written only here",
     "    _dg_reset()",
     "    _ev('starter')",
     "    try:",
@@ -235,13 +237,21 @@ _AUX_LINES = (
     # zero normal exit, the exact tracked child removed and the same live reservation released, exactly once this cycle.
     # An absent exact wait status goes through _lose_relay (never _finish), so absence stays 0. Exceptions propagate unchanged.
     "_fin0 = b._finish",
+    # the open cycle must be the one captured at _starter: same number, same exact table, same exact reservation, still live in that table
+    "def _cyc_ok(_o):",
+    "    try:",
+    "        return bool(_o is not None and _st.get('open') is True and type(_st.get('n')) is int and _st['n'] == _o[0] "
+    "and b.collector.table is _o[1] and _st.get('res') is _o[2] and _o[1].is_live(_o[2]) is True)",
+    "    except Exception:",
+    "        return False",
     "def _fin(rec, status):",
     "    _rq['seen'] += 1",
     "    _cur = _rq['seen']",
+    "    _o = _cyc.get('o')",
     "    try:",
     "        _tok = rec.token",
     "        _ent = (b.children.get(rec.pid) is rec and _tok in b.adm.live.get(rec.uid, ()) and type(status) is int "
-    "and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0)",
+    "and status == 0 and _cyc_ok(_o))",
     "    except Exception:",
     "        _tok, _ent = None, False",
     "    if _cur > 1:",
@@ -254,7 +264,7 @@ _AUX_LINES = (
     "        raise",
     "    try:",
     "        _cn['ro'] = 1 if (_cur == 1 and _ent is True and _tok is not None and rec.token is _tok "
-    "and b.children.get(rec.pid) is None and _tok not in b.adm.live.get(rec.uid, ())) else 0",
+    "and b.children.get(rec.pid) is None and _tok not in b.adm.live.get(rec.uid, ()) and _cyc_ok(_o)) else 0",
     "    except Exception:",
     "        _cn['ro'] = 0",
     "    _snap('relay_done')",
