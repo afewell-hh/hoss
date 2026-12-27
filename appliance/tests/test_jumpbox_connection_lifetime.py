@@ -18,6 +18,7 @@ Every process has an independent alarm() lifetime, every wait has a monotonic de
 only signal ever sent is SIGKILL to a pid this test (or its guard) created and has not yet reaped.
 NOT capacity evidence: nothing here bounds task counts or speaks to D3/D5 or production readiness.
 """
+import collections
 import ctypes
 import errno
 import json
@@ -5872,9 +5873,15 @@ class SharedAdmissionOnStreamIntake(StreamIntakeThroughPoll):
                 setattr(c, k, kw.get(k, getattr(self, k)))
             return c
 
+    # Independently retained, immutable capture record (fixture-local; NOT derived from any Evidence a caller later passes in).
+    Rec = collections.namedtuple("Rec", "adm src task collector table res handle sup_pid pid start stream")
+
     def capture(self, adm, src, pid):
-        """Bind the ACTUAL active task to its source broker/collector/table/reservation/handle/budget while the descendant is observed
-        adopted by that handle's pid. None (no evidence) if anything is missing or inconsistent."""
+        """Bind the ACTUAL active task to its source broker/collector/table/reservation/handle/budget/listener while the descendant is
+        observed adopted by that handle's pid, and retain ONE immutable record. None (no evidence) if anything is missing or inconsistent,
+        or if a record was already retained (a second capture can never replace the first)."""
+        if getattr(self, "_rec", None) is not None:
+            return None
         tasks = list(adm._tasks)
         if len(tasks) != 1:
             return None
@@ -5882,37 +5889,57 @@ class SharedAdmissionOnStreamIntake(StreamIntakeThroughPoll):
         if not (task.broker is src and task.collector is src.collector and task.table is table and task.res is not None
                 and isinstance(task.sup, self.B.SupervisorHandle) and table.is_live(task.res)):
             return None
-        if src.collector.pids() != [task.sup.pid] or adm.used() != 1:
+        if src.collector.pids() != [task.sup.pid] or adm.used() != 1 or src._stream is None:
+            return None
+        if type(pid) is not int or pid <= 0 or type(task.sup.pid) is not int or task.sup.pid <= 0:
             return None
         lk = self.lookup(pid)
         if lk[0] != "live" or lk[1] != task.sup.pid:                     # adoption by exactly this handle's pid
             return None
+        self._rec = self.Rec(adm, src, task, src.collector, table, task.res, task.sup, task.sup.pid, pid, lk[2], src._stream)
+        self._moved = False
         ev = self.Evidence()
         ev.adm, ev.src, ev.task, ev.collector, ev.table = adm, src, task, src.collector, table
         ev.res, ev.handle, ev.sup_pid, ev.pid, ev.start = task.res, task.sup, task.sup.pid, pid, lk[2]
         return ev
 
+    @staticmethod
+    def _posint(v, allow_zero=False):
+        return type(v) is int and (v >= 0 if allow_zero else v > 0)
+
     def handover_ready(self, adm, src, ev, reader=None):
-        """Positive evidence only. No evidence, a wrong binding, held/pending state or an ambiguous lookup is NOT ready."""
-        if not isinstance(ev, self.Evidence) or ev.adm is not adm or ev.src is not src:
+        """Positive evidence only. Every field of `ev` must equal the independently retained capture record (identity for objects, strict
+        ints for pid/start) BEFORE any lookup. No record, no evidence, a wrong binding, held/pending state or an ambiguous lookup is NOT ready."""
+        rec = getattr(self, "_rec", None)
+        if rec is None or getattr(self, "_moved", True) or not isinstance(ev, self.Evidence):
             return False
-        t = ev.task
-        if not isinstance(t, self.B._AdmTask) or not isinstance(ev.handle, self.B.SupervisorHandle):
+        if not (self._posint(ev.pid) and self._posint(ev.sup_pid) and self._posint(ev.start, True)):
             return False
-        if not (t.broker is src and t.collector is ev.collector and ev.collector is src.collector and t.table is ev.table
-                and t.res is ev.res and t.sup is ev.handle and type(ev.sup_pid) is int and ev.handle.pid == ev.sup_pid):
+        if not (ev.adm is rec.adm and adm is rec.adm and ev.src is rec.src and src is rec.src and ev.task is rec.task
+                and ev.collector is rec.collector and ev.table is rec.table and ev.res is rec.res and ev.handle is rec.handle
+                and ev.sup_pid == rec.sup_pid and ev.pid == rec.pid and ev.start == rec.start):
+            return False
+        t = rec.task
+        if not isinstance(t, self.B._AdmTask) or not isinstance(rec.handle, self.B.SupervisorHandle) or rec.handle.pid != rec.sup_pid:
+            return False
+        if not (t.broker is src and t.collector is rec.collector and rec.collector is src.collector and t.table is rec.table
+                and t.res is rec.res and t.sup is rec.handle and src._stream is rec.stream):
+            return False
+        if t in adm._tasks or len(adm._tasks) != 0:                      # the actual task was released
             return False
         if adm.snapshot() != {"used": 0, "capacity": 1, "pending": 0, "active": 0, "cleanup": 0, "held": 0}:
             return False
-        if src.collector.pending() != 0 or src.collector.pids() != [] or src._rmap() != {} or len(adm._tasks) != 0:
+        if src.collector.pending() != 0 or src.collector.pids() != [] or src._rmap() != {}:
             return False
-        if not (ev.table.held() == 1 and ev.table.is_live(ev.res) and ev.res.poisoned is not None):   # original poisoned reservation
-            return False
-        return self.lookup(ev.pid, reader) == ("gone",)                  # the observed own descendant really disappeared
+        tb, res = rec.table, rec.res
+        if not (tb.held() == 1 and tb.is_live(res) and res.poisoned is not None and tb.failed_worker_cleanup_observed(res)):
+            return False                                                 # that exact live poisoned reservation, not poison alone
+        return self.lookup(rec.pid, reader) == ("gone",)                 # only the retained descendant pid is ever queried
 
     def handover(self, adm, src, dst, stream, starter, ev, reader=None):
-        if not self.handover_ready(adm, src, ev, reader):
+        if not self.handover_ready(adm, src, ev, reader) or stream is not self._rec.stream or dst is src:
             return False
+        self._moved = True                                               # permitted once, of the original attached listener only
         src._stream_detach()
         dst._stream_attach(stream, starter, adm)
         return True
@@ -5959,6 +5986,18 @@ class SharedAdmissionOnStreamIntake(StreamIntakeThroughPoll):
         self.assertTrue(self.pumpb(both, lambda: self.handover_ready(adm, A, ev)), "exact cleanup was never observed")
         t = self.tables["A"]
         self.assertEqual((t.held(), t.is_live(res), res.poisoned is not None), (1, True, True))   # original reservation still held
+        # 3a. changed positive pid / starttime with a synthetic ENOENT reader for ANY pid: still not ready, no listener movement,
+        #     and no pid is queried at all (strict match happens before lookup)
+        queried = []
+        def gone_any(pid): queried.append(pid); raise FileNotFoundError(2, "no such process")
+        for label, e in (("pid", ev.copy(pid=g + 1)), ("start", ev.copy(start=ev.start + 1))):
+            with self.subTest(changed=label):
+                self.assertFalse(self.handover_ready(adm, A, e, gone_any))
+                self.assertFalse(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), e, gone_any))
+                self.assert_not_moved(A, Bk, stream, fd, sockname)
+        self.assertEqual(queried, [])
+        self.assertTrue(self.handover_ready(adm, A, ev, gone_any))       # unchanged evidence is ready under the same reader
+        self.assertEqual(queried, [g])                                   # only the retained descendant was queried
         # 3b. otherwise-ready evidence with an ambiguous lookup, or a wrong binding, still prohibits the transfer (nothing detached/attached)
         def eperm(pid): raise PermissionError(13, "denied")
         def eio(pid): raise OSError(5, "io")
@@ -5975,7 +6014,10 @@ class SharedAdmissionOnStreamIntake(StreamIntakeThroughPoll):
                          ("wrong-res", ev.copy(res=object())), ("wrong-table", ev.copy(table=self.tables["B"])),
                          ("wrong-collector", ev.copy(collector=Bk.collector)), ("wrong-src", ev.copy(src=Bk)),
                          ("wrong-budget", ev.copy(adm=other)), ("wrong-task", ev.copy(task=object())),
-                         ("no-pid", ev.copy(pid=None)), ("bad-pid", ev.copy(pid=-1)), ("bool-sup", ev.copy(sup_pid=True))):
+                         ("no-pid", ev.copy(pid=None)), ("bad-pid", ev.copy(pid=-1)), ("bool-sup", ev.copy(sup_pid=True)),
+                         ("other-pid", ev.copy(pid=g + 1)), ("other-start", ev.copy(start=ev.start + 1)),
+                         ("bool-pid", ev.copy(pid=True)), ("float-start", ev.copy(start=float(ev.start))),
+                         ("other-sup-pid", ev.copy(sup_pid=sup + 1))):
             with self.subTest(binding=label):
                 self.assertFalse(self.handover_ready(adm, A, e))
                 self.assertFalse(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), e))
@@ -5983,7 +6025,9 @@ class SharedAdmissionOnStreamIntake(StreamIntakeThroughPoll):
         # 4. move the SAME listener: detach A, then attach it to B with the same budget; no rebind, no listener restart
         self.assertTrue(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), ev))
         self.assertEqual((A._stream, Bk._stream is stream, stream.fileno(), stream.getsockname(), os.path.exists(addr)), (None, True, fd, sockname, True))
-        self.assertEqual(stream.gettimeout(), 0.0)                       # B's intake owns the non-blocking mode now
+        self.assertFalse(self.handover(adm, Bk, A, stream, self.starter_for("A", adm), ev))   # once only: no second move
+        self.assertEqual((A._stream, Bk._stream is stream), (None, True))
+        self.assertEqual(stream.gettimeout(), 0.0)                      # B's intake owns the non-blocking mode now
         # 5. the next independent client reaches B through the same endpoint; A can never accept it
         c3 = self.cli("A")
         ln3 = Lines(c3.fileno())
