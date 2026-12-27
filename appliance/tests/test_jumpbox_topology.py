@@ -135,8 +135,11 @@ class Posture(unittest.TestCase):
         end = inst.index("\n}\n", inst.index("stage_per_identity_layout() {")) + 3
         outside = inst[:inst.index("SJB_NAMES=(")] + inst[end:]                    # everything except the inert definition block
         for needle in ("hoss-topology", "backend.yaml.tmpl", "topology.yaml", "SJB_", "sjb_refuse"):
-            self.assertNotIn(needle, outside, needle)        # ...and the DEFAULT assembled output (actual live Ignition for default params) carries no topology/jumpbox payload
+            self.assertNotIn(needle, outside, needle)
+        # ...and the DEFAULT assembled output (actual live Ignition for default params) carries no topology/jumpbox payload
+        import copy
         import json
+        from urllib.parse import unquote_to_bytes
         from hossfab import payload
         trust = payload.trust_bytes([("k3s-binary", "hoss/artifacts/k3s", "0" * 64)], {"state_min_gib": 40})
         ign = json.loads(payload.live_ignition(trust))
@@ -146,8 +149,17 @@ class Posture(unittest.TestCase):
         self.assertNotIn("jumpbox", params)
         self.assertNotIn("jumpbox_layout", params)
         self.assertEqual([a["name"] for a in json.loads(trust)["artifacts"]], ["k3s-binary"])
+        # The default Ignition legitimately carries hoss-install.sh itself as a data URI (already checked above: the installer names the
+        # assets only inside its inert definition). Verify both embedded files byte-for-byte, then search everything ELSE.
+        installer_entry, trust_entry = ign["storage"]["files"]
+        for entry, expected in ((installer_entry, inst.encode()), (trust_entry, trust)):
+            uri = entry["contents"]["source"]
+            self.assertTrue(uri.startswith("data:,"), entry["path"])
+            self.assertEqual(unquote_to_bytes(uri[6:]), expected, entry["path"])
+        rest = copy.deepcopy(ign)
+        rest["storage"]["files"][0]["contents"]["source"] = ""     # ONLY the verified installer source is excluded
         for needle in ("hoss-topology", "backend.yaml.tmpl", "topology.yaml"):
-            self.assertNotIn(needle, json.dumps(ign), needle)
+            self.assertNotIn(needle, json.dumps(rest), needle)
 
 
 FAKE = r'''#!/bin/bash
