@@ -54,10 +54,11 @@ on:
         default: false
         type: boolean
       build_jumpbox_image:
-        description: Build an unpublished jumpbox image tar from verified immutable inputs
+        description: Build the unpublished image (true) or also check persistence in isolated Flatcar (state)
         required: false
-        default: false
-        type: boolean
+        default: 'false'
+        type: choice
+        options: ['false', 'true', state]
       real_flatcar_preflight:
         description: Verify and scan the pinned real Flatcar disk image and complete base ISO
         required: false
@@ -911,9 +912,9 @@ jobs:
   jumpbox-image:
     name: unpublished jumpbox image
     needs: appliance-tests
-    if: github.event_name == 'workflow_dispatch' && inputs.build_jumpbox_image
+    if: github.event_name == 'workflow_dispatch' && (inputs.build_jumpbox_image == 'true' || inputs.build_jumpbox_image == 'state')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - name: Checkout exact source ref
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -1035,6 +1036,46 @@ jobs:
           assert metadata['source_sha'] == owned['source_sha'] == os.environ['GITHUB_SHA']
           (root / "build-manifest.json").write_text(json.dumps(metadata, indent=2) + "\n")
           print(json.dumps(metadata, sort_keys=True))
+          PY
+      - name: Rehearse mounted state on a disposable offline Flatcar guest
+        if: inputs.build_jumpbox_image == 'state'
+        timeout-minutes: 18
+        env:
+          PYTHONPATH: ${{ github.workspace }}/appliance
+        run: |
+          set -Eeuo pipefail
+          test "$(id -u)" -ne 0
+          test -c /dev/kvm
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends acl qemu-system-x86 xorriso python3-yaml gnupg
+          if ! test -r /dev/kvm || ! test -w /dev/kvm; then
+            acl=$(getfacl -p /dev/kvm)
+            trap 'printf "%s\n" "$acl" | sudo setfacl --restore=-' EXIT
+            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          fi
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys, tempfile
+          from hossfab import artifacts, config
+
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          out = root / "hoss-jumpbox-output"
+          manifest = json.loads((out / "build-manifest.json").read_text())
+          assert manifest["source_sha"] == os.environ["GITHUB_SHA"]
+          archive = out / "hoss-jumpbox-image.tar"
+          assert artifacts.sha256_file(archive) == manifest["artifact_sha256"]
+          doc, _, _ = config.check("appliance/examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml", sys.stderr)
+          name = "flatcar-live-iso"
+          base = next(a for a in doc["artifacts"] if a["name"] == name)
+          with tempfile.TemporaryDirectory(dir=root, prefix="hoss-state-") as tmp:
+              pins = {"build": {"cache_dir": "cache", "offline": False}, "artifacts": [base]}
+              iso = artifacts.resolve(pins, tmp)[name]
+              assert iso["signature_verified"] and iso["sha256"] == base["sha256"]
+              print(json.dumps({"source": manifest["source_sha"], "iso": iso["sha256"],
+                                "archive": manifest["artifact_sha256"]}), flush=True)
+              subprocess.run([sys.executable, "appliance/scripts/qemu_state_rehearsal.py",
+                              "--iso", iso["path"], "--archive", str(archive),
+                              "--sha256", manifest["artifact_sha256"], "--out", str(out / "state-evidence")],
+                             check=True, env=dict(os.environ, TMPDIR=tmp))
           PY
       - name: Remove owned build resources and verify absence
         if: always()
