@@ -2,6 +2,7 @@
 host/hoss-topology against a fake kubectl (state in files). Fixture-level only: NOT k3s, NOT Flatcar, NOT installed (written unrun by the agent)."""
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -27,6 +28,82 @@ def load(path, **sub):
     for k, v in sub.items():
         t = t.replace(k, v)
     return [d for d in yaml.safe_load_all(t) if d]
+
+
+STAGE_FN, COMPOSE_FN = "stage_per_identity_layout", "compose_per_identity_node_config"
+ALLOWED_STAGE_CALL = re.compile(r'^\s*stage_per_identity_layout "\$1" "\$2" "\$PIC_LAYOUT"\s*$')
+
+
+def containment_problems(inst):
+    """Strict containment of the inert private composition. Comment-only lines are ignored; everything else is code.
+    Required: exactly ONE use of stage_per_identity_layout outside its own definition, located inside the body of the composer's
+    definition and of the exact expected form; NO invocation of the composer anywhere (inside or outside the definitions)."""
+    lines = inst.splitlines()
+
+    def block(name):
+        start = next((i for i, l in enumerate(lines) if l.startswith(name + "() {")), None)
+        if start is None:
+            return None
+        end = next((i for i in range(start + 1, len(lines)) if lines[i] == "}"), None)
+        return (start, end) if end is not None else None
+    stage, comp = block(STAGE_FN), block(COMPOSE_FN)
+    problems = []
+    if stage is None:
+        problems.append("stage definition missing")
+    if comp is None:
+        problems.append("composer definition missing")
+    if problems:
+        return problems
+    code = [(i, l) for i, l in enumerate(lines) if not l.lstrip().startswith("#")]
+    uses = [(i, l) for i, l in code if STAGE_FN in l and i != stage[0]]
+    if len(uses) != 1:
+        problems.append(f"expected exactly one staging use, found {len(uses)}")
+    for i, l in uses:
+        if not (comp[0] < i < comp[1]):
+            problems.append("staging use outside the composer definition")
+        if not ALLOWED_STAGE_CALL.match(l):
+            problems.append("staging use is not the expected call form")
+    for i, l in code:
+        if COMPOSE_FN in l and i != comp[0]:
+            problems.append("composer is invoked or referenced")
+    return problems
+
+
+class ComposerContainment(unittest.TestCase):
+    """The containment check accepts the real installer and rejects moved/extra staging calls and any composer activation."""
+
+    def setUp(self):
+        self.inst = open(os.path.join(ROOT, "installer/hoss-install.sh")).read()
+        self.call = 'stage_per_identity_layout "$1" "$2" "$PIC_LAYOUT"\n'
+
+    def test_real_installer_is_contained(self):
+        self.assertIn(self.call, self.inst)
+        self.assertEqual(containment_problems(self.inst), [])
+
+    def test_extra_staging_call_rejected(self):
+        self.assertNotEqual(containment_problems(self.inst + '\nstage_per_identity_layout a b c\n'), [])
+        extra = self.inst.replace(self.call, self.call + "  " + self.call, 1)
+        self.assertNotEqual(containment_problems(extra), [])
+
+    def test_moved_staging_call_rejected(self):
+        moved = self.inst.replace("  " + self.call, "", 1) + "\n" + self.call
+        self.assertNotEqual(containment_problems(moved), [])
+        before = self.inst.replace("  " + self.call, "", 1).replace("PIC_OUT=\"\"; PIC_LAYOUT", self.call + 'PIC_OUT=""; PIC_LAYOUT', 1)
+        self.assertNotEqual(containment_problems(before), [])
+
+    def test_missing_or_altered_staging_call_rejected(self):
+        self.assertNotEqual(containment_problems(self.inst.replace("  " + self.call, "", 1)), [])
+        self.assertNotEqual(containment_problems(self.inst.replace(self.call, 'stage_per_identity_layout "$1" "$2" /tmp/x\n', 1)), [])
+
+    def test_composer_activation_rejected(self):
+        self.assertNotEqual(containment_problems(self.inst + "\ncompose_per_identity_node_config a b c d e f g h i j k\n"), [])
+        inner = self.inst.replace(self.call, self.call + "  compose_per_identity_node_config\n", 1)
+        self.assertNotEqual(containment_problems(inner), [])
+        wrapped = self.inst + "\nif true; then compose_per_identity_node_config; fi\n"
+        self.assertNotEqual(containment_problems(wrapped), [])
+
+    def test_comments_do_not_count(self):
+        self.assertEqual(containment_problems(self.inst + "\n# compose_per_identity_node_config x; stage_per_identity_layout y\n"), [])
 
 
 class Posture(unittest.TestCase):
@@ -129,9 +206,7 @@ class Posture(unittest.TestCase):
             self.assertNotIn(needle, txt, needle)
         # installer: the inert staging function may NAME the assets inside its definition, but nothing may call it or install anything
         inst = open(os.path.join(ROOT, "installer/hoss-install.sh")).read()
-        calls = [l for l in inst.splitlines() if "stage_per_identity_layout" in l and not l.lstrip().startswith("#")
-                 and "stage_per_identity_layout() {" not in l]
-        self.assertEqual(calls, [])
+        self.assertEqual(containment_problems(inst), [])
         end = inst.index("\n}\n", inst.index("stage_per_identity_layout() {")) + 3
         outside = inst[:inst.index("SJB_NAMES=(")] + inst[end:]                    # everything except the inert definition block
         for needle in ("hoss-topology", "backend.yaml.tmpl", "topology.yaml", "SJB_", "sjb_refuse"):
