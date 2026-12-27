@@ -55,6 +55,7 @@ def tx_lines(run_id, lt_path=LT_PATH, sig_path=SIG_PATH, owner_uid=0):
     """Fixture-only lines appended (before the attach call) to the existing instrumented AUX replacement. They only add a once-only collector/table
     transition performed between polls; every other behaviour of the inetd diagnostic instrumentation is untouched."""
     return (
+        # the stream is attached BEFORE this block (see lifetimes_edits), so _ident() never sees an unattached stream
         "_LT_PATH, _SIG_PATH, _SIG_EXP, _SIG_UID = %r, %r, %r, %d" % (lt_path, sig_path, signal_bytes(run_id), owner_uid),
         "_lt_fd = os.open(_LT_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)   # DIAGNOSTIC (root, fixture only)",
         "_tx = {'done': False, 'bad': os.path.lexists(_SIG_PATH)}   # a signal that exists before the first start is never honoured",
@@ -95,8 +96,9 @@ def tx_lines(run_id, lt_path=LT_PATH, sig_path=SIG_PATH, owner_uid=0):
         "        _z = _ob.snapshot()",
         "        _ready = (_cyc_ok(_o) and _t is b.collector.table and _r is _st.get('res') and _t.held() == 1 and _t.is_live(_r) is True "
         "and _t.failed_worker_cleanup_observed(_r) is True and _r.poisoned is not None and _r.outcome == 'worker_failed' and _r.cleanup == 'clean' "
-        "and _cn.get('fc') == 1 and _cn.get('ro') == 1 and _cn.get('ra') == 1 and _cn.get('oc') == 1 and _cn.get('oz') == 1 and _cn.get('eof') == 1 "
-        "and _cn.get('sx') == 'worker_failed' and _adm['cnt'] == 1 and _adm['amb'] is False and _qz() == 1 and _ob.used() == 0 and _sk(_z) "
+        "and _cn.get('fc') == 1 and _cn.get('tr') == 1 and _cn.get('trc') == 1 and _cn.get('eof') == 0 and _cn.get('lost') == 0 "
+        "and _cn.get('ro') == 1 and _cn.get('ra') == 1 and _cn.get('oc') == 1 and _cn.get('oz') == 1 "
+        "and _cn.get('sx') == 'worker_failed' and _cn.get('ex') == 'nonzero' and _cn.get('pz') == 'abnormal_exit' and _adm['cnt'] == 1 and _adm['amb'] is False and _qz() == 1 and _ob.used() == 0 and _sk(_z) "
         "and _z['used'] == 0 and _z['pending'] == 0 and _z['active'] == 0 and _z['cleanup'] == 0 and _z['held'] == 0 "
         "and b.collector.pending() == 0 and b.collector.pids() == [] and _ident() == _id0)",
         "        if _ready is not True:",
@@ -131,7 +133,8 @@ def lifetimes_edits(run_id, **kw):
     lines = list(I._AUX_LINES)
     attach = lines.pop()
     assert attach.startswith("b._candidate_stream_attach_inet(")
-    rep = ("\n" + " " * 8).join(lines + list(tx_lines(run_id, **kw)) + [attach])
+    # attach exactly once, FIRST: tx_lines captures the endpoint identity (b._stream.fileno()) and so needs the attached stream
+    rep = ("\n" + " " * 8).join(lines + [attach] + list(tx_lines(run_id, **kw)))
     return [(I.ANCHOR_AUX, rep), (I.ANCHOR_WS, I.WS_REPLACEMENT), (I.ANCHOR_RUN, I.RUN_REPLACEMENT)]
 
 
@@ -277,8 +280,10 @@ def collected(v):
         return False
     if v["held"] == 0:
         return v["pending"] == 0 and v["ex"] == "zero" and v["trc"] is True and v["pz"] == "none"
-    return (v["held"] == 1 and v["pending"] == 0 and v["fc"] is True and v["ro"] is True and v["ra"] is True and v["oc"] is True
-            and v["oz"] is True and v["sx"] == "worker_failed" and v["eof"] is True)
+    # production shape: a complete terminal report (tr, trc) is delivered at EOF; channel_eof fires ONLY for a MISSING frame, so eof must be False
+    return (v["held"] == 1 and v["pending"] == 0 and v["fc"] is True and v["tr"] is True and v["trc"] is True and v["eof"] is False
+            and v["ro"] is True and v["ra"] is True and v["oc"] is True and v["oz"] is True and v["sx"] == "worker_failed"
+            and v["ex"] == "nonzero" and v["pz"] == "abnormal_exit")
 
 
 # ----------------------------------------------------------------------------------------------------------- the experiment

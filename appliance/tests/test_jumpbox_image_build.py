@@ -1,6 +1,7 @@
 """#83 packaging: build-image.sh builds BOTH production images into ONE archive. Deterministic command/context/tag/archive selection with a
 PATH-shimmed `docker` that records its arguments and the build-context file lists. This is NOT build or runtime proof (no real Docker)."""
 import hashlib
+import json
 import os
 import pathlib
 import shutil
@@ -2684,7 +2685,9 @@ class TwoLifetimesFixtureLogic(unittest.TestCase):
             self.addCleanup(s.close)
         b.collector = Col(tab)
         b.poll = lambda timeout=0.1: None
-        cn = {"fc": 1, "ro": 1, "ra": 1, "oc": 1, "oz": 1, "eof": 1, "sx": "worker_failed", "qz": 1}
+        # production-shaped: terminal_report delivered a complete clean frame at EOF; channel_eof (eof=1) means the frame was MISSING
+        cn = {"fc": 1, "ro": 1, "ra": 1, "oc": 1, "oz": 1, "tr": 1, "trc": 1, "eof": 0, "lost": 0, "ex": "nonzero", "pz": "abnormal_exit",
+              "sx": "worker_failed", "qz": 1}
         st = {"n": 1, "open": True, "res": res}
         cyc = {"o": (1, tab, res)}
         adm = {"cnt": 1, "amb": False}
@@ -2696,12 +2699,67 @@ class TwoLifetimesFixtureLogic(unittest.TestCase):
         src = ("def main(b, _st, _cyc, _cn, _adm, _ob, _qz, _sk, _cyc_ok, _tr, _eof, _ex, _lost):\n    _tb = None\n"
                "    _tr0 = _eof0 = _ex0 = _lost0 = None\n    "
                + "\n    ".join(T.tx_lines("lifetimes-abcdef12", lt_path=ltp, sig_path=sig, owner_uid=os.getuid()))
-               + "\n    return {'tb': lambda: _tb, 'ob': _ob}\n")
+               + "\n    return {'tb': lambda: _tb, 'ob': _ob, 'lt_fd': _lt_fd}\n")
         g = {"os": os, "json": json, "stat": __import__("stat"), "ConnectionReservations": B.ConnectionReservations,
              "SupervisorCollector": B.SupervisorCollector}
         exec(compile(src, "tx", "exec"), g)
         out = g["main"](b, st, cyc, cn, adm, b._stream_adm, over.get("qz", lambda: 1), lambda s: True, over.get("cyc_ok", lambda o: True), *cbs)
+
+        def _close_lt(fd=out["lt_fd"]):          # the injected diagnostic descriptor must not leak out of the test
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.addCleanup(_close_lt)
         return dict(b=b, st=st, cn=cn, tab=tab, res=res, cbs=cbs, sig=sig, lt=ltp, B=B, out=out, T=T)
+
+    def sock(self):
+        import socket as sk
+        s = sk.socket()
+        self.addCleanup(s.close)
+        return s
+
+    def test_generated_edit_attaches_before_identity_capture(self):
+        """The generated AUX replacement must attach the stream ONCE, before the transition block captures _ident()/ready; run the real
+        generated ordering against an initially unattached stream (b._stream None until the attach line runs)."""
+        T = self.rt()
+        lines = T.lifetimes_edits("lifetimes-abcdef12")[0][1].split("\n")
+        idx = [i for i, l in enumerate(lines) if "b._candidate_stream_attach_inet(" in l]
+        self.assertEqual(len(idx), 1)
+        self.assertLess(idx[0], next(i for i, l in enumerate(lines) if l.strip() == "_id0 = _ident()"))
+        self.assertLess(idx[0], next(i for i, l in enumerate(lines) if "'event': 'ready'" in l))
+        # execute: attach line + tx block, with a fake b whose _stream is None until attach is called
+        import socket as sk
+        tmp = tempfile.mkdtemp(prefix="hossjb-lt-ord-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        class Adm:
+            def used(self): return 0
+            def snapshot(self): return {}
+
+        class Bk:
+            _stream = None
+            sel = listener = adm = _stream_adm = _stream_starter = object()
+            def poll(self, timeout=0.1): pass
+            def _candidate_stream_attach_inet(self, lsn, starter, ob):
+                self._stream = lsn
+        b = Bk()
+        b.listener = sk.socket()
+        self.addCleanup(b.listener.close)
+        lsn = sk.socket()
+        lsn.bind(("127.0.0.1", 0))
+        self.addCleanup(lsn.close)
+        txl = [l for l in lines if l.strip()]
+        src = ("def main(b, _lsn, _starter, _ob, _st, _cyc, _cn, _adm, _qz, _sk, _cyc_ok, _tr, _eof, _ex, _lost):\n    _tb = None\n"
+               "    _tr0 = _eof0 = _ex0 = _lost0 = None\n    " + "\n    ".join(txl[txl.index(lines[idx[0]]):]) + "\n    return _lt_fd\n")
+        # the attach line precedes the tx lines in the generated text, so the extracted tail starts with the attach
+        g = {"os": os, "json": json, "stat": stat, "ConnectionReservations": object, "SupervisorCollector": object}
+        T_lt = os.path.join(tmp, "lt")
+        src = src.replace("'/run/hoss/lifetimes-evidence'", repr(T_lt)).replace('"/run/hoss/lifetimes-evidence"', repr(T_lt))
+        exec(compile(src, "ord", "exec"), g)
+        fd = g["main"](b, lsn, object(), Adm(), {}, {}, {}, {}, lambda: 1, lambda s: True, lambda o: True, None, None, None, None)
+        self.addCleanup(os.close, fd)
+        self.assertIs(b._stream, lsn)                        # attached before _ident() dereferenced b._stream.fileno()
 
     def sig_write(self, e, data=None, mode=0o600):
         T = e["T"]
@@ -2765,11 +2823,15 @@ class TwoLifetimesFixtureLogic(unittest.TestCase):
     def test_not_ready_evidence_blocks_the_transition(self):
         T = self.rt()
         for label, mut in (("fc", lambda e: e["cn"].update(fc=0)), ("ro", lambda e: e["cn"].update(ro=0)), ("ra", lambda e: e["cn"].update(ra=0)),
-                           ("oz", lambda e: e["cn"].update(oz=0)), ("eof", lambda e: e["cn"].update(eof=0)),
-                           ("sx", lambda e: e["cn"].update(sx="ok")), ("not-failed", lambda e: setattr(e["res"], "outcome", "clean")),
+                           ("oz", lambda e: e["cn"].update(oz=0)), ("eof-missing-frame", lambda e: e["cn"].update(eof=1)),
+                           ("no-report", lambda e: e["cn"].update(tr=0)), ("invalid-report", lambda e: e["cn"].update(trc=0)),
+                           ("lost", lambda e: e["cn"].update(lost=1)), ("ex-zero", lambda e: e["cn"].update(ex="zero")),
+                           ("ex-signaled", lambda e: e["cn"].update(ex="signaled")), ("pz-none", lambda e: e["cn"].update(pz="none")),
+                           ("pz-bad-report", lambda e: e["cn"].update(pz="bad_report")),
+                           ("sx", lambda e: e["cn"].update(sx="ok")), ("sx-signaled", lambda e: e["cn"].update(sx="worker_signaled")), ("not-failed", lambda e: setattr(e["res"], "outcome", "clean")),
                            ("not-poisoned", lambda e: setattr(e["res"], "poisoned", None)), ("held0", lambda e: setattr(e["tab"], "h", 0)),
                            ("open", lambda e: e["st"].update(open=False)), ("second-cycle", lambda e: e["st"].update(n=2)),
-                           ("endpoint", lambda e: setattr(e["b"], "_stream", __import__("socket").socket()))):
+                           ("endpoint", lambda e: setattr(e["b"], "_stream", self.sock()))):
             with self.subTest(label):
                 e = self.tx_env(T)
                 old = e["b"].collector
@@ -2863,9 +2925,10 @@ class TwoLifetimesFixtureLogic(unittest.TestCase):
         self.assertEqual(T.classify_client(0, b"op2 extra\n", b"", b"op2"), "unexpected_output")
         self.assertNotEqual(T.classify_client(255, b"", b"x", b"op2"), "ok")
         base = {"held": 1, "pending": 0, "ex": "nonzero", "sx": "worker_failed", "pz": "abnormal_exit", "worker": "exit255", "fc": True, "ro": True,
-                "ra": True, "oc": True, "oz": True, "qz": True, "tr": True, "trc": True, "eof": True}
+                "ra": True, "oc": True, "oz": True, "qz": True, "tr": True, "trc": True, "eof": False}
         self.assertTrue(T.collected(base))
-        for k, v in (("fc", False), ("oz", False), ("ra", False), ("eof", False), ("sx", "ok"), ("pending", 1)):
+        for k, v in (("fc", False), ("oz", False), ("ra", False), ("eof", True), ("tr", False), ("trc", False), ("sx", "ok"),
+                     ("sx", "worker_signaled"), ("ex", "zero"), ("ex", "signaled"), ("pz", "none"), ("pz", "bad_report"), ("pending", 1)):
             with self.subTest(k=k):
                 self.assertFalse(T.collected(dict(base, **{k: v})))
         self.assertFalse(T.collected(None))
