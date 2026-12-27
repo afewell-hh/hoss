@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#83 STANDALONE, EXPLICIT diagnostic (never called by the product, the installer, CI wiring or any other script):
+"""#83 STANDALONE, EXPLICIT diagnostic (manual state dispatch only in CI, never called by the product or installer):
 
     qemu_state_rehearsal.py --iso FLATCAR_LIVE.iso --archive hoss-jumpbox-image.tar --sha256 ARCHIVE_SHA256 [--out NEW_DIR]
 

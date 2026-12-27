@@ -1770,16 +1770,33 @@ class StateRehearsalTests(unittest.TestCase):
                 self.assertFalse(os.path.exists(p))
 
     # --- standalone: not reachable from the product ---
-    def test_not_referenced_by_product_or_workflows(self):
+    def test_only_manual_state_dispatch_references_diagnostic(self):
+        import yaml
+        from pathlib import Path
+
         root = os.path.dirname(os.path.dirname(HERE))
+        workflow = Path(root, ".github/workflows/appliance-ci.yml")
+        text = workflow.read_text()
+        self.assertEqual(text.count("qemu_state_rehearsal"), 1)
+        doc = yaml.safe_load(text)
+        # PyYAML also recognizes the unquoted Actions key "on" as a boolean.
+        inputs = doc.get("on", doc.get(True))["workflow_dispatch"]["inputs"]
+        choice = inputs["build_jumpbox_image"]
+        self.assertEqual(choice["default"], "false")
+        self.assertEqual(choice["options"], ["false", "true", "state"])
+        job = doc["jobs"]["jumpbox-image"]
+        self.assertEqual(job["needs"], "appliance-tests")
+        self.assertEqual(job["if"], "github.event_name == 'workflow_dispatch' && "
+                         "(inputs.build_jumpbox_image == 'true' || inputs.build_jumpbox_image == 'state')")
+        calls = [step for step in job["steps"] if "appliance/scripts/qemu_state_rehearsal.py" in step.get("run", "")]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["if"], "inputs.build_jumpbox_image == 'state'")
         for rel in ("appliance/Makefile", "appliance/installer/hoss-install.sh", "appliance/hossfab", "appliance/jumpbox", ".github"):
             p = os.path.join(root, rel)
             files = [p] if os.path.isfile(p) else [os.path.join(b, f) for b, _, fs in os.walk(p) for f in fs]
             for f in files:
-                try:
-                    self.assertNotIn("qemu_state_rehearsal", open(f, errors="ignore").read(), f)
-                except IsADirectoryError:
-                    pass
+                if Path(f) != workflow:
+                    self.assertNotIn("qemu_state_rehearsal", Path(f).read_text(errors="ignore"), f)
 
 
 if __name__ == "__main__":
