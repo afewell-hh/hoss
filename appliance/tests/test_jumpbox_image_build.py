@@ -2379,11 +2379,119 @@ class InetdFixtureLogic(unittest.TestCase):
         budget.s.update(used=2)
         self.assertEqual(ns["_oc"](), 0)
 
+    @staticmethod
+    def _collect_refs(code):
+        """AST scan: every Name/Attribute/string/keyword mentioning a manual collection (collect, _stream_collect, ...). `collector` is fine."""
+        import ast
+        bad = []
+        for n in ast.walk(ast.parse(code)):
+            ident = n.id if isinstance(n, ast.Name) else n.attr if isinstance(n, ast.Attribute) else n.value if isinstance(n, ast.Constant) \
+                and isinstance(n.value, str) else n.name if isinstance(n, (ast.FunctionDef, ast.alias)) else None
+            if isinstance(ident, str) and (ident in ("collect", "_stream_collect") or ident.endswith("_collect") or ident.startswith("collect_")):
+                bad.append(ident)
+        return bad
+
+    def test_collect_scan_allows_the_collector_read_and_rejects_manual_collection(self):
+        I = self.rt()
+        s = "\n".join(I._AUX_LINES)
+        p = s[s.index("def _poll(timeout=0.1):"):s.index("b.poll = _poll")]
+        self.assertEqual(self._collect_refs(p), [])
+        self.assertIn("b.collector.table.held()", p)
+        for label, ins in (("method", "    b.collector.collect()\n"), ("stream", "    _stream_collect(b)\n"), ("attr", "    b._stream_collect()\n"),
+                           ("alias", "    _c = b.collect\n"), ("getattr", "    getattr(b, 'collect')()\n"), ("table", "    b.collector.table.collect(1)\n")):
+            with self.subTest(label):
+                mutated = p.replace("    _poll0(timeout)\n", "    _poll0(timeout)\n" + ins, 1)
+                self.assertNotEqual(mutated, p)
+                self.assertNotEqual(self._collect_refs(mutated), [])
+        w = s[s.index("_BK = ("):s.index("def _qz():")]
+        self.assertEqual(self._collect_refs(w), [])
+        self.assertNotEqual(self._collect_refs(w + "def _x():\n    b.collector.collect()\n"), [])
+
+    def test_oz_requires_exact_starter_time_identities_and_public_snapshot_shape(self):
+        import types
+        zero = dict(used=0, capacity=1, pending=0, active=0, cleanup=0, held=0)
+
+        def started():
+            I, B, b, ns, path, budget, state = self._oa_env()
+            self.assertEqual(self._oa_start(ns), 1)
+            budget.s.update(used=0, pending=0)
+            return I, B, b, ns, path, budget, state
+        # sanity: the clean case still emits oz=1
+        I, B, b, ns, path, budget, state = started()
+        b.poll()
+        self.assertEqual(self._last(I, path)[2]["oz"], 1)
+        # the SAME unrelated budget substituted into both the observer global and the broker
+        I, B, b, ns, path, budget, state = started()
+        other = types.SimpleNamespace(calls=[], snapshot=lambda: dict(zero))
+        ns["_ob"] = other
+        b._stream_adm = other
+        b.poll()
+        self.assertEqual(self._last(I, path)[2]["oz"], 0)
+        # snapshot() detaches the broker's budget while returning zero
+        I, B, b, ns, path, budget, state = started()
+
+        def snap_detach():
+            b._stream_adm = None
+            return dict(zero)
+        budget.snapshot = snap_detach
+        b.poll()
+        self.assertEqual(self._last(I, path)[2]["oz"], 0)
+        # snapshot() swaps the observer global to an unrelated object while returning zero
+        I, B, b, ns, path, budget, state = started()
+
+        def snap_swap():
+            ns["_ob"] = types.SimpleNamespace(snapshot=lambda: dict(zero))
+            return dict(zero)
+        budget.snapshot = snap_swap
+        b.poll()
+        self.assertEqual(self._last(I, path)[2]["oz"], 0)
+        # unexpected extra key, missing key, subclass dict and bool value are all refused
+        for label, snap in (("extra", dict(zero, x=0)), ("missing", {k: v for k, v in zero.items() if k != "held"}),
+                            ("bool", dict(zero, used=False)), ("subclass", type("D", (dict,), {})(zero))):
+            with self.subTest(label):
+                I, B, b, ns, path, budget, state = started()
+                budget.snapshot = lambda snap=snap: snap
+                b.poll()
+                self.assertEqual(self._last(I, path)[2]["oz"], 0)
+        # the same applies to oc at starter time: extra key or an identity swap during snapshot yields oc=0
+        I, B, b, ns, path, budget, state = self._oa_env()
+        real = budget.snapshot
+        budget.snapshot = lambda: dict(real(), x=1)
+        self.assertEqual(self._oa_start(ns), 0)
+        I, B, b, ns, path, budget, state = self._oa_env()
+
+        def swap():
+            b._stream_adm = object()
+            return dict(budget.s)
+        budget.snapshot = swap
+        self.assertEqual(self._oa_start(ns), 0)
+        I, B, b, ns, path, budget, state = self._oa_env()
+
+        def swap_ob():
+            ns["_ob"] = types.SimpleNamespace(snapshot=lambda: dict(budget.s))
+            return dict(budget.s)
+        budget.snapshot = swap_ob
+        self.assertEqual(self._oa_start(ns), 0)
+
+    def test_retained_identities_reset_on_new_cycle_and_never_emitted(self):
+        I, B, b, ns, path, budget, state = self._oa_env()
+        self.assertEqual(self._oa_start(ns), 1)
+        self.assertIs(ns["_obs"]["bud"], budget)
+        self.assertIs(ns["_obs"]["br"], b)
+        self.assertIs(ns["_obs"]["o"], ns["_cyc"]["o"])
+        budget.s.update(used=2)                                                  # next cycle's oc fails: nothing may be retained from the last
+        self.assertEqual(self._oa_start(ns), 0)
+        self.assertEqual((ns["_obs"]["one"], ns["_obs"]["bud"], ns["_obs"]["br"], ns["_obs"]["o"]), (False, None, None, None))
+        self.assertEqual(set(self._last(I, path)[2]), I.DIAG_KEYS)               # retained objects never appear in the record
+        self.assertNotIn("bud", I.DIAG_KEYS)
+
     def test_oc_oz_observer_never_collects_or_changes_state(self):
         I = self.rt()
         s = "\n".join(I._AUX_LINES)
         w = s[s.index("_BK = ("):s.index("def _qz():")]
-        self.assertEqual(w.count("_ob.snapshot()"), 2)
+        self.assertEqual(w.count(".snapshot()"), 2)                              # one read at start, one at the poll; nothing else is called on the budget
+        self.assertEqual(self._collect_refs(w), [])                              # AST: no collect/_stream_collect call, alias or string mention
+        self.assertEqual(w.count("b.collector.table.held()"), 0)                 # (the observer reads the captured table, not the collector)
         for forbidden in (".collect(", ".admit(", ".used(", "_tasks", "_busy", "state =", ".state", "waitpid", "os.kill", "killpg", "sleep",
                           "close(", "release(", "pop(", "del ", "setattr", "_complete", "_stream_collect", "children[", "poison", "retire"):
             self.assertNotIn(forbidden, w, forbidden)
@@ -2391,7 +2499,8 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(p.count("_poll0(timeout)"), 1)
         self.assertLess(p.index("_cn['oz'] = 0"), p.index("_poll0(timeout)"))
         self.assertLess(p.index("_poll0(timeout)"), p.index("_cn['oz'] = _oz()"))
-        self.assertNotIn("collect", p)
+        self.assertEqual(self._collect_refs(p), [])                              # the wrapper may READ b.collector.table.held() but never collect
+        self.assertIn("b.collector.table.held()", p)
         self.assertEqual(s.count("SharedAdmission(1)"), 1)
         self.assertEqual(s.count("b._candidate_stream_attach_inet(_lsn, _starter, _ob)"), 1)
         self.assertEqual(s.count("b._candidate_stream_attach_inet("), 1)        # one attach, no second start path or retry
