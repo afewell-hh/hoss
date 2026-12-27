@@ -2559,5 +2559,336 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual((ns["_cn"]["oc"], ns["_cn"]["oz"]), (0, 0))
 
 
+class TwoLifetimesFixtureLogic(unittest.TestCase):
+    """Docker-free guards of the opt-in two-lifetime experiment (test_jumpbox_two_lifetimes_runtime). The runtime module is imported LOCALLY so its
+    opt-in class is never collected here. Fixture-level only: no Docker, no SSH, no sshd. The transition lines are executed against fakes of
+    the broker/table state; this is NOT runtime evidence."""
+
+    @staticmethod
+    def rt():
+        import test_jumpbox_two_lifetimes_runtime as T
+        return T
+
+    @staticmethod
+    def starter(n, held=1, pending=0):
+        return {"v": 1, "event": "starter", "n": n, "held": held, "pending": pending}
+
+    @staticmethod
+    def released(n, held=0, pending=0):
+        return {"v": 1, "event": "released", "n": n, "held": held, "pending": pending}
+
+    READY = {"v": 1, "event": "ready", "n": 0}
+
+    def trans(self, **kw):
+        t = {"v": 1, "event": "transition", "n": 1, "count": 1,
+             "t1": {"held": 1, "live": 1, "fc": 1, "poisoned": 1, "wf": 1, "cl": 1},
+             "t1b": {"held": 1, "live": 1, "fc": 1, "poisoned": 1, "wf": 1, "cl": 1},
+             "t2": {"held": 0, "pending": 0, "pids": 0}, "outer_used": 0, "stable": 1}
+        t.update(kw)
+        return t
+
+    # ---- default-off / wiring ----------------------------------------------------------------------------------------------------------
+    def test_default_off_and_original_diagnostic_untouched(self):
+        T = self.rt()
+        C = T.TwoLifetimesRuntime
+        self.assertEqual(bool(C.__unittest_skip__), not T.ON)
+        self.assertEqual(T.ON, os.environ.get("HOSS_LIFETIMES_RUNTIME") == "1")
+        self.assertEqual((T.RUN_ID_ENV, T.EVIDENCE_ENV, C.RUN_PREFIX, C.EVIDENCE_ENV), ("HOSS_LIFETIMES_RUN_ID", "HOSS_LIFETIMES_EVIDENCE",
+                                                                                         "lifetimes-", "HOSS_LIFETIMES_EVIDENCE"))
+        self.assertEqual(sorted(n for n in dir(C) if n.startswith("test_") and callable(getattr(C, n))), ["test_two_lifetimes"])
+        I = T.I
+        self.assertEqual(sorted(n for n in dir(I.InetdRuntime) if n.startswith("test_") and callable(getattr(I.InetdRuntime, n))),
+                         ["test_inetd_compatibility"])
+        self.assertEqual(I.EVIDENCE_ENV, "HOSS_INETD_EVIDENCE")
+        self.assertEqual(I.broker_edits()[0][0], I.ANCHOR_AUX)       # the original edit set is unchanged and independent
+        self.assertIs(C.CLEANUP_ARMED, False)
+
+    def test_no_published_port_and_distinct_run_id(self):
+        from unittest import mock
+        T = self.rt()
+        D = type("D", (T.TwoLifetimesRuntime,), {})
+        with mock.patch.dict(os.environ, {"HOSS_LIFETIMES_RUN_ID": "lifetimes-fromenv"}):
+            self.assertEqual(D._new_run_id(), "lifetimes-fromenv")
+        os.environ.pop("HOSS_LIFETIMES_RUN_ID", None)
+        rid = D._new_run_id()
+        self.assertRegex(rid, T.L.RUN_ID_RE.pattern)
+        D.run_id = "lifetimes-abcdef12"
+        D._set_names()
+        argv = D._front_run_argv()
+        self.assertFalse([a for a in argv if a.startswith("--publish") or a in ("-p", "-P") or a.startswith("--network=host")])
+        self.assertEqual(argv[argv.index("--network") + 1], D.net)
+
+    # ---- instrumentation: compiles, exact-once edits, only the broker copy differs ------------------------------------------------------
+    def test_instrumented_copy_compiles_and_only_the_broker_differs(self):
+        T = self.rt()
+        I = T.I
+        d = tempfile.mkdtemp(prefix="hossjb-lt-ctx-")
+        self.addCleanup(shutil.rmtree, d, True)
+        for f in I.F.SRC_FILES:
+            shutil.copy(os.path.join(I.JB, f), os.path.join(d, I.L.ctx_name(f)))
+        r = I.patch_context_dir(d, {"hoss_broker.py": T.lifetimes_edits("lifetimes-abcdef12")})
+        self.assertEqual(r["changed"], ["hoss_broker.py"])
+        text = open(os.path.join(d, "hoss_broker.py"), encoding="utf-8").read()
+        self.assertEqual(text.count("def _tx_try():"), 1)
+        self.assertEqual(text.count("b.collector = _nc"), 1)
+        self.assertNotEqual(r["original"]["hoss_broker.py"], r["instrumented"]["hoss_broker.py"])
+        # the original single-lifetime instrumentation is not affected by this experiment's edits
+        self.assertNotIn("_tx_try", I.instrumented_broker_text())
+
+    def test_transition_never_emits_an_inner_release_or_uses_exit_code_permission(self):
+        T = self.rt()
+        src = "\n".join(T.tx_lines("lifetimes-abcdef12"))
+        self.assertNotIn("_ev(", src)
+        self.assertNotIn("'released'", src)
+        self.assertNotIn("socket", src.replace("getsockname", ""))      # no network command, no new listener
+        self.assertEqual(src.count("b.collector = _nc"), 1)
+        self.assertEqual(src.count("b.poll = _poll2"), 1)
+
+    # ---- execution of the transition lines against fakes ---------------------------------------------------------------------------------
+    def tx_env(self, T, **over):
+        import importlib.util
+        import socket as sk
+        spec = importlib.util.spec_from_file_location("hoss_broker_lt", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "jumpbox",
+                                                                                   "image", "hoss_broker.py"))
+        B = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(B)
+        tmp = tempfile.mkdtemp(prefix="hossjb-lt-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        sig, ltp = os.path.join(tmp, "go"), os.path.join(tmp, "lt")
+
+        class Res:
+            poisoned, outcome, cleanup = "failed", "worker_failed", "clean"
+
+        class Tab:
+            terminal_report = channel_eof = supervisor_exit = supervisor_lost = None
+            h = 1
+            def held(self): return self.h
+            def is_live(self, r): return True
+            def failed_worker_cleanup_observed(self, r): return True
+
+        class Col:
+            def __init__(self, t): self.table = t
+            def pending(self): return 0
+            def pids(self): return []
+
+        class Adm:
+            def used(self): return 0
+            def snapshot(self): return {"used": 0, "capacity": 1, "pending": 0, "active": 0, "cleanup": 0, "held": 0}
+
+        class Bk:
+            pass
+        res, tab = Res(), Tab()
+        b = Bk()
+        b.sel, b.listener, b.adm, b._stream, b._stream_adm, b._stream_starter = object(), sk.socket(), object(), sk.socket(), Adm(), object()
+        for s in (b.listener, b._stream):
+            self.addCleanup(s.close)
+        b.collector = Col(tab)
+        b.poll = lambda timeout=0.1: None
+        cn = {"fc": 1, "ro": 1, "ra": 1, "oc": 1, "oz": 1, "eof": 1, "sx": "worker_failed", "qz": 1}
+        st = {"n": 1, "open": True, "res": res}
+        cyc = {"o": (1, tab, res)}
+        adm = {"cnt": 1, "amb": False}
+        cbs = [lambda *a: None for _ in range(4)]
+        ns = dict(over)
+        pre = over.get("pre_signal")
+        if pre:
+            open(sig, "wb").write(b"x")
+        src = ("def main(b, _st, _cyc, _cn, _adm, _ob, _qz, _sk, _cyc_ok, _tr, _eof, _ex, _lost):\n    _tb = None\n"
+               "    _tr0 = _eof0 = _ex0 = _lost0 = None\n    "
+               + "\n    ".join(T.tx_lines("lifetimes-abcdef12", lt_path=ltp, sig_path=sig, owner_uid=os.getuid()))
+               + "\n    return {'tb': lambda: _tb, 'ob': _ob}\n")
+        g = {"os": os, "json": json, "stat": __import__("stat"), "ConnectionReservations": B.ConnectionReservations,
+             "SupervisorCollector": B.SupervisorCollector}
+        exec(compile(src, "tx", "exec"), g)
+        out = g["main"](b, st, cyc, cn, adm, b._stream_adm, over.get("qz", lambda: 1), lambda s: True, over.get("cyc_ok", lambda o: True), *cbs)
+        return dict(b=b, st=st, cn=cn, tab=tab, res=res, cbs=cbs, sig=sig, lt=ltp, B=B, out=out, T=T)
+
+    def sig_write(self, e, data=None, mode=0o600):
+        T = e["T"]
+        with open(e["sig"], "wb") as fh:
+            fh.write(T.signal_bytes("lifetimes-abcdef12") if data is None else data)
+        os.chmod(e["sig"], mode)
+
+    def lt_of(self, e):
+        return e["T"].parse_lt(open(e["lt"], "rb").read())
+
+    def test_transition_requires_the_valid_signal(self):
+        T = self.rt()
+        e = self.tx_env(T)
+        old = e["b"].collector
+        e["b"].poll(0.1)
+        self.assertIs(e["b"].collector, old)                              # no signal: nothing happens
+        for label, kw in (("wrong-content", dict(data=b"ok op2 1 other-run\n")), ("group-readable", dict(mode=0o640)), ("empty", dict(data=b""))):
+            with self.subTest(label):
+                self.sig_write(e, **kw)
+                e["b"].poll(0.1)
+                self.assertIs(e["b"].collector, old)
+                os.unlink(e["sig"])
+        os.symlink("/etc/hostname", e["sig"])
+        e["b"].poll(0.1)
+        self.assertIs(e["b"].collector, old)
+        self.assertEqual([r["event"] for r in self.lt_of(e)], ["ready"])
+
+    def test_signal_present_before_any_start_is_never_honoured(self):
+        T = self.rt()
+        e = self.tx_env(T, pre_signal=True)
+        self.sig_write(e)
+        old = e["b"].collector
+        for _ in range(3):
+            e["b"].poll(0.1)
+        self.assertIs(e["b"].collector, old)
+
+    def test_positive_single_transition_preserves_original_and_rebinds(self):
+        T = self.rt()
+        e = self.tx_env(T)
+        old, ob = e["b"].collector, e["b"]
+        before = (ob.sel, ob.listener, ob.adm, ob._stream, ob._stream_adm, ob._stream_starter)
+        self.sig_write(e)
+        e["b"].poll(0.1)
+        new = e["b"].collector
+        self.assertIsNot(new, old)
+        self.assertIsInstance(new, e["B"].SupervisorCollector)
+        self.assertEqual((new.table.held(), new.pending(), new.pids()), (0, 0, []))
+        self.assertEqual((ob.sel, ob.listener, ob.adm, ob._stream, ob._stream_adm, ob._stream_starter), before)   # endpoint/selector/admissions unchanged
+        self.assertEqual((e["tab"].held(), e["st"]["open"]), (1, False))   # original stays held; no release is emitted
+        self.assertEqual([getattr(new.table, a) for a in ("terminal_report", "channel_eof", "supervisor_exit", "supervisor_lost")], e["cbs"])
+        self.assertEqual(old.table.terminal_report, None)                  # the original table is not rebound or touched
+        lt = self.lt_of(e)
+        s = T.analyze_lifetimes([self.starter(1)], lt)
+        self.assertEqual((s["transitions"], s["original_compat"]), (1, "failed_held"))
+        # once only: any further poll, with the signal still valid, changes nothing
+        for _ in range(3):
+            e["b"].poll(0.1)
+        self.assertIs(e["b"].collector, new)
+        self.assertEqual(len([r for r in self.lt_of(e) if r["event"] == "transition"]), 1)
+
+    def test_not_ready_evidence_blocks_the_transition(self):
+        T = self.rt()
+        for label, mut in (("fc", lambda e: e["cn"].update(fc=0)), ("ro", lambda e: e["cn"].update(ro=0)), ("ra", lambda e: e["cn"].update(ra=0)),
+                           ("oz", lambda e: e["cn"].update(oz=0)), ("eof", lambda e: e["cn"].update(eof=0)),
+                           ("sx", lambda e: e["cn"].update(sx="ok")), ("not-failed", lambda e: setattr(e["res"], "outcome", "clean")),
+                           ("not-poisoned", lambda e: setattr(e["res"], "poisoned", None)), ("held0", lambda e: setattr(e["tab"], "h", 0)),
+                           ("open", lambda e: e["st"].update(open=False)), ("second-cycle", lambda e: e["st"].update(n=2)),
+                           ("endpoint", lambda e: setattr(e["b"], "_stream", __import__("socket").socket()))):
+            with self.subTest(label):
+                e = self.tx_env(T)
+                old = e["b"].collector
+                self.sig_write(e)
+                mut(e)
+                e["b"].poll(0.1)
+                self.assertIs(e["b"].collector, old)
+                self.assertEqual([r["event"] for r in self.lt_of(e)], ["ready"])
+        e = self.tx_env(T, qz=lambda: 0)                                    # broker work not drained
+        old = e["b"].collector
+        self.sig_write(e)
+        e["b"].poll(0.1)
+        self.assertIs(e["b"].collector, old)
+        e = self.tx_env(T, cyc_ok=lambda o: False)                          # cycle binding not proven
+        old = e["b"].collector
+        self.sig_write(e)
+        e["b"].poll(0.1)
+        self.assertIs(e["b"].collector, old)
+        e = self.tx_env(T)                                                  # ready state later: still exactly one transition afterwards
+        old = e["b"].collector
+        self.sig_write(e)
+        e["cn"].update(fc=0)
+        e["b"].poll(0.1)
+        self.assertIs(e["b"].collector, old)
+        e["cn"].update(fc=1)
+        e["b"].poll(0.1)
+        self.assertIsNot(e["b"].collector, old)
+
+    # ---- strict evidence: missing / inconsistent / refusal / once-only / positive ---------------------------------------------------------
+    def test_lifetime_evidence_is_strict(self):
+        import json as j
+        T = self.rt()
+        I = T.I
+        ok = j.dumps(self.READY) + "\n"
+        self.assertEqual(T.parse_lt(ok.encode()), [self.READY])
+        for label, blob, code in (("none", None, "lifetime_evidence_missing"), ("truncated", ok.encode()[:-1], "lifetime_evidence_truncated"),
+                                  ("garbage", b"x\n", "lt_record_malformed"), ("dup-key", b'{"v":1,"v":1,"event":"ready","n":0}\n', "lt_record_malformed"),
+                                  ("extra-field", b'{"v":1,"event":"ready","n":0,"x":1}\n', "lt_record_schema"),
+                                  ("bool-int", b'{"v":1,"event":"ready","n":false}\n', "lt_record_schema"),
+                                  ("bad-event", b'{"v":1,"event":"released","n":0}\n', "lt_record_schema"),
+                                  ("version", b'{"v":2,"event":"ready","n":0}\n', "lt_record_malformed"),
+                                  ("too-many", (ok * 9).encode(), "lifetime_evidence_too_many_records")):
+            with self.subTest(label):
+                with self.assertRaises(I.EvidenceError) as c:
+                    T.parse_lt(blob if isinstance(blob, bytes) or blob is None else blob.encode())
+                self.assertEqual(str(c.exception), code)
+        t = self.trans()
+        t["t1"] = dict(t["t1"], extra=1)
+        with self.assertRaises(I.EvidenceError):
+            T.parse_lt((j.dumps(t) + "\n").encode())
+
+    def test_analysis_positive_refusals_and_once_only(self):
+        T = self.rt()
+        I = T.I
+        R, S1, S2, X = self.READY, self.starter(1), self.starter(2), self.trans()
+        good = T.analyze_lifetimes([S1, S2, self.released(2)], [R, X])
+        self.assertEqual(good, {"starts": 2, "transitions": 1, "released": [2], "open": None, "original_compat": "failed_held"})
+        self.assertEqual(T.analyze_lifetimes([S1, S2], [R, X])["open"], 2)       # second still open: reported, not a failure
+        clean = T.analyze_lifetimes([S1, self.released(1), S2, self.released(2)], [R])
+        self.assertEqual((clean["transitions"], clean["original_compat"]), (0, "clean_release"))   # no transition needed
+        bad = (("missing-lt", [S1], None, "lifetime_evidence_missing"), ("missing-events", None, [R], "evidence_missing"),
+               ("no-ready", [S1], [X], "lifetime_ready_missing_or_repeated"), ("two-ready", [S1], [R, R], "lifetime_ready_missing_or_repeated"),
+               ("repeat", [S1, S2], [R, X, X], "transition_repeated"),
+               ("second-no-transition", [S1, S2], [R], "starter_while_slot_unreleased"),
+               ("starter-while-open", [S1, S1], [R], "sequence_gap"),
+               ("extra-start", [S1, S2, self.starter(3)], [R, X], "extra_start"),
+               ("gap", [S2], [R], "sequence_gap"),
+               ("transition-after-clean", [S1, self.released(1)], [R, X], "transition_without_unreleased_first_start"),
+               ("transition-no-start", [], [R, X], "transition_without_unreleased_first_start"),
+               ("not-held", [self.starter(1, held=0)], [R], "starter_without_reservation_held"),
+               ("pending", [self.starter(1, pending=1)], [R], "starter_pending_not_zero"),
+               ("orphan-release", [self.released(1)], [R], "release_without_starter"),
+               ("dirty-release", [S1, self.released(1, held=1)], [R], "release_not_clean"),
+               ("orig-not-failed", [S1, S2], [R, self.trans(t1=dict(X["t1"], wf=0))], "transition_original_not_exact_failed_cleanup"),
+               ("orig-no-fc", [S1, S2], [R, self.trans(t1=dict(X["t1"], fc=0))], "transition_original_not_exact_failed_cleanup"),
+               ("orig-changed", [S1, S2], [R, self.trans(t1b=dict(X["t1b"], held=0))], "transition_original_changed"),
+               ("new-not-fresh", [S1, S2], [R, self.trans(t2={"held": 1, "pending": 0, "pids": 0})], "transition_new_lifetime_not_fresh"),
+               ("outer-busy", [S1, S2], [R, self.trans(outer_used=1)], "transition_outer_budget_not_zero"),
+               ("endpoint-moved", [S1, S2], [R, self.trans(stable=0)], "transition_endpoint_not_stable"),
+               ("count-2", [S1, S2], [R, self.trans(count=2)], "transition_not_once"))
+        for label, recs, lt, code in bad:
+            with self.subTest(label):
+                with self.assertRaises(I.EvidenceError) as c:
+                    T.analyze_lifetimes(recs, lt)
+                self.assertEqual(str(c.exception), code)
+
+    def test_client_classification_and_lifetime_collection(self):
+        T = self.rt()
+        self.assertEqual(T.classify_client(0, b"op2\n", b"", b"op2"), "ok")
+        self.assertEqual(T.classify_client(0, b"op1\n", b"", b"op2"), "unexpected_output")      # exact operator attribution
+        self.assertEqual(T.classify_client(0, b"op2 extra\n", b"", b"op2"), "unexpected_output")
+        self.assertNotEqual(T.classify_client(255, b"", b"x", b"op2"), "ok")
+        base = {"held": 1, "pending": 0, "ex": "nonzero", "sx": "worker_failed", "pz": "abnormal_exit", "worker": "exit255", "fc": True, "ro": True,
+                "ra": True, "oc": True, "oz": True, "qz": True, "tr": True, "trc": True, "eof": True}
+        self.assertTrue(T.collected(base))
+        for k, v in (("fc", False), ("oz", False), ("ra", False), ("eof", False), ("sx", "ok"), ("pending", 1)):
+            with self.subTest(k=k):
+                self.assertFalse(T.collected(dict(base, **{k: v})))
+        self.assertFalse(T.collected(None))
+        self.assertTrue(T.collected(dict(base, held=0, ex="zero", pz="none")))
+        self.assertFalse(T.collected(dict(base, held=0, ex="zero", pz="none", trc=False)))
+        self.assertIsNone(T.lifetime_view({"status": "absent"}, 1))
+        self.assertIsNone(T.lifetime_view({"status": "ok", "connections": [{"n": 2}]}, 1))
+
+    def test_readiness_uses_no_client_session_and_signal_is_file_only(self):
+        import inspect
+        T = self.rt()
+        C = T.TwoLifetimesRuntime
+        rd = inspect.getsource(C._await_ready)
+        self.assertNotIn("self.ssh(", rd)                                    # a readiness session would consume one of the two starts
+        sg = inspect.getsource(C._signal)
+        self.assertIn("docker", sg)
+        self.assertNotIn("curl", sg)
+        self.assertEqual(T.signal_bytes("lifetimes-abcdef12"), b"ok op2 1 lifetimes-abcdef12\n")
+        case = inspect.getsource(C._case)
+        self.assertEqual(case.count("self._client("), 2)                     # two clients, no loop and no retry
+        self.assertLess(case.index("self._client(2"), case.index("self._signal()"))
+        self.assertLess(case.index("self._signal()"), case.index("self._client(1"))
+
+
 if __name__ == "__main__":
     unittest.main()
