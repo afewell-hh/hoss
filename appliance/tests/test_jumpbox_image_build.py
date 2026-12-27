@@ -2629,7 +2629,7 @@ class TwoLifetimesFixtureLogic(unittest.TestCase):
             shutil.copy(os.path.join(I.JB, f), os.path.join(d, I.L.ctx_name(f)))
         r = I.patch_context_dir(d, {"hoss_broker.py": T.lifetimes_edits("lifetimes-abcdef12")})
         self.assertEqual(r["changed"], ["hoss_broker.py"])
-        text = open(os.path.join(d, "hoss_broker.py"), encoding="utf-8").read()
+        text = pathlib.Path(d, "hoss_broker.py").read_text(encoding="utf-8")
         self.assertEqual(text.count("def _tx_try():"), 1)
         self.assertEqual(text.count("b.collector = _nc"), 1)
         self.assertNotEqual(r["original"]["hoss_broker.py"], r["instrumented"]["hoss_broker.py"])
@@ -2695,7 +2695,7 @@ class TwoLifetimesFixtureLogic(unittest.TestCase):
         ns = dict(over)
         pre = over.get("pre_signal")
         if pre:
-            open(sig, "wb").write(b"x")
+            pathlib.Path(sig).write_bytes(b"x")
         src = ("def main(b, _st, _cyc, _cn, _adm, _ob, _qz, _sk, _cyc_ok, _tr, _eof, _ex, _lost):\n    _tb = None\n"
                "    _tr0 = _eof0 = _ex0 = _lost0 = None\n    "
                + "\n    ".join(T.tx_lines("lifetimes-abcdef12", lt_path=ltp, sig_path=sig, owner_uid=os.getuid()))
@@ -2749,9 +2749,8 @@ class TwoLifetimesFixtureLogic(unittest.TestCase):
         lsn = sk.socket()
         lsn.bind(("127.0.0.1", 0))
         self.addCleanup(lsn.close)
-        txl = [l for l in lines if l.strip()]
         src = ("def main(b, _lsn, _starter, _ob, _st, _cyc, _cn, _adm, _qz, _sk, _cyc_ok, _tr, _eof, _ex, _lost):\n    _tb = None\n"
-               "    _tr0 = _eof0 = _ex0 = _lost0 = None\n    " + "\n    ".join(txl[txl.index(lines[idx[0]]):]) + "\n    return _lt_fd\n")
+               "    _tr0 = _eof0 = _ex0 = _lost0 = None\n    " + "\n    ".join([l[8:] for l in lines[idx[0]:]]) + "\n    return _lt_fd\n")
         # the attach line precedes the tx lines in the generated text, so the extracted tail starts with the attach
         g = {"os": os, "json": json, "stat": stat, "ConnectionReservations": object, "SupervisorCollector": object}
         T_lt = os.path.join(tmp, "lt")
@@ -2768,7 +2767,7 @@ class TwoLifetimesFixtureLogic(unittest.TestCase):
         os.chmod(e["sig"], mode)
 
     def lt_of(self, e):
-        return e["T"].parse_lt(open(e["lt"], "rb").read())
+        return e["T"].parse_lt(pathlib.Path(e["lt"]).read_bytes())
 
     def test_transition_requires_the_valid_signal(self):
         T = self.rt()
