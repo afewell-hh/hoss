@@ -1531,6 +1531,25 @@ class PerIdentityStaging(unittest.TestCase):
             self.assertEqual(new[k], base[k])
         self.assertEqual(new["storage"]["directories"], base["storage"]["directories"])
 
+    def test_omitted_units_or_files_remain_valid(self):
+        for body in ('{"files":[]}', '{"units":[]}', '{}'):
+            with self.subTest(body):
+                frag = os.path.join(self.t, "omit.json")
+                open(frag, "w").write(body)
+                r = self.render(frag)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_stale_output_and_new_removed_on_every_input_refusal(self):
+        for label, body in (("bad", "not json"), ("null files", '{"files":null}')):
+            with self.subTest(label):
+                open(self.cfg, "w").write("stale")
+                open(self.cfg + ".new", "w").write("stale")
+                frag = os.path.join(self.t, "frag.json")
+                open(frag, "w").write(body)
+                self.assertNotEqual(self.render(frag).returncode, 0)
+                self.assertFalse(os.path.exists(self.cfg))
+                self.assertFalse(os.path.exists(self.cfg + ".new"))
+
     def test_default_node_only_output_is_unchanged_by_an_empty_fragment(self):
         r = self.render(self.default_fragment())
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1548,7 +1567,9 @@ class PerIdentityStaging(unittest.TestCase):
                  "array": "[" + one + "]", "unknown key": '{"files":[],"passwd":{}}', "files not array": '{"files":{}}',
                  "entry without source": '{"files":[{"path":"/a","mode":420,"contents":{}}]}',
                  "non data source": '{"files":[{"path":"/a","mode":420,"contents":{"source":"http://x"}}]}',
-                 "unit without name": '{"units":[{"enabled":true}]}'}
+                 "unit without name": '{"units":[{"enabled":true}]}',
+                 "files null": '{"files":null}', "files false": '{"files":false}',
+                 "units null": '{"units":null}', "units false": '{"units":false}'}
         for label, body in cases.items():
             with self.subTest(label):
                 for p in (self.cfg, self.cfg + ".new"):

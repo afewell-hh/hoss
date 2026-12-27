@@ -439,14 +439,15 @@ KEYS_JSON=$(printf '%s\n' "${KEYS[@]}" | jq -R . | jq -s .)
 render_node_config() {
   [ "$#" -eq 10 ] || fail "node config: internal usage error"
   local jbf=$1 out=$2 tmp="$2.new"
+  # Clear any previous private output FIRST: every refusal below must leave neither a stale OUT nor a stale .new.
+  rm -f -- "$tmp" "$out" || fail "node config: cannot clear previous output"
   { [ -f "$jbf" ] && [ ! -L "$jbf" ] && [ -r "$jbf" ]; } || fail "node config: jumpbox fragment missing or not a regular file"
   jq -s -e '
     length==1 and (.[0] | type=="object" and (keys - ["files","units"]) == []
-      and ((.files // []) | type=="array" and all(.[]; type=="object" and (.path|type)=="string" and (.mode|type)=="number"
-           and (.contents.source|type)=="string" and (.contents.source|startswith("data:,"))))
-      and ((.units // []) | type=="array" and all(.[]; type=="object" and (.name|type)=="string")))' "$jbf" >/dev/null 2>&1 \
+      and ((has("files")|not) or (.files | type=="array" and all(.[]; type=="object" and (.path|type)=="string" and (.mode|type)=="number"
+           and (.contents.source|type)=="string" and (.contents.source|startswith("data:,")))))
+      and ((has("units")|not) or (.units | type=="array" and all(.[]; type=="object" and (.name|type)=="string"))))' "$jbf" >/dev/null 2>&1 \
     || fail "node config: jumpbox fragment must be exactly one valid document of the expected shape"
-  rm -f -- "$tmp" "$out"
   if ( umask 077; jq -n --arg hash "$3" --argjson keys "$4" --arg host "$5" --arg guid "$6" --arg ksum "$7" --arg msrc "$8" --arg ssrc "$9" --arg k3sx "${10}" --slurpfile jb "$jbf" '
 { ignition:{version:"3.3.0"},
   passwd:{users:[ {name:"root",passwordHash:$hash}, {name:"core",sshAuthorizedKeys:$keys} ]},
