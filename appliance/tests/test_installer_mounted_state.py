@@ -79,11 +79,18 @@ class MountedState(unittest.TestCase):
     def lineval(out, key):
         return [l.split("=", 1)[1].strip() for l in out.splitlines() if l.startswith(key + "=")][0]
 
-    def test_incomplete_rollback_is_terminal_for_the_process(self):
+    def test_incomplete_rollback_is_terminal_audit_pending(self):
+        self.assert_terminal("audit")
+
+    def test_incomplete_rollback_is_terminal_jumpbox_home_pending(self):
+        self.assert_terminal("jumpbox-home")
+
+    def assert_terminal(self, target):
+        """One case per unittest method (fresh setUp: archive, logs, flags). The shared helper keeps every assertion for both targets."""
         real = shutil.which("rm")
         rmlog = os.path.join(self.t, "rmlog")
         flag = os.path.join(self.t, "rmfail_%s")
-        for target in ("audit", "jumpbox-home"):
+        if True:
             with self.subTest(target=target):
                 shutil.rmtree(os.path.join(self.mnt, "audit"), True)
                 shutil.rmtree(os.path.join(self.mnt, "jumpbox-home"), True)
@@ -107,12 +114,16 @@ class MountedState(unittest.TestCase):
                     # an outside party replaces the entries that were cleared (a saved pathname now names something that is NOT ours)
                     f': > "{tar}"; echo sentinel > "{tar}"\n'
                     f'mkdir -p "{self.mnt}/{other}"; echo sentinel > "{self.mnt}/{other}/sentinel"\n'
+                    # the PENDING directory itself is moved to a sibling and a sentinel replacement takes its pending path
+                    f'mv "{kept}" "{kept}.orig" && mkdir "{kept}" && echo sentinel > "{kept}/sentinel"; echo "swap=$?"\n'
                     # later calls: new preparation, explicit cleanup, with the fault still present
                     'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "second=$rc"\n'
                     + state.replace("pending=", "pending2=") +
                     'rc=0; pps_cleanup || rc=$?; echo "cleanup2=$rc"\n'
                     # fault lifted: still no removal by saved pathname, no preparation
-                    f'rm -f "{flag % target}"\n'
+                    # lift the fault with the captured ABSOLUTE real rm, NOT the logged shim, so the helper-removal count is untouched
+                    f'"{real}" -f "{flag % target}"; echo "lift=$?"\n'
+                    f'[ -e "{flag % target}" ] && echo "flag_present=yes" || echo "flag_present=no"\n'
                     'rc=0; pps_cleanup || rc=$?; echo "cleanup3=$rc"\n'
                     'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "third=$rc"\n'
                     + state.replace("pending=", "pending3=") +
@@ -136,7 +147,12 @@ class MountedState(unittest.TestCase):
                 self.assertIn("terminal", r.stderr)
                 # no filesystem change after the initial rollback: not one further rm, the original stays, replacements survive
                 self.assertEqual(self.lineval(out, "rmcalls1"), self.lineval(out, "rmcalls3"), out)
-                self.assertTrue(os.path.exists(kept))
+                self.assertIn("swap=0", out, out + r.stderr)
+                self.assertIn("lift=0", out, out + r.stderr)
+                self.assertIn("flag_present=no", out, out + r.stderr)
+                self.assertFalse(os.path.exists(flag % target))
+                self.assertTrue(os.path.isdir(kept + ".orig"))                       # the original pending directory survived
+                self.assertEqual(open(os.path.join(kept, "sentinel")).read(), "sentinel\n")   # and so did the replacement at its path
                 self.assertEqual(open(tar).read(), "sentinel\n")
                 self.assertEqual(open(os.path.join(self.mnt, other, "sentinel")).read(), "sentinel\n")
                 calls = open(rmlog).read().splitlines()
