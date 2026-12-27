@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""#83 TEST-ONLY generator of the private "installed disk" rehearsal guest script (UNRUN: it launches no VM and publishes nothing).
+
+    qemu_installed_rehearsal.py --seed SEED.yaml --out NEW_SCRIPT_FILE
+
+Question it prepares: can the REAL per-identity installer helpers prepare a private installed Flatcar disk that a LATER, separate step
+boots disk-only? Production correctly refuses every per-identity layout, so this is a separate private guest entry point. It is never a
+runtime override of the installer, never removes a check from it, and the installer is never executed or modified.
+
+How the guest script is built: exact installer text is SLICED from appliance/installer/hoss-install.sh at checked unique boundaries
+(each marker must occur exactly once, each slice must contain its witness strings and none of its forbidden ones). Any drift raises
+DriftError and nothing is generated. Slices: the per-identity staging boundary, the one home-script emitter + unit text, the ONE node
+config renderer, the composition helper, the mounted-state helper, the payload verification loop, the seed parser, the state-binding /
+mount-helper block and the Flatcar disk write. The glue between slices is this file's own code:
+trust gate (internal per-identity/v1 only), target gate (unique fresh private disk by expected serial), seed digest, order, markers.
+
+Guest order (all refusals happen before the first disk write, which is `flatcar-install`):
+  tools -> trust gate -> target gate -> payload (exact four pinned artifacts, staged digests) -> seed digest + parse
+  -> compose_per_identity_node_config (actual composition, before flatcar-install) -> target gate again -> flatcar-install + state partition
+  -> prepare_mounted_state_for_rehearsal (composed archive, trusted digest, new state GUID) -> sync/unmount/remount verify/unmount.
+Never done: activation, SSH, listeners, operator slots, identities, shared mutable trees, reboot of the installed OS.
+Python 3 standard library only.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import sys
+from urllib.parse import quote
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APPLIANCE = os.path.dirname(HERE)
+sys.path.insert(0, APPLIANCE)
+from hossfab import build as _build      # noqa: E402  (artifact names/paths: the builder is the single source)
+from hossfab import payload              # noqa: E402
+
+INSTALLER = os.path.join(APPLIANCE, "installer", "hoss-install.sh")
+LAYOUT = payload.JUMPBOX_LAYOUT
+ARTIFACTS = [(n, p) for n, p in {**_build.ART_PATH, **_build.JUMPBOX_ART_PATH}.items()]
+assert [n for n, _ in ARTIFACTS] == ["flatcar-image", "k3s-binary", "k3s-airgap-images", "jumpbox-image"]
+JBASSETS_DIR = "/opt/hoss/jumpbox"
+DISK_BYTES = 12 * 1024 ** 3
+STATE_MIN_GIB = 2           # installer needs (state_min_gib + 8) GiB <= disk
+HOME_MIB, HOME_INODES = 8, 512
+SEED_MAX = 65536
+VALUE_RE = re.compile(r"[0-9A-Za-z-]+")
+STEPS = ("TOOLS", "TRUST_GATE", "TARGET_OWNED", "MEDIA_STAGED", "SEED_VERIFIED", "CONFIG_COMPOSED", "DISK_WRITTEN",
+         "STATE_PREPARED", "UNMOUNTED", "REMOUNTED", "STATE_VERIFIED", "FINAL_UNMOUNT")
+EXPECTED = ["STEP %s OK" % s for s in STEPS] + ["RESULT PASS", "END rc=0"]
+
+
+class DriftError(Exception):
+    """The installer no longer has the exact shape this generator was written against. Nothing is generated."""
+
+
+# ------------------------------------------------------------------------------------------------------------------ slicing
+def _once(text, marker):
+    n = text.count(marker)
+    if n != 1:
+        raise DriftError(f"installer boundary {marker[:60]!r} occurs {n} times (must be exactly once)")
+    return text.index(marker)
+
+
+def _fn_end(text, start, end="\n}\n"):
+    e = text.find(end, start)
+    if e < 0:
+        raise DriftError("function end not found")
+    return e + len(end)
+
+
+def _line_end(text, pos):
+    e = text.find("\n", pos)
+    if e < 0:
+        raise DriftError("unterminated line")
+    return e + 1
+
+
+def fn_block(text, name, end="\n}\n"):
+    s = _once(text, f"\n{name}() {{\n") + 1
+    return text[s:_fn_end(text, s, end)]
+
+
+def line_block(text, prefix):
+    s = _once(text, "\n" + prefix) + 1
+    return text[s:_line_end(text, s)]
+
+
+def region(text, start, end, inclusive_line=False):
+    s, e = _once(text, start), _once(text, end)
+    if e <= s:
+        raise DriftError(f"boundary order changed: {start[:40]!r} .. {end[:40]!r}")
+    return text[s:_line_end(text, e + 1) if inclusive_line else e]
+
+
+def _span(text, start_marker, fn_name):
+    s = _once(text, start_marker)
+    f = _once(text, f"\n{fn_name}() {{\n") + 1
+    if f <= s:
+        raise DriftError(f"boundary order changed for {fn_name}")
+    return text[s:_fn_end(text, f)]
+
+
+# name -> (extractor, must-contain, must-not-contain)
+SLICES = {
+    "SJB": (lambda t: _span(t, "SJB_NAMES=(", "stage_per_identity_layout"),
+            ('mv -T -- "$SJB_TMP" "$out"', "sjb_refuse() {", "SJB_NAMES=(hoss-topology topology.yaml backend.yaml.tmpl audit-policy.yaml)",
+             '  SJB_TMP=""\n}\n'), ()),
+    # the emitted script has column-0 closing braces of its own: the function ends at its heredoc terminator
+    "HOME": (lambda t: fn_block(t, "emit_home_script", end="\nJBHOMEEOF\n}\n"),
+             ("mount-all|ensure NAME UID|purge NAME.UID", "mount_shared() {", "\nJBHOMEEOF\n}\n"), ()),
+    "HOMEUNIT": (lambda t: line_block(t, "JB_HOME_UNIT=$'") + line_block(t, "JB_HOME_DROPIN_SRC='"), ("Before=hoss-k3s.service",), ()),
+    "RENDER": (lambda t: fn_block(t, "render_node_config"),
+               ("jumpbox fragment must be exactly one valid document", 'mv -f -- "$tmp" "$out"', "node config: rendered document is invalid"), ()),
+    "COMPOSE": (lambda t: _span(t, "PIC_AUDIT_POLICY=", "compose_per_identity_node_config"),
+                ('render_node_config "$PIC_FRAG"', "stage_per_identity_layout \"$1\" \"$2\" \"$PIC_LAYOUT\"", "pic_refuse() {",
+                 'rm -f -- "$PIC_FRAG" "$PIC_HOME"\n}\n'), ()),
+    "PPS": (lambda t: _span(t, 'PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""; PPS_MID=""', "prepare_mounted_state_for_rehearsal"),
+            ("PPS_INCOMPLETE=75", "pps_run() {", "does not match the expected state partition binding"), ()),
+    "STATEBLK": (lambda t: region(t, "STATE_GUID=$(cat /proc/sys/kernel/random/uuid)", "\nSCRUB_SRC=", inclusive_line=True),
+                 ("state-mount.sh", "scrub.sh", "K3S_SUM_SRC=", "MOUNT_SRC="), ()),
+    "KEYS": (lambda t: line_block(t, "KEYS_JSON=$(printf"), ("jq -s",), ()),
+    "PAYLOAD": (lambda t: region(t, 'say "verifying payload digests', "\n# ---- 2. seed:"),
+                ("payload digest mismatch", 'trust anchor must list exactly the $want_n payload artifacts',
+                 "trust anchor lacks the jumpbox-image artifact", "K3S_SHA=$(jq"), ()),
+    "SEEDPARSE": (lambda t: region(t, "# ---- 3. parse the verified bytes", "\n# ---- 4. target disk"),
+                  ("unsupported or malformed structure", "INSTANCE_ID=$(cat /proc/sys/kernel/random/uuid)"), ()),
+    "DISKWRITE": (lambda t: region(t, 'say "installing Flatcar image to $DISK"', 'printf \'%s\\n\' "$INSTANCE_ID" > "$WORK/state/instance-id"', inclusive_line=True),
+                  ('flatcar-install -d "$DISK" -i "$WORK/config.ign"', "sgdisk -n 10:0:0", 'mkfs.ext4 -q -F -L "$STATE_LABEL" "$PART"',
+                   'mount "$PART" "$WORK/state"', "state partition GUID does not match"), ("poweroff", "reboot")),
+}
+
+
+def build_slices(text):
+    out = {}
+    for name, (fn, must, mustnot) in SLICES.items():
+        s = fn(text)
+        for w in must:
+            if w not in s:
+                raise DriftError(f"slice {name} no longer contains {w[:60]!r}")
+        for w in mustnot:
+            if w in s:
+                raise DriftError(f"slice {name} now contains forbidden {w!r}")
+        if "@@" in s:
+            raise DriftError(f"slice {name} contains a template marker")
+        out[name] = s
+    return out
+
+
+# ------------------------------------------------------------------------------------------------------------------ guest glue
+GUEST = r'''#!/bin/bash
+# GENERATED test-only private installed-disk rehearsal guest (qemu_installed_rehearsal.py). Output goes ONLY to the serial console.
+set -euo pipefail
+umask 077
+exec >/dev/ttyS0 2>&1
+N=@NONCE@
+DISKSER=@DISKSER@; MEDIASER=@MEDIASER@; DISK_BYTES=@DISK_BYTES@; SEED_SHA=@SEED_SHA@; HOME_MIB=@MIB@; HOME_INODES=@INODES@
+RH_LAYOUT='@LAYOUT@'
+RH_WANT='@WANT@'
+RUN=/run; LOG=$RUN/hoss-rh-install.log; WORK=$RUN/hoss-rh; MEDIA=$RUN/hoss-rh-media; STAGE=$WORK/stage
+TRUST=/opt/hoss/trust.json; JBASSETS=/opt/hoss/jumpbox; SEED_SRC=/opt/hoss/rehearsal-seed.yaml; SEED_MAX=@SEED_MAX@
+JUMPBOX=true   # input of the sliced payload loop only (it then expects the 4th artifact); reset to false before the seed parser
+DISK=""; MEDIADEV=""; CLEAN_BAD=0
+say() { printf 'HOSS-RH[%s]: NOTE %s\n' "$N" "$*"; }
+ok() { printf 'HOSS-RH[%s]: STEP %s OK\n' "$N" "$1"; }
+# NEVER removes $WORK recursively: the state filesystem is mounted below it.
+fail() { printf 'HOSS-RH[%s]: FAIL %s\n' "$N" "$*"; exit 1; }
+rh_cleanup() {
+  if mountpoint -q "$WORK/state" 2>/dev/null; then sync; umount "$WORK/state" || { CLEAN_BAD=1; say "state unmount failed"; }; fi
+  if mountpoint -q "$MEDIA" 2>/dev/null; then umount "$MEDIA" || CLEAN_BAD=1; fi
+  rm -rf -- "$STAGE" "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/config.ign.new" "$WORK/state-mount.sh" "$WORK/scrub.sh" \
+    "$WORK/pi-layout" "$WORK/pi-fragment.json" "$WORK/pi-home.sh"
+}
+trap 'r=$?; rh_cleanup || CLEAN_BAD=1; if [ "$r" -eq 0 ] && [ "$CLEAN_BAD" -ne 0 ]; then r=1; fi; printf "HOSS-RH[%s]: END rc=%s\n" "$N" "$r"; sync; poweroff -f' EXIT
+
+for t in jq tar find stat mktemp mv cp sgdisk mkfs.ext4 blkid lsblk blockdev wipefs flock udevadm mount umount partprobe fallocate sha256sum cmp \
+         sync mountpoint findmnt df du awk basename dirname head tail cut tr sort readlink wc flatcar-install; do
+  command -v "$t" >/dev/null 2>&1 || fail "required tool missing: $t"
+done
+ok TOOLS
+
+# ---- trust gate: ONLY the internal per-identity/v1 OEM trust; the legacy boolean, mixed or unknown layouts and any other shape refuse ----
+rh_trust_gate() {   # TRUST_FILE
+  local t=$1
+  { [ -f "$t" ] && [ ! -L "$t" ] && [ -s "$t" ]; } || fail "trust anchor missing or not a regular file"
+  jq -e --argjson want "$RH_WANT" --arg layout "$RH_LAYOUT" '
+    type=="object" and (keys==["artifacts","params","schema"]) and .schema=="hossfab.hoss.dev/trust/v1"
+    and (.params|type=="object") and (.params|keys==["hostname_default","jumpbox_layout","state_min_gib","state_partition_label"])
+    and .params.jumpbox_layout==$layout
+    and (.artifacts|type=="array") and ([.artifacts[]|[.name,.path_in_iso]]==$want)
+    and all(.artifacts[]; (keys==["name","path_in_iso","sha256"]) and (.sha256|type=="string" and test("^[0-9a-f]{64}$")))' "$t" >/dev/null 2>&1 \
+    || fail "trust anchor is not exactly the internal per-identity layout with the four pinned artifacts"
+}
+rh_trust_gate "$TRUST"   # gate-trust
+ok TRUST_GATE
+
+# ---- target gate: a unique, fresh, private test disk found ONLY by its expected serial; refused before any write ----
+byser() { local p=/dev/disk/by-id/virtio-$1; [ -e "$p" ] || return 1; readlink -f "$p"; }
+rh_target_gate() {
+  local d m wf c name type bytes
+  d=$(byser "$DISKSER") || fail "test target disk not found by its expected serial"
+  m=$(byser "$MEDIASER") || fail "media disk not found by its expected serial"
+  [ "$d" != "$m" ] || fail "test target and media resolve to the same device"
+  [ "$(blockdev --getsize64 "$d")" = "$DISK_BYTES" ] || fail "test target has an unexpected size"
+  [ "$(blockdev --getro "$d")" = 0 ] || fail "test target is read-only"
+  [ "$(blockdev --getro "$m")" = 1 ] || fail "media disk is not read-only"
+  wf=$(wipefs -n "$d" 2>/dev/null) || fail "wipefs probe of the test target failed"
+  [ -z "$wf" ] || fail "test target already carries a signature"
+  [ "$(lsblk -nr -o NAME "$d" | wc -l)" = 1 ] || fail "test target already has partitions"
+  ! grep -q "^$d" /proc/mounts || fail "test target is mounted"
+  cmp -s -n 1048576 "$d" /dev/zero || fail "test target is not fresh (non-zero head)"
+  c=0
+  while read -r name type; do
+    [ "$type" = disk ] || continue
+    [ "/dev/$name" != "$m" ] || continue
+    c=$((c+1))
+    [ "/dev/$name" = "$d" ] || fail "an unexpected extra disk is attached"
+  done < <(lsblk -dn -o NAME,TYPE)
+  [ "$c" = 1 ] || fail "the test target is not the only non-media disk"
+  if [ -n "${STATE_MIN_GIB:-}" ]; then
+    bytes=$(blockdev --getsize64 "$d")
+    [ "$bytes" -ge $(( (STATE_MIN_GIB + 8) * 1073741824 )) ] || fail "test target smaller than state_min_gib($STATE_MIN_GIB)+8 GiB"
+  fi
+  DISK=$d; MEDIADEV=$m
+}
+mkdir -m 0700 "$WORK" || fail "private work directory already exists"
+: >"$LOG"
+rh_target_gate # gate-1
+ok TARGET_OWNED
+
+# ---- media + payload verification (exact installer text) ----
+mkdir -m 0700 "$STAGE"
+mkdir -p "$MEDIA"
+[ "$(blkid -s LABEL -o value "$MEDIADEV" 2>/dev/null)" = HOSS-ISO ] || fail "media disk does not carry the HOSS-ISO label"
+mount -o ro "$MEDIADEV" "$MEDIA" || fail "cannot mount the media"
+@@PAYLOAD@@
+ok MEDIA_STAGED
+
+# ---- seed: bounded read, digest verified BEFORE any use (the digest is pinned by the host-generated script), then the installer parser ----
+{ [ -f "$SEED_SRC" ] && [ ! -L "$SEED_SRC" ]; } || fail "rehearsal seed missing"
+head -c $((SEED_MAX + 1)) <"$SEED_SRC" >"$WORK/seed.yaml" || fail "cannot read the seed"
+size=$(stat -c %s "$WORK/seed.yaml")
+[ "$size" -gt 0 ] && [ "$size" -le "$SEED_MAX" ] || fail "seed empty or larger than $SEED_MAX bytes"
+got=$(sha256sum "$WORK/seed.yaml" | cut -d' ' -f1)
+[ "$got" = "$SEED_SHA" ] || fail "seed digest mismatch (seed not trusted; nothing was written)"
+JUMPBOX=false   # per-identity seeds carry no shared operators
+@@SEEDPARSE@@
+ok SEED_VERIFIED
+
+# ---- composition (actual installer helpers) BEFORE flatcar-install ----
+@@KEYS@@
+@@STATEBLK@@
+@@SJB@@
+@@HOME@@
+@@HOMEUNIT@@
+@@RENDER@@
+@@COMPOSE@@
+@@PPS@@
+compose_per_identity_node_config "$JBASSETS" "$STAGE/jumpbox-image" "$WORK" "$WORK/config.ign" "$HASH" "$KEYS_JSON" "$HOSTN" "$STATE_GUID" \
+  "$K3S_SUM_SRC" "$MOUNT_SRC" "$SCRUB_SRC"
+[ -s "$WORK/config.ign" ] && [ ! -L "$WORK/config.ign" ] || fail "composed node config missing"
+ok CONFIG_COMPOSED
+
+# ---- disk write (exact installer text), after the target is proven once more ----
+rh_target_gate # gate-2
+@@DISKWRITE@@
+ok DISK_WRITTEN
+
+# ---- the REAL mounted-state helper on the freshly mounted bound state ----
+JB_DIGEST=$(jq -r '.artifacts[] | select(.name=="jumpbox-image") | .sha256' "$TRUST")
+[[ $JB_DIGEST =~ ^[0-9a-f]{64}$ ]] || fail "trusted jumpbox-image digest malformed"
+ARC=$WORK/pi-layout/hoss-jumpbox-image.tar
+{ [ -f "$ARC" ] && [ ! -L "$ARC" ] && [ "$(sha256sum <"$ARC" | cut -d' ' -f1)" = "$JB_DIGEST" ]; } || fail "composed archive does not match the trusted digest"
+prepare_mounted_state_for_rehearsal "$WORK/state" "$ARC" "$JB_DIGEST" "$STATE_GUID" "$HOME_MIB" "$HOME_INODES" || fail "mounted-state preparation refused"
+ok STATE_PREPARED
+
+sync; umount "$WORK/state" || fail "cannot unmount the state"
+! mountpoint -q "$WORK/state" || fail "state still mounted after umount"
+ok UNMOUNTED
+mount -o nosuid,nodev "$PART" "$WORK/state" || fail "cannot remount the state"
+[ "$(findmnt -n -o SOURCE --mountpoint "$WORK/state")" = "$PART" ] || fail "remount source mismatch"
+[ "$(blkid -s PARTUUID -o value "$PART" | tr 'A-F' 'a-f')" = "$STATE_GUID" ] || fail "remounted partition GUID mismatch"
+ok REMOUNTED
+
+M=$WORK/state
+TARF=$M/k3s/agent/images/hoss-jumpbox-image.tar
+{ [ -f "$TARF" ] && [ ! -L "$TARF" ] && [ "$(sha256sum <"$TARF" | cut -d' ' -f1)" = "$JB_DIGEST" ] && [ "$(stat -c %a "$TARF")" = 600 ]; } || fail "persisted archive differs"
+H=$M/jumpbox-home
+{ [ -d "$M/audit" ] && [ -f "$H/home.img" ] && [ "$(stat -c %s "$H/home.img")" = $((HOME_MIB * 1048576)) ]; } || fail "persisted audit/home state differs"
+read -r blocks bsz < <(stat -c '%b %B' "$H/home.img")
+[ $((blocks * bsz)) -ge $((HOME_MIB * 1048576)) ] || fail "home.img is not fully allocated after remount"
+[ "$(cat "$M/instance-id")" = "$INSTANCE_ID" ] || fail "instance-id differs"
+echo "$K3S_SHA  $M/bin/k3s" | sha256sum --check --status || fail "persisted k3s differs"
+ok STATE_VERIFIED
+sync; umount "$WORK/state" || fail "cannot unmount at the end"
+! mountpoint -q "$WORK/state" || fail "still mounted at the end"
+ok FINAL_UNMOUNT
+printf 'HOSS-RH[%s]: RESULT PASS\n' "$N"
+exit 0
+'''
+
+SLICE_PLACEHOLDERS = ("PAYLOAD", "SEEDPARSE", "KEYS", "STATEBLK", "SJB", "HOME", "HOMEUNIT", "RENDER", "COMPOSE", "PPS", "DISKWRITE")
+
+
+def guest_script(nonce, diskser, mediaser, seed_sha, installer_text, with_slices=True):
+    for k, v in (("NONCE", nonce), ("DISKSER", diskser), ("MEDIASER", mediaser), ("SEED_SHA", seed_sha)):
+        if not VALUE_RE.fullmatch(v):
+            raise ValueError(f"unsafe value for {k}")
+    if diskser == mediaser:
+        raise ValueError("target and media serials must differ")
+    if not re.fullmatch(r"[0-9a-f]{64}", seed_sha):
+        raise ValueError("seed digest must be 64 lowercase hex characters")
+    want = json.dumps([[n, p] for n, p in ARTIFACTS], separators=(",", ":"))
+    if "'" in want or "@@" in want:
+        raise ValueError("artifact table is not safe to embed")
+    s = GUEST
+    for k, v in (("NONCE", nonce), ("DISKSER", diskser), ("MEDIASER", mediaser), ("DISK_BYTES", str(DISK_BYTES)), ("SEED_SHA", seed_sha),
+                 ("MIB", str(HOME_MIB)), ("INODES", str(HOME_INODES)), ("SEED_MAX", str(SEED_MAX)), ("LAYOUT", LAYOUT), ("WANT", want)):
+        s = s.replace(f"@{k}@", v)
+    sl = build_slices(installer_text) if with_slices else {k: "" for k in SLICE_PLACEHOLDERS}
+    for name in SLICE_PLACEHOLDERS:
+        if s.count(f"@@{name}@@") != 1:
+            raise DriftError(f"template placeholder {name} is not unique")
+    for name in SLICE_PLACEHOLDERS:
+        s = s.replace(f"@@{name}@@", sl[name].rstrip("\n"))
+    return s
+
+
+def make_trust(shas, state_min_gib=STATE_MIN_GIB, label="HOSS-STATE", host="hoss-appliance"):
+    """The internal per-identity/v1 trust anchor, built by the real builder helper. shas: {artifact name: sha256}."""
+    if sorted(shas) != sorted(n for n, _ in ARTIFACTS):
+        raise ValueError("exactly the four pinned artifacts are required")
+    params = {"state_min_gib": state_min_gib, "state_partition_label": label, "hostname_default": host, "jumpbox_layout": LAYOUT}
+    return payload.trust_bytes([(n, p, shas[n]) for n, p in ARTIFACTS], params)
+
+
+UNIT = """[Unit]
+Description=HOSS installed-disk rehearsal guest (standalone, no network)
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/hoss/rehearsal-guest.sh
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def build_ignition(script, trust, seed):
+    """OEM Ignition for the later live boot: trust anchor, the four per-identity assets, the pinned seed and the guest script."""
+    def f(path, mode, raw):
+        return {"path": path, "mode": mode, "overwrite": True, "contents": {"source": "data:," + quote(raw.decode(), safe="")}}
+    files = [f("/opt/hoss/rehearsal-guest.sh", 0o700, script.encode()), f("/opt/hoss/trust.json", 0o444, trust),
+             f("/opt/hoss/rehearsal-seed.yaml", 0o600, seed)]
+    for name, _dest, mode in payload.PER_IDENTITY_ASSETS:
+        with open(os.path.join(payload.JUMPBOX_HOST, name), "rb") as fh:
+            files.append(f(f"{JBASSETS_DIR}/{name}", mode, fh.read()))
+    ign = {"ignition": {"version": "3.3.0"}, "storage": {"files": files},
+           "systemd": {"units": [{"name": "hoss-installed-rehearsal.service", "enabled": True, "contents": UNIT}]}}
+    return (json.dumps(ign, indent=1, sort_keys=True) + "\n").encode()
+
+
+def evaluate_serial(text, nonce):
+    """(ok, reason): the exact STEP/RESULT/END markers once each in order; NOTE lines ignored; foreign nonce or FAIL fails."""
+    pre = f"HOSS-RH[{nonce}]: "
+    got = []
+    for line in text.replace("\r", "").split("\n"):
+        if line.startswith(pre):
+            body = line[len(pre):].rstrip()
+            if not body.startswith("NOTE "):
+                got.append(body)
+        elif "HOSS-RH[" in line:
+            return False, "marker line with a foreign nonce or position (possible spoof)"
+    for g in got:
+        if g.startswith("FAIL"):
+            return False, "guest reported: " + g
+    if got != EXPECTED:
+        return False, "marker sequence differs from the expected one"
+    return True, "ok"
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Generate (never run) the private installed-disk rehearsal guest script.")
+    p.add_argument("--seed", required=True)
+    p.add_argument("--out", required=True)
+    a = p.parse_args(argv)
+    if os.path.exists(a.out) or os.path.islink(a.out):
+        print("installed-rehearsal: REFUSED: --out must not exist", file=sys.stderr)
+        return 2
+    if os.path.islink(a.seed) or not os.path.isfile(a.seed):
+        print("installed-rehearsal: REFUSED: --seed must be a regular file", file=sys.stderr)
+        return 2
+    seed = open(a.seed, "rb").read()
+    if not 0 < len(seed) <= SEED_MAX:
+        print("installed-rehearsal: REFUSED: seed empty or too large", file=sys.stderr)
+        return 2
+    nonce, dser, mser = secrets.token_hex(8), "HOSSIRD" + secrets.token_hex(7)[:13], "HOSSIRM" + secrets.token_hex(7)[:13]
+    try:
+        text = open(INSTALLER).read()
+        script = guest_script(nonce, dser, mser, hashlib.sha256(seed).hexdigest(), text)
+    except (DriftError, ValueError) as e:
+        print(f"installed-rehearsal: REFUSED: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(script)
+    print(json.dumps({"script_sha256": hashlib.sha256(script.encode()).hexdigest(), "installer_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                      "nonce": nonce, "disk_serial": dser, "media_serial": mser, "vm_launched": False}, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
