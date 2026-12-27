@@ -531,7 +531,9 @@ class RunnerPreflight(unittest.TestCase):
         self.out = os.path.join(self.d, "out")
 
     def pf(self, which=lambda t: "/usr/bin/" + t, kvm=True, euid=1000, ovmf=("c", "v"), **kw):
-        a = Args(cache=self.cache, archive=self.arc, out=self.out, **kw)
+        args = dict(cache=self.cache, archive=self.arc, out=self.out)
+        args.update(kw)   # overrides replace defaults (no duplicate keyword)
+        a = Args(**args)
         return RUN.preflight(a, which=which, kvm_ok=lambda: kvm, euid=lambda: euid, ovmf=lambda: ovmf)
 
     def test_ok_creates_nothing(self):
@@ -812,6 +814,79 @@ class RunnerProbes(unittest.TestCase):
             RUN.compare_boots(FakeLab(), a, dict(a))
         with self.assertRaises(AssertionError):
             RUN.compare_boots(FakeLab(), a, dict(a, boot_id="2", instance_id="j"))
+
+
+class RunnerImageInventory(unittest.TestCase):
+    """jumpbox_archive_imported through the real O.check_images: BOTH exact tags, core tags and the persisted digest are required."""
+    SHA = "ab" * 32
+
+    class Lab:
+        def __init__(self):
+            self.steps = []
+
+        def step(self, n, ok, **k):
+            self.steps.append((n, bool(ok)))
+            if not ok:
+                raise AssertionError(n)
+
+    class VM:
+        def __init__(self, inv, digest_line):
+            self.inv, self.digest_line = inv, digest_line
+
+        def run(self, cmd, timeout=60):
+            if "sha256sum" in cmd:
+                return self.digest_line
+            return self.inv
+
+    def inv(self, tags, rc=0):
+        core = list(RUN.O.REQUIRED_IMAGES)
+        return rc, json.dumps({"images": [{"repoTags": [t]} for t in core + list(tags)]})
+
+    def run_it(self, inv, digest=None):
+        d = (0, (digest or self.SHA) + "  /var/lib/hoss/k3s/agent/images/hoss-jumpbox-image.tar")
+        lab = self.Lab()
+        RUN.jumpbox_archive_imported(lab, self.VM(inv, d), "b1", self.SHA)
+        return lab
+
+    def both(self):
+        return [RUN.JB_TAG, RUN.FRONT_TAG]
+
+    def test_both_images_and_digest_accepted(self):
+        self.assertEqual(RUN.FRONT_TAG, "localhost/hoss-front:appliance")
+        lab = self.run_it(self.inv(self.both()))
+        self.assertEqual(len(lab.steps), 3)
+        self.assertTrue(all(ok for _, ok in lab.steps))
+        self.run_it(self.inv(["docker.io/" + RUN.JB_TAG, "docker.io/" + RUN.FRONT_TAG]))   # registry-normalised
+
+    def test_each_missing_or_wrong_tag_refused(self):
+        for label, tags in (("front missing", [RUN.JB_TAG]), ("backend missing", [RUN.FRONT_TAG]), ("neither", []),
+                            ("front wrong tag", [RUN.JB_TAG, "localhost/hoss-front:latest"]),
+                            ("backend wrong tag", ["localhost/hoss-jumpbox:latest", RUN.FRONT_TAG]),
+                            ("front wrong repo", [RUN.JB_TAG, "localhost/hoss-front2:appliance"]),
+                            ("remote registry front", [RUN.JB_TAG, "example.com/hoss-front:appliance"])):
+            with self.subTest(label), self.assertRaises(AssertionError):
+                self.run_it(self.inv(tags))
+
+    def test_malformed_inventory_refused(self):
+        bad = [(1, self.inv(self.both())[1]), (0, "not json"), (0, "{}"), (0, '{"images": []}'), (0, '{"images": "x"}'),
+               (0, '{"images": [1]}'), (0, '{"images": [{"repoTags": "x"}]}'), (0, '{"images": [{"repoTags": [1]}]}'),
+               (0, '{"images": [{"repoTags": []}]}')]
+        for rc_out in bad:
+            with self.subTest(rc_out[1][:30]), self.assertRaises(RUN.O.InstrumentationError):
+                self.run_it(rc_out)
+
+    def test_missing_core_images_refused(self):
+        inv = (0, json.dumps({"images": [{"repoTags": self.both()}]}))
+        with self.assertRaises(RUN.O.InstrumentationError):
+            self.run_it(inv)
+
+    def test_wrong_or_failed_digest_refused(self):
+        with self.assertRaises(AssertionError):
+            self.run_it(self.inv(self.both()), digest="cd" * 32)
+        lab = self.Lab()
+        for d in ((1, self.SHA + "  x"), (0, ""), (0, "xx  y")):
+            with self.assertRaises(AssertionError):
+                RUN.jumpbox_archive_imported(lab, self.VM(self.inv(self.both()), d), "b1", self.SHA)
 
 
 class RunnerSource(unittest.TestCase):

@@ -56,7 +56,8 @@ LIVE_MEM_MIB = 6144
 SHA_RE = re.compile(r"[0-9a-f]{64}")
 UUID_ANY = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 JB_TAG = "localhost/hoss-jumpbox:appliance"
-HOME_MNT = "/var/lib/hoss/jumpbox-home/mnt"
+FRONT_TAG = "localhost/hoss-front:appliance"
+HOME_MNT ="/var/lib/hoss/jumpbox-home/mnt"
 HOME_IMG = "/var/lib/hoss/jumpbox-home/home.img"
 AUDIT_LOG = "/var/lib/hoss/audit/audit.log"
 AUDIT_POLICY = "/etc/hoss/jumpbox/audit-policy.yaml"
@@ -405,7 +406,8 @@ def jumpbox_archive_imported(lab, vm, tag, archive_sha):
     rc, out = vm.run(O.CRICTL_CMD, 120)
     O.check_images(rc, out)
     tags = [O._norm_image(t) for i in json.loads(out)["images"] for t in i.get("repoTags", [])]
-    lab.step(f"{tag}: jumpbox image archive imported by k3s", JB_TAG in tags)
+    for name, want in (("jumpbox backend", JB_TAG), ("front", FRONT_TAG)):   # BOTH images of the one digest-bound archive
+        lab.step(f"{tag}: {name} image ({want}) imported by k3s", want in tags)
     rc, out = vm.run("sha256sum /var/lib/hoss/k3s/agent/images/hoss-jumpbox-image.tar", 120)
     lab.step(f"{tag}: persisted archive digest is the trusted one", rc == 0 and out.split()[:1] == [archive_sha])
 
