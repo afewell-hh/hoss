@@ -22,7 +22,7 @@ if [ -c "/dev/${CON}" ]; then exec <"/dev/${CON}" >"/dev/${CON}" 2>&1; fi
 
 say()  { printf 'HOSS-INSTALL: %s\n' "$*" | tee -a "$LOG"; }
 fail() { printf 'HOSS-INSTALL: REFUSED: %s\n' "$*" | tee -a "$LOG"; rm -rf "$WORK"; exit 1; }
-cleanup() { umount "$WORK/seedmnt" 2>/dev/null || true; rm -rf "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/state-mount.sh" "$WORK/scrub.sh" "$WORK/stage"; }
+cleanup() { umount "$WORK/seedmnt" 2>/dev/null || true; rm -rf "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/config.ign.new" "$WORK/jb-fragment.json" "$WORK/state-mount.sh" "$WORK/scrub.sh" "$WORK/stage"; }
 trap cleanup EXIT
 mkdir -p "$WORK/seedmnt"
 # Verified payloads are COPIED here (private, root-only, RAM-backed live storage) and only these staged bytes are
@@ -431,7 +431,23 @@ JBHOMEEOF
     {name:"hoss-jumpbox-reconcile.timer",enabled:true,contents:"[Unit]\nDescription=Refresh HOSS jumpbox operator credentials\n[Timer]\nOnBootSec=20s\nOnUnitInactiveSec=10min\nAccuracySec=5s\n[Install]\nWantedBy=timers.target\n"}]}')
 fi
 KEYS_JSON=$(printf '%s\n' "${KEYS[@]}" | jq -R . | jq -s .)
-jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg guid "$STATE_GUID" --arg ksum "$K3S_SUM_SRC" --arg msrc "$MOUNT_SRC" --arg ssrc "$SCRUB_SRC" --arg k3sx "$K3S_EXTRA" --argjson jb "$JB_JSON" '
+# THE one production renderer of the final node config.ign (normal node-only install, legacy jumpbox, and future per-identity staging).
+# The jumpbox fragment ({files:[...],units:[...]}, either key optional) is consumed from a private FILE (jq --slurpfile), never argv/env.
+# It must be exactly one valid JSON document of the exact shape; the result is built beside OUT, validated, and only then renamed to
+# OUT (0600), so a refusal leaves no partial/old OUT. Runs before any disk work.
+#   render_node_config FRAGMENT_FILE OUT HASH KEYS_JSON HOST GUID K3S_SUM_SRC MOUNT_SRC SCRUB_SRC K3S_EXTRA
+render_node_config() {
+  [ "$#" -eq 10 ] || fail "node config: internal usage error"
+  local jbf=$1 out=$2 tmp="$2.new"
+  { [ -f "$jbf" ] && [ ! -L "$jbf" ] && [ -r "$jbf" ]; } || fail "node config: jumpbox fragment missing or not a regular file"
+  jq -s -e '
+    length==1 and (.[0] | type=="object" and (keys - ["files","units"]) == []
+      and ((.files // []) | type=="array" and all(.[]; type=="object" and (.path|type)=="string" and (.mode|type)=="number"
+           and (.contents.source|type)=="string" and (.contents.source|startswith("data:,"))))
+      and ((.units // []) | type=="array" and all(.[]; type=="object" and (.name|type)=="string")))' "$jbf" >/dev/null 2>&1 \
+    || fail "node config: jumpbox fragment must be exactly one valid document of the expected shape"
+  rm -f -- "$tmp" "$out"
+  if ( umask 077; jq -n --arg hash "$3" --argjson keys "$4" --arg host "$5" --arg guid "$6" --arg ksum "$7" --arg msrc "$8" --arg ssrc "$9" --arg k3sx "${10}" --slurpfile jb "$jbf" '
 { ignition:{version:"3.3.0"},
   passwd:{users:[ {name:"root",passwordHash:$hash}, {name:"core",sshAuthorizedKeys:$keys} ]},
   storage:{directories:[{path:"/var/lib/hoss",mode:493,overwrite:false}],files:[
@@ -446,8 +462,18 @@ jq -n --arg hash "$HASH" --argjson keys "$KEYS_JSON" --arg host "$HOSTN" --arg g
     {name:"hoss-state.service",enabled:true,contents:("[Unit]\nDescription=HOSS state mount (bound to the OS disk)\nAfter=local-fs.target\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/opt/bin/hoss-state-mount.sh "+$guid+"\n[Install]\nWantedBy=multi-user.target\n")},
     {name:"hoss-k3s.service",enabled:true,contents:("[Unit]\nDescription=HOSS single-node k3s\nAfter=network-online.target hoss-state.service hoss-scrub.service\nRequires=hoss-state.service hoss-scrub.service\nWants=network-online.target\nConditionPathExists=/var/lib/hoss/bin/k3s\n[Service]\nType=notify\nExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss\nExecStartPre=/usr/bin/sha256sum --check --status /etc/hoss/k3s.sha256\nKillMode=process\nDelegate=yes\nLimitNOFILE=1048576\nRestart=always\nRestartSec=5\nExecStart=/var/lib/hoss/bin/k3s server --data-dir=/var/lib/hoss/k3s --disable=servicelb --disable=traefik --node-name="+$host+$k3sx+"\n[Install]\nWantedBy=multi-user.target\n")}
   ]}
-} | .storage.files += $jb.files | .systemd.units += $jb.units' > "$WORK/config.ign"
-chmod 600 "$WORK/config.ign"
+} | .storage.files += ($jb[0].files // []) | .systemd.units += ($jb[0].units // [])' >"$tmp" ); then :; else
+    rm -f -- "$tmp"; fail "node config: rendering failed"
+  fi
+  if jq -s -e 'length==1' "$tmp" >/dev/null 2>&1 && chmod 0600 "$tmp" && mv -f -- "$tmp" "$out"; then :; else
+    rm -f -- "$tmp" "$out"; fail "node config: rendered document is invalid"
+  fi
+}
+# Fragment as a private file: the legacy fragment or the node-only default, through the same path.
+JB_FILE="$WORK/jb-fragment.json"
+( umask 077; printf '%s\n' "$JB_JSON" >"$JB_FILE" ) || fail "cannot write the jumpbox fragment"
+render_node_config "$JB_FILE" "$WORK/config.ign" "$HASH" "$KEYS_JSON" "$HOSTN" "$STATE_GUID" "$K3S_SUM_SRC" "$MOUNT_SRC" "$SCRUB_SRC" "$K3S_EXTRA"
+rm -f "$JB_FILE"
 
 # ---- 6. write disk: Flatcar image + per-node Ignition, then state partition ----
 say "installing Flatcar image to $DISK"

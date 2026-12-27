@@ -1487,3 +1487,98 @@ class PerIdentityStaging(unittest.TestCase):
         self.assertLess(s.index("stage_per_identity_layout() {"), s.index("unsupported layout"))
         self.assertLess(s.index("unsupported layout"), s.index("blkid -t LABEL=HOSS-ISO"))
         self.assertNotIn("HOSS_JUMPBOX_STAGE", s)                                # no runtime override
+
+    # --- the ONE production final renderer (render_node_config), fed with the real staged document ----------------------------------
+    def render(self, frag, out=None):
+        text = open(self.INSTALLER).read()
+        start = text.index("render_node_config() {")
+        end = text.index("\n}\n", start) + 3
+        script = ('fail() { echo "REFUSED: $*" >&2; exit 1; }\nset -euo pipefail\numask 022\n' + text[start:end] +
+                  '\nrender_node_config "$1" "$2" "\\$6\\$salt\\$hash" \'["ssh-ed25519 AAAAkey admin"]\' hoss-appliance 0123abcd-0000-0000-0000-000000000000 '
+                  '"data:,ksum" "data:,mount" "data:,scrub" ""\n')
+        return subprocess.run(["bash", "-c", script, "x", frag, out or self.cfg], capture_output=True, text=True, timeout=60)
+
+    def default_fragment(self):
+        p = os.path.join(self.t, "default.json")
+        open(p, "w").write('{"files":[],"units":[]}\n')
+        return p
+
+    @property
+    def cfg(self):
+        return os.path.join(self.t, "config.ign")
+
+    def test_final_renderer_consumes_real_oversized_staged_document(self):
+        from urllib.parse import unquote
+        self.assertEqual(self.stage().returncode, 0)
+        frag = os.path.join(self.out, "files.json")
+        self.assertGreater(os.path.getsize(frag), 131072)              # larger than one Linux argv/env string (MAX_ARG_STRLEN)
+        base_path = os.path.join(self.t, "base.ign")
+        r = self.render(self.default_fragment(), base_path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.render(frag)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(oct(os.stat(self.cfg).st_mode & 0o777), "0o600")
+        self.assertFalse(os.path.exists(self.cfg + ".new"))
+        base, new = json.load(open(base_path)), json.load(open(self.cfg))
+        bf, nf = base["storage"]["files"], new["storage"]["files"]
+        self.assertEqual(nf[:len(bf)], bf)                              # baseline files unchanged and first
+        extra = nf[len(bf):]
+        self.assertEqual([(f["path"], f["mode"]) for f in extra], [(p, m) for p, m, _ in self.EXPECT])
+        for f, (_, _, src) in zip(extra, self.EXPECT):
+            self.assertEqual(unquote(f["contents"]["source"][6:]).encode(), open(os.path.join(JB, "host", src), "rb").read())
+        self.assertEqual(new["systemd"], base["systemd"])               # no unit added or changed
+        for k in ("ignition", "passwd"):
+            self.assertEqual(new[k], base[k])
+        self.assertEqual(new["storage"]["directories"], base["storage"]["directories"])
+
+    def test_default_node_only_output_is_unchanged_by_an_empty_fragment(self):
+        r = self.render(self.default_fragment())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.load(open(self.cfg))
+        self.assertEqual([f["path"] for f in d["storage"]["files"]],
+                         ["/etc/hostname", "/opt/bin/hoss-state-mount.sh", "/opt/bin/hoss-scrub.sh", "/etc/hoss/k3s.sha256", "/etc/profile.d/hoss.sh"])
+        self.assertEqual([u["name"] for u in d["systemd"]["units"]], ["hoss-scrub.service", "hoss-state.service", "hoss-k3s.service"])
+
+    def test_invalid_truncated_or_multiple_fragments_refused_without_partial_output(self):
+        self.assertEqual(self.stage().returncode, 0)
+        good = open(os.path.join(self.out, "files.json")).read()
+        one = '{"files":[{"path":"/a","mode":420,"contents":{"source":"data:,x"}}]}'
+        cases = {"empty": "", "whitespace": "  \n", "truncated": good[:len(good) // 2], "garbage": "not json",
+                 "two documents": good + "\n" + good, "document plus trailing garbage": one + "\n{",
+                 "array": "[" + one + "]", "unknown key": '{"files":[],"passwd":{}}', "files not array": '{"files":{}}',
+                 "entry without source": '{"files":[{"path":"/a","mode":420,"contents":{}}]}',
+                 "non data source": '{"files":[{"path":"/a","mode":420,"contents":{"source":"http://x"}}]}',
+                 "unit without name": '{"units":[{"enabled":true}]}'}
+        for label, body in cases.items():
+            with self.subTest(label):
+                for p in (self.cfg, self.cfg + ".new"):
+                    if os.path.exists(p):
+                        os.unlink(p)
+                frag = os.path.join(self.t, "frag.json")
+                open(frag, "w").write(body)
+                r = self.render(frag)
+                self.assertNotEqual(r.returncode, 0, label)
+                self.assertIn("REFUSED: node config", r.stderr, label)
+                self.assertFalse(os.path.exists(self.cfg), label + ": partial output")
+                self.assertFalse(os.path.exists(self.cfg + ".new"), label + ": leftover")
+
+    def test_refusal_removes_a_stale_previous_output_and_symlink_fragment_refused(self):
+        open(self.cfg, "w").write("stale")
+        frag = os.path.join(self.t, "frag.json")
+        open(frag, "w").write("not json")
+        self.assertNotEqual(self.render(frag).returncode, 0)
+        self.assertFalse(os.path.exists(self.cfg))
+        real = self.default_fragment()
+        os.symlink(real, frag + ".link")
+        self.assertNotEqual(self.render(frag + ".link").returncode, 0)
+        self.assertNotEqual(self.render(os.path.join(self.t, "missing.json")).returncode, 0)
+        self.assertFalse(os.path.exists(self.cfg))
+
+    def test_installer_uses_the_single_renderer_with_a_file_fragment_and_still_holds_the_layout(self):
+        s = open(self.INSTALLER).read()
+        self.assertEqual(s.count("--slurpfile jb"), 1)
+        self.assertNotIn("--argjson jb", s)
+        self.assertEqual(len([l for l in s.splitlines() if l.startswith("render_node_config ")]), 1)
+        self.assertLess(s.index("render_node_config \"$JB_FILE\""), s.index("flatcar-install -d"))
+        self.assertLess(s.index("unsupported layout"), s.index("blkid -t LABEL=HOSS-ISO"))
+        self.assertEqual([l for l in s.splitlines() if l.strip().startswith("stage_per_identity_layout") and "()" not in l and not l.startswith("#")], [])
