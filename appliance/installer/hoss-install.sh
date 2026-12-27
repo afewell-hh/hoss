@@ -542,7 +542,8 @@ compose_per_identity_node_config() {
 # Requires an existing plain MOUNT/k3s/agent/images (no symlink, no nested mount, same device as MOUNT). Refuses if images/hoss-jumpbox-image.tar,
 # audit or jumpbox-home already exist (never overwritten, never followed). Cleanup contract: PPS_* are set only after this call created the
 # entry, so a refusal removes exactly the outputs this call created and nothing else.
-PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""
+PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""; PPS_MID=""
+PPS_FDINFO=/proc/self/fdinfo   # fixed; never read from the environment or a parameter
 # Private refusals NEVER call the global fail() (it removes $WORK, which contains the mounted state) and never exit: they print and
 # return non-zero. The public wrapper then removes exactly the entries this call created and returns the status to its caller.
 pps_msg() { printf 'HOSS-INSTALL: REFUSED: mounted-state preparation: %s\n' "$*" >&2; return 1; }
@@ -556,8 +557,54 @@ pps_cleanup() {   # removes only entries this call created; reports (and fails) 
   done
   return $rc
 }
+# Positive Linux mount identity. Reads exactly one decimal mnt_id from /proc/self/fdinfo/FD of an OPEN descriptor into PPS_MID (the read
+# is a redirection of this shell, so /proc/self is this process). Unavailable, malformed or duplicate ids return non-zero.
+# Assumption (documented, not a race-proof claim): the mount namespace is stable and private for the duration of the call; a mount
+# made after the check is not detected.
+pps_fdmnt() {
+  local fd=$1 l v n=0 rc=0
+  PPS_MID=""
+  while IFS= read -r l; do
+    case $l in
+      mnt_id:*) n=$((n + 1)); v=${l#mnt_id:}; v=${v//[[:space:]]/}; PPS_MID=$v;;
+    esac
+  done <"$PPS_FDINFO/$fd" || rc=1
+  [ "$rc" -eq 0 ] && [ "$n" -eq 1 ] && [[ $PPS_MID =~ ^[1-9][0-9]{0,9}$ ]] || { PPS_MID=""; return 1; }
+}
+# Child chain check: plain dir, same st_dev, SAME mnt_id as the open verified root, and mountpoint(1) ALSO returns 32 (the measured
+# status for a non-mountpoint here). 0 = a mount (refused), 1 = ERROR (refused), anything else refused. No fallback.
+pps_child() {   # MNT DIR ROOT_MNT_ID MDEV
+  local mnt=$1 d=$2 rmid=$3 mdev=$4 cfd mprc rel=${2#"$1"/}
+  { [ -d "$d" ] && [ ! -L "$d" ]; } || { pps_msg "required directory missing or not plain: $rel"; return 1; }
+  [ "$(stat -c %d -- "$d")" = "$mdev" ] || { pps_msg "nested mount or redirect at $rel"; return 1; }
+  exec {cfd}<"$d" || { pps_msg "cannot open $rel"; return 1; }
+  if ! pps_fdmnt "$cfd"; then exec {cfd}<&-; pps_msg "mount identity of $rel unavailable or ambiguous"; return 1; fi
+  exec {cfd}<&-
+  [ "$PPS_MID" = "$rmid" ] || { pps_msg "different mount at $rel"; return 1; }
+  mprc=0; mountpoint -q -- "$d" || mprc=$?
+  case $mprc in
+    32) ;;
+    0) pps_msg "nested mount at $rel"; return 1;;
+    *) pps_msg "cannot determine mount status of $rel (status $mprc)"; return 1;;
+  esac
+}
+pps_chain() {   # MNT MDEV : descriptors are scoped to this function and always closed
+  local mnt=$1 mdev=$2 rfd rmid t d=$1 rc=0
+  exec {rfd}<"$mnt" || { pps_msg "cannot open the mount root"; return 1; }
+  if pps_fdmnt "$rfd"; then
+    rmid=$PPS_MID
+    for t in k3s agent images; do
+      d=$d/$t
+      pps_child "$mnt" "$d" "$rmid" "$mdev" || { rc=1; break; }
+    done
+  else
+    pps_msg "mount identity of the root unavailable or ambiguous"; rc=1
+  fi
+  exec {rfd}<&-
+  return $rc
+}
 pps_run() {
-  local mnt=$1 arc=$2 dig=$3 guid=$4 mib=$5 inodes=$6 src got d mdev blocks bsz t images final mprc
+  local mnt=$1 arc=$2 dig=$3 guid=$4 mib=$5 inodes=$6 src got mdev blocks bsz t images final
   [[ $dig =~ ^[0-9a-f]{64}$ ]] || { pps_msg "trusted digest malformed"; return 1; }
   [[ $guid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || { pps_msg "state binding malformed"; return 1; }
   [[ $mib =~ ^[1-9][0-9]{0,6}$ && $inodes =~ ^[1-9][0-9]{0,8}$ ]] || { pps_msg "invalid home limits"; return 1; }
@@ -576,21 +623,8 @@ pps_run() {
     || { pps_msg "mounted device does not match the expected state partition binding"; return 1; }
   mdev=$(stat -c %d -- "$mnt") || { pps_msg "cannot stat the mount"; return 1; }
   # 2. the existing image directory chain: plain directories on the SAME filesystem (a nested mount or symlink would redirect the bytes)
-  d=$mnt
-  for t in k3s agent images; do
-    d=$d/$t
-    { [ -d "$d" ] && [ ! -L "$d" ]; } || { pps_msg "required directory missing or not plain: ${d#"$mnt"/}"; return 1; }
-    [ "$(stat -c %d -- "$d")" = "$mdev" ] || { pps_msg "nested mount or redirect at ${d#"$mnt"/}"; return 1; }
-    # util-linux mountpoint -q: 0 = is a mountpoint, 1 = NOT a mountpoint, 32 = error. Only an affirmative 1 proves a plain child;
-    # a mount (0), an error (32) or any other status is refused (never inferred from "nonzero").
-    mprc=0; mountpoint -q -- "$d" || mprc=$?
-    case $mprc in
-      1) ;;
-      0) pps_msg "nested mount at ${d#"$mnt"/}"; return 1;;
-      *) pps_msg "cannot determine mount status of ${d#"$mnt"/} (status $mprc)"; return 1;;
-    esac
-  done
-  images=$d; final=$images/hoss-jumpbox-image.tar
+  pps_chain "$mnt" "$mdev" || return 1
+  images=$mnt/k3s/agent/images; final=$images/hoss-jumpbox-image.tar
   # 3. the source archive and nothing pre-existing at any output
   { [ -f "$arc" ] && [ ! -L "$arc" ] && [ -s "$arc" ]; } || { pps_msg "composed archive missing or not a regular file"; return 1; }
   [ "$(sha256sum -- "$arc" | cut -d' ' -f1)" = "$dig" ] || { pps_msg "archive does not match the trusted digest"; return 1; }

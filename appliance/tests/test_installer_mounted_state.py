@@ -32,9 +32,11 @@ class MountedState(unittest.TestCase):
         self.dig = hashlib.sha256(open(self.arc, "rb").read()).hexdigest()
         self.bin = os.path.join(self.t, "bin")
         os.makedirs(self.bin)
-        # util-linux semantics: 0 mountpoint, 1 not a mountpoint, 32 error; "mpstatus" lines "<path> <code>" force a status
+        # The state root is an ordinary temp dir, so ONLY it (and paths listed in "mounts") is answered by the shim. Every other path goes
+        # to the REAL mountpoint(1); "mpstatus" lines "<path> <code>" may force a status for error injection.
+        realmp = shutil.which("mountpoint")
         self.shim("mountpoint", f'#!/bin/bash\nfor a; do :; done\nf=$(grep -F "$a " "{self.t}/mpstatus" 2>/dev/null | head -n1 | cut -d" " -f2)\n'
-                  f'[ -z "$f" ] || exit "$f"\ngrep -qxF "$a" "{self.t}/mounts" && exit 0\nexit 1\n')
+                  f'[ -z "$f" ] || exit "$f"\ngrep -qxF "$a" "{self.t}/mounts" && exit 0\n[ "$a" = "{self.mnt}" ] && exit 1\nexec {realmp} "$@"\n')
         self.shim("findmnt", "#!/bin/bash\necho /dev/vda10\n")
         self.shim("blkid", f'#!/bin/bash\necho "$(cat "{self.t}/guid")"\n')
         open(os.path.join(self.t, "mounts"), "w").write(self.mnt + "\n")
@@ -45,14 +47,20 @@ class MountedState(unittest.TestCase):
         open(p, "w").write(body)
         os.chmod(p, 0o755)
 
-    def run_fn(self, mnt=None, arc=None, dig=None, guid=GUID, mib="2", inodes="128", args=None, cond=False):
+    def run_fn(self, mnt=None, arc=None, dig=None, guid=GUID, mib="2", inodes="128", args=None, cond=False, fdinfo=None):
         """Runs the sliced helper with the REAL installer fail() (installer line 24: it removes $WORK, which here contains the state
         mount and the caller's archive) under set -e. cond=True tests the status in an `if` (set -e suspended)."""
         text = open(INSTALLER).read()
         realfail = [l for l in text.splitlines() if l.startswith("fail() { printf 'HOSS-INSTALL: REFUSED")][0]
         call = 'prepare_mounted_state_for_rehearsal "$@"'
         call = ('if %s; then rc=0; else rc=$?; fi' % call) if cond else ('rc=0; %s || rc=$?' % call)
-        s = (f'WORK="{self.t}"; LOG="{self.t}.log"; : > "$LOG"\n{realfail}\nset -euo pipefail\numask 077\n' + slice_fn(text) +
+        hook = ""
+        if fdinfo:   # {call_index: fake-fdinfo-dir}: call 1 = root, 2 = k3s, 3 = agent, 4 = images. Other calls read the REAL /proc fdinfo.
+            sw = " ".join(f'{i}) PPS_FDINFO="{d}";;' for i, d in fdinfo.items())
+            hook = ('PPS_N=0\neval "$(declare -f pps_fdmnt | sed "1s/pps_fdmnt/pps_fdmnt_real/")"\n'
+                    'pps_fdmnt() { PPS_N=$((PPS_N+1)); local real=/proc/self/fdinfo rc=0; case $PPS_N in %s esac; '
+                    'pps_fdmnt_real "$1" || rc=$?; PPS_FDINFO=$real; return $rc; }\n' % sw)
+        s = (f'WORK="{self.t}"; LOG="{self.t}.log"; : > "$LOG"\n{realfail}\nset -euo pipefail\numask 077\n' + slice_fn(text) + hook +
              f'\n{call}\necho "rc=$rc"\nexit "$rc"\n')
         env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
         a = args if args is not None else [mnt or self.mnt, arc or self.arc, dig or self.dig, guid, mib, inodes]
@@ -184,7 +192,7 @@ class MountedState(unittest.TestCase):
         self.shim("mktemp", f'#!/bin/bash\n: > "{shim_mktemp}"\nexec {realmk} "$@"\n')
         for rel in ("k3s", "k3s/agent", "k3s/agent/images"):
             child = os.path.join(self.mnt, rel)
-            for code in (0, 2, 32, 127, 255):
+            for code in (0, 1, 2, 127, 255):     # 1 is an ERROR here; only 32 continues
                 with self.subTest(depth=rel, status=code):
                     open(os.path.join(self.t, "mpstatus"), "w").write(f"{child} {code}\n")
                     r = self.run_fn()
@@ -194,15 +202,67 @@ class MountedState(unittest.TestCase):
                     self.assertFalse(os.path.exists(shim_mktemp), "temporary file created")
                     self.assert_intact(p)
         # error text distinguishes an error from a real nested mount
-        open(os.path.join(self.t, "mpstatus"), "w").write(f"{self.mnt}/k3s 32\n")
+        open(os.path.join(self.t, "mpstatus"), "w").write(f"{self.mnt}/k3s 1\n")
         self.assertIn("cannot determine", self.run_fn().stderr)
         open(os.path.join(self.t, "mpstatus"), "w").write(f"{self.mnt}/k3s 0\n")
         self.assertIn("nested mount", self.run_fn().stderr)
-        # status 1 (the normal plain child) is the only accepted one, and the positive path still publishes
-        open(os.path.join(self.t, "mpstatus"), "w").write(f"{self.mnt}/k3s 1\n{self.mnt}/k3s/agent 1\n{self.mnt}/k3s/agent/images 1\n")
+        # status 32 is the only accepted one; with NO forced status the REAL mountpoint on ordinary directories must also give it
+        os.unlink(os.path.join(self.t, "mpstatus"))
         r = self.run_fn()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.exists(sentinel))
+
+    def test_real_mnt_id_and_real_mountpoint_accept_ordinary_directories(self):
+        # actual Linux descriptors/fdinfo and the actual mountpoint binary, no forced status, no mount changes
+        r = self.run_fn()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.leftovers(), ["hoss-jumpbox-image.tar"])
+
+    def fake_fdinfo(self, name, body):
+        d = os.path.join(self.t, "fdinfo-" + name)
+        os.makedirs(d, exist_ok=True)
+        for fd in range(3, 64):
+            open(os.path.join(d, str(fd)), "w").write(body)
+        return d
+
+    def refused_before_write(self, p, **kw):
+        sentinel = os.path.join(self.t, "mktemp-called")
+        realmk = shutil.which("mktemp")
+        self.shim("mktemp", f'#!/bin/bash\n: > "{sentinel}"\nexec {realmk} "$@"\n')
+        r = self.run_fn(**kw)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("rc=", r.stdout)
+        self.assertFalse(os.path.exists(sentinel), "temporary file created")
+        self.assert_intact(p)
+        return r
+
+    def test_different_unavailable_malformed_duplicate_mnt_id_at_each_depth(self):
+        p = self.prior()
+        cases = {"different": ("mnt_id:\t424242\n", "different mount"),
+                 "malformed": ("mnt_id:\tabc\n", "unavailable or ambiguous"),
+                 "signed": ("mnt_id:\t-5\n", "unavailable or ambiguous"),
+                 "empty": ("mnt_id:\t\n", "unavailable or ambiguous"),
+                 "missing": ("pos:\t0\nflags:\t0100000\n", "unavailable or ambiguous"),
+                 "duplicate": ("mnt_id:\t7\nmnt_id:\t7\n", "unavailable or ambiguous")}
+        for name, (body, msg) in cases.items():
+            d = self.fake_fdinfo(name, body)
+            for depth in (1, 2, 3, 4):          # 1 = root, 2 = k3s, 3 = agent, 4 = images
+                if name == "different" and depth == 1:
+                    continue                    # a different root id makes every real child differ: covered by depth 2..4 below
+                with self.subTest(case=name, depth=depth):
+                    r = self.refused_before_write(p, fdinfo={depth: d})
+                    if not (name == "different" and depth > 1):
+                        self.assertIn(msg, r.stderr)
+        # unreadable fdinfo directory (descriptor identity unavailable)
+        for depth in (1, 2, 3, 4):
+            with self.subTest(case="nonexistent", depth=depth):
+                r = self.refused_before_write(p, fdinfo={depth: os.path.join(self.t, "no-such-dir")})
+                self.assertIn("unavailable or ambiguous", r.stderr)
+
+    def test_root_and_children_with_equal_fake_ids_are_accepted_only_when_all_match(self):
+        d = self.fake_fdinfo("same", "pos:\t0\nmnt_id:\t77\n")
+        r = self.run_fn(fdinfo={1: d, 2: d, 3: d, 4: d})
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_root_mount_error_status_is_refused(self):
         open(os.path.join(self.t, "mpstatus"), "w").write(f"{self.mnt} 32\n")
