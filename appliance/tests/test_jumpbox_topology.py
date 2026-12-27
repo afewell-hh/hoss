@@ -124,10 +124,23 @@ class Posture(unittest.TestCase):
     def test_old_single_pod_manifests_untouched(self):
         self.assertTrue(os.path.exists(os.path.join(HOST, "manifests.yaml")))
         # topology stays UNINSTALLED: no installer/payload/host-agent integration of its assets or command
-        for rel in ("installer/hoss-install.sh", "hossfab/payload.py", "jumpbox/host/hoss-jumpbox"):
+        for rel in ("installer/hoss-install.sh", "jumpbox/host/hoss-jumpbox"):
             txt = open(os.path.join(ROOT, rel)).read()
             for needle in ("hoss-topology", "backend.yaml.tmpl", "topology.yaml"):
                 self.assertNotIn(needle, txt, (rel, needle))
+        # ...and the DEFAULT assembled output (actual live Ignition for default params) carries no topology/jumpbox payload
+        import json
+        from hossfab import payload
+        trust = payload.trust_bytes([("k3s-binary", "hoss/artifacts/k3s", "0" * 64)], {"state_min_gib": 40})
+        ign = json.loads(payload.live_ignition(trust))
+        self.assertEqual([f["path"] for f in ign["storage"]["files"]], ["/opt/hoss/hoss-install.sh", "/opt/hoss/trust.json"])
+        self.assertEqual([u["name"] for u in ign["systemd"]["units"]], ["hoss-install.service"])
+        params = json.loads(trust)["params"]
+        self.assertNotIn("jumpbox", params)
+        self.assertNotIn("jumpbox_layout", params)
+        self.assertEqual([a["name"] for a in json.loads(trust)["artifacts"]], ["k3s-binary"])
+        for needle in ("hoss-topology", "backend.yaml.tmpl", "topology.yaml"):
+            self.assertNotIn(needle, json.dumps(ign), needle)
 
 
 FAKE = r'''#!/bin/bash
