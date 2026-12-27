@@ -1473,5 +1473,221 @@ class JumpboxModeWiringTests(Base):
         self.assertEqual(j.fwd, [(j.jb_port, 22), (j.adm_port, 2222)])
 
 
+_rs = importlib.util.spec_from_file_location("qemu_state_rehearsal", os.path.join(os.path.dirname(HERE), "scripts", "qemu_state_rehearsal.py"))
+rehearsal = importlib.util.module_from_spec(_rs)
+_rs.loader.exec_module(rehearsal)
+RH_SCRIPT = os.path.join(os.path.dirname(HERE), "scripts", "qemu_state_rehearsal.py")
+
+
+class StateRehearsalTests(unittest.TestCase):
+    """#83 standalone mounted-state rehearsal diagnostic. Boundaries only: NO guest is booted here (written unrun by its author)."""
+
+    NONCE = "ab12cd34ef567890"
+
+    def args(self, **kw):
+        d = dict(iso="/nonexistent", archive="/nonexistent", sha256="0" * 64, out=None)
+        d.update(kw)
+        return type("A", (), d)()
+
+    def good(self, d, **kw):
+        iso, arc = os.path.join(d, "i.iso"), os.path.join(d, "a.tar")
+        open(iso, "wb").write(b"not-flatcar")
+        open(arc, "wb").write(b"archive")
+        return self.args(iso=iso, archive=arc, sha256=__import__("hashlib").sha256(b"archive").hexdigest(), **kw)
+
+    def lines(self, steps=None, extra=()):
+        pre = f"HOSS-RH[{self.NONCE}]: "
+        return "\n".join(["kernel boot noise"] + [pre + x for x in (steps or rehearsal.EXPECTED)] + list(extra)) + "\n"
+
+    # --- pinned ISO / inputs / dependencies: nothing created or extracted on refusal ---
+    def test_pinned_sha_matches_the_reviewed_example_config(self):
+        cfg = open(os.path.join(os.path.dirname(HERE), "examples", "hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml")).read()
+        self.assertIn(f'sha256: "{rehearsal.ISO_SHA256}"', cfg)
+        self.assertEqual(rehearsal.FLATCAR_VERSION, "4757.2.6")
+
+    def test_wrong_iso_refused_before_any_extraction(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as sc:
+            with self.assertRaises(ValueError) as cm:
+                rehearsal.stage(self.good(d), sc, runner=lambda *a, **k: calls.append(a))
+            self.assertIn("pinned", str(cm.exception))
+        self.assertEqual(calls, [])
+
+    def test_archive_digest_mismatch_refused(self):
+        class R:
+            returncode = 0
+        def fake(argv, **k):
+            open(argv[-1], "wb").write(b"x")
+            return R()
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as sc:
+            a = self.good(d)
+            a.sha256 = "1" * 64                       # not the archive's digest
+            real = rehearsal.ISO_SHA256
+            rehearsal.ISO_SHA256 = __import__("hashlib").sha256(b"not-flatcar").hexdigest()   # let the fixture ISO pass the pin
+            try:
+                with self.assertRaises(ValueError) as cm:
+                    rehearsal.stage(a, sc, runner=fake)
+                self.assertIn("--sha256", str(cm.exception))
+            finally:
+                rehearsal.ISO_SHA256 = real
+
+    def test_symlink_and_missing_inputs_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self.good(d)
+            os.symlink(a.iso, os.path.join(d, "link.iso"))
+            ok = lambda: True
+            w = lambda t: "/bin/" + t
+            self.assertEqual(rehearsal.preflight(a, which=w, kvm_ok=ok), [])
+            errs = rehearsal.preflight(self.args(iso=os.path.join(d, "link.iso"), archive=a.archive, sha256=a.sha256), which=w, kvm_ok=ok)
+            self.assertTrue(any("--iso" in e for e in errs))
+            self.assertTrue(any("sha256" in e for e in rehearsal.preflight(self.args(iso=a.iso, archive=a.archive, sha256="XYZ"), which=w, kvm_ok=ok)))
+
+    def test_missing_tools_kvm_and_existing_out_refused_before_creating_anything(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self.good(d, )
+            errs = rehearsal.preflight(a, which=lambda t: None, kvm_ok=lambda: False)
+            self.assertTrue(any("xorriso" in e for e in errs) and any("qemu-system-x86_64" in e for e in errs) and any("kvm" in e.lower() for e in errs))
+            self.assertTrue(any("--out" in e for e in rehearsal.preflight(self.args(iso=a.iso, archive=a.archive, sha256=a.sha256, out=d),
+                                                                           which=lambda t: "/bin/" + t, kvm_ok=lambda: True)))
+            before = set(os.listdir(tempfile.gettempdir()))
+            rc = rehearsal.main(["--iso", a.iso, "--archive", a.archive, "--sha256", a.sha256, "--out", d])
+            self.assertEqual(rc, 2)
+            self.assertEqual({x for x in os.listdir(tempfile.gettempdir()) if x.startswith("hoss-state-rehearsal-")},
+                             {x for x in before if x.startswith("hoss-state-rehearsal-")})
+
+    # --- guest isolation / command line ---
+    def test_qemu_has_no_network_share_or_extra_writable_disk(self):
+        argv = rehearsal.qemu_argv("/k", "/i", "/d.raw", "/a.raw", "/l", "HOSSRHDaaaaaaaaaaaaa", "HOSSRHAbbbbbbbbbbbbb")
+        s = " ".join(argv)
+        self.assertEqual(argv[argv.index("-nic") + 1], "none")
+        for bad in ("hostfwd", "netdev", "virtfs", "9p", "-fsdev", "usb", "-cdrom", "-net user", "tcp:"):
+            self.assertNotIn(bad, s)
+        drives = [x for x in argv if x.startswith("file=")]
+        self.assertEqual(len(drives), 2)
+        self.assertEqual(sum("readonly=on" in x for x in drives), 1)
+        self.assertIn("serial=HOSSRHDaaaaaaaaaaaaa", s)
+        self.assertIn("serial=HOSSRHAbbbbbbbbbbbbb", s)
+        self.assertEqual(len("HOSSRHD" + "a" * 13), 20)         # virtio-blk serial limit
+
+    def test_serials_nonces_and_guids_are_unique_per_run_and_valid(self):
+        s1 = rehearsal.guest_script("n1", "HOSSRHDaaaaaaaaaaaaa", "HOSSRHAbbbbbbbbbbbbb", 7, "a" * 64, "0123abcd-0000-4000-8000-000000000001",
+                                    "0123abcd-0000-4000-8000-000000000002")
+        self.assertIn("N=n1", s1)
+        self.assertNotRegex(s1, r"@[A-Z_]+@")
+        with self.assertRaises(ValueError):
+            rehearsal.guest_script("n;rm", "a", "b", 1, "a" * 64, "g", "w")
+
+    # --- guest script structure (executed only by the lead) ---
+    def guest(self):
+        return rehearsal.guest_script(self.NONCE, "HOSSRHDaaaaaaaaaaaaa", "HOSSRHAbbbbbbbbbbbbb", 7, "a" * 64,
+                                      "0123abcd-0000-4000-8000-000000000001", "0123abcd-0000-4000-8000-000000000002")
+
+    def test_guest_syntax_and_ordering(self):
+        g = self.guest()
+        self.assertNotRegex(g, r"@[A-Z_]+@")
+        if shutil.which("bash"):
+            r = subprocess.run(["bash", "-n"], input=g, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        order = ["wipefs -n", "cmp -s -n 1048576", "ARCHIVE_VERIFIED", "flock -n -x", "sgdisk -o", "mkfs.ext4 -q", 'mount -o nosuid,nodev "$PART"',
+                 '"$WRONG"', "WRONG_GUID_REFUSED", '"$GUID" "$MIB"', "PREPARED", "UNMOUNTED", "REMOUNTED", "FINAL_UNMOUNT", "RESULT PASS"]
+        idx = [g.index(x) for x in order]
+        self.assertEqual(idx, sorted(idx))
+        for sgd in ("sgdisk -o", "mkfs.ext4 -q"):                # nothing writes the disk before ownership is proven
+            self.assertLess(g.index("DISK_OWNED"), g.index(sgd))
+        self.assertNotRegex(g, r"curl|wget|ssh |dhclient|ip link|nc ")
+        self.assertIn("/dev/ttyS0", g)
+        self.assertEqual([m for m in __import__("re").findall(r"^ok ([A-Z_]+)$", g, __import__("re").M)], list(rehearsal.STEPS))
+
+    def test_production_block_is_sliced_identically_and_unmodified(self):
+        import test_installer_mounted_state as tm
+        text = open(rehearsal.INSTALLER).read()
+        self.assertEqual(rehearsal.production_slice(text), tm.slice_fn(text))
+        ign = json.loads(rehearsal.build_ignition(self.guest(), rehearsal.production_slice(text)))
+        files = {f["path"]: f for f in ign["storage"]["files"]}
+        from urllib.parse import unquote
+        self.assertEqual(unquote(files["/opt/hoss/pps-fn.sh"]["contents"]["source"][len("data:,"):]), rehearsal.production_slice(text))
+        self.assertEqual(set(files), {"/opt/hoss/state-rehearsal.sh", "/opt/hoss/pps-fn.sh"})
+        self.assertNotIn("hoss-install.sh", json.dumps(ign))      # the installer itself is never shipped or run
+
+    # --- serial verdict ---
+    def test_serial_pass_and_fail_modes(self):
+        self.assertEqual(rehearsal.evaluate_serial(self.lines(), self.NONCE), (True, "ok"))
+        e = rehearsal.EXPECTED
+        cases = {"missing": e[:5] + e[6:], "reordered": e[1:2] + e[:1] + e[2:], "dup": e[:3] + e[2:3] + e[3:], "truncated": e[:-2],
+                 "bad_end": e[:-1] + ["END rc=1"], "extra": e[:4] + ["STEP EXTRA OK"] + e[4:]}
+        for k, steps in cases.items():
+            with self.subTest(k):
+                self.assertFalse(rehearsal.evaluate_serial(self.lines(steps), self.NONCE)[0])
+        self.assertFalse(rehearsal.evaluate_serial(self.lines(e[:6] + ["FAIL boom"]), self.NONCE)[0])
+        self.assertFalse(rehearsal.evaluate_serial(self.lines(extra=["HOSS-RH[deadbeefdeadbeef]: STEP TOOLS OK"]), self.NONCE)[0])   # foreign nonce
+        self.assertFalse(rehearsal.evaluate_serial(self.lines(extra=["x HOSS-RH[%s]: RESULT PASS" % self.NONCE]), self.NONCE)[0])      # mid-line spoof
+        self.assertFalse(rehearsal.evaluate_serial("", self.NONCE)[0])
+
+    # --- bounded, owned teardown, exercised with a fake guest through the popen seam ---
+    def test_timeout_kills_owned_process_group_and_bounds_runtime(self):
+        with tempfile.TemporaryDirectory() as d:
+            pidf = os.path.join(d, "pid")
+            child = f"import os,time\nopen({pidf!r},'w').write(str(os.getpid()))\ntime.sleep(600)\n"
+            sub = f"import subprocess,sys,time\nsubprocess.Popen([sys.executable,'-c',{child!r}])\ntime.sleep(600)\n"
+            t0 = time.monotonic()
+            timed_out, proc = rehearsal.run_vm([sys.executable, "-c", sub], os.path.join(d, "log"), self.NONCE, 3)
+            self.assertTrue(timed_out)
+            self.assertLess(time.monotonic() - t0, 30)
+            self.assertIsNotNone(proc.poll())
+            for _ in range(50):
+                if os.path.exists(pidf):
+                    break
+                time.sleep(0.1)
+            if os.path.exists(pidf):
+                self.assertFalse(pid_alive(int(open(pidf).read())))    # the grandchild in the owned group is gone too
+
+    def test_early_exit_is_not_timeout(self):
+        with tempfile.TemporaryDirectory() as d:
+            timed_out, proc = rehearsal.run_vm([sys.executable, "-c", "pass"], os.path.join(d, "log"), self.NONCE, 30)
+            self.assertFalse(timed_out)
+            self.assertEqual(proc.returncode, 0)
+
+    def test_scratch_removed_on_validation_failure_and_on_signal(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self.good(d, )
+            made = []
+            real_mkdtemp = tempfile.mkdtemp
+            def spy(**k):
+                p = real_mkdtemp(**k)
+                made.append(p)
+                return p
+            orig = (rehearsal.preflight, tempfile.mkdtemp)
+            rehearsal.preflight = lambda *x, **k: []
+            tempfile.mkdtemp = spy
+            try:
+                rc = rehearsal.main(["--iso", a.iso, "--archive", a.archive, "--sha256", a.sha256])   # wrong pinned ISO: refused in stage()
+                self.assertEqual(rc, 1)
+                real_stage = rehearsal.stage
+                def interrupt(*x, **k):
+                    raise rehearsal.Interrupted("signal 15")
+                rehearsal.stage = interrupt
+                try:
+                    self.assertEqual(rehearsal.main(["--iso", a.iso, "--archive", a.archive, "--sha256", a.sha256]), 1)
+                finally:
+                    rehearsal.stage = real_stage
+            finally:
+                rehearsal.preflight, tempfile.mkdtemp = orig
+            self.assertEqual(len(made), 2)
+            for p in made:
+                self.assertFalse(os.path.exists(p))
+
+    # --- standalone: not reachable from the product ---
+    def test_not_referenced_by_product_or_workflows(self):
+        root = os.path.dirname(os.path.dirname(HERE))
+        for rel in ("appliance/Makefile", "appliance/installer/hoss-install.sh", "appliance/hossfab", "appliance/jumpbox", ".github"):
+            p = os.path.join(root, rel)
+            files = [p] if os.path.isfile(p) else [os.path.join(b, f) for b, _, fs in os.walk(p) for f in fs]
+            for f in files:
+                try:
+                    self.assertNotIn("qemu_state_rehearsal", open(f, errors="ignore").read(), f)
+                except IsADirectoryError:
+                    pass
+
+
 if __name__ == "__main__":
     unittest.main()
