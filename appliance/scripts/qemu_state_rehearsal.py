@@ -120,7 +120,8 @@ ARC=$(byser "$ARCSER") || die "archive disk not found by its serial"
 [ "$(blockdev --getsize64 "$DISK")" = "$DISK_BYTES" ] || die "scratch disk has an unexpected size"
 [ "$(blockdev --getro "$DISK")" = 0 ] || die "scratch disk is read-only"
 [ "$(blockdev --getro "$ARC")" = 1 ] || die "archive disk is not read-only"
-[ -z "$(wipefs -n "$DISK" 2>/dev/null)" ] || die "scratch disk already carries a signature"
+WF=$(wipefs -n "$DISK" 2>/dev/null) || die "wipefs probe of the scratch disk failed"
+[ -z "$WF" ] || die "scratch disk already carries a signature"
 [ "$(lsblk -nr -o NAME "$DISK" | wc -l)" = 1 ] || die "scratch disk already has partitions"
 ! grep -q "^$DISK" /proc/mounts || die "scratch disk is mounted"
 cmp -s -n 1048576 "$DISK" /dev/zero || die "scratch disk is not fresh (non-zero head)"
@@ -133,12 +134,14 @@ head -c "$ARC_BYTES" <"$ARC" > "$T/archive.tar" || die "cannot read the archive 
 ok ARCHIVE_VERIFIED
 
 # ---- single writer, fresh GPT, one partition with the generated PARTUUID, private ext4 ----
-exec {LK}<"$DISK"
-flock -n -x "$LK" || die "scratch disk is busy (not the single writer)"
-sgdisk -o "$DISK" >/dev/null || die "cannot create the GPT"
-sgdisk -n 1:0:0 -t 1:8300 -c 1:HOSS-STATE-RH -u "1:$GUID" "$DISK" >/dev/null || die "cannot create the state partition"
-partprobe "$DISK" || :
-udevadm settle || :
+# The exclusive whole-disk lock covers ONLY the partitioning (single writer) and is released when this subshell exits, BEFORE udev
+# discovery: udev takes a shared lock on the disk to probe it (https://systemd.io/BLOCK_DEVICE_LOCKING/), so holding ours would stall it.
+( flock -n -x 9 || exit 10
+  sgdisk -o "$DISK" >/dev/null || exit 11
+  sgdisk -n 1:0:0 -t 1:8300 -c 1:HOSS-STATE-RH -u "1:$GUID" "$DISK" >/dev/null || exit 12
+) 9<"$DISK" || die "partitioning failed (not the single writer, or sgdisk failed)"
+partprobe "$DISK" || die "partprobe failed"
+udevadm settle --timeout=30 || die "udev did not settle"
 PART=""
 for i in $(seq 1 20); do
   if [ -e "/dev/disk/by-partuuid/$GUID" ]; then PART=$(readlink -f "/dev/disk/by-partuuid/$GUID"); break; fi
@@ -157,7 +160,8 @@ ok MOUNTED
 # ---- the REAL production helper (unmodified function block) ----
 # shellcheck disable=SC1091
 . /opt/hoss/pps-fn.sh
-if prepare_mounted_state_for_rehearsal "$T/mnt" "$T/archive.tar" "$DIGEST" "$WRONG" "$MIB" "$INODES"; then die "a wrong state GUID was accepted"; fi
+if WERR=$(prepare_mounted_state_for_rehearsal "$T/mnt" "$T/archive.tar" "$DIGEST" "$WRONG" "$MIB" "$INODES" 2>&1 >/dev/null); then die "a wrong state GUID was accepted"; fi
+case "$WERR" in *"does not match the expected state partition binding"*) ;; *) die "wrong GUID was refused for a different reason than the binding mismatch";; esac
 [ "$(ls -A "$T/mnt" | sort | tr '\n' ' ')" = "k3s lost+found " ] || die "wrong-GUID refusal left output at the mount root"
 [ -z "$(ls -A "$T/mnt/k3s/agent/images")" ] || die "wrong-GUID refusal left output in the images directory"
 ok WRONG_GUID_REFUSED
@@ -301,6 +305,31 @@ def teardown(proc):
         pass
 
 
+def verified_gone(proc):
+    """True only if the owned process was reaped and its process group no longer exists."""
+    if proc is None or proc.poll() is None:
+        return False
+    try:
+        os.killpg(proc.pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def final_verdict(serial, nonce, timed_out, returncode, torn_down):
+    """PASS needs the exact serial marker set AND QEMU exit status 0 AND no deadline hit AND verified teardown."""
+    ok, reason = evaluate_serial(serial, nonce)
+    if timed_out:
+        return False, "deadline exceeded: " + reason
+    if returncode != 0:
+        return False, f"QEMU exit status {returncode!r} (must be 0); serial: {reason}"
+    if not torn_down:
+        return False, "teardown of the owned process group could not be verified"
+    return ok, reason
+
+
 def run_vm(argv, log, nonce, deadline_s, popen=subprocess.Popen):
     """Returns (timed_out, proc). Always leaves the process group torn down."""
     open(log, "wb").close()
@@ -335,6 +364,9 @@ def preflight(a, which=shutil.which, kvm_ok=lambda: os.access("/dev/kvm", os.R_O
             errs.append(f"missing tool: {t}")
     if not kvm_ok():
         errs.append("/dev/kvm is not accessible (KVM is required)")
+    ms = getattr(a, "max_seconds", TOTAL_SECONDS)
+    if not isinstance(ms, int) or isinstance(ms, bool) or not 1 <= ms <= TOTAL_SECONDS:
+        errs.append(f"--max-seconds must be an integer from 1 to {TOTAL_SECONDS}")
     if a.out and os.path.exists(a.out):
         errs.append("--out must not exist (a new evidence directory is created)")
     return errs
@@ -404,9 +436,7 @@ def main(argv=None):
               "network": "none", "kernel_args": payload.KERNEL_ARGS}
         timed_out, proc = run_vm(argv_, log, nonce, a.max_seconds)
         serial = open(log, "rb").read().decode("utf-8", "replace")
-        ok, reason = evaluate_serial(serial, nonce)
-        if timed_out:
-            ok, reason = False, "deadline exceeded: " + reason
+        ok, reason = final_verdict(serial, nonce, timed_out, proc.returncode, verified_gone(proc))
         verdict = ok
         if a.out:
             os.mkdir(a.out, 0o700)

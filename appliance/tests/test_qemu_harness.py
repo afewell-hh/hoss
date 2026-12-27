@@ -1582,6 +1582,63 @@ class StateRehearsalTests(unittest.TestCase):
         return rehearsal.guest_script(self.NONCE, "HOSSRHDaaaaaaaaaaaaa", "HOSSRHAbbbbbbbbbbbbb", 7, "a" * 64,
                                       "0123abcd-0000-4000-8000-000000000001", "0123abcd-0000-4000-8000-000000000002")
 
+    NET_RE = __import__("re").compile(r"(?<![A-Za-z0-9_./-])(curl|wget|ssh|dhclient|nc|ncat|netcat|telnet)(?![A-Za-z0-9_-])|ip\s+link")
+
+    def net_tokens(self, text):
+        """Network command tokens as whole words (so `sync ` never matches `nc `)."""
+        return [m.group(0) for m in self.NET_RE.finditer(text)]
+
+    def test_network_token_check_has_positive_and_negative_controls(self):
+        self.assertEqual(self.net_tokens("for t in sgdisk sync lsblk; do :; done"), [])        # `sync ` contains `nc `
+        self.assertEqual(self.net_tokens("x | nc host 1"), ["nc"])
+        self.assertEqual(self.net_tokens("curl http://x"), ["curl"])
+        self.assertEqual(self.net_tokens("a; ssh -p1 h"), ["ssh"])
+        self.assertEqual(self.net_tokens("ip link set up"), ["ip link"])
+        self.assertEqual(self.net_tokens("/usr/bin/nc -l 1"), [])                              # path form: caught by the tool-list test below
+        self.assertIn("sync", self.guest())                                                    # the real tool list does contain sync
+
+    def test_lock_released_before_udev_and_probes_are_required(self):
+        g = self.guest()
+        a = g.index("flock -n -x 9")
+        close = g.index('9<"$DISK" ||')
+        self.assertLess(a, g.index('sgdisk -o'))
+        self.assertLess(g.index("sgdisk -n 1:0:0"), close)
+        for later in ('partprobe "$DISK"', "udevadm settle", "/dev/disk/by-partuuid"):
+            self.assertLess(close, g.index(later), later)          # lock fd 9 only exists inside the partitioning subshell
+        self.assertNotRegex(g, r"exec \{\w+\}<")                    # no long-lived lock descriptor in the main shell
+        self.assertRegex(g, r'partprobe "\$DISK" \|\| die')
+        self.assertRegex(g, r"udevadm settle --timeout=30 \|\| die")
+        self.assertEqual(g.count("flock -n"), 1)                   # single writer, taken once
+        self.assertLess(g.index("DISK_OWNED"), a)
+        # identity checks precede mkfs
+        for chk in ('lsblk -no PKNAME "$PART"', "PARTUUID mismatch"):
+            self.assertLess(g.index(chk), g.index("mkfs.ext4 -q"))
+        self.assertLess(g.index("by-id/virtio-"), a)
+
+    def test_wipefs_probe_failure_stops_even_with_empty_output(self):
+        g = self.guest()
+        self.assertIn('WF=$(wipefs -n "$DISK" 2>/dev/null) || die "wipefs probe', g)
+        if shutil.which("bash"):
+            # behavioural control: the exact guarded pattern with a failing empty-output probe stops; a clean empty probe continues
+            snippet = 'die() { echo "DIE $*"; exit 1; }\nwipefs() { return 1; }\nWF=$(wipefs -n x 2>/dev/null) || die "wipefs probe"\n[ -z "$WF" ] || die sig\necho CONTINUED\n'
+            r = subprocess.run(["bash", "-c", "set -e\n" + snippet], capture_output=True, text=True, timeout=20)
+            self.assertIn("DIE wipefs probe", r.stdout); self.assertNotIn("CONTINUED", r.stdout)
+            r = subprocess.run(["bash", "-c", "set -e\n" + snippet.replace("return 1", "return 0")], capture_output=True, text=True, timeout=20)
+            self.assertIn("CONTINUED", r.stdout)
+
+    def test_wrong_guid_must_fail_on_the_binding_mismatch_specifically(self):
+        g = self.guest()
+        self.assertIn("does not match the expected state partition binding", g)
+        self.assertIn("different reason than the binding mismatch", g)
+        self.assertLess(g.index("different reason"), g.index("WRONG_GUID_REFUSED"))
+        self.assertIn("does not match the expected state partition binding", open(rehearsal.INSTALLER).read())   # message exists in production
+        if shutil.which("bash"):
+            case = ('case "$W" in *"does not match the expected state partition binding"*) echo SPECIFIC;; *) echo OTHER;; esac')
+            for w, want in (("REFUSED: mounted device does not match the expected state partition binding", "SPECIFIC"),
+                            ("REFUSED: mount path is not absolute", "OTHER"), ("", "OTHER")):
+                r = subprocess.run(["bash", "-c", f"W={w!r}\n{case}"], capture_output=True, text=True, timeout=20)
+                self.assertEqual(r.stdout.strip(), want, w)
+
     def test_guest_syntax_and_ordering(self):
         g = self.guest()
         self.assertNotRegex(g, r"@[A-Z_]+@")
@@ -1594,7 +1651,7 @@ class StateRehearsalTests(unittest.TestCase):
         self.assertEqual(idx, sorted(idx))
         for sgd in ("sgdisk -o", "mkfs.ext4 -q"):                # nothing writes the disk before ownership is proven
             self.assertLess(g.index("DISK_OWNED"), g.index(sgd))
-        self.assertNotRegex(g, r"curl|wget|ssh |dhclient|ip link|nc ")
+        self.assertFalse(self.net_tokens(g), self.net_tokens(g))
         self.assertIn("/dev/ttyS0", g)
         self.assertEqual([m for m in __import__("re").findall(r"^ok ([A-Z_]+)$", g, __import__("re").M)], list(rehearsal.STEPS))
 
@@ -1608,6 +1665,42 @@ class StateRehearsalTests(unittest.TestCase):
         self.assertEqual(unquote(files["/opt/hoss/pps-fn.sh"]["contents"]["source"][len("data:,"):]), rehearsal.production_slice(text))
         self.assertEqual(set(files), {"/opt/hoss/state-rehearsal.sh", "/opt/hoss/pps-fn.sh"})
         self.assertNotIn("hoss-install.sh", json.dumps(ign))      # the installer itself is never shipped or run
+
+    # --- verdict: serial PASS alone is not enough ---
+    def test_final_verdict_requires_qemu_exit_zero_deadline_and_verified_teardown(self):
+        s = self.lines()
+        self.assertEqual(rehearsal.final_verdict(s, self.NONCE, False, 0, True), (True, "ok"))
+        self.assertFalse(rehearsal.final_verdict(s, self.NONCE, False, 1, True)[0])
+        self.assertFalse(rehearsal.final_verdict(s, self.NONCE, False, -9, True)[0])
+        self.assertFalse(rehearsal.final_verdict(s, self.NONCE, False, None, True)[0])
+        self.assertFalse(rehearsal.final_verdict(s, self.NONCE, True, 0, True)[0])
+        self.assertFalse(rehearsal.final_verdict(s, self.NONCE, False, 0, False)[0])
+        self.assertFalse(rehearsal.final_verdict("", self.NONCE, False, 0, True)[0])       # exit 0 without PASS markers
+
+    def test_watchdog_must_be_positive_and_bounded(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self.good(d)
+            w, k = (lambda t: "/bin/" + t), (lambda: True)
+            for bad in (0, -1, rehearsal.TOTAL_SECONDS + 1, True, "5", None):
+                a.max_seconds = bad
+                self.assertTrue(any("max-seconds" in e for e in rehearsal.preflight(a, which=w, kvm_ok=k)), bad)
+            for good in (1, rehearsal.TOTAL_SECONDS):
+                a.max_seconds = good
+                self.assertEqual(rehearsal.preflight(a, which=w, kvm_ok=k), [])
+
+    def test_teardown_verified_gone_after_run_and_not_for_live_process(self):
+        with tempfile.TemporaryDirectory() as d:
+            timed_out, proc = rehearsal.run_vm([sys.executable, "-c", "import time; time.sleep(600)"], os.path.join(d, "log"), self.NONCE, 2)
+            self.assertTrue(timed_out)
+            self.assertTrue(rehearsal.verified_gone(proc))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(rehearsal.run_vm([sys.executable, "-c", "pass"], os.path.join(d, "log2"), self.NONCE, 30)[1].returncode, 0)
+        live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        try:
+            self.assertFalse(rehearsal.verified_gone(live))
+        finally:
+            os.killpg(live.pid, __import__("signal").SIGKILL); live.wait()
+        self.assertFalse(rehearsal.verified_gone(None))
 
     # --- serial verdict ---
     def test_serial_pass_and_fail_modes(self):
