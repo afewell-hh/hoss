@@ -476,6 +476,17 @@ class SupervisorCollector:
         """True while pid is indexed for a live wait (a lookup only; nothing is waited on)."""
         return pid in self._wait
 
+    def is_waiting(self, h):
+        """True iff THIS exact handle object still has a live wait entry (identity, never the pid number: a reused number is another
+        generation). A lookup only."""
+        ent = self._wait.get(h.pid) if type(h) is SupervisorHandle else None
+        return ent is not None and ent[1] is h
+
+    def is_bound(self, res, h):
+        """True iff the live wait entry for `h` is bound to exactly this reservation object (identity). A lookup only."""
+        ent = self._wait.get(h.pid) if type(h) is SupervisorHandle else None
+        return ent is not None and ent[1] is h and ent[0] is res
+
     def _step(self, pid):
         """Exact-pid nonblocking wait for ONE indexed entry. Returns None (no progress: running, interrupted or unknown failure; the entry
         is kept), 'exit' (a real wait status was collected and delivered), 'lost' (status lost: delivered as a loss, never as a clean exit)
@@ -1623,6 +1634,157 @@ class Broker:
     def _sup_eligible(self, conflicts):
         """True while some indexed supervisor wait entry has no conflicting claim (a lookup only)."""
         return self.collector is not None and any(p not in conflicts for p in self.collector.pids())
+
+
+class _AdmTask:
+    """One outer task slot. Holds the EXACT objects the real handoff produced (identity, never numbers or caller verdicts)."""
+    __slots__ = ("broker", "collector", "table", "before", "entered", "res", "sup", "state")
+
+    def __init__(self, broker, collector, table):
+        self.broker, self.collector, self.table = broker, collector, table
+        self.before = table.held()    # inner live reservations at claim time (proves a no-start left the table untouched)
+        self.entered = False          # the trusted starter was entered (so a start MAY have happened)
+        self.res = self.sup = None
+        self.state = "pending"        # pending (claimed, handoff running) | active (bound to a started tree) | held (never returns)
+
+
+class SharedAdmission:
+    """DISABLED library component (no caller, no listener, no entrypoint, no config): ONE bounded outer task budget shared by every Broker
+    that is passed to admit(). It wraps the existing Broker.handoff_connection unchanged.
+
+    * The slot is taken BEFORE the broker (and so before the starter, any fork or any inner reservation) is touched. When the budget is
+      full the accepted socket is closed and nothing else happens. One slot per task covers its pending, active and cleanup phases: it is
+      counted exactly once, across brokers.
+    * Provenance is captured from the broker itself (its own collector and that collector's table), never from the caller. After the
+      handoff returns, the started reservation must be live in that table, bound to a SupervisorHandle that the same collector is
+      waiting on for that exact reservation, and not bound to another task. Otherwise the slot stays held for good.
+    * A slot is returned ONLY for (a) a definite no-start (stopped / inner full with the starter never entered / StartFailedNoChild),
+      with the inner table unchanged, or (b) a started task whose collection is complete, judged by collect() from the broker's OWN state:
+        - clean path: the inner reservation was freed by the table (clean terminal frame judged through EOF AND the exact zero-exit wait
+          status of the bound supervisor), no poison;
+        - failed path: the supervisor exited exactly SUP_WORKER_FAILED and the single clean frame was judged through EOF
+          (failed_worker_cleanup_observed). The inner reservation stays poisoned, live and held: it is NEVER revived or credited here;
+      and in both cases the collector has no wait entry for the handle, the broker has no report channel for the reservation, and the
+      broker/collector/table are still the ones captured. Nothing is inferred from a missing pid, an empty report map or a shutdown.
+    * Ambiguous starts, any exception out of the handoff (including interrupts), unprovable bindings, poisoned-for-other-reasons
+      reservations and everything incoherent stay held: no timeout, no retry. Held slots are bounded by capacity (state never grows).
+    * A released task leaves no history. The transition is once-only; collect() is guarded against reentrancy.
+    Single-threaded like the broker's event loop. Residual (NOT proven here): it bounds supervisor trees, not per-UID NPROC, idle
+    sessions or sshd pre-auth workers; the 8 identities x 4 sessions within 224 tasks budget, the installed frontend and the real
+    listening path remain separate proof obligations. Anyone holding a table object could call its callbacks directly: the table is a
+    broker-internal trust boundary."""
+
+    def __init__(self, capacity):
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError("capacity must be an explicit positive integer")
+        self.capacity = capacity
+        self._tasks = {}
+        self._busy = False
+
+    def used(self):
+        return len(self._tasks)
+
+    def snapshot(self):
+        """Bounded counts only: every task is counted once; 'cleanup' = started but its supervisor is no longer being waited on."""
+        c = {"used": len(self._tasks), "capacity": self.capacity, "pending": 0, "active": 0, "cleanup": 0, "held": 0}
+        for t in self._tasks:
+            if t.state == "active" and not t.collector.is_waiting(t.sup):
+                c["cleanup"] += 1
+            else:
+                c[t.state] += 1
+        return c
+
+    @staticmethod
+    def _close(conn):
+        try:
+            conn.close()
+        except (OSError, AttributeError):
+            pass
+
+    def admit(self, broker, conn, spawn):
+        """Same result shape as Broker.handoff_connection plus (None,'capacity') for an outer refusal and (None,'no_collector'). The
+        accepted socket `conn` is closed on every outcome."""
+        refusal = None
+        try:
+            if not isinstance(broker, Broker) or not callable(spawn):
+                raise TypeError("broker must be a Broker and spawn callable")
+            col = broker.collector
+            if col is None:
+                refusal = "no_collector"
+            elif type(col) is not SupervisorCollector or type(col.table) is not ConnectionReservations:
+                raise TypeError("broker collector is not a SupervisorCollector over a ConnectionReservations")
+            elif len(self._tasks) >= self.capacity:
+                refusal = "capacity"              # no starter, no fork, no inner allocation
+        except BaseException:
+            self._close(conn)
+            raise
+        if refusal is not None:
+            self._close(conn)
+            return None, refusal
+        task = _AdmTask(broker, col, col.table)
+        self._tasks[task] = task
+
+        def guarded(res, c, report):
+            task.entered = True
+            return spawn(res, c, report)
+        try:
+            res, why = broker.handoff_connection(conn, guarded)
+        except BaseException:
+            task.state = "held"                   # a start may have happened: never returned
+            self._close(conn)
+            raise
+        self._close(conn)
+        return self._classify(task, res, why)
+
+    def _classify(self, task, res, why):
+        table, col, broker = task.table, task.collector, task.broker
+        same = broker.collector is col and col.table is table
+        if res is None and why in ("stopped", "full", "no_child"):
+            proven = same and table.held() == task.before and (task.entered if why == "no_child" else not task.entered)
+            if proven:
+                self._tasks.pop(task, None)       # definite no-start: capacity returned once
+            else:
+                task.state = "held"
+            return None, why
+        if why is None and res is not None:
+            sup = res.supervisor if type(res) is ConnectionReservation else None
+            ok = (same and table.is_live(res) and type(sup) is SupervisorHandle and res.poisoned is None
+                  and col.is_bound(res, sup) and not any(o is not task and (o.res is res or o.sup is sup) for o in self._tasks))
+            if ok:
+                task.res, task.sup, task.state = res, sup, "active"
+            else:
+                task.state = "held"
+            return res, why
+        task.state = "held"                       # ambiguous or anything unrecognised
+        return res, why
+
+    def _complete(self, t):
+        b, col, table, res, sup = t.broker, t.collector, t.table, t.res, t.sup
+        if b.collector is not col or col.table is not table or res.supervisor is not sup:
+            return False
+        owned = int(col.is_waiting(sup)) + int(res in b._rmap())
+        if type(owned) is not int or owned != 0:
+            return False
+        if not table.is_live(res):                # clean path: freed by the table's own two-part evidence
+            return res.poisoned is None and res.terminal == "clean" and res.exit_ok is True and res.outcome is None
+        return (res.poisoned is not None and res.outcome == "worker_failed" and res.cleanup == "clean"
+                and table.failed_worker_cleanup_observed(res))
+
+    def collect(self):
+        """Return the slots of every started task whose collection is complete NOW (see class doc). Returns the number returned."""
+        if self._busy:
+            return 0
+        self._busy = True
+        try:
+            n = 0
+            for t in list(self._tasks):
+                if t.state == "active" and t in self._tasks and self._complete(t):
+                    del self._tasks[t]
+                    t.state = "released"
+                    n += 1
+            return n
+        finally:
+            self._busy = False
 
 
 # -- client helper (used by tests and by the future front ForceCommand helper) ----------------------------------------------------

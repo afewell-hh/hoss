@@ -4957,5 +4957,318 @@ for _n in dir(LibrarySupervisorHandoff):
         setattr(FailedWorkerTaskLifetime, _n, None)                     # inherited scenarios are not re-run here
 
 
+@unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER and /proc are Linux primitives")
+class SharedAdmissionThroughHandoff(LibrarySupervisorHandoff):
+    """The DISABLED library component hoss_broker.SharedAdmission around the real Broker.handoff_connection, the real isolated supervisor,
+    the real table and the real Broker.poll(). Benign children only; every wait is bounded; cleanup is the inherited bounded owned cleanup.
+    The fixture TaskLifetimeTracker is not used here. FIXTURE evidence, not runtime acceptance: it measures the outer task budget only
+    (not per-UID NPROC, idle sessions, sshd workers, 8 identities x 4 sessions within 224 tasks, or any installed/listening path)."""
+
+    def mk(self, inner=1):
+        """An independent broker with its own table/collector (appended to the inherited cleanup list)."""
+        self.new_broker(inner)
+        return self.b, self.table
+
+    def go(self, adm, b, spawn):
+        a, p = socket.socketpair()
+        self.peers.append(p)
+        res, why = adm.admit(b, a, spawn)
+        return res, why, p
+
+    def pumpb(self, brokers, cond, timeout=2 * STEP):
+        end = time.monotonic() + timeout
+        while not cond():
+            if time.monotonic() >= end:
+                return False
+            for b in brokers:
+                b.poll(0.01)
+        return True
+
+    def wait_zombie(self, sup):
+        end = time.monotonic() + STEP
+        while not _is_zombie(sup.pid) and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertTrue(_is_zombie(sup.pid), "supervisor did not finish")
+
+    def refused_without_effects(self, adm, b, table, why="capacity"):
+        starts, forks = [], []
+
+        def spawn(*a):
+            starts.append(a)
+            raise AssertionError("starter invoked for a refused admission")
+
+        def spy_fork():
+            forks.append(1)
+            return _REAL_FORK()
+        used = adm.used()
+        with mock.patch.object(os, "fork", spy_fork):
+            res, w, p = self.go(adm, b, spawn)
+        self.assertEqual((res, w, starts, forks), (None, why, [], []))
+        self.assertEqual((table.held(), b.collector.pending(), b.collector.pids(), b._rmap(), adm.used()), (0, 0, [], {}, used))
+        self.assertEqual(Lines(p.fileno()).get(STEP), "eof")           # the accepted socket was closed, never handed over
+
+    def test_construction_is_validated_and_the_component_is_not_wired(self):
+        for bad in (0, -1, True, 1.0, None, "1"):
+            with self.assertRaises(ValueError):
+                self.B.SharedAdmission(bad)
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(here, "jumpbox", "image", "hoss_broker.py")) as f:
+            src = f.read()
+        self.assertNotIn("SharedAdmission(", src)
+        self.assertNotIn("SharedAdmission", src[src.index("def main_front"):])
+        self.assertNotIn("TaskLifetimeTracker", src)
+        adm = self.B.SharedAdmission(2)
+        self.assertEqual(set(vars(adm)), {"capacity", "_tasks", "_busy"})
+        self.assertEqual(adm.snapshot(), {"used": 0, "capacity": 2, "pending": 0, "active": 0, "cleanup": 0, "held": 0})
+
+    def test_full_budget_is_shared_across_brokers_and_refusal_has_no_effects(self):
+        B = self.B
+        adm = B.SharedAdmission(1)
+        b1, t1 = self.mk(1)
+        b2, t2 = self.mk(1)
+        res, why, p1 = self.go(adm, b1, B.make_supervisor_spawn(_lib_worker("ok")))     # holds an adopted descendant
+        self.assertEqual(why, None)
+        self.assertEqual(adm.snapshot()["active"], 1)
+        self.refused_without_effects(adm, b2, t2)
+        self.assertEqual(adm.collect(), 0)                                               # tree still held: nothing is returned
+        p1.close()                                                                       # releases the descendant
+        self.assertTrue(self.pumpb([b1, b2], lambda: adm.collect() == 1), "complete collection never observed")
+        self.assertEqual((adm.used(), t1.held()), (0, 0))
+        res2, why2, p2 = self.go(adm, b2, B.make_supervisor_spawn(_lib_worker("nochild")))
+        self.assertEqual(why2, None)
+        self.assertTrue(self.pumpb([b1, b2], lambda: adm.collect() == 1))
+        self.assertEqual((adm.used(), t2.held()), (0, 0))
+
+    def test_no_collector_and_bad_arguments_take_no_capacity_and_close_the_socket(self):
+        B = self.B
+        adm = B.SharedAdmission(1)
+        ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socks.append(ls)
+        bare = B.Broker("unused", None, None, listener=ls)
+        self.brokers.append(bare)
+        res, why, p = self.go(adm, bare, lambda *a: self.fail("started"))
+        self.assertEqual((res, why, adm.used()), (None, "no_collector", 0))
+        self.assertEqual(Lines(p.fileno()).get(STEP), "eof")
+        a, p2 = socket.socketpair()
+        self.peers.append(p2)
+        with self.assertRaises(TypeError):
+            adm.admit(object(), a, lambda *x: None)
+        self.assertEqual((adm.used(), Lines(p2.fileno()).get(STEP)), (0, "eof"))
+        a, p3 = socket.socketpair()
+        self.peers.append(p3)
+        b, _ = self.mk(1)
+        with self.assertRaises(TypeError):
+            adm.admit(b, a, "not callable")
+        self.assertEqual((adm.used(), Lines(p3.fileno()).get(STEP)), (0, "eof"))
+
+    def test_definite_no_start_returns_capacity_once_and_ambiguity_stays_held(self):
+        B = self.B
+        adm = B.SharedAdmission(2)
+        b, t = self.mk(3)
+        # definite no-child: the starter proves nothing was created
+        def nochild(*a):
+            raise B.StartFailedNoChild("x")
+        res, why, _ = self.go(adm, b, nochild)
+        self.assertEqual((res, why, adm.used(), t.held()), (None, "no_child", 0, 0))
+        with mock.patch.object(os, "fork", side_effect=OSError(errno.EAGAIN, "fork")):
+            res, why, _ = self.go(adm, b, B.make_supervisor_spawn(_lib_worker("nochild")))
+        self.assertEqual((res, why, adm.used(), t.held()), (None, "no_child", 0, 0))
+        # stopped broker: starter never entered
+        b._stop = True
+        res, why, _ = self.go(adm, b, lambda *a: self.fail("started"))
+        self.assertEqual((res, why, adm.used()), (None, "stopped", 0))
+        b._stop = False
+        # ambiguous: the starter raised / returned nothing -> held for good, whatever happens afterwards
+        def boom(*a):
+            raise RuntimeError("unknown")
+        res, why, _ = self.go(adm, b, boom)
+        self.assertEqual((why, adm.used(), adm.snapshot()["held"]), ("ambiguous", 1, 1))
+        res, why, _ = self.go(adm, b, lambda *a: None)
+        self.assertEqual((why, adm.used(), adm.snapshot()["held"]), ("ambiguous", 2, 2))
+        self.assertEqual(adm.collect(), 0)
+        self.refused_without_effects_held(adm, b, t)
+        for _ in range(3):
+            b.poll(0.01)
+            self.assertEqual((adm.collect(), adm.used()), (0, 2))                        # no timeout, no release, bounded
+
+    def refused_without_effects_held(self, adm, b, t):
+        held = t.held()
+        res, why, p = self.go(adm, b, lambda *a: self.fail("started beyond the budget"))
+        self.assertEqual((res, why, adm.used(), t.held()), (None, "capacity", 2, held))
+        self.assertEqual(Lines(p.fileno()).get(STEP), "eof")
+
+    def test_interrupt_after_possible_start_stays_held(self):
+        adm = self.B.SharedAdmission(1)
+        b, t = self.mk(1)
+        a, p = socket.socketpair()
+        self.peers.append(p)
+
+        def intr(*x):
+            raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            adm.admit(b, a, intr)
+        self.assertEqual((adm.used(), adm.snapshot()["held"], Lines(p.fileno()).get(STEP)), (1, 1, "eof"))
+        self.assertEqual(adm.collect(), 0)
+
+    def test_inner_full_without_starter_entry_is_a_definite_no_start(self):
+        B = self.B
+        adm = B.SharedAdmission(3)
+        b, t = self.mk(1)
+        res, why, _ = self.go(adm, b, lambda *a: None)                                   # ambiguous: inner slot and one outer slot held
+        self.assertEqual((why, adm.used(), t.held()), ("ambiguous", 1, 1))
+        res, why, _ = self.go(adm, b, lambda *a: self.fail("started"))
+        self.assertEqual((res, why, adm.used(), t.held()), (None, "full", 1, 1))        # inner refusal returns ITS outer slot once
+
+    def test_unprovable_binding_stays_held_even_after_the_tree_completes(self):
+        B = self.B
+        adm = B.SharedAdmission(1)
+        b, t = self.mk(1)
+        spawn0 = B.make_supervisor_spawn(_lib_worker("nochild"))
+        empty = B.ConnectionReservations(1)
+
+        def spawn(res, conn, report):
+            pid = spawn0(res, conn, report)
+            b.collector.table = empty                       # provenance substituted behind the handoff
+            return pid
+        res, why, p = self.go(adm, b, spawn)
+        b.collector.table = t                               # restore so the inherited cleanup can collect the child
+        self.assertEqual(adm.snapshot()["held"], 1)
+        self.assertTrue(self.pumpb([b], lambda: b.collector.pending() == 0))
+        self.assertEqual((adm.collect(), adm.used(), empty.held()), (0, 1, 0))           # an empty substituted table proves nothing
+
+    def test_poisoned_or_unjudged_evidence_never_releases_even_when_pid_and_report_map_vanish(self):
+        B = self.B
+        adm = B.SharedAdmission(1)
+        b, t = self.mk(1)
+        kids = []
+
+        def spawn(res, conn, report):
+            kids.append(_sp.Popen(["sleep", "30"]))
+            return kids[0].pid                              # a real direct child that never writes a report
+        res, why, p = self.go(adm, b, spawn)
+        self.assertEqual((why, adm.snapshot()["active"]), (None, 1))
+        self.assertEqual(adm.collect(), 0)
+        kids[0].kill()
+        self.assertTrue(self.pumpb([b], lambda: b.collector.pending() == 0))
+        kids[0].returncode = -9                              # reaped by the collector, not by Popen
+        self.assertEqual((b._rmap(), b.collector.pids(), res.poisoned is not None, t.is_live(res)), ({}, [], True, True))
+        self.assertEqual((adm.collect(), adm.used()), (0, 1))
+
+    def test_clean_path_reuse_over_more_cycles_than_capacity_in_both_orders_and_no_duplicate_release(self):
+        B = self.B
+        adm = B.SharedAdmission(2)
+        bs = [self.mk(1) for _ in range(2)]
+        for cycle in range(7):                               # more cycles than capacity, state bounded throughout
+            b, t = bs[cycle % 2]
+            res, why, p = self.go(adm, b, B.make_supervisor_spawn(_lib_worker("nochild")))
+            self.assertEqual(why, None)
+            sup = res.supervisor
+            self.assertLessEqual(len(adm._tasks), adm.capacity)
+            self.wait_zombie(sup)
+            self.assertEqual(adm.collect(), 0)               # finished but nothing collected yet
+            if cycle % 2 == 0:                               # frame first: judged through EOF, status not yet collected
+                b._report_drain()
+                self.assertEqual((res in b._rmap(), t.is_live(res), res.terminal, res.exit_ok), (False, True, "clean", None))
+                self.assertEqual((adm.collect(), adm.used()), (0, 1))                    # an empty report map alone is not evidence
+                b._reap()
+            else:                                            # status first: exit collected, frame not yet judged
+                b._reap()
+                self.assertEqual((res in b._rmap(), t.is_live(res), res.terminal, res.exit_ok), (True, True, None, True))
+                self.assertEqual((adm.collect(), adm.used()), (0, 1))
+                b.poll(0)
+            self.assertEqual((adm.collect(), adm.used(), t.held()), (1, 0, 0))
+            self.assertEqual((adm.collect(), adm.used()), (0, 0))                        # never twice
+        self.assertEqual(adm.snapshot(), {"used": 0, "capacity": 2, "pending": 0, "active": 0, "cleanup": 0, "held": 0})
+        self.assertEqual(set(vars(adm)), {"capacity", "_tasks", "_busy"})
+
+    def test_failed_tree_is_returned_only_after_complete_collection_in_both_orders_and_inner_stays_poisoned(self):
+        B = self.B
+        for order in ("frame_first", "status_first"):
+            with self.subTest(order):
+                adm = B.SharedAdmission(1)
+                b, t = self.mk(1)
+                b2, t2 = self.mk(1)
+                res, why, p = self.go(adm, b, B.make_supervisor_spawn(_worker_3_with_held_descendant, None))
+                self.assertIsNone(why)
+                sup = res.supervisor
+                g = Lines(p.fileno()).get(STEP)["gpid"]
+                self.assertTrue(self.pumpb([b], lambda: self.ppid(g) == sup.pid), "descendant was not adopted")
+                self.assertEqual(adm.collect(), 0)
+                self.refused_without_effects(adm, b2, t2)                               # shared budget: held tree occupies the slot
+                p.sendall(b"release\n")
+                self.wait_zombie(sup)
+                self.assertEqual(adm.collect(), 0)
+                if order == "frame_first":
+                    b._report_drain()
+                    self.assertEqual((res in b._rmap(), t.is_live(res), res.poisoned), (False, True, None))
+                    self.assertEqual((adm.collect(), adm.used()), (0, 1))               # empty report map alone proves nothing
+                    b._reap()
+                else:
+                    b._reap()
+                    b._report_sweep()
+                    self.assertEqual((res in b._rmap(), res.outcome, res.cleanup), (True, "worker_failed", None))
+                    self.assertEqual((adm.collect(), adm.used()), (0, 1))               # status alone proves nothing
+                    self.assertFalse(t.failed_worker_cleanup_observed(res))
+                    b.poll(0)
+                self.assertTrue(self.pumpb([b], lambda: self.ppid(g) is None and res not in b._rmap()))
+                self.assertEqual(b.collector.pending(), 0)
+                self.assertEqual((adm.collect(), adm.used()), (1, 0))
+                self.assertEqual((adm.collect(), adm.used()), (0, 0))
+                # the INNER failure is untouched: live, poisoned, held, never credited, never labelled successful
+                self.assertEqual((t.held(), t.is_live(res), res.poisoned is not None), (1, True, True))
+                self.assertEqual((res.outcome, res.cleanup, res.exit_ok), ("worker_failed", "clean", None))
+                self.assertTrue(t.failed_worker_cleanup_observed(res))
+                # inner capacity is still consumed: the same broker refuses at ITS table (starter never entered), outer slot back
+                res3, why3, _ = self.go(adm, b, lambda *a: self.fail("started while the inner slot is held"))
+                self.assertEqual((res3, why3, adm.used(), t.held()), (None, "full", 0, 1))
+                # while an independent broker (own inner table) can use the freed outer slot
+                res4, why4, _ = self.go(adm, b2, B.make_supervisor_spawn(_lib_worker("nochild")))
+                self.assertIsNone(why4)
+                self.assertTrue(self.pumpb([b, b2], lambda: adm.collect() == 1))
+                self.assertEqual((adm.used(), t2.held(), t.held()), (0, 0, 1))
+
+    def test_reentrant_overlap_across_brokers_and_reentrant_collect(self):
+        B = self.B
+        adm = B.SharedAdmission(2)
+        b1, t1 = self.mk(1)
+        b2, t2 = self.mk(1)
+        spawn0 = B.make_supervisor_spawn(_lib_worker("nochild"))
+        seen = {}
+
+        def spawn(res, conn, report):
+            # the starter of task 1 runs with its outer slot (and inner reservation) already taken
+            seen["entry"] = (adm.used(), adm.snapshot()["pending"], t1.held())
+            seen["collect_inside"] = adm.collect()
+            a, p = socket.socketpair()
+            self.peers.append(p)
+            seen["nested"] = adm.admit(b2, a, B.make_supervisor_spawn(_lib_worker("nochild")))
+            a3, p3 = socket.socketpair()
+            self.peers.append(p3)
+            seen["third"] = adm.admit(b1, a3, lambda *x: self.fail("a third task started"))
+            seen["third_eof"] = Lines(p3.fileno()).get(STEP)
+            return spawn0(res, conn, report)
+        res, why, p = self.go(adm, b1, spawn)
+        self.assertIsNone(why)
+        self.assertEqual(seen["entry"], (1, 1, 1))
+        self.assertEqual(seen["collect_inside"], 0)
+        self.assertIsNone(seen["nested"][1])
+        self.assertEqual((seen["third"], seen["third_eof"]), ((None, "capacity"), "eof"))
+        self.assertEqual(adm.used(), 2)
+        orig, inner_seen = adm._complete, []
+
+        def reentrant(t):
+            inner_seen.append(adm.collect())                 # reentrant collect from inside an evaluation: guarded, returns 0
+            return orig(t)
+        with mock.patch.object(adm, "_complete", reentrant):
+            self.assertTrue(self.pumpb([b1, b2], lambda: adm.used() == 0 or (adm.collect() and adm.used() == 0), 2 * STEP))
+        self.assertTrue(all(n == 0 for n in inner_seen))
+        self.assertEqual((adm.used(), t1.held(), t2.held()), (0, 0, 0))
+
+
+for _n in dir(LibrarySupervisorHandoff):
+    if _n.startswith("test") and _n not in SharedAdmissionThroughHandoff.__dict__:
+        setattr(SharedAdmissionThroughHandoff, _n, None)                # inherited scenarios are not re-run here
+
+
 if __name__ == "__main__":
     unittest.main()
