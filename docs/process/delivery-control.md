@@ -83,6 +83,17 @@ None. This PR requests no branch-protection, ruleset, secret or workflow changes
 
 "Done" is never an agent success message; merge comes before Done. Tracking record per story: `state | PR # | head SHA | checks | Codex status (pending/completed on head/old head) | open findings | blocker`. Any push resets Codex status to pending.
 
+### 4.1 Current checkpoint on the owning story
+
+Keep one lead-maintained checkpoint at the top of the owning story (or a single linked comment) so a fresh agent can find the current proof, the unresolved condition and the next authorized decision without replaying a long PR thread. It reuses the tracking record above and links existing PR evidence; it is not a second report or a new gate. Update it when the decision changes, not on every run. The epic only lists dependencies and links to the story. A bot reply, extra tests or a new head alone does not advance acceptance.
+
+Fields: operator result; last accepted proof and its limit; current revision and unresolved blocker; one owner and one bounded next decision with a falsifier; attempts left and stop rule.
+
+- **Each next assignment names what changes the acceptance decision.** After two attempts that do not advance the same condition, the lead checks a different explanation with a separate reader before more of the same. No unchanged replays. Offer a smaller independently useful slice or a specific escalation. There is no automatic permission to retry; time estimates prompt a check, never override a deadline, hard cap or hold.
+- **Roles (no mandatory extra agents or forms):** lead (owns the checkpoint, accepts evidence, merges); writer (implements the bounded change); independent reader (checks the checkpoint against the story and PR from scratch); evidence verifier (confirms actual current-head CODE and SECURITY receipts, findings, ordinary checks and runtime evidence separately). Evidence for a changed condition stays separate from earlier accepted evidence; accepted milestones and holds are preserved.
+
+**Worked example (dated 2026-12-27 UTC; illustrative, not a live assignment and it authorizes nothing).** The #82 acceptance is the positive control: accepted proof stays accepted. The #83 private experiment changed collectors, so its receipt cannot establish success with the original collector or the installed offline journey. A checkpoint would say: *operator result* — private experiment ran with changed collectors; *last accepted proof* — #82 acceptance (limit: original collector only); *current revision / blocker* — draft #98 head, with CI and lead disposition still to be reconciled; *owner and next decision* — lead reconciles #98, CI and disposition first (falsifier: the receipt does not cover the original collector or offline journey); *attempts / stop* — no unchanged replay; #84 shared integration still depends on the #83 handoff.
+
 ## 5. Ticket / dispatch template
 
 Every new ticket or `@claude` dispatch includes: epic (#78) and dependencies; bounded deliverable and owned files; appropriate commands and acceptance evidence; Claude dedicated branch and linked PR; current-head Codex review; fixes; lead CI/evidence acceptance; merge before Done; cloud test-runner creation flags, scheduling verification and cleanup evidence when cloud runners are used (§5.1); and the single-account constraint (§0) with the one-node Flatcar/k3s and legacy-preservation context. The same list is in [AGENTS.md](../../AGENTS.md).
