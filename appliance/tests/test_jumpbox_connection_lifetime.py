@@ -5029,9 +5029,16 @@ class SharedAdmissionThroughHandoff(LibrarySupervisorHandoff):
         res, why, p1 = self.go(adm, b1, B.make_supervisor_spawn(_lib_worker("ok")))     # holds an adopted descendant
         self.assertEqual(why, None)
         self.assertEqual(adm.snapshot()["active"], 1)
-        self.refused_without_effects(adm, b2, t2)
+        # read BOTH worker messages (fds report, then the grandchild pid) before anything can close the peer, so no sendall can break
+        ln = Lines(p1.fileno())
+        m1, m2 = ln.get(STEP), ln.get(STEP)
+        self.assertIsInstance(m1, dict, m1)
+        self.assertIsInstance(m2, dict, m2)
+        g = m2["gpid"]
+        self.assertTrue(self.pumpb([b1], lambda: self.ppid(g) == res.supervisor.pid), "descendant was not adopted")
+        self.refused_without_effects(adm, b2, t2)                                        # overlap refused while the tree is held
         self.assertEqual(adm.collect(), 0)                                               # tree still held: nothing is returned
-        p1.close()                                                                       # releases the descendant
+        p1.sendall(b"release\n")                                                         # explicit release; the peer stays open
         self.assertTrue(self.pumpb([b1, b2], lambda: adm.collect() == 1), "complete collection never observed")
         self.assertEqual((adm.used(), t1.held()), (0, 0))
         res2, why2, p2 = self.go(adm, b2, B.make_supervisor_spawn(_lib_worker("nochild")))
@@ -5045,7 +5052,9 @@ class SharedAdmissionThroughHandoff(LibrarySupervisorHandoff):
         ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.socks.append(ls)
         bare = B.Broker("unused", None, None, listener=ls)
-        self.brokers.append(bare)
+        # collectorless: NOT in self.brokers (the inherited cleanup assumes a collector); own bounded cleanup of selector and listener
+        self.addCleanup(bare.sel.close)
+        self.addCleanup(ls.close)
         res, why, p = self.go(adm, bare, lambda *a: self.fail("started"))
         self.assertEqual((res, why, adm.used()), (None, "no_collector", 0))
         self.assertEqual(Lines(p.fileno()).get(STEP), "eof")
@@ -5263,6 +5272,99 @@ class SharedAdmissionThroughHandoff(LibrarySupervisorHandoff):
             self.assertTrue(self.pumpb([b1, b2], lambda: adm.used() == 0 or (adm.collect() and adm.used() == 0), 2 * STEP))
         self.assertTrue(all(n == 0 for n in inner_seen))
         self.assertEqual((adm.used(), t1.held(), t2.held()), (0, 0, 0))
+
+    # --- definite no-start proven by the broker's outcome for THIS attempt (report-channel failure, nested admit, aggregate occupancy) ----
+    def emfile(self):
+        return mock.patch.object(self.B, "ReportChannel", side_effect=OSError(errno.EMFILE, "too many open files"))
+
+    def no_start_cases(self, adm, b, t, held, used, n=1):
+        """n definite no-start admissions via a report-channel failure: starter never entered, EOF, counts unchanged, no duplicate release."""
+        for _ in range(n):
+            entered = []
+            with self.emfile():
+                res, why, p = self.go(adm, b, lambda *a: entered.append(a))
+            self.assertEqual((res, why, entered), (None, "no_child", []))
+            self.assertEqual((adm.used(), t.held(), adm.snapshot()["held"]), (used, held, held))
+            self.assertEqual((b.collector.pending(), b._rmap()), (0, {}))
+            self.assertEqual(Lines(p.fileno()).get(STEP), "eof")
+            self.assertEqual((adm.collect(), adm.used()), (0, used))           # nothing to release twice
+
+    def test_report_channel_failure_is_a_definite_no_start_without_starter_entry(self):
+        B = self.B
+        # case 1: nothing else held anywhere -> zero tasks remain
+        adm = B.SharedAdmission(2)
+        b, t = self.mk(2)
+        self.no_start_cases(adm, b, t, held=0, used=0, n=3)
+        # case 2: an unrelated ambiguous task holds one outer and one inner slot -> exactly that one stays held (aggregate occupancy
+        # differs from nothing, yet the individual no-start is still proven by the broker's own outcome)
+        adm = B.SharedAdmission(3)
+        b, t = self.mk(3)
+        res, why, _ = self.go(adm, b, lambda *a: None)
+        self.assertEqual((why, adm.used(), t.held()), ("ambiguous", 1, 1))
+        self.no_start_cases(adm, b, t, held=1, used=1, n=4)
+        # capacity is reusable afterwards by a real start
+        res2, why2, p2 = self.go(adm, b, B.make_supervisor_spawn(_lib_worker("nochild")))
+        self.assertIsNone(why2)
+        self.assertTrue(self.pumpb([b], lambda: adm.collect() == 1))
+        self.assertEqual((adm.used(), t.held(), adm.snapshot()["held"]), (1, 1, 1))
+
+    def test_nested_admit_report_channel_failure_inside_an_ambiguous_outer_start(self):
+        B = self.B
+        adm = B.SharedAdmission(2)
+        b, t = self.mk(2)
+        seen = {}
+
+        def outer(res, conn, report):
+            seen["outer_entered"] = True
+            a, p = socket.socketpair()
+            self.peers.append(p)
+            inner_entered = []
+            with self.emfile():
+                seen["nested"] = adm.admit(b, a, lambda *x: inner_entered.append(x))
+            seen["inner_entered"] = inner_entered
+            seen["nested_eof"] = Lines(p.fileno()).get(STEP)
+            seen["mid"] = (adm.used(), t.held())
+            return None                                   # the outer start is then ambiguous
+        res, why, p = self.go(adm, b, outer)
+        self.assertEqual(seen["nested"], (None, "no_child"))
+        self.assertEqual((seen["inner_entered"], seen["nested_eof"]), ([], "eof"))
+        self.assertEqual(seen["mid"], (1, 1))             # nested returned its OWN outer and inner slots; only the outer task remains
+        self.assertEqual((why, Lines(p.fileno()).get(STEP)), ("ambiguous", "eof"))
+        self.assertEqual((adm.used(), t.held(), adm.snapshot()["held"]), (1, 1, 1))
+        for _ in range(3):
+            b.poll(0.01)
+            self.assertEqual((adm.collect(), adm.used(), t.held()), (0, 1, 1))
+        self.no_start_cases(adm, b, t, held=1, used=1, n=4)
+
+    def test_no_child_is_not_proven_when_the_binding_changed_or_the_starter_lied(self):
+        B = self.B
+        adm = B.SharedAdmission(2)
+        b, t = self.mk(2)
+        empty = B.ConnectionReservations(2)
+
+        def swap_then_nochild(*a):
+            b.collector.table = empty                      # provenance substituted behind the handoff
+            raise B.StartFailedNoChild("x")
+        res, why, _ = self.go(adm, b, swap_then_nochild)
+        b.collector.table = t
+        self.assertEqual((res, why, adm.used(), adm.snapshot()["held"]), (None, "no_child", 1, 1))
+        # a reservation that is still live in the table after a claimed no-child (not freed) is never returned either
+        orig = t.reserve
+
+        def keep(starter):
+            r = orig(lambda res: (_ for _ in ()).throw(RuntimeError("x")))   # ambiguous: stays live
+            return None, "no_child"                         # a forged verdict with no broker outcome
+        with mock.patch.object(t, "reserve", keep):
+            res, why, _ = self.go(adm, b, lambda *a: None)
+        self.assertEqual((res, why, adm.used(), adm.snapshot()["held"]), (None, "no_child", 2, 2))
+
+    def test_attempt_argument_is_type_checked_and_closes_the_socket(self):
+        b, t = self.mk(1)
+        a, p = socket.socketpair()
+        self.peers.append(p)
+        with self.assertRaises(TypeError):
+            b.handoff_connection(a, lambda *x: self.fail("started"), object())
+        self.assertEqual((t.held(), Lines(p.fileno()).get(STEP)), (0, "eof"))
 
 
 for _n in dir(LibrarySupervisorHandoff):
