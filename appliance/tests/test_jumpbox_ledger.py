@@ -3596,17 +3596,25 @@ class ValidationCapProduction(unittest.TestCase):
         # begin 100.00; more@100.98 ok (10 ms left); sleep@100.98 (<=10 ms); call pre/finish @100.98 -> limit 0.010, in time;
         # more@100.99 refused; sleep@100.99 does not sleep; call@100.99 is refused before the production client runs
         self.uptime("100.00 1.00", "100.98 1.00", "100.98 1.00", "100.98 1.00", "100.98 1.00", "100.99 1.00", "100.99 1.00", "100.99 1.00")
-        body = (self.UP + 'vcap_begin "' + self.scr + '"\n'
+        # Deterministic recorder scoped to this fixture shell: every `sleep` invocation is logged with its phase and exact argv, then
+        # forwarded unchanged (args and status) to the real `command sleep`. No wall-clock (SECONDS) inference.
+        rec = 'sleep() { echo "$PH $*" >> "$FAKE/sleep.log"; command sleep "$@"; }\n'
+        body = (self.UP + rec + 'vcap_begin "' + self.scr + '"\n'
+                'PH=one_tick_left\n'
                 'vcap_more; echo "m1=$?"\n'
                 'vcap_sleep; echo "s1=$?"\n'
                 'out=$(vcap_call kc get x); echo "c1=$? out=[$out]"\n'
                 'vcap_more; echo "m2=$?"\n'
-                's=$SECONDS; vcap_sleep; echo "s2=$? slept=$((SECONDS - s))"\n'
+                'PH=deadline\n'
+                'vcap_sleep; echo "s2=$?"\n'
                 'out=$(vcap_call kc get x); echo "c2=$? out=[$out]"\n')
         r, dt = self.run_v(body, wait="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        for want in ("m1=0", "s1=0", "c1=0 out=[OUT]", "m2=1", "s2=0 slept=0", "c2=124 out=[]"):
+        for want in ("m1=0", "s1=0", "c1=0 out=[OUT]", "m2=1", "s2=0", "c2=124 out=[]"):
             self.assertIn(want, r.stdout, (want, r.stdout))
+        slp = os.path.join(self.fake, "sleep.log")
+        calls = open(slp).read().splitlines() if os.path.exists(slp) else []
+        self.assertEqual(calls, ["one_tick_left 0.010"], calls)           # exactly one 0.010 request; none at the deadline
         self.assertEqual([c[c.index("-k") + 2] for c in self.tlog()], ["0.010"])
         self.assertEqual(len(self.pids("stub.pids")), 1)                  # the refused call never started the client
         self.assertLess(dt, 5)
