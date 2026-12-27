@@ -43,12 +43,85 @@ class MountedState(unittest.TestCase):
         open(p, "w").write(body)
         os.chmod(p, 0o755)
 
-    def run_fn(self, mnt=None, arc=None, dig=None, guid=GUID, mib="2", inodes="128"):
-        s = ('fail() { echo "REFUSED: $*" >&2; exit 1; }\nset -euo pipefail\numask 077\n' + slice_fn(open(INSTALLER).read()) +
-             '\nprepare_mounted_state_for_rehearsal "$@"\n')
+    def run_fn(self, mnt=None, arc=None, dig=None, guid=GUID, mib="2", inodes="128", args=None, cond=False):
+        """Runs the sliced helper with the REAL installer fail() (installer line 24: it removes $WORK, which here contains the state
+        mount and the caller's archive) under set -e. cond=True tests the status in an `if` (set -e suspended)."""
+        text = open(INSTALLER).read()
+        realfail = [l for l in text.splitlines() if l.startswith("fail() { printf 'HOSS-INSTALL: REFUSED")][0]
+        call = 'prepare_mounted_state_for_rehearsal "$@"'
+        call = ('if %s; then rc=0; else rc=$?; fi' % call) if cond else ('rc=0; %s || rc=$?' % call)
+        s = (f'WORK="{self.t}"; LOG="{self.t}.log"; : > "$LOG"\n{realfail}\nset -euo pipefail\numask 077\n' + slice_fn(text) +
+             f'\n{call}\necho "rc=$rc"\nexit "$rc"\n')
         env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
-        return subprocess.run(["bash", "-c", s, "x", mnt or self.mnt, arc or self.arc, dig or self.dig, guid, mib, inodes],
-                              capture_output=True, text=True, timeout=120, env=env)
+        a = args if args is not None else [mnt or self.mnt, arc or self.arc, dig or self.dig, guid, mib, inodes]
+        return subprocess.run(["bash", "-c", s, "x", *a], capture_output=True, text=True, timeout=120, env=env)
+
+    def prior(self):
+        p = os.path.join(self.mnt, "k3s/agent/images/prior.tar")
+        open(p, "wb").write(b"prior-bytes")
+        return p
+
+    def assert_intact(self, p):
+        self.assertTrue(os.path.isdir(self.t), "WORK was removed")
+        self.assertEqual(open(p, "rb").read(), b"prior-bytes")
+        self.assertEqual(open(self.arc, "rb").read(), b"archive-bytes" * 100)
+        self.assertEqual(self.leftovers(), ["prior.tar"])
+        self.assertEqual(self.outputs(), [False, False, False])
+
+    def test_early_and_late_refusal_never_run_global_cleanup(self):
+        p = self.prior()
+        for cond in (False, True):
+            for kw in (dict(dig="zz"), dict(guid="nope"), dict(args=["a", "b"])):
+                with self.subTest(cond=cond, kw=kw):
+                    r = self.run_fn(cond=cond, **kw)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn("rc=", r.stdout)                       # returned, did not exit via fail()
+                    self.assert_intact(p)
+        self.shim("mkfs.ext4", "#!/bin/bash\nexit 1\n")
+        r = self.run_fn(cond=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("rc=", r.stdout)
+        self.assert_intact(p)
+
+    def test_one_shot_unlink_failure_after_publication_leaves_no_residue(self):
+        p = self.prior()
+        flag = os.path.join(self.t, "rmfail")
+        real = shutil.which("rm")
+        self.shim("rm", f'#!/bin/bash\ncase "$*" in *.hoss-jbimg.*) if [ ! -e "{flag}" ]; then : > "{flag}"; exit 1; fi;; esac\nexec {real} "$@"\n')
+        for cond in (False, True):
+            if os.path.exists(flag):
+                os.unlink(flag)
+            r = self.run_fn(cond=cond)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertTrue(os.path.exists(flag))
+            self.assert_intact(p)
+
+    def test_destination_directory_appearing_before_publication_is_not_followed_or_removed(self):
+        p = self.prior()
+        final = os.path.join(self.mnt, "k3s/agent/images/hoss-jumpbox-image.tar")
+        real = shutil.which("cp")
+        self.shim("cp", f'#!/bin/bash\n{real} "$@" || exit 1\nmkdir "{final}"\n')
+        r = self.run_fn()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(os.path.isdir(final))
+        self.assertEqual(os.listdir(final), [])                          # nothing linked inside it, and the foreign dir is kept
+        self.assertEqual(sorted(self.leftovers()), ["hoss-jumpbox-image.tar", "prior.tar"])
+        self.assertEqual(open(p, "rb").read(), b"prior-bytes")
+
+    def test_ambiguous_mount_source_refused(self):
+        self.shim("findmnt", "#!/bin/bash\nprintf '/dev/vda10\\n/dev/vdb1\\n'\n")
+        p = self.prior()
+        r = self.run_fn()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ambiguous", r.stderr)
+        self.assert_intact(p)
+
+    def test_success_with_prior_state_and_in_conditional(self):
+        p = self.prior()
+        r = self.run_fn(cond=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(self.leftovers()), ["hoss-jumpbox-image.tar", "prior.tar"])
+        self.assertEqual(open(p, "rb").read(), b"prior-bytes")
 
     def outputs(self):
         return [os.path.exists(os.path.join(self.mnt, p)) for p in ("audit", "jumpbox-home", "k3s/agent/images/hoss-jumpbox-image.tar")]

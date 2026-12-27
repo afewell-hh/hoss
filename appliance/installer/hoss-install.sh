@@ -543,70 +543,95 @@ compose_per_identity_node_config() {
 # audit or jumpbox-home already exist (never overwritten, never followed). Cleanup contract: PPS_* are set only after this call created the
 # entry, so a refusal removes exactly the outputs this call created and nothing else.
 PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""
-pps_refuse() {
-  local p
-  for p in "$PPS_TMP" "$PPS_TAR"; do [ -z "$p" ] || rm -f -- "$p"; done
-  for p in "$PPS_AUDIT" "$PPS_HOME"; do [ -z "$p" ] || rm -rf -- "$p"; done
-  fail "mounted-state preparation: $*"
+# Private refusals NEVER call the global fail() (it removes $WORK, which contains the mounted state) and never exit: they print and
+# return non-zero. The public wrapper then removes exactly the entries this call created and returns the status to its caller.
+pps_msg() { printf 'HOSS-INSTALL: REFUSED: mounted-state preparation: %s\n' "$*" >&2; return 1; }
+pps_cleanup() {   # removes only entries this call created; reports (and fails) if one cannot be removed
+  local p rc=0
+  for p in "$PPS_TMP" "$PPS_TAR"; do
+    [ -z "$p" ] || rm -f -- "$p" || { pps_msg "cannot remove owned entry ${p##*/}" || :; rc=1; }
+  done
+  for p in "$PPS_AUDIT" "$PPS_HOME"; do
+    [ -z "$p" ] || rm -rf -- "$p" || { pps_msg "cannot remove owned entry ${p##*/}" || :; rc=1; }
+  done
+  return $rc
 }
-prepare_mounted_state_for_rehearsal() {
-  [ "$#" -eq 6 ] || fail "mounted-state preparation: internal usage error"
+pps_run() {
   local mnt=$1 arc=$2 dig=$3 guid=$4 mib=$5 inodes=$6 src got d mdev blocks bsz t images final
-  PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""
-  [[ $dig =~ ^[0-9a-f]{64}$ ]] || pps_refuse "trusted digest malformed"
-  [[ $guid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || pps_refuse "state binding malformed"
-  [[ $mib =~ ^[1-9][0-9]{0,6}$ && $inodes =~ ^[1-9][0-9]{0,8}$ ]] || pps_refuse "invalid home limits"
+  [[ $dig =~ ^[0-9a-f]{64}$ ]] || { pps_msg "trusted digest malformed"; return 1; }
+  [[ $guid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || { pps_msg "state binding malformed"; return 1; }
+  [[ $mib =~ ^[1-9][0-9]{0,6}$ && $inodes =~ ^[1-9][0-9]{0,8}$ ]] || { pps_msg "invalid home limits"; return 1; }
   for t in fallocate mkfs.ext4 sync stat sha256sum cmp cp ln mktemp mountpoint findmnt blkid; do
-    command -v "$t" >/dev/null 2>&1 || pps_refuse "required tool missing: $t"
+    command -v "$t" >/dev/null 2>&1 || { pps_msg "required tool missing: $t"; return 1; }
   done
   # 1. the mount: absolute plain path, an actual mountpoint, backed by the partition carrying the expected GUID
-  case "$mnt" in /*) ;; *) pps_refuse "mount path is not absolute";; esac
-  { [ -d "$mnt" ] && [ ! -L "$mnt" ]; } || pps_refuse "mount path is not a plain directory"
-  mountpoint -q -- "$mnt" || pps_refuse "state is not a mounted filesystem"
-  src=$(findmnt -n -o SOURCE --mountpoint "$mnt" 2>/dev/null) || pps_refuse "cannot determine the mount source"
-  { [ "$(printf '%s\n' "$src" | wc -l)" -eq 1 ] && [[ $src =~ ^/dev/[A-Za-z0-9/_.-]+$ ]]; } || pps_refuse "mount source is missing or ambiguous"
-  got=$(blkid -s PARTUUID -o value "$src" 2>/dev/null | tr 'A-F' 'a-f') || pps_refuse "cannot read the mounted device binding"
-  [ "$got" = "$guid" ] || pps_refuse "mounted device does not match the expected state partition binding"
-  mdev=$(stat -c %d -- "$mnt") || pps_refuse "cannot stat the mount"
+  case "$mnt" in /*) ;; *) pps_msg "mount path is not absolute"; return 1;; esac
+  { [ -d "$mnt" ] && [ ! -L "$mnt" ]; } || { pps_msg "mount path is not a plain directory"; return 1; }
+  mountpoint -q -- "$mnt" || { pps_msg "state is not a mounted filesystem"; return 1; }
+  src=$(findmnt -n -o SOURCE --mountpoint "$mnt" 2>/dev/null) || { pps_msg "cannot determine the mount source"; return 1; }
+  { [ -n "$src" ] && [ "$(printf '%s\n' "$src" | wc -l)" -eq 1 ] && [[ $src =~ ^/dev/[A-Za-z0-9/_.-]+$ ]]; } \
+    || { pps_msg "mount source is missing or ambiguous"; return 1; }
+  got=$(blkid -s PARTUUID -o value "$src" 2>/dev/null | tr 'A-F' 'a-f') || { pps_msg "cannot read the mounted device binding"; return 1; }
+  { [ "$(printf '%s\n' "$got" | wc -l)" -eq 1 ] && [ "$got" = "$guid" ]; } \
+    || { pps_msg "mounted device does not match the expected state partition binding"; return 1; }
+  mdev=$(stat -c %d -- "$mnt") || { pps_msg "cannot stat the mount"; return 1; }
   # 2. the existing image directory chain: plain directories on the SAME filesystem (a nested mount or symlink would redirect the bytes)
   d=$mnt
   for t in k3s agent images; do
     d=$d/$t
-    { [ -d "$d" ] && [ ! -L "$d" ]; } || pps_refuse "required directory missing or not plain: ${d#"$mnt"/}"
-    { [ "$(stat -c %d -- "$d")" = "$mdev" ] && ! mountpoint -q -- "$d"; } || pps_refuse "nested mount or redirect at ${d#"$mnt"/}"
+    { [ -d "$d" ] && [ ! -L "$d" ]; } || { pps_msg "required directory missing or not plain: ${d#"$mnt"/}"; return 1; }
+    { [ "$(stat -c %d -- "$d")" = "$mdev" ] && ! mountpoint -q -- "$d"; } || { pps_msg "nested mount or redirect at ${d#"$mnt"/}"; return 1; }
   done
   images=$d; final=$images/hoss-jumpbox-image.tar
   # 3. the source archive and nothing pre-existing at any output
-  { [ -f "$arc" ] && [ ! -L "$arc" ] && [ -s "$arc" ]; } || pps_refuse "composed archive missing or not a regular file"
-  [ "$(sha256sum -- "$arc" | cut -d' ' -f1)" = "$dig" ] || pps_refuse "archive does not match the trusted digest"
+  { [ -f "$arc" ] && [ ! -L "$arc" ] && [ -s "$arc" ]; } || { pps_msg "composed archive missing or not a regular file"; return 1; }
+  [ "$(sha256sum -- "$arc" | cut -d' ' -f1)" = "$dig" ] || { pps_msg "archive does not match the trusted digest"; return 1; }
   for t in "$final" "$mnt/audit" "$mnt/jumpbox-home"; do
-    { [ ! -e "$t" ] && [ ! -L "$t" ]; } || pps_refuse "output already exists: ${t#"$mnt"/}"
+    { [ ! -e "$t" ] && [ ! -L "$t" ]; } || { pps_msg "output already exists: ${t#"$mnt"/}"; return 1; }
   done
-  # 4. image archive: private temp beside the target, verified, then published with a no-clobber hard link (fails if anything exists)
-  PPS_TMP=$(mktemp "$images/.hoss-jbimg.XXXXXX") || pps_refuse "cannot create a private temporary archive"
-  { cp -- "$arc" "$PPS_TMP" && chmod 0600 "$PPS_TMP" && sync; } || pps_refuse "cannot copy the archive"
-  { cmp -s -- "$arc" "$PPS_TMP" && [ "$(sha256sum -- "$PPS_TMP" | cut -d' ' -f1)" = "$dig" ]; } || pps_refuse "copied archive does not match the trusted digest"
-  ln -- "$PPS_TMP" "$final" || pps_refuse "cannot publish the archive (output appeared)"
+  # 4. image archive: private temp beside the target, verified, then published with an exact-target no-clobber hard link.
+  #    GNU ln -T treats the destination as the file name itself, never as a directory to link into.
+  PPS_TMP=$(mktemp "$images/.hoss-jbimg.XXXXXX") || { PPS_TMP=""; pps_msg "cannot create a private temporary archive"; return 1; }
+  { cp -- "$arc" "$PPS_TMP" && chmod 0600 "$PPS_TMP" && sync; } || { pps_msg "cannot copy the archive"; return 1; }
+  { cmp -s -- "$arc" "$PPS_TMP" && [ "$(sha256sum -- "$PPS_TMP" | cut -d' ' -f1)" = "$dig" ]; } \
+    || { pps_msg "copied archive does not match the trusted digest"; return 1; }
+  ln -T -- "$PPS_TMP" "$final" || { pps_msg "cannot publish the archive (output appeared)"; return 1; }
   PPS_TAR=$final
-  rm -f -- "$PPS_TMP"; PPS_TMP=""
-  [ "$(sha256sum -- "$final" | cut -d' ' -f1)" = "$dig" ] || pps_refuse "installed archive does not match the trusted digest"
+  rm -f -- "$PPS_TMP" || { pps_msg "cannot remove the temporary archive"; return 1; }
+  PPS_TMP=""
+  [ "$(sha256sum -- "$final" | cut -d' ' -f1)" = "$dig" ] || { pps_msg "installed archive does not match the trusted digest"; return 1; }
   # 5. private audit directory (mkdir fails if anything exists; created by this call, so owned)
-  mkdir -m 0700 -- "$mnt/audit" || pps_refuse "cannot create the audit directory"
+  mkdir -m 0700 -- "$mnt/audit" || { pps_msg "cannot create the audit directory"; return 1; }
   PPS_AUDIT=$mnt/audit
   # 6. fully allocated bounded home filesystem (same sequence as the legacy path: nodiscard, re-allocate, verify, then the size record)
-  mkdir -m 0700 -- "$mnt/jumpbox-home" || pps_refuse "cannot create the home directory"
+  mkdir -m 0700 -- "$mnt/jumpbox-home" || { pps_msg "cannot create the home directory"; return 1; }
   PPS_HOME=$mnt/jumpbox-home
-  fallocate -l "${mib}M" "$PPS_HOME/home.img" || pps_refuse "cannot preallocate the home filesystem (state partition too small?)"
-  chmod 0600 "$PPS_HOME/home.img" || pps_refuse "cannot restrict the home filesystem"
+  fallocate -l "${mib}M" "$PPS_HOME/home.img" || { pps_msg "cannot preallocate the home filesystem (state partition too small?)"; return 1; }
+  chmod 0600 "$PPS_HOME/home.img" || { pps_msg "cannot restrict the home filesystem"; return 1; }
   t=HOSS-HOME   # (label kept in a variable so the legacy single-format-line posture checks still see exactly one)
-  mkfs.ext4 -q -F -m 0 -N "$inodes" -E nodiscard -L "$t" "$PPS_HOME/home.img" >/dev/null 2>&1 || pps_refuse "cannot create the home filesystem"
-  fallocate -l "${mib}M" "$PPS_HOME/home.img" || pps_refuse "cannot re-allocate the home filesystem after formatting"
-  sync || pps_refuse "cannot flush the home filesystem"
-  [ "$(stat -c %s -- "$PPS_HOME/home.img")" = $((mib * 1048576)) ] || pps_refuse "home filesystem has the wrong size"
-  read -r blocks bsz < <(stat -c '%b %B' -- "$PPS_HOME/home.img") || pps_refuse "cannot stat the home filesystem"
-  [ $((blocks * bsz)) -ge $((mib * 1048576)) ] || pps_refuse "home filesystem is not fully allocated after formatting"
-  { printf '%s\n' $((mib * 1048576)) > "$PPS_HOME/size-bytes" && sync; } || pps_refuse "cannot record the home filesystem size"
+  mkfs.ext4 -q -F -m 0 -N "$inodes" -E nodiscard -L "$t" "$PPS_HOME/home.img" >/dev/null 2>&1 || { pps_msg "cannot create the home filesystem"; return 1; }
+  fallocate -l "${mib}M" "$PPS_HOME/home.img" || { pps_msg "cannot re-allocate the home filesystem after formatting"; return 1; }
+  sync || { pps_msg "cannot flush the home filesystem"; return 1; }
+  [ "$(stat -c %s -- "$PPS_HOME/home.img")" = $((mib * 1048576)) ] || { pps_msg "home filesystem has the wrong size"; return 1; }
+  read -r blocks bsz < <(stat -c '%b %B' -- "$PPS_HOME/home.img") || { pps_msg "cannot stat the home filesystem"; return 1; }
+  [ $((blocks * bsz)) -ge $((mib * 1048576)) ] || { pps_msg "home filesystem is not fully allocated after formatting"; return 1; }
+  { printf '%s\n' $((mib * 1048576)) > "$PPS_HOME/size-bytes" && sync; } || { pps_msg "cannot record the home filesystem size"; return 1; }
+  return 0
+}
+# Returns 0 on success; on any refusal removes exactly this call's owned entries and returns non-zero (never exits, never calls the
+# global fail(), correct also when the caller tests the status in a conditional where `set -e` is suspended).
+prepare_mounted_state_for_rehearsal() {
+  [ "$#" -eq 6 ] || { pps_msg "internal usage error"; return 64; }
+  local rc=0
   PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""
+  pps_run "$@" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    pps_cleanup || rc=$?
+    PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""
+    return "$rc"
+  fi
+  PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""
+  return 0
 }
 
 # Fragment as a private file: the legacy fragment or the node-only default, through the same path.
