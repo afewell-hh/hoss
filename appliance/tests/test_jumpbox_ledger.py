@@ -27,11 +27,10 @@ def _patch(fake):
          '> "$S/secrets/$ns/$nm"; '
          'printf \'%s/%s\\n\' "$(grep -o \'hoss.dev/ledger=[0-9a-f]*\' "$f" | head -n1 | cut -d= -f2)" "$(grep -o \'hoss.dev/op=[0-9a-f]*\' "$f" | head -n1 | cut -d= -f2)" > "$S/labels.$nm"; '
          '[ -e "$S/ack_fail_cred" ] && case "$nm" in hjb-cred-*) rm -f "$S/ack_fail_cred"; exit 1;; esac; exit 0;; esac'),
-        ('-o) jp=$2; shift;; *) name=$1;;', '-o) jp=$2; shift;; --ignore-not-found) ;; *) name=$1;;'),
-        ('      pod) [ -e "$S/pods/$ns/$name" ]',
+        ('      pod) case "$jp" in *metadata.uid*)',
          # models real kubectl: absent => no output; existing but unlabelled => "/" (empty ledger/op); labelled => "ledger/op"
          '      secret) [ -e "$S/fail_get_secret" ] && exit 1; if [ -e "$S/secrets/$ns/$name" ]; then '
-         'if [ -e "$S/labels.$name" ]; then cat "$S/labels.$name"; else echo "/"; fi; fi; exit 0;;\n      pod) [ -e "$S/pods/$ns/$name" ]'),
+         'if [ -e "$S/labels.$name" ]; then cat "$S/labels.$name"; else echo "/"; fi; fi; exit 0;;\n      pod) case "$jp" in *metadata.uid*)'),
         # selector delete: ONLY Secrets whose recorded ledger/op labels match exactly; foreign, unlabelled and other identities are retained
         ('then rm -f "$S/secrets/$ns"/*; else',
          'then case "$sel" in hoss.dev/ledger=*,hoss.dev/op=*) '
@@ -47,6 +46,8 @@ def _patch(fake):
          'want=$(echo "$sel" | sed -n \'s#^hoss.dev/ledger=\\([0-9a-f]*\\),hoss.dev/op=\\([0-9a-f]*\\)$#\\1/\\2#p\'); '
          '[ -n "$want" ] && [ -e "$S/labels.$b" ] && [ "$(cat "$S/labels.$b")" = "$want" ] || continue;; esac; echo "secret/$b"; done; exit 0;;'),
     ]
+    # upstream TT.FAKE already handles --ignore-not-found in both delete and get arg loops (no injection needed)
+    assert fake.count("--ignore-not-found) ;;") >= 2, "TT.FAKE must already handle --ignore-not-found"
     for old, new in reps:
         assert old in fake, old
         fake = fake.replace(old, new)
