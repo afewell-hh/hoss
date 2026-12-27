@@ -66,6 +66,71 @@ class MountedState(unittest.TestCase):
         a = args if args is not None else [mnt or self.mnt, arc or self.arc, dig or self.dig, guid, mib, inodes]
         return subprocess.run(["bash", "-c", s, "x", *a], capture_output=True, text=True, timeout=120, env=env)
 
+    def run_script(self, body):
+        """Like run_fn but runs several calls in ONE shell so pending ownership persists between them."""
+        text = open(INSTALLER).read()
+        realfail = [l for l in text.splitlines() if l.startswith("fail() { printf 'HOSS-INSTALL: REFUSED")][0]
+        s = (f'WORK="{self.t}"; LOG="{self.t}.log"; : > "$LOG"\n{realfail}\numask 077\n' + slice_fn(text) +
+             f'\nA=("{self.mnt}" "{self.arc}" "{self.dig}" "{GUID}" 2 128)\n' + body)
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
+        return subprocess.run(["bash", "-c", s], capture_output=True, text=True, timeout=120, env=env)
+
+    def test_failed_removal_keeps_pending_ownership_and_recovers_safely(self):
+        real = shutil.which("rm")
+        rmlog = os.path.join(self.t, "rmlog")
+        flag = os.path.join(self.t, "rmfail_%s")
+        for target in ("audit", "jumpbox-home"):
+            with self.subTest(target=target):
+                shutil.rmtree(os.path.join(self.mnt, "audit"), True)
+                shutil.rmtree(os.path.join(self.mnt, "jumpbox-home"), True)
+                open(rmlog, "w").close()
+                open(flag % target, "w").close()
+                self.shim("rm", f'#!/bin/bash\necho "$*" >> "{rmlog}"\nfor a; do case "$a" in */{target}) [ -e "{flag % target}" ] && exit 1;; esac; done\n'
+                               f'exec {real} "$@"\n')
+                self.shim("mkfs.ext4", "#!/bin/bash\nexit 1\n")          # preparation fails after every output was created
+                r = self.run_script(
+                    'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "first=$rc"\n'
+                    'echo "pending=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n'
+                    'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "second=$rc"\n'
+                    'echo "pending2=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n'
+                    f'rm -f "{flag % target}"\n'
+                    'rc=0; pps_cleanup || rc=$?; echo "recover=$rc"\n'
+                    'echo "pending3=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n')
+                self.assertIn("first=75", r.stdout, r.stdout + r.stderr)
+                self.assertIn("ROLLBACK INCOMPLETE", r.stderr)
+                self.assertIn(f"cannot remove owned entry {target}", r.stderr)
+                # only the entry whose removal failed stays recorded; successfully removed ones are cleared individually
+                kept = f"{self.mnt}/{target}"
+                expect = f"[|||{self.mnt}/jumpbox-home]" if target == "jumpbox-home" else f"[||{self.mnt}/audit|]"
+                self.assertIn("pending=" + expect, r.stdout)
+                # a new preparation is refused with the distinct status and the records are not reset
+                self.assertIn("second=75", r.stdout)
+                self.assertIn("earlier rollback is incomplete", r.stderr)
+                self.assertIn("pending2=" + expect, r.stdout)
+                self.assertTrue(os.path.isdir(kept) or os.path.exists(kept))
+                # explicit recovery removes just the remaining entry
+                self.assertIn("recover=0", r.stdout)
+                self.assertIn("pending3=[|||]", r.stdout)
+                self.assertFalse(os.path.exists(kept))
+                self.assertEqual(self.outputs(), [False, False, False])
+                calls = open(rmlog).read().splitlines()
+                self.assertEqual(sum(1 for c in calls if c.endswith("hoss-jumpbox-image.tar")), 1, calls)   # cleared entry never removed twice
+                other = "jumpbox-home" if target == "audit" else "audit"
+                self.assertEqual(sum(1 for c in calls if c.endswith("/" + other)), 1, calls)
+                # after recovery a fresh preparation may proceed (mkfs works again)
+                os.unlink(os.path.join(self.bin, "mkfs.ext4"))
+                r = self.run_script('rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "again=$rc"\n')
+                self.assertIn("again=0", r.stdout, r.stderr)
+                self.assertEqual(self.outputs(), [True, True, True])
+
+    def test_ordinary_refusal_and_success_leave_nothing_pending(self):
+        r = self.run_script('rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" x || rc=$?; echo "bad=$rc"\n'
+                            'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "ok=$rc"\n'
+                            'echo "pending=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n')
+        self.assertIn("bad=64", r.stdout, r.stdout + r.stderr)
+        self.assertIn("ok=0", r.stdout)
+        self.assertIn("pending=[|||]", r.stdout)
+
     def prior(self):
         p = os.path.join(self.mnt, "k3s/agent/images/prior.tar")
         open(p, "wb").write(b"prior-bytes")

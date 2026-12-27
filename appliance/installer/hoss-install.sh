@@ -548,15 +548,26 @@ PPS_FDINFO=/proc/self/fdinfo   # fixed; never read from the environment or a par
 # return non-zero. The public wrapper then removes exactly the entries this call created and returns the status to its caller.
 pps_msg() { printf 'HOSS-INSTALL: REFUSED: mounted-state preparation: %s\n' "$*" >&2; return 1; }
 pps_cleanup() {   # removes only entries this call created; reports (and fails) if one cannot be removed
-  local p rc=0
-  for p in "$PPS_TMP" "$PPS_TAR"; do
-    [ -z "$p" ] || rm -f -- "$p" || { pps_msg "cannot remove owned entry ${p##*/}" || :; rc=1; }
-  done
-  for p in "$PPS_AUDIT" "$PPS_HOME"; do
-    [ -z "$p" ] || rm -rf -- "$p" || { pps_msg "cannot remove owned entry ${p##*/}" || :; rc=1; }
-  done
+  # Each obligation is cleared ONLY after its own removal succeeded; a failed removal stays recorded (pending ownership) so a later
+  # explicit call retries exactly the remaining entries and never removes a cleared one again. No automatic retry here.
+  local rc=0
+  if [ -n "$PPS_TMP" ]; then
+    if rm -f -- "$PPS_TMP"; then PPS_TMP=""; else pps_msg "cannot remove owned entry ${PPS_TMP##*/}" || :; rc=1; fi
+  fi
+  if [ -n "$PPS_TAR" ]; then
+    if rm -f -- "$PPS_TAR"; then PPS_TAR=""; else pps_msg "cannot remove owned entry ${PPS_TAR##*/}" || :; rc=1; fi
+  fi
+  if [ -n "$PPS_AUDIT" ]; then
+    if rm -rf -- "$PPS_AUDIT"; then PPS_AUDIT=""; else pps_msg "cannot remove owned entry ${PPS_AUDIT##*/}" || :; rc=1; fi
+  fi
+  if [ -n "$PPS_HOME" ]; then
+    if rm -rf -- "$PPS_HOME"; then PPS_HOME=""; else pps_msg "cannot remove owned entry ${PPS_HOME##*/}" || :; rc=1; fi
+  fi
   return $rc
 }
+# Distinct status for "rollback incomplete: owned entries remain" (never 0/1/64).
+PPS_INCOMPLETE=75
+pps_pending() { [ -n "$PPS_TMP$PPS_TAR$PPS_AUDIT$PPS_HOME" ]; }
 # Positive Linux mount identity. Reads exactly one decimal mnt_id from /proc/self/fdinfo/FD of an OPEN descriptor into PPS_MID (the read
 # is a redirection of this shell, so /proc/self is this process). Unavailable, malformed or duplicate ids return non-zero.
 # Assumption (documented, not a race-proof claim): the mount namespace is stable and private for the duration of the call; a mount
@@ -665,11 +676,17 @@ pps_run() {
 prepare_mounted_state_for_rehearsal() {
   [ "$#" -eq 6 ] || { pps_msg "internal usage error"; return 64; }
   local rc=0
-  PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""
+  # Pending ownership from an earlier incomplete rollback: refuse WITHOUT resetting or touching any record.
+  if pps_pending; then
+    pps_msg "an earlier rollback is incomplete; owned entries remain (tmp='${PPS_TMP##*/}' archive='${PPS_TAR##*/}' audit='${PPS_AUDIT##*/}' home='${PPS_HOME##*/}'); clean them up first" || :
+    return "$PPS_INCOMPLETE"
+  fi
   pps_run "$@" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    pps_cleanup || rc=$?
-    PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""
+    if ! pps_cleanup; then
+      pps_msg "ROLLBACK INCOMPLETE: failed preparation left owned entries (tmp='${PPS_TMP##*/}' archive='${PPS_TAR##*/}' audit='${PPS_AUDIT##*/}' home='${PPS_HOME##*/}')" || :
+      return "$PPS_INCOMPLETE"
+    fi
     return "$rc"
   fi
   PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""
