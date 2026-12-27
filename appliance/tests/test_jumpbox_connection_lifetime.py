@@ -5833,20 +5833,92 @@ class SharedAdmissionOnStreamIntake(StreamIntakeThroughPoll):
         self.brokers.append(b)
         return b
 
-    def handover_ready(self, adm, src, pid):
-        """Every piece of evidence must be present; anything missing or ambiguous is NOT ready (no handover)."""
+    @staticmethod
+    def read_proc_stat(pid):
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read()
+
+    @staticmethod
+    def parse_stat(text):
+        """(ppid, starttime) or None for anything malformed. Never guesses."""
+        try:
+            f = text.rsplit(")", 1)[1].split()
+            ppid, start = int(f[1]), int(f[19])
+        except (IndexError, ValueError, AttributeError):
+            return None
+        return (ppid, start) if ppid >= 0 and start >= 0 else None
+
+    def lookup(self, pid, reader=None):
+        """Tri-state lookup: ("live", ppid, start) | ("gone",) | ("unknown",). ONLY a definite ENOENT is "gone"; PermissionError, any other
+        OSError, an unusable pid or malformed data is "unknown" and never counts as disappearance."""
+        if type(pid) is not int or pid <= 0:
+            return ("unknown",)
+        try:
+            text = (reader or self.read_proc_stat)(pid)
+        except FileNotFoundError:
+            return ("gone",)
+        except (OSError, ValueError, TypeError):
+            return ("unknown",)
+        ps = self.parse_stat(text)
+        return ("unknown",) if ps is None else ("live",) + ps
+
+    class Evidence:
+        """What was OBSERVED about A's actual failed task: the exact objects (identity) and the descendant seen adopted by the handle."""
+        __slots__ = ("adm", "src", "task", "collector", "table", "res", "handle", "sup_pid", "pid", "start")
+
+        def copy(self, **kw):
+            c = type(self).__new__(type(self))
+            for k in self.__slots__:
+                setattr(c, k, kw.get(k, getattr(self, k)))
+            return c
+
+    def capture(self, adm, src, pid):
+        """Bind the ACTUAL active task to its source broker/collector/table/reservation/handle/budget while the descendant is observed
+        adopted by that handle's pid. None (no evidence) if anything is missing or inconsistent."""
+        tasks = list(adm._tasks)
+        if len(tasks) != 1:
+            return None
+        task, table = tasks[0], self.tables["A"]
+        if not (task.broker is src and task.collector is src.collector and task.table is table and task.res is not None
+                and isinstance(task.sup, self.B.SupervisorHandle) and table.is_live(task.res)):
+            return None
+        if src.collector.pids() != [task.sup.pid] or adm.used() != 1:
+            return None
+        lk = self.lookup(pid)
+        if lk[0] != "live" or lk[1] != task.sup.pid:                     # adoption by exactly this handle's pid
+            return None
+        ev = self.Evidence()
+        ev.adm, ev.src, ev.task, ev.collector, ev.table = adm, src, task, src.collector, table
+        ev.res, ev.handle, ev.sup_pid, ev.pid, ev.start = task.res, task.sup, task.sup.pid, pid, lk[2]
+        return ev
+
+    def handover_ready(self, adm, src, ev, reader=None):
+        """Positive evidence only. No evidence, a wrong binding, held/pending state or an ambiguous lookup is NOT ready."""
+        if not isinstance(ev, self.Evidence) or ev.adm is not adm or ev.src is not src:
+            return False
+        t = ev.task
+        if not isinstance(t, self.B._AdmTask) or not isinstance(ev.handle, self.B.SupervisorHandle):
+            return False
+        if not (t.broker is src and t.collector is ev.collector and ev.collector is src.collector and t.table is ev.table
+                and t.res is ev.res and t.sup is ev.handle and type(ev.sup_pid) is int and ev.handle.pid == ev.sup_pid):
+            return False
         if adm.snapshot() != {"used": 0, "capacity": 1, "pending": 0, "active": 0, "cleanup": 0, "held": 0}:
             return False
-        if src.collector.pending() != 0 or src._rmap() != {} or len(adm._tasks) != 0:
+        if src.collector.pending() != 0 or src.collector.pids() != [] or src._rmap() != {} or len(adm._tasks) != 0:
             return False
-        return pid is not None and self.ppid(pid) is None                # the held adopted descendant is really gone
+        if not (ev.table.held() == 1 and ev.table.is_live(ev.res) and ev.res.poisoned is not None):   # original poisoned reservation
+            return False
+        return self.lookup(ev.pid, reader) == ("gone",)                  # the observed own descendant really disappeared
 
-    def handover(self, adm, src, dst, stream, starter, pid):
-        if not self.handover_ready(adm, src, pid):
+    def handover(self, adm, src, dst, stream, starter, ev, reader=None):
+        if not self.handover_ready(adm, src, ev, reader):
             return False
         src._stream_detach()
         dst._stream_attach(stream, starter, adm)
         return True
+
+    def assert_not_moved(self, A, Bk, stream, fd, sockname):
+        self.assertEqual((A._stream is stream, Bk._stream, stream.fileno(), stream.getsockname()), (True, None, fd, sockname))
 
     def test_unix_one_stable_endpoint_moves_from_the_poisoned_broker_to_a_clean_one_only_after_exact_cleanup(self):
         B = self.B
@@ -5870,22 +5942,46 @@ class SharedAdmissionOnStreamIntake(StreamIntakeThroughPoll):
         self.assertTrue(self.pumpb(both, lambda: self.ppid(g) == sup), "descendant was not adopted by the supervisor")
         task = next(iter(adm._tasks))
         res = task.res
+        ev = self.capture(adm, A, g)
+        self.assertIsNotNone(ev, "evidence could not be bound to A's actual task")
+        self.assertEqual((ev.task is task, ev.res is res, ev.handle is task.sup, ev.handle.pid == sup, ev.pid), (True, True, True, True, g))
         # 2. while pending and held: no second worker, overlap refused, handover prohibited and nothing attached to B
         c2 = self.cli("A")
         ln2 = Lines(c2.fileno())
         self.assertTrue(self.pumpb(both, lambda: ln2.get(0.05) == "eof"), "overlapping client was not refused")
         self.pumpb(both, lambda: False, 0.3)
         self.assertEqual((self.entries, adm.used(), A.collector.pending() >= 1, self.ppid(g)), ([("A", 1, 1)], 1, True, sup))
-        self.assertFalse(self.handover_ready(adm, A, g))
-        self.assertFalse(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), g))
-        self.assertEqual((A._stream is stream, Bk._stream, stream.fileno(), stream.getsockname()), (True, None, fd, sockname))
+        self.assertFalse(self.handover_ready(adm, A, ev))
+        self.assertFalse(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), ev))
+        self.assert_not_moved(A, Bk, stream, fd, sockname)
         # 3. exact cleanup: release the descendant; the broker's own reap/report progress returns ONLY the outer budget
         c1.sendall(b"release\n")
-        self.assertTrue(self.pumpb(both, lambda: self.handover_ready(adm, A, g)), "exact cleanup was never observed")
+        self.assertTrue(self.pumpb(both, lambda: self.handover_ready(adm, A, ev)), "exact cleanup was never observed")
         t = self.tables["A"]
         self.assertEqual((t.held(), t.is_live(res), res.poisoned is not None), (1, True, True))   # original reservation still held
+        # 3b. otherwise-ready evidence with an ambiguous lookup, or a wrong binding, still prohibits the transfer (nothing detached/attached)
+        def eperm(pid): raise PermissionError(13, "denied")
+        def eio(pid): raise OSError(5, "io")
+        def enotdir(pid): raise NotADirectoryError(20, "not a dir")      # not a definite ENOENT
+        for label, reader in (("permission", eperm), ("oserror", eio), ("notdir", enotdir),
+                              ("empty", lambda pid: ""), ("garbage", lambda pid: "1 (x) S"), ("nonint", lambda pid: "1 (x) S a b " + "0 " * 30),
+                              ("short", lambda pid: "1 (x) S 1 1")):
+            with self.subTest(lookup=label):
+                self.assertFalse(self.handover_ready(adm, A, ev, reader))
+                self.assertFalse(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), ev, reader))
+                self.assert_not_moved(A, Bk, stream, fd, sockname)
+        other = B.SharedAdmission(1)
+        for label, e in (("no-evidence", None), ("handle-by-number", ev.copy(handle=sup)), ("fresh-handle", ev.copy(handle=B.SupervisorHandle(sup))),
+                         ("wrong-res", ev.copy(res=object())), ("wrong-table", ev.copy(table=self.tables["B"])),
+                         ("wrong-collector", ev.copy(collector=Bk.collector)), ("wrong-src", ev.copy(src=Bk)),
+                         ("wrong-budget", ev.copy(adm=other)), ("wrong-task", ev.copy(task=object())),
+                         ("no-pid", ev.copy(pid=None)), ("bad-pid", ev.copy(pid=-1)), ("bool-sup", ev.copy(sup_pid=True))):
+            with self.subTest(binding=label):
+                self.assertFalse(self.handover_ready(adm, A, e))
+                self.assertFalse(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), e))
+                self.assert_not_moved(A, Bk, stream, fd, sockname)
         # 4. move the SAME listener: detach A, then attach it to B with the same budget; no rebind, no listener restart
-        self.assertTrue(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), g))
+        self.assertTrue(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), ev))
         self.assertEqual((A._stream, Bk._stream is stream, stream.fileno(), stream.getsockname(), os.path.exists(addr)), (None, True, fd, sockname, True))
         self.assertEqual(stream.gettimeout(), 0.0)                       # B's intake owns the non-blocking mode now
         # 5. the next independent client reaches B through the same endpoint; A can never accept it
@@ -5924,13 +6020,38 @@ class SharedAdmissionOnStreamIntake(StreamIntakeThroughPoll):
             A.poll(0.01)
             Bk.poll(0.01)
         self.assertEqual((adm.used(), adm.snapshot()["held"]), (1, 1))
-        for pid in (None, os.getpid()):                                  # missing evidence, or evidence of a live process
-            self.assertFalse(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), pid))
+        for ev in (None, os.getpid(), 0):                                # missing evidence, or numbers instead of bound evidence
+            self.assertFalse(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), ev))
         self.assertEqual((A._stream is stream, Bk._stream, stream.gettimeout()), (True, None, 0.0))
         c2 = self.cli("A")
         ln2 = Lines(c2.fileno())
         self.assertTrue(self.pumpb(both, lambda: ln2.get(0.05) == "eof"), "A did not keep refusing")
         self.assertEqual((self.entries, adm.used(), adm.snapshot()["held"]), ([("A", 1, 1)], 1, 1))
+
+    def test_unix_no_prior_work_is_never_evidence_for_a_handover(self):
+        """Zero starts, zero reservations, empty baseline: every lookup outcome (incl. a definite ENOENT) must still refuse the move."""
+        B = self.B
+        adm = B.SharedAdmission(1)
+        A = self.mkb("A", 1, adm, timeout=3.0)
+        Bk = self.mk_second("B", 1, adm)
+        stream, fd, sockname = self.stream_of["A"], self.stream_of["A"].fileno(), self.stream_of["A"].getsockname()
+        for _ in range(3):
+            A.poll(0.01)
+            Bk.poll(0.01)
+        self.assertEqual((self.entries, self.reserves.get("A", []), adm.used(), A.collector.pids(), A._rmap()), ([], [], 0, [], {}))
+        self.assertIsNone(self.capture(adm, A, 123456))                    # nothing to bind: no task, no handle, no reservation
+        def gone(pid): raise FileNotFoundError(2, "no such process")
+        def eperm(pid): raise PermissionError(13, "denied")
+        forged = self.Evidence()
+        forged.adm, forged.src, forged.task, forged.collector, forged.table = adm, A, object(), A.collector, self.tables["A"]
+        forged.res, forged.handle, forged.sup_pid, forged.pid, forged.start = object(), B.SupervisorHandle(1), 1, None, 0
+        for label, e in (("none", None), ("forged", forged), ("forged-pid", forged.copy(pid=99999999))):
+            for reader in (None, gone, eperm, lambda p: "", lambda p: "garbage"):
+                with self.subTest(evidence=label, reader=getattr(reader, "__name__", repr(reader))):
+                    self.assertFalse(self.handover_ready(adm, A, e, reader))
+                    self.assertFalse(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), e, reader))
+                    self.assert_not_moved(A, Bk, stream, fd, sockname)
+        self.assertEqual((self.entries, adm.used(), self.tables["B"].held()), ([], 0, 0))
 
 
 for _n in dir(StreamIntakeThroughPoll):
