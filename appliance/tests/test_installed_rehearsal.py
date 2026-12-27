@@ -1,6 +1,7 @@
 """#83 private installed-disk rehearsal: tests of scripts/qemu_installed_rehearsal.py (the generator). Fixture-level only: NO VM is
-launched, no disk is written, the installer is never executed. Written UNRUN by the author (no shell/python in the agent job): CI is
-the first execution. Bash-dependent tests skip when bash/jq are absent."""
+launched, no disk is written, the installer is never executed. Bash-dependent tests skip when bash/jq are absent."""
+from pathlib import Path
+
 import hashlib
 import importlib.util
 import json
@@ -20,7 +21,7 @@ _spec = importlib.util.spec_from_file_location("qemu_installed_rehearsal", SRC)
 R = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(R)
 
-INSTALLER_TEXT = open(R.INSTALLER).read()
+INSTALLER_TEXT = Path(R.INSTALLER).read_text()
 NONCE, DSER, MSER = "ab12cd34ef56ab78", "HOSSIRDtest0001", "HOSSIRMtest0001"
 SEED = b"admin:\n  password_hash: x\n"
 SEED_SHA = hashlib.sha256(SEED).hexdigest()
@@ -81,7 +82,9 @@ def strip_shell(text):
 FORBIDDEN_CMDS = {"sshd", "ssh", "scp", "systemctl", "kubectl", "nc", "ncat", "socat", "curl", "wget", "reboot", "shutdown", "telinit",
                   "hoss-topology", "hoss-jumpbox", "useradd", "adduser"}
 FORBIDDEN_WORDS = ("slots", "listen", "authorized_keys", "operators", "topology", "reconcile")
-_CMD_POS = re.compile(r"(?:^|[;&|({]|\$\(|\bthen\b|\bdo\b|\belse\b|!)[ \t]*([^\s;&|(){}\"'`]+)", re.M)
+# Capture in a lookahead so a separator followed by a keyword leaves that
+# keyword available to introduce the next command (e.g. "; then reboot").
+_CMD_POS = re.compile(r"(?:\b(?:then|do|else|if|elif|while|until)\b|^|[;&|({]|\$\(|!)[ \t]*(?=([^\s;&|(){}\"'`]+))", re.M)
 
 
 def forbidden_in(text):
@@ -153,7 +156,7 @@ class GeneratedScript(unittest.TestCase):
 
     def test_each_slice_once_and_no_unreplaced_placeholder(self):
         s = script()
-        self.assertNotRegex(s, r"@@[A-Z]+@@|@[A-Z_]+@(?![A-Za-z0-9])" if False else r"@@[A-Z]+@@")
+        self.assertNotRegex(s, r"@@[A-Z_]+@@")
         for name, needle in (("SJB", "stage_per_identity_layout() {"), ("HOME", "emit_home_script() {"), ("RENDER", "render_node_config() {"),
                              ("COMPOSE", "compose_per_identity_node_config() {"), ("PPS", "prepare_mounted_state_for_rehearsal() {")):
             self.assertEqual(s.count("\n" + needle + "\n"), 1, name)
@@ -192,7 +195,8 @@ class GeneratedScript(unittest.TestCase):
         self.assertEqual(forbidden_in(glue), [])
         # negative controls: the detector really sees injected commands/words, and ignores `nc` inside `sync` and words in comments
         for inj in ("nc -l 1", "x && ssh host id", "ok; systemctl start sshd", "y=$(curl http://x)", "  /usr/bin/kubectl get nodes",
-                    "if true; then reboot; fi", "echo hi | ncat h 1"):
+                    "if true; then reboot; fi", "while true; do shutdown now; done", "if false; then :; else reboot; fi",
+                    "then reboot", "echo hi | ncat h 1"):
             with self.subTest(inj=inj):
                 self.assertTrue(forbidden_in(glue + "\n" + inj + "\n"), inj)
         self.assertTrue(forbidden_in(glue + "\nmkdir /x/slots\n"))
@@ -233,8 +237,20 @@ class TrustGate(unittest.TestCase):
 
     def gate(self, doc, raw=None):
         p = os.path.join(self.t, "trust.json")
-        open(p, "w").write(raw if raw is not None else json.dumps(doc))
+        Path(p).write_text(raw if raw is not None else json.dumps(doc))
         return bash(self.pre + 'rh_trust_gate "%s"; echo GATE_OK\n' % p)
+
+    def test_installed_disk_matches_pinned_builder_contract(self):
+        from hossfab import build, config
+        path = os.path.join(ROOT, "examples", "hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml")
+        doc, _, _ = config.check(path, sys.stderr)
+        pins = {a["name"]: {"sha256": a["sha256"]} for a in doc["artifacts"]}
+        pins["jumpbox-image"] = {"sha256": SHAS["jumpbox-image"]}
+        _, params, trust, _ = build.assemble_payload(doc, pins, 1700000000, R.LAYOUT)
+        self.assertEqual(R.make_trust({n: pins[n]["sha256"] for n in SHAS}), trust)
+        self.assertGreaterEqual(R.DISK_BYTES, (params["state_min_gib"] + 8) * 1024**3)
+        r = self.gate(None, raw=trust.decode())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_exact_internal_trust_passes(self):
         r = self.gate(self.good)
@@ -348,9 +364,10 @@ sgdisk() {{ echo sgdisk >>"$LOGW"; }}; mkfs.ext4() {{ echo mkfs >>"$LOGW"; }}; f
                 self.assertNotIn("GATE_OK", r.stdout)
 
     def test_too_small_for_state_minimum_refused(self):
-        r = bash(self.fnt)  # sanity: function text parses
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("(STATE_MIN_GIB + 8) * 1073741824", self.fnt)
+        r = self.run_gate(STATE_MIN_GIB=str(R.STATE_MIN_GIB))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("test target smaller than state_min_gib", r.stdout)
+        self.assertNotIn("GATE_OK", r.stdout)
 
 
 class Platform(unittest.TestCase):
@@ -369,7 +386,7 @@ class ComposeHelper(unittest.TestCase):
         self.t = tempfile.mkdtemp(prefix="hossrh-compose-")
         self.addCleanup(shutil.rmtree, self.t, True)
         sl = R.build_slices(INSTALLER_TEXT)
-        self.pre = ("set -euo pipefail\numask 077\nfail() { echo \"FAIL $*\"; exit 1; }\nWORK=%s/work; LOG=%s/log; mkdir -m 0700 \"$WORK\"; : >\"$LOG\"\n"
+        self.pre = ("set -euo pipefail\numask 077\nfail() { echo \"FAIL $*\"; exit 1; }\nWORK=%s/work; LOG=%s/log; mkdir -p -m 0700 \"$WORK\"; : >\"$LOG\"\n"
                     "flatcar-install() { echo reached >>\"%s/disk-writes\"; }\n" % (self.t, self.t, self.t)
                     + "".join(sl[k] + "\n" for k in ("SJB", "HOME", "HOMEUNIT", "RENDER", "COMPOSE")))
         self.assets = os.path.join(self.t, "assets")
@@ -378,7 +395,9 @@ class ComposeHelper(unittest.TestCase):
         for name, _d, _m in payload.PER_IDENTITY_ASSETS:
             shutil.copy(os.path.join(payload.JUMPBOX_HOST, name), os.path.join(self.assets, name))
         self.img = os.path.join(self.t, "img.tar")
-        open(self.img, "wb").write(b"fixture archive bytes")
+        # Same Docker-save manifest and two tags as the accepted staging fixture.
+        from test_jumpbox import PerIdentityStaging
+        PerIdentityStaging().archive(self.img)
         self.args = ('"$HASH" "$KEYS" "$HOST" "$GUID" "$KSUM" "$MSRC" "$SSRC"')
         self.vars = ('HASH=\'$6$salt$%s\'; KEYS=\'["ssh-ed25519 AAAA"]\'; HOST=h; GUID=0123abcd-0000-0000-0000-000000000000; '
                      'KSUM="data:,x"; MSRC="data:,y"; SSRC="data:,z"\n' % ("a" * 86))
@@ -397,21 +416,23 @@ class ComposeHelper(unittest.TestCase):
         # legacy asset set (shared-operator jumpbox files) is refused too
         legacy = os.path.join(self.t, "legacy"); os.makedirs(legacy)
         for n in ("hoss-jumpbox", "manifests.yaml", "audit-policy.yaml"):
-            open(os.path.join(legacy, n), "w").write("x\n")
+            Path(legacy, n).write_text("x\n")
         r = self.drive(legacy)
         self.assertNotEqual(r.returncode, 0)
+        self.assertIn("asset set is not exactly the four", r.stdout, r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.t, "disk-writes")))
 
     def test_extra_asset_refused(self):
-        open(os.path.join(self.assets, "manifests.yaml"), "w").write("x\n")
+        Path(self.assets, "manifests.yaml").write_text("x\n")
         r = self.drive(self.assets)
         self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("asset set is not exactly the four", r.stdout, r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.t, "disk-writes")))
 
     def test_compose_success_produces_config_with_home_unit_then_disk_step_is_reachable(self):
         r = self.drive(self.assets)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        cfg = json.load(open(os.path.join(self.t, "work", "config.ign")))
+        cfg = json.loads(Path(self.t, "work", "config.ign").read_text())
         self.assertIn("hoss-jumpbox-home.service", [u["name"] for u in cfg["systemd"]["units"]])
         self.assertTrue(os.path.exists(os.path.join(self.t, "work", "pi-layout", "hoss-jumpbox-image.tar")))
         self.assertTrue(os.path.exists(os.path.join(self.t, "disk-writes")))     # reached only after a successful composition
@@ -458,7 +479,7 @@ class Cli(unittest.TestCase):
     def test_generates_a_private_script_and_launches_nothing(self):
         with tempfile.TemporaryDirectory() as t:
             seed, out = os.path.join(t, "seed.yaml"), os.path.join(t, "guest.sh")
-            open(seed, "wb").write(SEED)
+            Path(seed).write_bytes(SEED)
             import io
             import contextlib
             buf = io.StringIO()
@@ -468,15 +489,15 @@ class Cli(unittest.TestCase):
             self.assertEqual(oct(os.stat(out).st_mode & 0o777), "0o600")
             info = json.loads(buf.getvalue())
             self.assertIs(info["vm_launched"], False)
-            self.assertEqual(info["script_sha256"], hashlib.sha256(open(out, "rb").read()).hexdigest())
+            self.assertEqual(info["script_sha256"], hashlib.sha256(Path(out).read_bytes()).hexdigest())
             self.assertEqual(R.main(["--seed", seed, "--out", out]), 2)          # never overwrites
             big = os.path.join(t, "big.yaml")
-            open(big, "wb").write(b"x" * (R.SEED_MAX + 1))
+            Path(big).write_bytes(b"x" * (R.SEED_MAX + 1))
             self.assertEqual(R.main(["--seed", big, "--out", os.path.join(t, "o2.sh")]), 2)
             self.assertFalse(os.path.exists(os.path.join(t, "o2.sh")))
 
     def test_module_has_no_vm_launch_surface(self):
-        src = open(SRC).read()
+        src = Path(SRC).read_text()
         for bad in ("qemu-system", "Popen", "subprocess", "os.system", "/dev/kvm"):
             self.assertNotIn(bad, src.replace('"qemu-system', ""), bad)
         self.assertNotIn("qemu-system", src)

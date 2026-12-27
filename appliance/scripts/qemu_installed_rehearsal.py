@@ -14,7 +14,7 @@ config renderer, the composition helper, the mounted-state helper, the payload v
 mount-helper block and the Flatcar disk write. The glue between slices is this file's own code:
 trust gate (internal per-identity/v1 only), target gate (unique fresh private disk by expected serial), seed digest, order, markers.
 
-Guest order (all refusals happen before the first disk write, which is `flatcar-install`):
+Guest order (trust, target, seed and composition must pass before flatcar-install writes the disk):
   tools -> trust gate -> target gate -> payload (exact four pinned artifacts, staged digests) -> seed digest + parse
   -> compose_per_identity_node_config (actual composition, before flatcar-install) -> target gate again -> flatcar-install + state partition
   -> prepare_mounted_state_for_rehearsal (composed archive, trusted digest, new state GUID) -> sync/unmount/remount verify/unmount.
@@ -41,8 +41,8 @@ LAYOUT = payload.JUMPBOX_LAYOUT
 ARTIFACTS = [(n, p) for n, p in {**_build.ART_PATH, **_build.JUMPBOX_ART_PATH}.items()]
 assert [n for n, _ in ARTIFACTS] == ["flatcar-image", "k3s-binary", "k3s-airgap-images", "jumpbox-image"]
 JBASSETS_DIR = "/opt/hoss/jumpbox"
-DISK_BYTES = 12 * 1024 ** 3
-STATE_MIN_GIB = 2           # installer needs (state_min_gib + 8) GiB <= disk
+DISK_BYTES = 60 * 1024 ** 3  # same sparse disk as the offline boot gate
+STATE_MIN_GIB = 40           # installer needs (state_min_gib + 8) GiB <= disk
 HOME_MIB, HOME_INODES = 8, 512
 SEED_MAX = 65536
 VALUE_RE = re.compile(r"[0-9A-Za-z-]+")
