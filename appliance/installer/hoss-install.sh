@@ -333,12 +333,12 @@ mkdir -p /etc/hoss
 SCRUBEOF
 SCRUB_SRC="data:,$(jq -rn --rawfile s "$WORK/scrub.sh" '$s|@uri')"
 # Jumpbox node additions (#83). Host admin sshd moves to 2222 so the jumpbox pod can own host port 22 (hostPort).
-K3S_EXTRA=""; JB_JSON='{"files":[],"units":[]}'
-if [ "$JUMPBOX" = true ]; then
-  # Operator homes get their own fixed-size, inode-limited ext4 filesystem (backing file on the state partition, created below).
-  # This boot-time script mounts it before k3s and FAILS CLOSED (k3s will not start) if anything is off: there is no fallback
-  # to storing homes on the shared state filesystem.
-  cat > "$WORK/jb-home-mount.sh" <<'JBHOMEEOF'
+# The ONE source of the boot-time home mount script (legacy shared-operator path and the private per-identity composition helper below).
+# Operator homes get their own fixed-size, inode-limited ext4 filesystem (backing file on the state partition, created below).
+# This script mounts it before k3s and FAILS CLOSED (k3s will not start) if anything is off: there is no fallback to storing homes
+# on the shared state filesystem.
+emit_home_script() {
+cat <<'JBHOMEEOF'
 #!/bin/bash
 # hoss-jumpbox-home.sh [mount-all|ensure NAME UID|purge NAME.UID]
 # Shared home parent filesystem (home.img, mounted at mnt) + ONE fixed-size, fully allocated, inode-limited ext4 loop filesystem
@@ -412,20 +412,27 @@ case "$cmd" in
   *) fail "usage: mount-all|ensure NAME UID|purge NAME.UID";;
 esac
 JBHOMEEOF
+}
+# Shared home-filesystem unit text and k3s drop-in (single source for the legacy path and the private composition helper).
+JB_HOME_UNIT=$'[Unit]\nDescription=HOSS jumpbox home filesystem (fixed-size, inode-limited)\nAfter=hoss-state.service\nRequires=hoss-state.service\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/opt/bin/hoss-jumpbox-home.sh\n[Install]\nWantedBy=multi-user.target\n'
+JB_HOME_DROPIN_SRC='data:,%5BUnit%5D%0ARequires%3Dhoss-jumpbox-home.service%0AAfter%3Dhoss-jumpbox-home.service%0A%5BService%5D%0AExecStartPre%3D%2Fusr%2Fbin%2Fmountpoint%20-q%20%2Fvar%2Flib%2Fhoss%2Fjumpbox-home%2Fmnt%0A'
+K3S_EXTRA=""; JB_JSON='{"files":[],"units":[]}'
+if [ "$JUMPBOX" = true ]; then
+  emit_home_script > "$WORK/jb-home-mount.sh"
   JB_HOME_SRC="data:,$(jq -rn --rawfile s "$WORK/jb-home-mount.sh" '$s|@uri')"
   K3S_EXTRA=" --kube-apiserver-arg=audit-policy-file=/etc/hoss/audit-policy.yaml --kube-apiserver-arg=audit-log-path=/var/lib/hoss/audit/audit.log --kube-apiserver-arg=audit-log-maxage=30 --kube-apiserver-arg=audit-log-maxbackup=5 --kube-apiserver-arg=audit-log-maxsize=50"
   JB_AGENT="data:,$(jq -rn --rawfile s "$JBASSETS/hoss-jumpbox" '$s|@uri')"
   JB_MAN="data:,$(jq -rn --rawfile s "$JBASSETS/manifests.yaml" '$s|@uri')"
   JB_AUD="data:,$(jq -rn --rawfile s "$JBASSETS/audit-policy.yaml" '$s|@uri')"
-  JB_JSON=$(jq -n --arg a "$JB_AGENT" --arg m "$JB_MAN" --arg u "$JB_AUD" --arg h "$JB_HOME_SRC" '
+  JB_JSON=$(jq -n --arg a "$JB_AGENT" --arg m "$JB_MAN" --arg u "$JB_AUD" --arg h "$JB_HOME_SRC" --arg d "$JB_HOME_DROPIN_SRC" --arg hu "$JB_HOME_UNIT" '
   {files:[
     {path:"/opt/bin/hoss-jumpbox-home.sh",mode:493,overwrite:true,contents:{source:$h}},
-    {path:"/etc/systemd/system/hoss-k3s.service.d/10-jumpbox-home.conf",mode:420,overwrite:true,contents:{source:"data:,%5BUnit%5D%0ARequires%3Dhoss-jumpbox-home.service%0AAfter%3Dhoss-jumpbox-home.service%0A%5BService%5D%0AExecStartPre%3D%2Fusr%2Fbin%2Fmountpoint%20-q%20%2Fvar%2Flib%2Fhoss%2Fjumpbox-home%2Fmnt%0A"}},
+    {path:"/etc/systemd/system/hoss-k3s.service.d/10-jumpbox-home.conf",mode:420,overwrite:true,contents:{source:$d}},
     {path:"/opt/bin/hoss-jumpbox",mode:493,overwrite:true,contents:{source:$a}},
     {path:"/etc/hoss/jumpbox/manifests.yaml",mode:292,overwrite:true,contents:{source:$m}},
     {path:"/etc/hoss/audit-policy.yaml",mode:292,overwrite:true,contents:{source:$u}}],
    units:[
-    {name:"hoss-jumpbox-home.service",enabled:true,contents:"[Unit]\nDescription=HOSS jumpbox home filesystem (fixed-size, inode-limited)\nAfter=hoss-state.service\nRequires=hoss-state.service\nBefore=hoss-k3s.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/opt/bin/hoss-jumpbox-home.sh\n[Install]\nWantedBy=multi-user.target\n"},
+    {name:"hoss-jumpbox-home.service",enabled:true,contents:$hu},
     {name:"sshd.socket",dropins:[{name:"10-hoss-admin-port.conf",contents:"[Socket]\nListenStream=\nListenStream=2222\n"}]},
     {name:"hoss-jumpbox-reconcile.service",contents:"[Unit]\nDescription=Reconcile HOSS jumpbox operators and credentials\nAfter=hoss-k3s.service\nWants=hoss-k3s.service\n[Service]\nType=oneshot\nTimeoutStartSec=900\nExecStart=/opt/bin/hoss-jumpbox reconcile\n"},
     {name:"hoss-jumpbox-reconcile.timer",enabled:true,contents:"[Unit]\nDescription=Refresh HOSS jumpbox operator credentials\n[Timer]\nOnBootSec=20s\nOnUnitInactiveSec=10min\nAccuracySec=5s\n[Install]\nWantedBy=timers.target\n"}]}')
@@ -470,6 +477,46 @@ render_node_config() {
     rm -f -- "$tmp" "$out"; fail "node config: rendered document is invalid"
   fi
 }
+# ---- per-identity node-config COMPOSITION (#83) -- PRIVATE, DEFINED ONLY, NOT CALLED by this installer ----
+# Composes the inert per-identity host layer for a later private installed rehearsal: the actual stage_per_identity_layout output
+# (four trusted assets incl. the audit policy at /etc/hoss/jumpbox/audit-policy.yaml, plus the staged image archive) + the ONE home
+# mount script + the home unit + the k3s drop-in, rendered by the ONE renderer (render_node_config). Ordering in the decoded config:
+#   hoss-state.service -> hoss-jumpbox-home.service (Requires/After state, guard: state is a real mountpoint) -> hoss-k3s.service
+#   (Requires/After home, guard: the home parent is a real mountpoint). Scope: the shared home PARENT and ordering ONLY. No identities,
+#   no slots, no listener, no sshd change, no reconcile unit/timer, no secrets, no activation. The unsupported-layout and public
+#   activation refusals above fire first, so this is unreachable from any build today.
+#   compose_per_identity_node_config ASSETS STAGED_IMAGE WORKDIR OUT HASH KEYS_JSON HOST GUID K3S_SUM_SRC MOUNT_SRC SCRUB_SRC
+#   WORKDIR must be an existing private directory; WORKDIR/pi-layout must not exist. Any refusal removes OUT, the layout and the fragment.
+PIC_AUDIT_POLICY=/etc/hoss/jumpbox/audit-policy.yaml
+PIC_K3S_EXTRA=" --kube-apiserver-arg=audit-policy-file=$PIC_AUDIT_POLICY --kube-apiserver-arg=audit-log-path=/var/lib/hoss/audit/audit.log --kube-apiserver-arg=audit-log-maxage=30 --kube-apiserver-arg=audit-log-maxbackup=5 --kube-apiserver-arg=audit-log-maxsize=50"
+pic_refuse() { rm -rf -- "${PIC_LAYOUT:-}" "${PIC_FRAG:-}" "${PIC_HOME:-}" "${PIC_OUT:-}" "${PIC_OUT:-}.new"; fail "per-identity composition: $*"; }
+compose_per_identity_node_config() {
+  [ "$#" -eq 11 ] || fail "per-identity composition: internal usage error"
+  local wd=$3 guard g home_src
+  PIC_OUT=$4; PIC_LAYOUT=$wd/pi-layout; PIC_FRAG=$wd/pi-fragment.json; PIC_HOME=$wd/pi-home.sh
+  rm -f -- "$PIC_OUT" "$PIC_OUT.new" "$PIC_FRAG" "$PIC_HOME" || fail "per-identity composition: cannot clear previous output"
+  { [ -d "$wd" ] && [ ! -L "$wd" ]; } || pic_refuse "work directory is not a plain directory"
+  [ ! -e "$PIC_LAYOUT" ] && [ ! -L "$PIC_LAYOUT" ] || { PIC_LAYOUT=""; pic_refuse "layout directory already exists"; }
+  stage_per_identity_layout "$1" "$2" "$PIC_LAYOUT"
+  jq -e --arg p "$PIC_AUDIT_POLICY" '[.files[] | select(.path==$p and .mode==292)] | length==1' "$PIC_LAYOUT/files.json" >/dev/null 2>&1 \
+    || pic_refuse "staged audit policy entry missing"
+  emit_home_script >"$PIC_HOME" && [ -s "$PIC_HOME" ] || pic_refuse "cannot render the home mount script"
+  home_src="data:,$(jq -rn --rawfile s "$PIC_HOME" '$s|@uri')" || pic_refuse "cannot encode the home mount script"
+  # the home unit additionally refuses to run unless the state filesystem is a real mount (the script itself checks it again)
+  g=$'[Service]\n'
+  guard=${JB_HOME_UNIT/"$g"/"$g"$'ExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss\n'}
+  [ "$guard" != "$JB_HOME_UNIT" ] || pic_refuse "cannot add the state mount guard"
+  ( umask 077; jq -n --slurpfile st "$PIC_LAYOUT/files.json" --arg h "$home_src" --arg d "$JB_HOME_DROPIN_SRC" --arg hu "$guard" '
+    {files: ($st[0].files + [
+       {path:"/opt/bin/hoss-jumpbox-home.sh",mode:493,overwrite:true,contents:{source:$h}},
+       {path:"/etc/systemd/system/hoss-k3s.service.d/10-jumpbox-home.conf",mode:420,overwrite:true,contents:{source:$d}}]),
+     units: [{name:"hoss-jumpbox-home.service",enabled:true,contents:$hu}]}' >"$PIC_FRAG" ) || pic_refuse "cannot assemble the fragment"
+  render_node_config "$PIC_FRAG" "$PIC_OUT" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "$PIC_K3S_EXTRA" || exit 1
+  jq -e '([.storage.files[].path] | length == (unique|length)) and ([.systemd.units[].name] | length == (unique|length))' "$PIC_OUT" >/dev/null 2>&1 \
+    || pic_refuse "duplicate config path or unit"
+  rm -f -- "$PIC_FRAG" "$PIC_HOME"
+}
+
 # Fragment as a private file: the legacy fragment or the node-only default, through the same path.
 JB_FILE="$WORK/jb-fragment.json"
 ( umask 077; printf '%s\n' "$JB_JSON" >"$JB_FILE" ) || fail "cannot write the jumpbox fragment"

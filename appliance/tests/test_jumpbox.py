@@ -1483,7 +1483,7 @@ class PerIdentityStaging(unittest.TestCase):
 
     def test_function_is_defined_but_never_called_and_layout_refusal_is_still_first(self):
         s = open(self.INSTALLER).read()
-        self.assertEqual([l for l in s.splitlines() if l.strip().startswith("stage_per_identity_layout") and "()" not in l and not l.startswith("#")], [])
+        self.assertOnlyHelperCallsStaging(s)
         self.assertLess(s.index("stage_per_identity_layout() {"), s.index("unsupported layout"))
         self.assertLess(s.index("unsupported layout"), s.index("blkid -t LABEL=HOSS-ISO"))
         self.assertNotIn("HOSS_JUMPBOX_STAGE", s)                                # no runtime override
@@ -1602,4 +1602,193 @@ class PerIdentityStaging(unittest.TestCase):
         self.assertEqual(len([l for l in s.splitlines() if l.startswith("render_node_config ")]), 1)
         self.assertLess(s.index("render_node_config \"$JB_FILE\""), s.index("flatcar-install -d"))
         self.assertLess(s.index("unsupported layout"), s.index("blkid -t LABEL=HOSS-ISO"))
-        self.assertEqual([l for l in s.splitlines() if l.strip().startswith("stage_per_identity_layout") and "()" not in l and not l.startswith("#")], [])
+        self.assertOnlyHelperCallsStaging(s)
+
+    def assertOnlyHelperCallsStaging(self, s):
+        """stage_per_identity_layout has exactly ONE call site, inside the private uncalled composition helper, which itself has no caller."""
+        calls = [i for i, l in enumerate(s.splitlines()) if l.strip().startswith("stage_per_identity_layout") and "()" not in l and not l.startswith("#")]
+        self.assertEqual(len(calls), 1, calls)
+        lines = s.splitlines()
+        hs = next(i for i, l in enumerate(lines) if l.startswith("compose_per_identity_node_config() {"))
+        he = next(i for i in range(hs, len(lines)) if lines[i] == "}")
+        self.assertTrue(hs < calls[0] < he)
+        self.assertEqual([l for i, l in enumerate(lines) if "compose_per_identity_node_config" in l and not l.lstrip().startswith("#")
+                          and not l.startswith("compose_per_identity_node_config() {")], [])
+        # never invoked by the installer flow: only definitions/uses inside the helper's own span reference the staging function
+        self.assertEqual(s.count("emit_home_script"), 3)    # ONE definition (the single home-script source), legacy use, helper use
+
+
+class PerIdentityComposition(unittest.TestCase):
+    """The PRODUCTION private helper compose_per_identity_node_config (+ emit_home_script, render_node_config, stage_per_identity_layout),
+    sliced out of hoss-install.sh and run on temporary inputs: real staged output -> the one renderer -> decoded config checked against
+    real file paths, unit dependencies and mount guards. Nothing installed, no disk work, no activation. Written by an author who could not
+    execute it: the first CI run is its first execution."""
+
+    INSTALLER = PerIdentityStaging.INSTALLER
+    TAGS, NAMES, EXPECT = PerIdentityStaging.TAGS, PerIdentityStaging.NAMES, PerIdentityStaging.EXPECT
+    reset_assets = PerIdentityStaging.reset_assets
+    archive = PerIdentityStaging.archive
+    AUD = "/etc/hoss/jumpbox/audit-policy.yaml"
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-compose-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.assets = os.path.join(self.t, "assets")
+        self.reset_assets()
+        self.img = os.path.join(self.t, "stage-image")
+        self.archive(self.img)
+        self.wd = os.path.join(self.t, "wd")
+        os.makedirs(self.wd)
+        self.out = os.path.join(self.t, "config.ign")
+
+    @staticmethod
+    def slices(text):
+        def span(a, b):
+            return text[text.index(a):text.index(b, text.index(a))]
+        parts = [text[text.index("emit_home_script() {"):text.index("JBHOMEEOF\n}\n") + len("JBHOMEEOF\n}\n")],
+                 span("JB_HOME_UNIT=", "K3S_EXTRA=\"\""),
+                 text[text.index("SJB_NAMES=("):text.index("\n}\n", text.index("stage_per_identity_layout() {")) + 3],
+                 text[text.index("render_node_config() {"):text.index("\n}\n", text.index("render_node_config() {")) + 3],
+                 text[text.index("PIC_AUDIT_POLICY="):text.index("\n}\n", text.index("compose_per_identity_node_config() {")) + 3]]
+        return "\n".join(parts)
+
+    def script(self, call):
+        text = open(self.INSTALLER).read()
+        return ('fail() { echo "REFUSED: $*" >&2; exit 1; }\nset -euo pipefail\numask 077\n' + self.slices(text) + "\n" + call + "\n")
+
+    def run_script(self, call, *args):
+        return subprocess.run(["bash", "-c", self.script(call), "x", *args], capture_output=True, text=True, timeout=120)
+
+    def compose(self, assets=None, img=None, wd=None, out=None):
+        return self.run_script('compose_per_identity_node_config "$1" "$2" "$3" "$4" \'$6$salt$hash\' \'["ssh-ed25519 AAAAkey admin"]\' hoss-appliance '
+                               '0123abcd-0000-0000-0000-000000000000 "data:,ksum" "data:,mount" "data:,scrub"',
+                               assets or self.assets, img or self.img, wd or self.wd, out or self.out)
+
+    @staticmethod
+    def dec(f):
+        from urllib.parse import unquote
+        return unquote(f["contents"]["source"][len("data:,"):])
+
+    def decoded(self):
+        return json.load(open(self.out))
+
+    def test_decoded_real_staged_config_paths_units_ordering_and_guards(self):
+        r = self.compose()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.decoded()
+        self.assertEqual(oct(os.stat(self.out).st_mode & 0o777), "0o600")
+        files = {f["path"]: f for f in d["storage"]["files"]}
+        paths = [f["path"] for f in d["storage"]["files"]]
+        self.assertEqual(len(paths), len(set(paths)))                                    # no duplicate config paths
+        for p, m, src in self.EXPECT:                                                    # staged files, byte-exact, with their modes
+            self.assertEqual(files[p]["mode"], m)
+            self.assertEqual(self.dec(files[p]).encode(), open(os.path.join(JB, "host", src), "rb").read())
+        # audit: the k3s flags point at the STAGED policy (not the legacy path), on mounted state, with bounded retention
+        k3s = {u["name"]: u for u in d["systemd"]["units"]}["hoss-k3s.service"]["contents"]
+        self.assertIn("--kube-apiserver-arg=audit-policy-file=" + self.AUD + " ", k3s)
+        self.assertNotIn("audit-policy-file=/etc/hoss/audit-policy.yaml", k3s)
+        self.assertNotIn("/etc/hoss/audit-policy.yaml", json.dumps(d))
+        self.assertIn("--kube-apiserver-arg=audit-log-path=/var/lib/hoss/audit/audit.log", k3s)
+        for kv in ("maxage=30", "maxbackup=5", "maxsize=50"):
+            self.assertIn("--kube-apiserver-arg=audit-log-" + kv, k3s)
+        self.assertIn(self.AUD, files)                                                   # the policy file the flag names is really rendered
+        # the home script is the ONE shared source
+        r2 = self.run_script("emit_home_script")
+        self.assertEqual(self.dec(files["/opt/bin/hoss-jumpbox-home.sh"]), r2.stdout)
+        self.assertEqual(files["/opt/bin/hoss-jumpbox-home.sh"]["mode"], 493)
+        self.assertIn('mountpoint -q /var/lib/hoss || fail "state is not mounted"', r2.stdout)
+        # unit set: baseline three + the home unit ONLY (no listener, sshd change, reconcile service/timer)
+        units = [u["name"] for u in d["systemd"]["units"]]
+        self.assertEqual(units, ["hoss-scrub.service", "hoss-state.service", "hoss-k3s.service", "hoss-jumpbox-home.service"])
+        self.assertNotIn("dropins", json.dumps(d["systemd"]))
+        home = {u["name"]: u for u in d["systemd"]["units"]}["hoss-jumpbox-home.service"]["contents"]
+        for need in ("After=hoss-state.service\\n", "Requires=hoss-state.service\\n", "Before=hoss-k3s.service\\n"):
+            self.assertIn(need.replace("\\n", "\n"), home)
+        self.assertIn("ExecStart=/opt/bin/hoss-jumpbox-home.sh", home)
+        self.assertLess(home.index("ExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss\n"), home.index("ExecStart=/opt/bin/hoss-jumpbox-home.sh"))
+        self.assertLess(home.index("[Service]"), home.index("ExecStartPre="))
+        # k3s requires/after the home unit and refuses to start unless the home parent is a real mount
+        di = self.dec(files["/etc/systemd/system/hoss-k3s.service.d/10-jumpbox-home.conf"])
+        self.assertIn("Requires=hoss-jumpbox-home.service\n", di)
+        self.assertIn("After=hoss-jumpbox-home.service\n", di)
+        self.assertIn("ExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss/jumpbox-home/mnt\n", di)
+        self.assertIn("ExecStartPre=/usr/bin/mountpoint -q /var/lib/hoss\n", k3s)          # baseline state guard preserved
+        self.assertIn("hoss-state.service hoss-scrub.service", k3s)                       # baseline scrub/state ordering preserved
+        # inert: no listener, no seed/secret, no slots/identities created, no stray work files
+        self.assertEqual(sorted(paths), sorted(["/etc/hostname", "/opt/bin/hoss-state-mount.sh", "/opt/bin/hoss-scrub.sh", "/etc/hoss/k3s.sha256",
+                                                "/etc/profile.d/hoss.sh", "/opt/bin/hoss-jumpbox-home.sh", *[p for p, _, _ in self.EXPECT],
+                                                "/etc/systemd/system/hoss-k3s.service.d/10-jumpbox-home.conf"]))    # no seed/secret/identity files
+        self.assertEqual([x["path"] for x in d["storage"]["directories"]], ["/var/lib/hoss"])
+        self.assertEqual(sorted(os.listdir(self.wd)), ["pi-layout"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.wd, "pi-layout"))), ["files.json", "hoss-jumpbox-image.tar"])
+
+    def test_home_unit_text_is_shared_with_the_legacy_path(self):
+        s = open(self.INSTALLER).read()
+        self.assertEqual(s.count("Description=HOSS jumpbox home filesystem"), 1)           # no second copy of the home unit text
+        self.assertEqual(s.count("Type=oneshot\\nExecStart=/opt/bin/hoss-scrub.sh"), 1)    # baseline units untouched
+        self.assertEqual(s.count("%5BUnit%5D%0ARequires%3Dhoss-jumpbox-home.service"), 1)
+        self.assertEqual(s.count("mount_slot() {"), 1)                                     # one copy of the home script
+        self.assertIn("--arg d \"$JB_HOME_DROPIN_SRC\" --arg hu \"$JB_HOME_UNIT\"", s)
+        # legacy audit wiring is unchanged (separate, still unreachable)
+        self.assertIn("audit-policy-file=/etc/hoss/audit-policy.yaml", s)
+
+    def refused(self, label, **kw):
+        for p in (self.out, self.out + ".new"):
+            open(p, "w").write("stale")
+        r = self.compose(**kw)
+        self.assertNotEqual(r.returncode, 0, label)
+        self.assertIn("REFUSED:", r.stderr, label)
+        self.assertFalse(os.path.exists(self.out), label + ": stale/partial output")
+        self.assertFalse(os.path.exists(self.out + ".new"), label)
+        self.assertFalse(os.path.exists(os.path.join(self.wd, "pi-fragment.json")), label)
+        self.assertFalse(os.path.exists(os.path.join(self.wd, "pi-home.sh")), label)
+        self.assertFalse(os.path.exists(os.path.join(self.wd, "pi-layout")), label + ": layout left behind")
+        return r
+
+    def test_missing_audit_policy_or_inputs_refused_without_stale_output(self):
+        os.unlink(os.path.join(self.assets, "audit-policy.yaml"))
+        self.refused("no audit policy")
+        self.reset_assets()
+        os.unlink(os.path.join(self.assets, "topology.yaml"))
+        self.refused("no topology")
+        self.reset_assets()
+        open(os.path.join(self.assets, "audit-policy.yaml"), "w").close()
+        self.refused("empty audit policy")
+        self.reset_assets()
+        self.archive(self.img, drop=("blobs/c1.json",))
+        self.refused("broken image archive")
+        self.archive(self.img)
+        self.refused("missing work dir", wd=os.path.join(self.t, "nope"))
+        self.assertEqual(self.compose().returncode, 0)                                      # restored inputs are accepted
+
+    def test_existing_layout_directory_is_refused_and_preserved(self):
+        keep = os.path.join(self.wd, "pi-layout")
+        os.makedirs(keep)
+        open(os.path.join(keep, "mine"), "w").write("x")
+        open(self.out, "w").write("stale")
+        r = self.compose()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("layout directory already exists", r.stderr)
+        self.assertFalse(os.path.exists(self.out))
+        self.assertEqual(open(os.path.join(keep, "mine")).read(), "x")                      # never deletes a pre-existing directory
+
+    def test_default_node_only_config_and_refusals_are_unaffected(self):
+        s = open(self.INSTALLER).read()
+        self.assertIn('render_node_config "$JB_FILE" "$WORK/config.ign"', s)
+        self.assertEqual(len([l for l in s.splitlines() if l.startswith("render_node_config ")]), 1)
+        self.assertLess(s.index("unsupported layout"), s.index("blkid -t LABEL=HOSS-ISO"))
+        self.assertLess(s.index("shared-operator jumpbox, which is unavailable"), s.index("blkid -t LABEL=HOSS-ISO"))
+        self.assertNotIn("compose_per_identity_node_config \"", s)                            # never called
+        # the default render still carries no audit flags, no home unit and no staged file
+        r = subprocess.run(["bash", "-c", self.script('render_node_config "$1" "$2" \'$6$salt$hash\' \'["k"]\' h 0123abcd-0000-0000-0000-000000000000 '
+                                                        '"data:,k" "data:,m" "data:,s" ""'), "x", self.write_default(), self.out],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        blob = open(self.out).read()
+        for bad in ("audit-policy", "jumpbox-home", "/etc/hoss/jumpbox"):
+            self.assertNotIn(bad, blob)
+
+    def write_default(self):
+        p = os.path.join(self.t, "default.json")
+        open(p, "w").write('{"files":[],"units":[]}\n')
+        return p
