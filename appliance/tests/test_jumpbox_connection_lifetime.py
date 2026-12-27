@@ -6370,5 +6370,125 @@ for _n in dir(SharedAdmissionOnStreamIntake):
         setattr(SingleBrokerCollectorLifetimes, _n, None)               # inherited scenarios are not re-run here
 
 
+class OverlappingClientsOneBrokerOneCollector(SharedAdmissionOnStreamIntake):
+    """CHARACTERISATION of the CURRENT rules (not a fix, not SSH, not installed proof): two overlapping clients on ONE real Broker with ONE
+    unchanged collector/table (ConnectionReservations(2)), ONE loopback AF_INET candidate listener and ONE SharedAdmission(2). Unlike the
+    two-broker overlaps and the sequential one-shot-lifetime fixture, nothing is ever swapped or replaced: after a failed worker the inner
+    reservation stays live/poisoned/held for the life of the collector, so concurrency is permanently one lower. Real benign gated
+    supervisor workers; every wait is bounded; teardown is the inherited bounded owned cleanup (also runs when an assertion fails)."""
+
+    def test_inet_failed_worker_permanently_costs_one_inner_slot_while_overlapping_client_stays_active(self):
+        B = self.B
+        adm = B.SharedAdmission(2)
+        self.counted(adm)
+        b = self.mkb("A", 2, adm, inet=True, timeout=3.0)
+        tbl, col = self.tables["A"], b.collector
+        persistent = (b.sel, b.listener, b._stream, b._stream_adm, b._stream_starter, b.collector)
+        base_fds = _open_fds()
+        clients = []
+
+        def same():                                                      # nothing swapped or replaced, ever
+            self.assertTrue(all(x is y for x, y in zip(persistent, (b.sel, b.listener, b._stream, b._stream_adm, b._stream_starter, b.collector))))
+            self.assertIs(self.tables["A"], tbl)
+
+        def connect():
+            c = self.cli("A")
+            clients.append(c)
+            return c, Lines(c.fileno())
+
+        def eof(ln, why):
+            self.assertTrue(self.pumpb([b], lambda: ln.get(0.05) == "eof"), why)
+
+        def new_task(known):
+            fresh = [t for t in adm._tasks if t not in known]
+            self.assertEqual(len(fresh), 1)
+            return fresh[0]
+
+        def live_worker(n_entries, mode, expect_entry, known, hello):
+            """Start one client whose worker leaves an adopted descendant held; returns (client, descendant pid, task)."""
+            self.modes["A"] = mode
+            c, ln = connect()
+            self.assertTrue(self.pumpb([b], lambda: len(self.entries) == n_entries), "the broker never reached the starter")
+            self.assertEqual(self.entries[-1], expect_entry)
+            if hello:                                                    # "ok" workers first report their descriptors
+                m0 = ln.get(STEP)
+                self.assertIsInstance(m0, dict, m0)
+                self.assertIn("fds", m0)
+            m = ln.get(STEP)
+            self.assertIsInstance(m, dict, m)
+            g = m["gpid"]
+            task = new_task(known)
+            self.assertTrue(self.pumpb([b], lambda: self.ppid(g) == task.sup.pid), "descendant was not adopted by its supervisor")
+            return c, g, task
+
+        # 1. A: active throughout (worker exited 0, descendant held, task live)
+        cA, gA, taskA = live_worker(1, "ok", ("A", 1, 1), [], True)
+        resA, supA = taskA.res, taskA.sup.pid
+        self.assertEqual((col.pids(), adm.used(), tbl.held(), tbl.is_live(resA), getattr(resA, "poisoned", None)), ([supA], 1, 1, True, None))
+        # 2. B alongside A: both outer and both inner slots in use
+        cB, gB, taskB = live_worker(2, "fail3", ("A", 2, 2), [taskA], False)
+        resB, supB = taskB.res, taskB.sup.pid
+        self.assertNotEqual(supA, supB)
+        self.assertIsNot(resA, resB)
+        self.assertEqual((sorted(col.pids()), adm.used(), tbl.held()), (sorted([supA, supB]), 2, 2))
+        # 3. a third client while full: refused BEFORE the starter and before any inner reservation
+        self.modes["A"] = "nochild"
+        cT, lnT = connect()
+        eof(lnT, "third client was not refused while full")
+        self.assertEqual((len(self.entries), len(self.reserves["A"]), len(self.admits), adm.used(), tbl.held()), (2, 2, 3, 2, 2))
+        self.assertEqual((len(adm._tasks), taskA in adm._tasks, taskB in adm._tasks), (2, True, True))
+        same()
+        # 4. B completes: exact failed-worker status, clean cleanup. Only B's OUTER task returns; its inner slot stays live/poisoned/held
+        cB.sendall(b"release\n")
+        self.assertTrue(self.pumpb([b], lambda: taskB not in adm._tasks and tbl.failed_worker_cleanup_observed(resB)),
+                        "B's complete collection was never observed")
+        self.assertEqual((resB.outcome, resB.cleanup), ("worker_failed", "clean"))
+        self.assertEqual((adm.used(), list(adm._tasks), self.ppid(gB)), (1, [taskA], None))
+        self.assertEqual((tbl.held(), tbl.is_live(resB), resB.poisoned is not None), (2, True, True))
+        # A is unchanged and still active
+        self.assertEqual((self.ppid(gA), col.pids(), col.pending(), list(b._rmap()), tbl.is_live(resA), getattr(resA, "poisoned", None)),
+                         (supA, [supA], 1, [resA], True, None))
+        same()
+        # 5. a replacement client: outer slot is free but the inner table is full -> definite refusal, no starter, no outer leak
+        cD, lnD = connect()
+        eof(lnD, "replacement client was not refused inner-full")
+        self.assertEqual((len(self.entries), len(self.reserves["A"]), len(self.admits), adm.used(), list(adm._tasks)), (2, 3, 4, 1, [taskA]))
+        self.assertEqual((tbl.held(), tbl.is_live(resA), tbl.is_live(resB), self.ppid(gA), col.pids()), (2, True, True, supA, [supA]))
+        same()
+        # 6. A completes cleanly: only A's inner slot is credited; B stays failed-held
+        cA.sendall(b"release\n")
+        self.assertTrue(self.pumpb([b], lambda: adm.used() == 0 and col.pending() == 0), "A's task was not collected")
+        self.assertEqual((tbl.held(), tbl.is_live(resA), tbl.is_live(resB), resB.poisoned is not None), (1, False, True, True))
+        self.assertEqual((self.ppid(gA), col.pids(), b._rmap(), list(adm._tasks)), (None, [], {}, []))
+        same()
+        # 7. exactly ONE slot is now usable on the same broker: a fresh C starts and holds it; a further client is refused inner-full
+        cC, gC, taskC = live_worker(3, "ok", ("A", 1, 2), [], True)
+        resC = taskC.res
+        self.assertEqual((tbl.held(), tbl.is_live(resC), tbl.is_live(resB), adm.used()), (2, True, True, 1))
+        self.modes["A"] = "nochild"
+        cE, lnE = connect()
+        eof(lnE, "a second client fit although only one slot was usable")
+        self.assertEqual((len(self.entries), len(self.reserves["A"]), len(self.admits), adm.used(), tbl.held()), (3, 5, 6, 1, 2))
+        cC.sendall(b"release\n")
+        self.assertTrue(self.pumpb([b], lambda: adm.used() == 0 and col.pending() == 0), "C's task was not collected")
+        self.assertEqual((tbl.held(), tbl.is_live(resC), tbl.is_live(resB), self.ppid(gC), col.pids(), b._rmap()), (1, False, True, None, [], {}))
+        # 8. settled: no duplicate release, B never credited, nothing lingering, no descriptor leak
+        for _ in range(5):
+            b.poll(0.01)
+            self.assertEqual((adm.used(), tbl.held(), tbl.is_live(resB)), (0, 1, True))
+        self.assertEqual(adm.snapshot(), {"used": 0, "capacity": 2, "pending": 0, "active": 0, "cleanup": 0, "held": 0})
+        self.assertEqual((col.pending(), len(b.children), len(b.pending), len(b._pst), len(self.entries)), (0, 0, 0, 0, 3))
+        self.assertTrue(tbl.failed_worker_cleanup_observed(resB))
+        same()
+        for c in clients:
+            c.close()
+        self.assertTrue(self.pumpb([b], lambda: _open_fds() == base_fds), "descriptors leaked: %s vs %s" % (_open_fds(), base_fds))
+
+
+for _n in dir(SharedAdmissionOnStreamIntake):
+    if _n.startswith("test") and _n not in OverlappingClientsOneBrokerOneCollector.__dict__:
+        setattr(OverlappingClientsOneBrokerOneCollector, _n, None)      # inherited scenarios are not re-run here
+
+
 if __name__ == "__main__":
     unittest.main()
