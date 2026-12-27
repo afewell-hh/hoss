@@ -279,14 +279,14 @@ class InstallerJumpbox(TI.StateBinding):
     def test_layout_refusal_precedes_media_and_has_no_override(self):
         s = open(os.path.join(ROOT, "installer", "hoss-install.sh")).read()
         r = s.index('[ "$JBL" = false ] || fail')
-        for later in ("blkid -t LABEL=HOSS-ISO", "mount -o ro", "flatcar-install", "sgdisk", "read -r"):
+        for later in ("blkid -t LABEL=HOSS-ISO", "mount -o ro", "flatcar-install", "sgdisk", "IFS= read -r expect"):   # actual seed read
             self.assertLess(r, s.index(later), later)
         self.assertNotRegex(s[r - 500:r + 300], r"HOSS_(ALLOW|UNSAFE|JUMPBOX_ENABLE|LAYOUT)")
 
     def test_refusal_precedes_media_and_seed_handling(self):
         s = open(os.path.join(ROOT, "installer", "hoss-install.sh")).read()
         refuse = s.index('[ "$JUMPBOX" != true ] || fail')
-        for later in ("blkid -t LABEL=HOSS-ISO", "flatcar-install", "sgdisk", "mkfs.ext4", "read -r"):
+        for later in ("blkid -t LABEL=HOSS-ISO", "flatcar-install", "sgdisk", "mkfs.ext4", "IFS= read -r expect"):   # actual seed read
             self.assertLess(refuse, s.index(later), later)
         self.assertNotRegex(s[refuse - 400:refuse + 400], r"HOSS_(ALLOW|UNSAFE|JUMPBOX_ENABLE)")   # no override
 
@@ -1434,6 +1434,7 @@ class PerIdentityStaging(unittest.TestCase):
                  "no tags": [cfg(0, []), cfg(1, [T[1]])],
                  "null tags": [cfg(0, None), cfg(1, [T[1]])],
                  "not an array": {"RepoTags": list(T)},
+                 "same config for both": [cfg(0, [T[0]]), cfg(0, [T[1]])],
                  "config path traversal": [{"Config": "../x", "RepoTags": [T[0]]}, cfg(1, [T[1]])],
                  "config missing in archive": [{"Config": "blobs/nope.json", "RepoTags": [T[0]]}, cfg(1, [T[1]])]}
         for label, manifest in cases.items():
@@ -1450,6 +1451,20 @@ class PerIdentityStaging(unittest.TestCase):
         self.refused("no manifest")
         self.archive(self.img, extra=[("manifest.json", b"[]")])
         self.refused("duplicate manifest member")
+        good = [{"Config": f"blobs/c{i}.json", "RepoTags": [t], "Layers": []} for i, t in enumerate(self.TAGS)]
+        self.archive(self.img, manifest=good)
+        self.assertEqual(self.stage().returncode, 0)                  # control: the unmodified fixture is accepted
+        shutil.rmtree(self.out)
+        import io, tarfile
+        two_docs = (json.dumps(good) + "\n" + json.dumps(good)).encode()
+        with tarfile.open(self.img, "w") as tf:                      # a second JSON document after a valid one
+            for n, data in (("manifest.json", two_docs), ("blobs/c0.json", b"{}"), ("blobs/c1.json", b"{}")):
+                ti = tarfile.TarInfo(n); ti.size = len(data); tf.addfile(ti, io.BytesIO(data))
+        self.refused("two manifest documents")
+        with tarfile.open(self.img, "w") as tf:                      # manifest that is not JSON
+            for n, data in (("manifest.json", b"not json"), ("blobs/c0.json", b"{}"), ("blobs/c1.json", b"{}")):
+                ti = tarfile.TarInfo(n); ti.size = len(data); tf.addfile(ti, io.BytesIO(data))
+        self.refused("manifest not json")
         self.archive(self.img, manifest=[{"Config": "blobs/c0.json", "RepoTags": [self.TAGS[0]], "pad": "x" * 1048577}])
         self.refused("oversized manifest")
         os.unlink(self.img)

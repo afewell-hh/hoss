@@ -124,11 +124,18 @@ class Posture(unittest.TestCase):
     def test_old_single_pod_manifests_untouched(self):
         self.assertTrue(os.path.exists(os.path.join(HOST, "manifests.yaml")))
         # topology stays UNINSTALLED: no installer/payload/host-agent integration of its assets or command
-        for rel in ("installer/hoss-install.sh", "jumpbox/host/hoss-jumpbox"):
-            txt = open(os.path.join(ROOT, rel)).read()
-            for needle in ("hoss-topology", "backend.yaml.tmpl", "topology.yaml"):
-                self.assertNotIn(needle, txt, (rel, needle))
-        # ...and the DEFAULT assembled output (actual live Ignition for default params) carries no topology/jumpbox payload
+        txt = open(os.path.join(ROOT, "jumpbox/host/hoss-jumpbox")).read()          # legacy host agent: untouched, no topology references
+        for needle in ("hoss-topology", "backend.yaml.tmpl", "topology.yaml"):
+            self.assertNotIn(needle, txt, needle)
+        # installer: the inert staging function may NAME the assets inside its definition, but nothing may call it or install anything
+        inst = open(os.path.join(ROOT, "installer/hoss-install.sh")).read()
+        calls = [l for l in inst.splitlines() if "stage_per_identity_layout" in l and not l.lstrip().startswith("#")
+                 and "stage_per_identity_layout() {" not in l]
+        self.assertEqual(calls, [])
+        end = inst.index("\n}\n", inst.index("stage_per_identity_layout() {")) + 3
+        outside = inst[:inst.index("SJB_NAMES=(")] + inst[end:]                    # everything except the inert definition block
+        for needle in ("hoss-topology", "backend.yaml.tmpl", "topology.yaml", "SJB_", "sjb_refuse"):
+            self.assertNotIn(needle, outside, needle)        # ...and the DEFAULT assembled output (actual live Ignition for default params) carries no topology/jumpbox payload
         import json
         from hossfab import payload
         trust = payload.trust_bytes([("k3s-binary", "hoss/artifacts/k3s", "0" * 64)], {"state_min_gib": 40})

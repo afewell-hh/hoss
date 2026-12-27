@@ -47,21 +47,28 @@ SJB_MANIFEST_MAX=1048576
 sjb_refuse() { rm -rf -- "${SJB_TMP:-}"; fail "per-identity staging: $*"; }
 stage_per_identity_layout() {
   [ "$#" -eq 3 ] || fail "per-identity staging: internal usage error"
-  local assets=$1 img=$2 out=$3 parent i f sz listing cfg have
+  local assets=$1 img=$2 out=$3 parent i f sz listing cfg cfgs have
   SJB_TMP=""
   parent=$(dirname -- "$out")
   [ -d "$parent" ] && [ ! -L "$parent" ] || sjb_refuse "output parent is not a plain directory"
   [ ! -e "$out" ] && [ ! -L "$out" ] || sjb_refuse "output path already exists"
   # 1. the four trusted assets, exactly (no legacy hoss-jumpbox/manifests.yaml, nothing else), regular, bounded, text
   [ -d "$assets" ] && [ ! -L "$assets" ] || sjb_refuse "asset directory missing"
-  have=$(find "$assets" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | tr '\n' ' ') || sjb_refuse "cannot list assets"
-  [ "$have" = "audit-policy.yaml backend.yaml.tmpl hoss-topology topology.yaml " ] || sjb_refuse "asset set is not exactly the four per-identity assets"
+  # exact enumeration (hidden entries included) with plain globs: no shell option is changed, no GNU find. Unmatched globs stay literal
+  # and are filtered by the existence test; dangling symlinks still count (-L).
+  have=0
+  for f in "$assets"/* "$assets"/.[!.]* "$assets"/..?*; do
+    { [ -e "$f" ] || [ -L "$f" ]; } || continue
+    case " ${SJB_NAMES[*]} " in *" ${f##*/} "*) ;; *) sjb_refuse "asset set is not exactly the four per-identity assets";; esac
+    have=$((have + 1))
+  done
+  [ "$have" -eq "${#SJB_NAMES[@]}" ] || sjb_refuse "asset set is not exactly the four per-identity assets"
   for i in "${!SJB_NAMES[@]}"; do
     f=$assets/${SJB_NAMES[$i]}
     { [ -f "$f" ] && [ ! -L "$f" ]; } || sjb_refuse "asset is not a regular file: ${SJB_NAMES[$i]}"
     sz=$(stat -c %s -- "$f") || sjb_refuse "cannot stat asset: ${SJB_NAMES[$i]}"
     { [ "$sz" -gt 0 ] && [ "$sz" -le "$SJB_ASSET_MAX" ]; } || sjb_refuse "asset empty or too large: ${SJB_NAMES[$i]}"
-    [ "$(tr -d '\0' <"$f" | wc -c)" = "$sz" ] || sjb_refuse "asset contains NUL bytes: ${SJB_NAMES[$i]}"
+    [ $(( $(tr -d '\0' <"$f" | wc -c) )) -eq "$sz" ] || sjb_refuse "asset contains NUL bytes: ${SJB_NAMES[$i]}"
   done
   [ "$(head -n 1 -- "$assets/hoss-topology")" = '#!/bin/bash' ] || sjb_refuse "controller is not a bash script"
   # 2. the image archive (docker-save format, accepted packaging): exactly the two intended tags, once each
@@ -70,18 +77,26 @@ stage_per_identity_layout() {
   [ "$(printf '%s\n' "$listing" | grep -cFx manifest.json)" = 1 ] || sjb_refuse "image archive must contain exactly one manifest.json"
   SJB_TMP=$(mktemp -d "$parent/.hoss-jbstage.XXXXXX") || sjb_refuse "cannot create private staging directory"
   chmod 0700 "$SJB_TMP"
-  ( set +o pipefail; tar -xOf "$img" manifest.json 2>/dev/null | head -c $((SJB_MANIFEST_MAX + 1)) >"$SJB_TMP/manifest.json" ) || true
+  # pipefail is active: a failing tar (including SIGPIPE when the bound is exceeded) refuses; the temp directory is removed by sjb_refuse
+  if tar -xOf "$img" manifest.json 2>/dev/null | head -c $((SJB_MANIFEST_MAX + 1)) >"$SJB_TMP/manifest.json"; then :; else
+    sjb_refuse "image manifest unreadable or too large"
+  fi
   sz=$(stat -c %s -- "$SJB_TMP/manifest.json") || sjb_refuse "cannot read image manifest"
   { [ "$sz" -gt 0 ] && [ "$sz" -le "$SJB_MANIFEST_MAX" ]; } || sjb_refuse "image manifest empty or too large"
-  jq -e --argjson want "$SJB_TAGS" '
-    type=="array" and length==2 and all(.[]; type=="object" and (.RepoTags|type)=="array" and (.RepoTags|length)==1 and (.RepoTags[0]|type)=="string"
-      and (.Config|type)=="string")
-    and ([.[].RepoTags[0]]|sort)==$want' "$SJB_TMP/manifest.json" >/dev/null 2>&1 \
-    || sjb_refuse "image archive must contain exactly the two intended image tags (missing, wrong, duplicate or malformed)"
+  # exactly ONE JSON document (slurped), two entries, one tag each, exactly the intended tags, two distinct config paths
+  jq -s -e --argjson want "$SJB_TAGS" '
+    length==1 and (.[0] | type=="array" and length==2
+      and all(.[]; type=="object" and (.RepoTags|type)=="array" and (.RepoTags|length)==1 and (.RepoTags[0]|type)=="string"
+        and (.Config|type)=="string")
+      and ([.[].RepoTags[0]]|sort)==$want
+      and ([.[].Config]|unique|length)==2)' "$SJB_TMP/manifest.json" >/dev/null 2>&1 \
+    || sjb_refuse "image archive must contain exactly the two intended image tags and two distinct configs (missing, wrong, duplicate or malformed)"
+  cfgs=$(jq -r '.[].Config' "$SJB_TMP/manifest.json") || sjb_refuse "cannot enumerate image configs"
+  [ "$(printf '%s\n' "$cfgs" | wc -l | tr -d ' ')" = 2 ] || sjb_refuse "image config enumeration is wrong"
   while IFS= read -r cfg; do
     [[ $cfg =~ ^[A-Za-z0-9._/-]{1,200}$ ]] && [[ $cfg != *..* ]] && [[ $cfg != /* ]] || sjb_refuse "image config path malformed"
     [ "$(printf '%s\n' "$listing" | grep -cFx -- "$cfg")" = 1 ] || sjb_refuse "image config missing from the archive"
-  done < <(jq -r '.[].Config' "$SJB_TMP/manifest.json")
+  done <<<"$cfgs"
   rm -f -- "$SJB_TMP/manifest.json"
   # 3. render the inert file entries from the private copies (data URIs; no units, no seed/secret data)
   mkdir -p "$SJB_TMP/src" || sjb_refuse "cannot prepare staging area"
