@@ -902,16 +902,58 @@ class RunnerNoSlots(unittest.TestCase):
         self.refused(self.run_probe(), "lost+found symlink")
 
     def test_nonzero_enumeration_with_empty_output_refused(self):
+        # the tool actually used for enumeration is find
+        self.assertIn("find ", RUN.slots_cmd(self.t))
+        self.assertNotIn("ls -A", RUN.slots_cmd(self.t))
         b = self.p("bin")
         os.makedirs(b)
-        open(os.path.join(b, "ls"), "w").write("#!/bin/sh\nexit 1\n")
-        os.chmod(os.path.join(b, "ls"), 0o755)
-        self.refused(self.run_probe(b), "ls fails silently")
+        real = shutil.which("find")
+        open(os.path.join(b, "find"), "w").write("#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(b, "find"), 0o755)
+        self.refused(self.run_probe(b), "find fails silently")
         # failure only for the second enumeration (mnt): slots listing succeeds with empty output
-        open(os.path.join(b, "ls"), "w").write('#!/bin/sh\ncase "$*" in *mnt*) exit 1;; *) exec /bin/ls "$@";; esac\n')
+        open(os.path.join(b, "find"), "w").write(f'#!/bin/sh\ncase "$*" in *mnt*) exit 1;; *) exec {real} "$@";; esac\n')
         self.refused(self.run_probe(b), "mnt enumeration fails")
-        open(os.path.join(b, "ls"), "w").write('#!/bin/sh\ncase "$*" in *slots*) exit 1;; *) exec /bin/ls "$@";; esac\n')
+        open(os.path.join(b, "find"), "w").write(f'#!/bin/sh\ncase "$*" in *slots*) exit 1;; *) exec {real} "$@";; esac\n')
         self.refused(self.run_probe(b), "slots enumeration fails")
+        open(os.path.join(b, "find"), "w").write(f'#!/bin/sh\nexec {real} "$@"\n')   # control: a transparent shim still accepts
+        self.assertTrue(self.accepted(self.run_probe(b)))
+
+    def test_newline_only_entry_names_refused_in_either_tree(self):
+        for tree in ("slots", "mnt"):
+            for kind in ("file", "dir"):
+                for name in ("\n", "\n\n"):
+                    path = os.path.join(self.t, tree, name)
+                    with self.subTest(tree=tree, kind=kind, n=len(name)):
+                        if kind == "file":
+                            open(path, "w").close()
+                        else:
+                            os.makedirs(path)
+                        try:
+                            self.refused(self.run_probe(), f"{tree} {kind} newline-only")
+                            if tree == "mnt":   # also alongside a genuine lost+found
+                                os.makedirs(self.p("mnt", "lost+found"))
+                                try:
+                                    self.refused(self.run_probe(), "newline-only + lost+found")
+                                finally:
+                                    os.rmdir(self.p("mnt", "lost+found"))
+                        finally:
+                            (os.unlink if kind == "file" else os.rmdir)(path)
+                        self.assertTrue(self.accepted(self.run_probe()), "control after cleanup")
+
+    def test_newline_entry_with_failing_other_enumeration_still_refused(self):
+        open(os.path.join(self.t, "slots", "\n"), "w").close()
+        b = self.p("bin")
+        os.makedirs(b)
+        real = shutil.which("find")
+        open(os.path.join(b, "find"), "w").write(f'#!/bin/sh\ncase "$*" in *mnt*) exit 1;; *) exec {real} "$@";; esac\n')
+        os.chmod(os.path.join(b, "find"), 0o755)
+        self.refused(self.run_probe(b), "newline slot + mnt find fails")
+
+    def test_hidden_and_symlink_lost_found_still_refused_by_find(self):
+        os.makedirs(self.p("mnt", "lost+found"))
+        open(self.p("mnt", ".x"), "w").close()
+        self.refused(self.run_probe(), "hidden beside lost+found")
 
     def test_runner_verdict_propagates_probe_errors(self):
         class VM:

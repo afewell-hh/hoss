@@ -345,9 +345,12 @@ def slots_cmd(base):
     b = shlex.quote(base)
     return ("( b=" + b + "; export LC_ALL=C; "
             'for d in "$b/slots" "$b/mnt"; do [ -d "$d" ] && [ ! -L "$d" ] || exit 11; done; '
-            's=$(ls -A -- "$b/slots") || exit 12; [ -z "$s" ] || exit 13; '
-            'm=$(ls -A -- "$b/mnt") || exit 14; '
-            'if [ -n "$m" ]; then [ "$m" = lost+found ] && [ -d "$b/mnt/lost+found" ] && [ ! -L "$b/mnt/lost+found" ] || exit 15; fi; '
+            # Presence is established from FULL paths ("$b/slots/<entry>"), so every unexpected entry yields output with a non-newline
+            # prefix even when its basename is only newlines (command substitution strips trailing newlines, never a path prefix).
+            # find reports hidden entries; its status is checked on the assignment itself (no pipeline).
+            's=$(find "$b/slots" -mindepth 1 -maxdepth 1) || exit 12; [ -z "$s" ] || exit 13; '
+            # mnt/: only a genuine lost+found DIRECTORY (find without -L: a symlink is not type d) is tolerated; anything else is listed.
+            'm=$(find "$b/mnt" -mindepth 1 -maxdepth 1 ! \\( -name lost+found -type d \\)) || exit 14; [ -z "$m" ] || exit 15; '
             "echo " + SLOTS_OK + " )")
 
 
