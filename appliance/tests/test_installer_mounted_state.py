@@ -75,7 +75,11 @@ class MountedState(unittest.TestCase):
         env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
         return subprocess.run(["bash", "-c", s], capture_output=True, text=True, timeout=120, env=env)
 
-    def test_failed_removal_keeps_pending_ownership_and_recovers_safely(self):
+    @staticmethod
+    def lineval(out, key):
+        return [l.split("=", 1)[1].strip() for l in out.splitlines() if l.startswith(key + "=")][0]
+
+    def test_incomplete_rollback_is_terminal_for_the_process(self):
         real = shutil.which("rm")
         rmlog = os.path.join(self.t, "rmlog")
         flag = os.path.join(self.t, "rmfail_%s")
@@ -88,40 +92,57 @@ class MountedState(unittest.TestCase):
                 self.shim("rm", f'#!/bin/bash\necho "$*" >> "{rmlog}"\nfor a; do case "$a" in */{target}) [ -e "{flag % target}" ] && exit 1;; esac; done\n'
                                f'exec {real} "$@"\n')
                 self.shim("mkfs.ext4", "#!/bin/bash\nexit 1\n")          # preparation fails after every output was created
+                other = "jumpbox-home" if target == "audit" else "audit"
+                tar = f"{self.mnt}/k3s/agent/images/hoss-jumpbox-image.tar"
+                kept = f"{self.mnt}/{target}"
+                state = 'echo "pending=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n'
                 r = self.run_script(
                     'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "first=$rc"\n'
-                    'echo "pending=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n'
+                    + state.replace("pending=", "pending1=") +
+                    # presence is captured INSIDE the shell, immediately after the failed call and before any later call
+                    f'[ -e "{kept}" ] && echo "kept_present1=yes" || echo "kept_present1=no"\n'
+                    f'[ -e "{self.mnt}/{other}" ] && echo "other_present1=yes" || echo "other_present1=no"\n'
+                    f'[ -e "{tar}" ] && echo "tar_present1=yes" || echo "tar_present1=no"\n'
+                    f'echo "rmcalls1=$(wc -l < "{rmlog}")"\n'
+                    # an outside party replaces the entries that were cleared (a saved pathname now names something that is NOT ours)
+                    f': > "{tar}"; echo sentinel > "{tar}"\n'
+                    f'mkdir -p "{self.mnt}/{other}"; echo sentinel > "{self.mnt}/{other}/sentinel"\n'
+                    # later calls: new preparation, explicit cleanup, with the fault still present
                     'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "second=$rc"\n'
-                    'echo "pending2=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n'
+                    + state.replace("pending=", "pending2=") +
+                    'rc=0; pps_cleanup || rc=$?; echo "cleanup2=$rc"\n'
+                    # fault lifted: still no removal by saved pathname, no preparation
                     f'rm -f "{flag % target}"\n'
-                    'rc=0; pps_cleanup || rc=$?; echo "recover=$rc"\n'
-                    'echo "pending3=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n')
-                self.assertIn("first=75", r.stdout, r.stdout + r.stderr)
+                    'rc=0; pps_cleanup || rc=$?; echo "cleanup3=$rc"\n'
+                    'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "third=$rc"\n'
+                    + state.replace("pending=", "pending3=") +
+                    f'echo "rmcalls3=$(wc -l < "{rmlog}")"\n')
+                out = r.stdout
+                self.assertIn("first=75", out, out + r.stderr)
                 self.assertIn("ROLLBACK INCOMPLETE", r.stderr)
                 self.assertIn(f"cannot remove owned entry {target}", r.stderr)
-                # only the entry whose removal failed stays recorded; successfully removed ones are cleared individually
-                kept = f"{self.mnt}/{target}"
+                # only the entry whose removal failed stays recorded; successfully removed ones were cleared individually, once
                 expect = f"[|||{self.mnt}/jumpbox-home]" if target == "jumpbox-home" else f"[||{self.mnt}/audit|]"
-                self.assertIn("pending=" + expect, r.stdout)
-                # a new preparation is refused with the distinct status and the records are not reset
-                self.assertIn("second=75", r.stdout)
-                self.assertIn("earlier rollback is incomplete", r.stderr)
-                self.assertIn("pending2=" + expect, r.stdout)
-                self.assertTrue(os.path.isdir(kept) or os.path.exists(kept))
-                # explicit recovery removes just the remaining entry
-                self.assertIn("recover=0", r.stdout)
-                self.assertIn("pending3=[|||]", r.stdout)
-                self.assertFalse(os.path.exists(kept))
-                self.assertEqual(self.outputs(), [False, False, False])
+                self.assertIn("pending1=" + expect, out)
+                self.assertIn("kept_present1=yes", out)
+                self.assertIn("other_present1=no", out)      # the cleared entry really was removed during the failed call
+                self.assertIn("tar_present1=no", out)
+                # every later call is refused with the persistent distinct status, records unchanged
+                for k in ("second", "cleanup2", "cleanup3", "third"):
+                    self.assertIn(f"{k}=75", out, out + r.stderr)
+                for k in ("pending2=", "pending3="):
+                    self.assertIn(k + expect, out)
+                self.assertIn("STOPPED", r.stderr)
+                self.assertIn("terminal", r.stderr)
+                # no filesystem change after the initial rollback: not one further rm, the original stays, replacements survive
+                self.assertEqual(self.lineval(out, "rmcalls1"), self.lineval(out, "rmcalls3"), out)
+                self.assertTrue(os.path.exists(kept))
+                self.assertEqual(open(tar).read(), "sentinel\n")
+                self.assertEqual(open(os.path.join(self.mnt, other, "sentinel")).read(), "sentinel\n")
                 calls = open(rmlog).read().splitlines()
-                self.assertEqual(sum(1 for c in calls if c.endswith("hoss-jumpbox-image.tar")), 1, calls)   # cleared entry never removed twice
-                other = "jumpbox-home" if target == "audit" else "audit"
+                self.assertEqual(sum(1 for c in calls if c.endswith("hoss-jumpbox-image.tar")), 1, calls)   # cleared entry removed exactly once
                 self.assertEqual(sum(1 for c in calls if c.endswith("/" + other)), 1, calls)
-                # after recovery a fresh preparation may proceed (mkfs works again)
-                os.unlink(os.path.join(self.bin, "mkfs.ext4"))
-                r = self.run_script('rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "again=$rc"\n')
-                self.assertIn("again=0", r.stdout, r.stderr)
-                self.assertEqual(self.outputs(), [True, True, True])
+                self.assertEqual(sum(1 for c in calls if c.endswith("/" + target)), 1, calls)               # one failed attempt, no retry
 
     def test_ordinary_refusal_and_success_leave_nothing_pending(self):
         r = self.run_script('rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" x || rc=$?; echo "bad=$rc"\n'

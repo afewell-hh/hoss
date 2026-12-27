@@ -548,9 +548,12 @@ PPS_FDINFO=/proc/self/fdinfo   # fixed; never read from the environment or a par
 # return non-zero. The public wrapper then removes exactly the entries this call created and returns the status to its caller.
 pps_msg() { printf 'HOSS-INSTALL: REFUSED: mounted-state preparation: %s\n' "$*" >&2; return 1; }
 pps_cleanup() {   # removes only entries this call created; reports (and fails) if one cannot be removed
-  # Each obligation is cleared ONLY after its own removal succeeded; a failed removal stays recorded (pending ownership) so a later
-  # explicit call retries exactly the remaining entries and never removes a cleared one again. No automatic retry here.
+  # Each obligation is cleared ONLY after its own removal succeeded (never removed twice). A failed removal stays recorded, and the
+  # incomplete rollback is TERMINAL for this process: this function runs at most once with effect (the initial rollback inside the failed
+  # call). Any later call refuses before touching the filesystem, because a saved pathname could by then name a replacement that is
+  # not ours (we hold no identity of the entry, only its path). No automatic or manual retry by saved pathname.
   local rc=0
+  [ -z "$PPS_STOPPED" ] || { pps_msg "rollback already ended incomplete; later cleanup refused, no filesystem change" || :; return "$PPS_INCOMPLETE"; }
   if [ -n "$PPS_TMP" ]; then
     if rm -f -- "$PPS_TMP"; then PPS_TMP=""; else pps_msg "cannot remove owned entry ${PPS_TMP##*/}" || :; rc=1; fi
   fi
@@ -567,6 +570,7 @@ pps_cleanup() {   # removes only entries this call created; reports (and fails) 
 }
 # Distinct status for "rollback incomplete: owned entries remain" (never 0/1/64).
 PPS_INCOMPLETE=75
+PPS_STOPPED=""   # set once an initial rollback ended incomplete; never cleared in this process
 pps_pending() { [ -n "$PPS_TMP$PPS_TAR$PPS_AUDIT$PPS_HOME" ]; }
 # Positive Linux mount identity. Reads exactly one decimal mnt_id from /proc/self/fdinfo/FD of an OPEN descriptor into PPS_MID (the read
 # is a redirection of this shell, so /proc/self is this process). Unavailable, malformed or duplicate ids return non-zero.
@@ -676,14 +680,17 @@ pps_run() {
 prepare_mounted_state_for_rehearsal() {
   [ "$#" -eq 6 ] || { pps_msg "internal usage error"; return 64; }
   local rc=0
-  # Pending ownership from an earlier incomplete rollback: refuse WITHOUT resetting or touching any record.
-  if pps_pending; then
-    pps_msg "an earlier rollback is incomplete; owned entries remain (tmp='${PPS_TMP##*/}' archive='${PPS_TAR##*/}' audit='${PPS_AUDIT##*/}' home='${PPS_HOME##*/}'); clean them up first" || :
+  # An earlier rollback ended incomplete: TERMINAL. Refuse WITHOUT resetting or touching any record or any file. Limitation: the owned
+  # entries listed here stay on the state filesystem; this process cannot remove them safely (it cannot prove a path still names the
+  # entry it created). The operator must stop, inspect and handle them outside this helper, then start a fresh process.
+  if [ -n "$PPS_STOPPED" ] || pps_pending; then
+    pps_msg "STOPPED: an earlier rollback ended incomplete and is terminal for this process; no further cleanup or preparation is performed and nothing was changed; remaining owned entries (tmp='${PPS_TMP##*/}' archive='${PPS_TAR##*/}' audit='${PPS_AUDIT##*/}' home='${PPS_HOME##*/}') must be inspected and handled outside this helper" || :
     return "$PPS_INCOMPLETE"
   fi
   pps_run "$@" || rc=$?
   if [ "$rc" -ne 0 ]; then
     if ! pps_cleanup; then
+      PPS_STOPPED=1
       pps_msg "ROLLBACK INCOMPLETE: failed preparation left owned entries (tmp='${PPS_TMP##*/}' archive='${PPS_TAR##*/}' audit='${PPS_AUDIT##*/}' home='${PPS_HOME##*/}')" || :
       return "$PPS_INCOMPLETE"
     fi
