@@ -82,6 +82,36 @@ def _publish(pairs, tmp):
         raise HossfabError(ASSEMBLY, f"publishing output failed ({e.strerror or type(e).__name__}); new output removed{note}")
 
 
+def assemble_payload(doc, resolved, epoch, layout=None):
+    """The ONE assembly path for artifact paths, trust params, trust anchor and the OEM initrd overlay (used by build()).
+
+    layout=None is the only value the public build uses (node-only). layout=payload.JUMPBOX_LAYOUT is reachable only through this
+    internal boundary (not config, CLI or env): it binds the single jumpbox-image archive entry and carries the per-identity controller
+    assets in live Ignition. Nothing here publishes or activates anything. Returns (art_path, params, trust, oem_cpio_gz).
+    """
+    art_path = dict(ART_PATH)
+    params = {"state_min_gib": doc["node"]["disk"]["state_min_gib"],
+              "state_partition_label": doc["node"]["disk"]["state_partition_label"],
+              "hostname_default": doc["node"]["hostname_default"]}
+    if layout is not None:
+        if layout != payload.JUMPBOX_LAYOUT:
+            raise HossfabError(ASSEMBLY, "unsupported jumpbox layout; refusing to assemble")
+        entry = resolved.get("jumpbox-image")
+        if not entry or not isinstance(entry.get("sha256"), str) or len(entry["sha256"]) != 64 or any(c not in "0123456789abcdef" for c in entry["sha256"]):
+            raise HossfabError(ASSEMBLY, "per-identity layout requires exactly one sha256-pinned jumpbox-image archive")
+        art_path.update(JUMPBOX_ART_PATH)
+        params["jumpbox_layout"] = layout
+    missing = [n for n in art_path if n not in resolved]
+    if missing:
+        raise HossfabError(ASSEMBLY, f"missing resolved artifact(s): {', '.join(missing)}")
+    try:
+        trust = payload.trust_bytes([(n, art_path[n], resolved[n]["sha256"]) for n in art_path], params)
+        oem = payload.oem_cpio_gz(epoch, trust)
+    except (ValueError, OSError) as e:
+        raise HossfabError(ASSEMBLY, f"payload assembly refused: {e}")
+    return art_path, params, trust, oem
+
+
 def build(cfg_path, out, repo_root):
     doc, raw, base = config.check(cfg_path, out)
     payload.require_tools(*TOOLS)
@@ -91,7 +121,6 @@ def build(cfg_path, out, repo_root):
     jumpbox = doc["jumpbox"]["mode"] == "container"
     if jumpbox:   # defence in depth: config.check already rejects it; nothing is staged or written for this mode
         raise HossfabError(ASSEMBLY, "jumpbox.mode: container is unavailable (no per-identity execution boundary); refusing to build")
-    art_path = {**ART_PATH, **(JUMPBOX_ART_PATH if jumpbox else {})}
     out_dir = os.path.join(base, doc["build"]["output_dir"])
     os.makedirs(out_dir, exist_ok=True)
     final_iso = os.path.join(out_dir, f"hoss-appliance-{ver}.iso")
@@ -104,16 +133,11 @@ def build(cfg_path, out, repo_root):
         os.makedirs(os.path.join(stage, "boot"))
         os.makedirs(os.path.join(stage, "syslinux"))
         script = payload.installer_bytes()
-        params = {"state_min_gib": doc["node"]["disk"]["state_min_gib"],
-                  "state_partition_label": doc["node"]["disk"]["state_partition_label"],
-                  "hostname_default": doc["node"]["hostname_default"]}
-        if jumpbox:   # key absent for mode none, so the trust anchor and ISO of a node-only build are unchanged
-            params["jumpbox"] = True
-        trust = payload.trust_bytes([(n, art_path[n], resolved[n]["sha256"]) for n in art_path], params)
+        art_path, params, trust, oem = assemble_payload(doc, resolved, epoch)   # no jumpbox_layout key: node-only trust anchor unchanged
         files = {
             "hoss/hossfab.yaml": config.canonical_config_bytes(doc),
             "hoss/install/hoss-install.sh": script,
-            "hoss/oem.cpio.gz": payload.oem_cpio_gz(epoch, trust),
+            "hoss/oem.cpio.gz": oem,
             "syslinux/syslinux.cfg": payload.syslinux_cfg(),
         }
         files["hoss/install-params.json"] = (json.dumps(params, indent=1, sort_keys=True) + "\n").encode()

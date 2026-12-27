@@ -35,6 +35,10 @@ rm -rf "$STAGE"; mkdir -m 0700 "$STAGE"
 # a digest from $TRUST, so a replacement manifest + replacement payload on another volume cannot pass.
 [ -s "$TRUST" ] || fail "trust anchor missing from the booted installer environment"
 jq -e '.schema=="hossfab.hoss.dev/trust/v1"' "$TRUST" >/dev/null 2>&1 || fail "trust anchor malformed"
+# Per-identity layout (#83, NOT YET INSTALLABLE): ANY jumpbox_layout key (valid, unknown, malformed, mixed with the legacy boolean) is refused
+# here, before the media is read, mounted, prompted for or any disk is touched. Never downgraded to node-only. No override.
+JBL=$(jq -r 'if (.params|type)=="object" then (.params|has("jumpbox_layout")|tostring) elif .params==null then "false" else "bad" end' "$TRUST" 2>/dev/null) || fail "trust anchor malformed"
+[ "$JBL" = false ] || fail "this build carries a per-identity jumpbox layout, which this installer cannot install yet (unsupported layout); node-only builds are unaffected"
 # Jumpbox (#83): only when the build trust anchor says so. Absent key == node-only (#82) behaviour, byte-for-byte.
 JUMPBOX=$(jq -r '.params.jumpbox // false' "$TRUST" 2>/dev/null) || fail "trust anchor malformed"
 case "$JUMPBOX" in true|false) ;; *) fail "trust anchor jumpbox flag malformed";; esac

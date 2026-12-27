@@ -92,6 +92,106 @@ class PayloadPlumbing(unittest.TestCase):
             payload.live_ignition(forged)
 
 
+def _newc_files(raw):
+    """Parse a newc cpio into {name: (mode, data)}."""
+    out, i = {}, 0
+    while True:
+        assert raw[i:i + 6] == b"070701"
+        f = [int(raw[i + 6 + 8 * k:i + 14 + 8 * k], 16) for k in range(13)]
+        mode, size, nlen = f[1], f[6], f[11]
+        name = raw[i + 110:i + 110 + nlen - 1].decode()
+        i += 110 + nlen
+        i += (4 - i % 4) % 4
+        if name == "TRAILER!!!":
+            return out
+        out[name] = (mode, raw[i:i + size])
+        i += size + (4 - size % 4) % 4
+
+
+class PerIdentityAssembly(unittest.TestCase):
+    """Non-activating #83 slice: the SAME assembly code build() uses, exercised with layout=per-identity/v1 on pinned local inputs.
+    Not an ISO, not an install, not runtime evidence."""
+    SHAS = {"flatcar-image": "11" * 32, "k3s-binary": "22" * 32, "k3s-airgap-images": "33" * 32, "jumpbox-image": "44" * 32}
+
+    def resolved(self, **over):
+        r = {n: {"sha256": s, "path": "/x/" + n} for n, s in self.SHAS.items()}
+        r.update(over)
+        return r
+
+    def asm(self, layout=payload.JUMPBOX_LAYOUT, resolved=None):
+        from urllib.parse import unquote
+        from hossfab import build as B
+        import gzip
+        art, params, trust, oem = B.assemble_payload(example_doc(), resolved or self.resolved(), 1700000000, layout)
+        files = _newc_files(gzip.decompress(oem))
+        ign = json.loads(files["usr/share/oem/config.ign"][1])
+        by = {f["path"]: f for f in ign["storage"]["files"]}
+        return art, params, trust, ign, by, unquote
+
+    def test_layout_assembly_carries_exact_assets_and_archive_binding(self):
+        art, params, trust, ign, by, unquote = self.asm()
+        self.assertEqual(params["jumpbox_layout"], "per-identity/v1")
+        self.assertNotIn("jumpbox", params)
+        self.assertEqual(art["jumpbox-image"], "hoss/artifacts/hoss-jumpbox-image.tar")
+        self.assertEqual(list(art), ["flatcar-image", "k3s-binary", "k3s-airgap-images", "jumpbox-image"])
+        t = json.loads(trust)
+        self.assertEqual([a["name"] for a in t["artifacts"]].count("jumpbox-image"), 1)
+        self.assertEqual([a["sha256"] for a in t["artifacts"] if a["name"] == "jumpbox-image"], ["44" * 32])
+        # the embedded trust anchor is exactly the one assembled
+        self.assertEqual(unquote(by["/opt/hoss/trust.json"]["contents"]["source"][len("data:,"):]).encode(), trust)
+        want = {"hoss-topology": 0o755, "topology.yaml": 0o444, "backend.yaml.tmpl": 0o444, "audit-policy.yaml": 0o444}
+        self.assertEqual({p for p in by} - {"/opt/hoss/hoss-install.sh", "/opt/hoss/trust.json"}, {"/opt/hoss/jumpbox/" + n for n in want})
+        for n, mode in want.items():
+            f = by["/opt/hoss/jumpbox/" + n]
+            self.assertEqual(f["mode"], mode, n)
+            self.assertEqual(unquote(f["contents"]["source"][len("data:,"):]).encode(), open(os.path.join(JB, "host", n), "rb").read(), n)
+        for legacy in ("hoss-jumpbox", "manifests.yaml"):
+            self.assertNotIn("/opt/hoss/jumpbox/" + legacy, by)
+        blob = json.dumps(ign)
+        self.assertNotIn("PRIVATE KEY", blob)
+        self.assertEqual(ign["systemd"]["units"][0]["name"], "hoss-install.service")
+
+    def test_default_none_assembly_has_no_layout_and_unchanged_shape(self):
+        art, params, trust, ign, by, _ = self.asm(layout=None, resolved={k: v for k, v in self.resolved().items() if k != "jumpbox-image"})
+        self.assertEqual(list(art), ["flatcar-image", "k3s-binary", "k3s-airgap-images"])
+        self.assertEqual(set(params), {"state_min_gib", "state_partition_label", "hostname_default"})
+        self.assertEqual(sorted(by), ["/opt/hoss/hoss-install.sh", "/opt/hoss/trust.json"])
+
+    def test_missing_or_inconsistent_inputs_refused(self):
+        from hossfab import build as B
+        from hossfab.errors import HossfabError
+        r = self.resolved(); del r["jumpbox-image"]
+        for label, res, layout in (("missing archive", r, payload.JUMPBOX_LAYOUT),
+                                   ("bad digest", self.resolved(**{"jumpbox-image": {"sha256": "XY" * 32}}), payload.JUMPBOX_LAYOUT),
+                                   ("short digest", self.resolved(**{"jumpbox-image": {"sha256": "ab"}}), payload.JUMPBOX_LAYOUT),
+                                   ("missing base artifact", {k: v for k, v in self.resolved().items() if k != "k3s-binary"}, payload.JUMPBOX_LAYOUT),
+                                   ("unknown layout", self.resolved(), "per-identity/v2"),
+                                   ("legacy-ish layout", self.resolved(), "container")):
+            with self.subTest(label), self.assertRaises(HossfabError):
+                B.assemble_payload(example_doc(), res, 1700000000, layout)
+
+    def test_trust_layout_values_mixed_or_legacy_refused(self):
+        base = {"state_min_gib": 40}
+        for label, extra in (("boolean", {"jumpbox": True}), ("both keys", {"jumpbox": True, "jumpbox_layout": payload.JUMPBOX_LAYOUT}),
+                             ("both keys false", {"jumpbox": False, "jumpbox_layout": payload.JUMPBOX_LAYOUT}),
+                             ("unknown", {"jumpbox_layout": "x"}), ("empty", {"jumpbox_layout": ""}), ("null", {"jumpbox_layout": None}),
+                             ("true", {"jumpbox_layout": True}), ("list", {"jumpbox_layout": [payload.JUMPBOX_LAYOUT]})):
+            with self.subTest(label), self.assertRaises(ValueError):
+                payload.trust_bytes([("k3s-binary", "hoss/artifacts/k3s", "0" * 64)], {**base, **extra})
+        with self.assertRaises(ValueError):
+            payload.live_ignition(json.dumps({"params": {"jumpbox_layout": "x"}}).encode())
+
+    def test_public_config_and_build_still_refuse_per_identity(self):
+        d = copy.deepcopy(example_doc())
+        d["jumpbox"]["mode"] = "per-identity"
+        d["artifacts"].append(copy.deepcopy(IMG))
+        self.assertEqual(check(d)[0], 3)
+        d["jumpbox"]["mode"] = "container"
+        self.assertEqual(check(d)[0], 3)
+        src = open(os.path.join(ROOT, "hossfab", "build.py")).read()
+        self.assertEqual(src.count("assemble_payload(doc, resolved, epoch)"), 1)   # public build never passes a layout
+
+
 class InstallerJumpbox(TI.StateBinding):
     """Real hoss-install.sh with fake disk tools, jumpbox build."""
     PATHS4 = dict(TI.PATHS, **{"jumpbox-image": "hoss/artifacts/hoss-jumpbox-image.tar"})
@@ -155,6 +255,33 @@ class InstallerJumpbox(TI.StateBinding):
                 self.assertIsNone(guid, "no sgdisk/partition write may happen")
                 self.assertFalse(os.path.exists(self.state("jumpbox")))
                 self.assertNotIn("COMPLETE", log)
+
+    def test_any_jumpbox_layout_key_refused_before_media_or_disk(self):
+        cases = {"valid layout": {"jumpbox_layout": "per-identity/v1"}, "unknown": {"jumpbox_layout": "x"}, "empty": {"jumpbox_layout": ""},
+                 "null": {"jumpbox_layout": None}, "non-string": {"jumpbox_layout": 1}, "object": {"jumpbox_layout": {}},
+                 "mixed true": {"jumpbox": True, "jumpbox_layout": "per-identity/v1"}, "mixed false": {"jumpbox": False, "jumpbox_layout": "per-identity/v1"}}
+        for label, extra in cases.items():
+            with self.subTest(label):
+                self.write_trust({n: self.payload[n] for n in TI.PATHS}, jumpbox=False)
+                doc = json.load(open(self.trust))
+                doc["params"].update(extra)
+                json.dump(doc, open(self.trust, "w"))
+                rc, log, guid, ign = self.full_run()
+                self.assertNotEqual(rc, 0, log)
+                self.assertIn("unsupported layout", log)
+                self.assertIsNone(ign); self.assertIsNone(guid)
+                self.assertNotIn("COMPLETE", log)
+                self.assertNotIn("verifying payload digests", log)     # refused before the media was read
+        self.write_trust({n: self.payload[n] for n in TI.PATHS}, jumpbox=False)
+        doc = json.load(open(self.trust)); doc["params"] = "oops"; json.dump(doc, open(self.trust, "w"))
+        self.assertNotEqual(self.full_run()[0], 0)
+
+    def test_layout_refusal_precedes_media_and_has_no_override(self):
+        s = open(os.path.join(ROOT, "installer", "hoss-install.sh")).read()
+        r = s.index('[ "$JBL" = false ] || fail')
+        for later in ("blkid -t LABEL=HOSS-ISO", "mount -o ro", "flatcar-install", "sgdisk", "read -r"):
+            self.assertLess(r, s.index(later), later)
+        self.assertNotRegex(s[r - 500:r + 300], r"HOSS_(ALLOW|UNSAFE|JUMPBOX_ENABLE|LAYOUT)")
 
     def test_refusal_precedes_media_and_seed_handling(self):
         s = open(os.path.join(ROOT, "installer", "hoss-install.sh")).read()
