@@ -162,7 +162,8 @@ RUN=/run; LOG=$RUN/hoss-rh-install.log; WORK=$RUN/hoss-rh; MEDIA=$RUN/hoss-rh-me
 TRUST=/opt/hoss/trust.json; JBASSETS=/opt/hoss/jumpbox; SEED_SRC=/opt/hoss/rehearsal-seed.yaml; SEED_MAX=@SEED_MAX@
 JUMPBOX=true   # input of the sliced payload loop only (it then expects the 4th artifact); reset to false before the seed parser
 DISK=""; MEDIADEV=""; CLEAN_BAD=0
-RH_STEPS=(@STEPLIST@); RH_DONE=0; RH_LAST=none
+RH_STEPS=(@STEPLIST@)
+RH_DONE=0; RH_LAST=none
 # Serial output that can never abort the caller: the inherited stdout first, then a fresh open of the console; a failure of both is ignored.
 # shellcheck disable=SC2059
 emit() { { printf "$@"; } 2>/dev/null || { printf "$@" >/dev/ttyS0; } 2>/dev/null || :; }
@@ -185,13 +186,13 @@ rh_exit() {
   if [ "$r" -eq 0 ] && [ "$CLEAN_BAD" -ne 0 ]; then r=1; fi
   # success is claimed only when every STEP marker was emitted by this run
   if [ "$r" -eq 0 ] && [ "$RH_DONE" -ne "${#RH_STEPS[@]}" ]; then r=1; fi
+  sync || r=1
   # bounded, nonsecret hint: stage names and a status number only (never a command, path, value or message text)
   emit 'HOSS-RH[%s]: NOTE hint last_ok=%s next=%s status=%s clean_bad=%s\n' "$N" "$RH_LAST" "${RH_STEPS[$RH_DONE]:-none}" "$r" "$CLEAN_BAD"
   emit 'HOSS-RH[%s]: END rc=%s\n' "$N" "$r"
-  sync || :
-  # only if the normal power off FAILED: last-resort immediate power off through sysrq; then park (QEMU's deadline tears the guest down)
-  poweroff -f || { { echo o >/proc/sysrq-trigger; } 2>/dev/null || :; }
-  sleep "${RH_PARK:-30}" || :
+  # If the guest cannot power off, fail and let the host watchdog reap QEMU.
+  poweroff -f || { emit 'HOSS-RH[%s]: FAIL poweroff\n' "$N"; r=1; }
+  exit "$r"
 }
 trap rh_exit EXIT
 

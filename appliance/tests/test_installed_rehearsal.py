@@ -1064,11 +1064,16 @@ class ExitPathAndSerialOwnership(unittest.TestCase):
     def prelude(self, tdir):
         s = script(with_slices=False)
         pick = lambda rx: re.search(rx, s, re.M).group(0)
-        return ("set -euo pipefail\nN=%s\nCLEAN_BAD=0\n%s\n%s\n%s\n%s\n%s\n%s\n" % (
+        stub = ("set -euo pipefail\nN=%s\nCLEAN_BAD=0\n%s\n%s\n%s\n%s\n%s\n%s\n" % (
             NONCE, pick(r"^RH_STEPS=.*$"), pick(r"^RH_DONE=0; RH_LAST=none$"), pick(r"^emit\(\).*$"), pick(r"^say\(\).*$"),
             pick(r"^ok\(\).*$"), pick(r"^fail\(\).*$")) + fn_text(s, "rh_exit")
                 + "rh_cleanup() { echo CLEANUP >&2; }\nsync() { echo SYNC >>%s/sentinel; }\npoweroff() { echo POWEROFF \"$@\" >>%s/sentinel; }\n"
-                % (tdir, tdir) + "RH_PARK=0\ntrap rh_exit EXIT\n")
+                % (tdir, tdir) + "trap rh_exit EXIT\n")
+        # Never open a host console. A nonexistent parent models a failed reopen.
+        stub = stub.replace("/dev/ttyS0", tdir + "/missing/console")
+        self.assertNotIn("/proc/", stub)
+        self.assertNotIn("/dev/tty", stub)
+        return stub
 
     def run_body(self, body):
         with tempfile.TemporaryDirectory() as t:
@@ -1085,7 +1090,7 @@ class ExitPathAndSerialOwnership(unittest.TestCase):
         self.assertIn("END rc=0", r.stdout)
         self.assertEqual(sent.split(), ["SYNC", "POWEROFF", "-f"])
         self.assertIn("CLEANUP", r.stderr)
-        self.assertTrue(R.evaluate_serial(r.stdout.replace("HOSS-RH[%s]: RESULT PASS" % NONCE, "HOSS-RH[%s]: RESULT PASS" % NONCE), NONCE)[0])
+        self.assertTrue(R.evaluate_serial(r.stdout, NONCE)[0])
 
     def test_closed_stdout_and_stderr_still_sync_and_power_off(self):
         # the lead's reproduction: output closed, then a failing exit. The handler must not stop at its first failed write.
@@ -1099,6 +1104,12 @@ class ExitPathAndSerialOwnership(unittest.TestCase):
         self.assertIn("END rc=1", r.stdout)
         self.assertIn("POWEROFF -f", sent)
 
+    def test_sync_failure_refuses_complete_sequence_and_attempts_shutdown(self):
+        r, sent = self.run_body(self.steps_ok(len(R.STEPS)) + "sync() { return 1; }\nexit 0\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("END rc=1", r.stdout)
+        self.assertIn("POWEROFF -f", sent)
+
     def test_success_is_never_claimed_without_every_marker(self):
         r, sent = self.run_body(self.steps_ok(3) + "exit 0\n")
         self.assertEqual(r.returncode, 1)
@@ -1106,10 +1117,11 @@ class ExitPathAndSerialOwnership(unittest.TestCase):
         self.assertFalse(R.evaluate_serial(r.stdout, NONCE)[0])
         self.assertIn("POWEROFF -f", sent)
 
-    def test_poweroff_failure_falls_back_without_aborting(self):
+    def test_poweroff_failure_is_reported_to_host(self):
         r, sent = self.run_body("poweroff() { return 1; }\nexit 1\n")
         self.assertEqual(r.returncode, 1)
         self.assertIn("END rc=1", r.stdout)
+        self.assertIn("FAIL poweroff", r.stdout)
 
     def test_hint_has_stage_and_status_only(self):
         r, _ = self.run_body(self.steps_ok(5) + "fail 'secret-looking text SHOULD NOT BE IN THE HINT'\n")
