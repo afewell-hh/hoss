@@ -1033,16 +1033,23 @@ class SharedAdmission:
         if refusal is not None:
             self._close(conn)
             return None, refusal
-        task = _AdmTask(broker, col, col.table)
-        self._tasks[task] = task
-
-        def guarded(res, c, report):
-            task.entered = True
-            return spawn(res, c, report)
+        task = None
+        called = False
         try:
+            task = _AdmTask(broker, col, col.table)
+            self._tasks[task] = task
+
+            def guarded(res, c, report):
+                task.entered = True
+                return spawn(res, c, report)
+            called = True                         # from here on a start MAY have happened
             res, why = broker.handoff_connection(conn, guarded, task.attempt)
         except BaseException:
-            task.state = "held"                   # a start may have happened: never returned
+            if task is not None and task in self._tasks:
+                if called:
+                    task.state = "held"           # a start may have happened: never returned
+                else:
+                    del self._tasks[task]         # failed before the broker was touched: definitely no start, no claim kept
             self._close(conn)
             raise
         self._close(conn)
@@ -1256,7 +1263,14 @@ class Broker:
         if adm is None:
             self.handoff_connection(conn, self._stream_starter)
         else:
-            adm.admit(self, conn, self._stream_starter)   # outer slot first; closes `conn` on every outcome; errors never fall back
+            try:
+                adm.admit(self, conn, self._stream_starter)   # outer slot first; closes `conn` on every outcome; errors never fall back
+            except BaseException:
+                try:
+                    conn.close()                  # deterministic closure even if admission failed before taking ownership (idempotent)
+                except (OSError, AttributeError):
+                    pass
+                raise                             # original exception preserved; no retry, no direct start; the caller's listener stays open
 
     @staticmethod
     def _listen(path):

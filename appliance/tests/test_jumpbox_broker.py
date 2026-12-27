@@ -547,10 +547,12 @@ class MainEntry(unittest.TestCase):
             bad.append("expected exactly one AF_INET use, found %d" % len(inets))
         ok_calls = [c for c in ast.walk(disabled) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
                     and c.func.attr == "_stream_register" and isinstance(c.func.value, ast.Name) and c.func.value.id == "self"
-                    and len(c.args) == 3 and not c.keywords and is_sock(c.args[2], "AF_INET")
-                    and all(isinstance(a, ast.Name) for a in c.args[:2]) and [a.id for a in c.args[:2]] == ["s", "starter"]]
+                    and len(c.args) == 4 and not c.keywords and is_sock(c.args[2], "AF_INET")
+                    and all(isinstance(a, ast.Name) for a in (c.args[0], c.args[1], c.args[3]))
+                    and [c.args[0].id, c.args[1].id, c.args[3].id] == ["s", "starter", "admission"]]
         if len(ok_calls) != 1 or not (inets and any(inets[0] is c.args[2] for c in ok_calls)):
-            bad.append("the single AF_INET use is not the third argument of self._stream_register(s, starter, ...) in the disabled method")
+            bad.append("the single AF_INET use is not the third argument of self._stream_register(s, starter, socket.AF_INET, admission) "
+                       "in the disabled method")
         # no in-module call/reference (attribute, name, getattr/string constant) outside the definition itself
         inside = {id(n) for n in ast.walk(disabled)}
         for n in ast.walk(tree):
@@ -562,8 +564,10 @@ class MainEntry(unittest.TestCase):
         att = meths.get("_stream_attach")
         regs = [c for c in ast.walk(att) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
                 and c.func.attr == "_stream_register"] if att else []
-        if len(regs) != 1 or len(regs[0].args) != 3 or not is_sock(regs[0].args[2], "AF_UNIX"):
-            bad.append("_stream_attach must register AF_UNIX only")
+        if (len(regs) != 1 or len(regs[0].args) != 4 or regs[0].keywords or not is_sock(regs[0].args[2], "AF_UNIX")
+                or not all(isinstance(a, ast.Name) for a in (regs[0].args[0], regs[0].args[1], regs[0].args[3]))
+                or [regs[0].args[0].id, regs[0].args[1].id, regs[0].args[3].id] != ["s", "starter", "admission"]):
+            bad.append("_stream_attach must register exactly (s, starter, socket.AF_UNIX, admission) only")
         for c in ast.walk(tree):
             if isinstance(c, ast.Call) and is_sock(c.func, "socket"):
                 if not c.args or not is_sock(c.args[0], "AF_UNIX"):
@@ -575,14 +579,28 @@ class MainEntry(unittest.TestCase):
         self.assertEqual(self.inet_violations(s), [])
         extra = s + "\n_X = socket.AF_INET\n"
         self.assertTrue(self.inet_violations(extra))
-        startup = s.replace("                self._stream_attach(stream_listener, stream_starter)",
-                            "                self._candidate_stream_attach_inet(stream_listener, stream_starter)", 1)
+        startup = s.replace("                self._stream_attach(stream_listener, stream_starter, stream_admission)",
+                            "                self._candidate_stream_attach_inet(stream_listener, stream_starter, stream_admission)", 1)
         self.assertNotEqual(startup, s)
         self.assertTrue(self.inet_violations(startup))
         inet_ctor = s.replace("s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)", "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)", 1)
+        self.assertNotEqual(inet_ctor, s)
         self.assertTrue(self.inet_violations(inet_ctor))
-        wrong = s.replace("self._stream_register(s, starter, socket.AF_UNIX)", "self._stream_register(s, starter, socket.AF_INET)", 1)
+        unix_call = "self._stream_register(s, starter, socket.AF_UNIX, admission)"
+        inet_call = "self._stream_register(s, starter, socket.AF_INET, admission)"
+        wrong = s.replace(unix_call, inet_call, 1)
+        self.assertNotEqual(wrong, s)
         self.assertTrue(self.inet_violations(wrong))
+        # lost / replaced admission forwarding at either call site
+        for old, new in ((unix_call, "self._stream_register(s, starter, socket.AF_UNIX, None)"),
+                         (unix_call, "self._stream_register(s, starter, socket.AF_UNIX)"),
+                         (unix_call, "self._stream_register(s, starter, socket.AF_UNIX, admission=admission)"),
+                         (inet_call, "self._stream_register(s, starter, socket.AF_INET, None)"),
+                         (inet_call, "self._stream_register(s, starter, socket.AF_INET)"),
+                         (inet_call, "self._stream_register(s, starter, socket.AF_INET, admission=admission)")):
+            mut = s.replace(old, new, 1)
+            self.assertNotEqual(mut, s, new)
+            self.assertTrue(self.inet_violations(mut), new)
 
     def test_fixed_constants_no_overrides_and_not_installed(self):
         s = open(SRC).read()

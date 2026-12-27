@@ -5397,6 +5397,7 @@ class SharedAdmissionOnStreamIntake(StreamIntakeThroughPoll):
 
     def starter_for(self, name, adm):
         ok = {m: self.B.make_supervisor_spawn(_lib_worker(m)) for m in ("ok", "nochild")}
+        ok["fail3"] = self.B.make_supervisor_spawn(_worker_3_with_held_descendant, None)   # exits 3 with one held adopted descendant
 
         def spawn(res, conn, report):
             self.entries.append((name, adm.used(), self.tables[name].held()))     # BOTH reservations exist before the starter runs
@@ -5713,10 +5714,116 @@ class SharedAdmissionOnStreamIntake(StreamIntakeThroughPoll):
         p.start()
         self.addCleanup(p.stop)
         c = self.cli("A")
-        with mock.patch.object(adm, "admit", side_effect=RuntimeError("budget failed")):
-            with self.assertRaises(RuntimeError):
+        with mock.patch.object(adm, "admit", side_effect=RuntimeError("budget failed")) as m:
+            with self.assertRaises(RuntimeError) as cm:             # `cm` retains the traceback (and its frames) for the checks below
                 self.pumpb([A], lambda: False, STEP)
-        self.assertEqual((direct, self.entries, self.tables["A"].held()), ([], [], 0))
+        self.assertEqual(str(cm.exception), "budget failed")        # the ORIGINAL exception propagates
+        conn = m.call_args[0][1]                                     # the accepted socket the broker handed to the failing budget
+        self.assertEqual(conn.fileno(), -1)                          # closed deterministically, not by garbage collection
+        self.assertEqual(Lines(c.fileno()).get(STEP), "eof")         # the peer sees EOF within the bound
+        self.assertEqual(m.call_count, 1)                            # no retry
+        self.assertEqual((direct, self.entries, self.tables["A"].held(), adm.used()), ([], [], 0, 0))
+        self.assertNotEqual(self.stream_of["A"].fileno(), -1)        # the caller-owned listener stays open
+
+    def test_admit_closes_the_accepted_socket_when_task_creation_or_registration_fails(self):
+        B = self.B
+        adm = B.SharedAdmission(1)
+        A = self.mkb("A", 1, adm)
+        forks = self.spy_fork()
+
+        def pair():
+            a, b = socket.socketpair()
+            b.settimeout(STEP)
+            self.peers.extend([a, b])
+            return a, b
+
+        class Boom(dict):
+            def __setitem__(self, k, v):
+                raise MemoryError("sentinel")
+        # exception injection only (no resource pressure): task construction, then task registration
+        for label, patch in (("construct", mock.patch.object(B, "_AdmTask", side_effect=MemoryError("sentinel"))),
+                             ("register", mock.patch.object(adm, "_tasks", Boom()))):
+            with self.subTest(label):
+                a, b = pair()
+                with patch:
+                    with self.assertRaises(MemoryError) as cm:       # traceback retained: no reliance on garbage collection
+                        adm.admit(A, a, self.starter_for("A", adm))
+                self.assertEqual(str(cm.exception), "sentinel")
+                self.assertEqual(a.fileno(), -1)
+                self.assertEqual(b.recv(1), b"")                     # bounded EOF at the peer
+                self.assertEqual((adm.used(), self.tables["A"].held(), self.entries, forks, self.reserves.get("A")), (0, 0, [], [], None))
+                self.assertEqual((A.collector.pending(), A._rmap()), (0, {}))
+        self.assertNotEqual(self.stream_of["A"].fileno(), -1)
+        # an interrupted starter is still an uncertain start: the slot stays held and the socket is closed
+        a, b = pair()
+
+        def interrupted(res, conn, report):
+            raise KeyboardInterrupt()
+        try:
+            adm.admit(A, a, interrupted)
+        except KeyboardInterrupt:
+            pass
+        self.assertEqual(a.fileno(), -1)
+        self.assertEqual((adm.used(), adm.snapshot()["held"]), (1, 1))
+        for _ in range(5):
+            A.poll(0.01)
+            self.assertEqual((adm.used(), adm.snapshot()["held"]), (1, 1))     # never released by polling
+
+    def check_failed_cleanup_is_independent_of_the_inner_table(self, inet):
+        B = self.B
+        adm = B.SharedAdmission(1)
+        A = self.mkb("A", 1, adm, inet)
+        Bk = self.mkb("B", 1, adm, inet)
+        both = [A, Bk]
+        self.modes["A"] = "fail3"
+        cA = self.cli("A")
+        lnA = Lines(cA.fileno())
+        self.assertTrue(self.pumpb(both, lambda: len(self.entries) == 1), "A never reached the starter")
+        self.assertEqual(self.entries, [("A", 1, 1)])
+        m = lnA.get(STEP)                                            # explicit peer synchronisation: the descendant is live
+        self.assertIsInstance(m, dict, m)
+        g = m["gpid"]
+        self.assertTrue(self.pumpb(both, lambda: self.ppid(g) == A.collector.pids()[0]), "descendant was not adopted by the supervisor")
+        task = next(iter(adm._tasks))
+        res = task.res
+        # overlap on B is refused before its starter and without an inner allocation
+        cB = self.cli("B")
+        lnB = Lines(cB.fileno())
+        self.assertTrue(self.pumpb(both, lambda: lnB.get(0.05) == "eof"), "overlap was not refused")
+        self.assertEqual((self.entries, self.reserves.get("B"), self.tables["B"].held(), adm.used()), ([("A", 1, 1)], None, 0, 1))
+        # exact complete collection after the descendant is released
+        cA.sendall(b"release\n")
+        self.assertTrue(self.pumpb(both, lambda: adm.used() == 0), "complete collection was never observed")
+        self.assertEqual((A.collector.pending(), A._rmap(), self.ppid(g)), (0, {}, None))
+        # A stays poisoned, live and held: no inner success, no revival
+        t = self.tables["A"]
+        self.assertTrue(t.is_live(res))
+        self.assertIsNotNone(res.poisoned)
+        self.assertEqual(t.held(), 1)
+        # new starts on A are refused (inner full) with nothing entered
+        cA2 = self.cli("A")
+        lnA2 = Lines(cA2.fileno())
+        self.assertTrue(self.pumpb(both, lambda: lnA2.get(0.05) == "eof"), "poisoned broker accepted a new start")
+        self.assertEqual((self.entries, adm.used(), t.held(), t.is_live(res)), ([("A", 1, 1)], 0, 1, True))
+        # only the shared task capacity became free: B starts one clean benign worker
+        self.modes["B"] = "nochild"
+        cB2 = self.cli("B")
+        self.assertTrue(self.pumpb(both, lambda: len(self.entries) == 2), "B could not use the freed shared capacity")
+        self.assertEqual(self.entries[1], ("B", 1, 1))
+        self.assertTrue(self.pumpb(both, lambda: adm.used() == 0 and Bk.collector.pending() == 0), "B's task was not collected")
+        for _ in range(5):
+            A.poll(0.01)
+            Bk.poll(0.01)
+            self.assertEqual((adm.used(), t.held(), self.tables["B"].held()), (0, 1, 0))   # no duplicate release, A never credited
+        self.assertEqual(adm.snapshot(), {"used": 0, "capacity": 1, "pending": 0, "active": 0, "cleanup": 0, "held": 0})
+        self.assertEqual((A.collector.pending(), Bk.collector.pending(), A._rmap(), Bk._rmap()), (0, 0, {}, {}))
+        self.assertTrue(t.is_live(res))
+
+    def test_unix_failed_worker_collection_frees_only_shared_capacity_while_inner_stays_poisoned(self):
+        self.check_failed_cleanup_is_independent_of_the_inner_table(inet=False)
+
+    def test_inet_candidate_failed_worker_collection_frees_only_shared_capacity_while_inner_stays_poisoned(self):
+        self.check_failed_cleanup_is_independent_of_the_inner_table(inet=True)
 
 
 for _n in dir(StreamIntakeThroughPoll):
