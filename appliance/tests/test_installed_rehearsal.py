@@ -503,5 +503,337 @@ class Cli(unittest.TestCase):
         self.assertNotIn("qemu-system", src)
 
 
+# ----------------------------------------------------------------------------------------------------------------------------
+# scripts/qemu_installed_runner.py: the MANUAL host diagnostic. Fixture-level only: no VM, no download, no real guest.
+RSRC = os.path.join(ROOT, "scripts", "qemu_installed_runner.py")
+_rspec = importlib.util.spec_from_file_location("qemu_installed_runner", RSRC)
+RUN = importlib.util.module_from_spec(_rspec)
+_rspec.loader.exec_module(RUN)
+RUN_TEXT = Path(RSRC).read_text()
+
+
+class Args:
+    def __init__(self, **kw):
+        self.cache = self.archive = self.out = None
+        self.sha256, self.max_seconds, self.mem, self.no_kvm = "ab" * 32, 3600, 8192, False
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+
+class RunnerPreflight(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.arc = os.path.join(self.d, "a.tar")
+        Path(self.arc).write_bytes(b"x")
+        self.cache = os.path.join(self.d, "cache")
+        os.mkdir(self.cache)
+        self.out = os.path.join(self.d, "out")
+
+    def pf(self, which=lambda t: "/usr/bin/" + t, kvm=True, euid=1000, ovmf=("c", "v"), **kw):
+        a = Args(cache=self.cache, archive=self.arc, out=self.out, **kw)
+        return RUN.preflight(a, which=which, kvm_ok=lambda: kvm, euid=lambda: euid, ovmf=lambda: ovmf)
+
+    def test_ok_creates_nothing(self):
+        self.assertEqual(self.pf(), [])
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_refusals(self):
+        self.assertTrue(any("sha256" in e for e in self.pf(sha256="AB" * 32)))
+        self.assertTrue(any("sha256" in e for e in self.pf(sha256="ab")))
+        os.mkdir(self.out)
+        self.assertTrue(any("--out" in e for e in self.pf()))
+        os.rmdir(self.out)
+        ln = os.path.join(self.d, "ln.tar")
+        os.symlink(self.arc, ln)
+        self.assertTrue(any("--archive" in e for e in self.pf(archive=ln)))
+        Path(os.path.join(self.d, "e")).write_bytes(b"")
+        self.assertTrue(any("--archive" in e for e in self.pf(archive=os.path.join(self.d, "e"))))
+        self.assertTrue(any("--cache" in e for e in self.pf(cache=os.path.join(self.d, "missing"))))
+        self.assertTrue(any("--max-seconds" in e for e in self.pf(max_seconds=1)))
+        self.assertTrue(any("--max-seconds" in e for e in self.pf(max_seconds=10 ** 6)))
+        self.assertTrue(any("--mem" in e for e in self.pf(mem=1)))
+
+    def test_missing_dependencies(self):
+        self.assertIn("missing tool: xorriso", self.pf(which=lambda t: None if t == "xorriso" else "/x"))
+        self.assertTrue(any("KVM" in x for x in self.pf(kvm=False)))
+        self.assertTrue(any("OVMF" in x for x in self.pf(ovmf=(None, "v"))))
+        self.assertTrue(any("root" in x for x in self.pf(euid=0)))
+
+    def test_main_refuses_with_status_2_before_any_lab(self):
+        calls = []
+        orig = RUN.O.Lab
+        RUN.O.Lab = lambda *a, **k: calls.append(1)
+        try:
+            rc = RUN.main(["--cache", self.cache, "--archive", self.arc, "--sha256", "zz", "--out", self.out])
+        finally:
+            RUN.O.Lab = orig
+        self.assertEqual((rc, calls, os.path.exists(self.out)), (2, [], False))
+
+
+class RunnerResolve(unittest.TestCase):
+    def test_offline_override_and_four_inputs(self):
+        seen = {}
+
+        def fake(doc, base):
+            seen.update(cache=doc["build"]["cache_dir"], offline=doc["build"]["offline"])
+            return {n: {"path": "/c/" + n, "sha256": ("%02x" % i) * 32, "signature_verified": n in RUN.SIGNED} for i, n in enumerate(RUN.UPSTREAM)}
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        _doc, res = RUN.resolve_inputs(d, resolver=fake)
+        self.assertEqual(seen, {"cache": os.path.abspath(d), "offline": True})
+        self.assertEqual(sorted(res), sorted(RUN.UPSTREAM))
+
+    def test_unsigned_or_missing_refused(self):
+        def bad(doc, base):
+            return {n: {"path": "/c/" + n, "sha256": "11" * 32, "signature_verified": False} for n in RUN.UPSTREAM}
+        with self.assertRaises(RUN.Refused):
+            RUN.resolve_inputs("/tmp", resolver=bad)
+
+        def short(doc, base):
+            return {"flatcar-image": {"path": "p", "sha256": "11" * 32, "signature_verified": True}}
+        with self.assertRaises(RUN.Refused):
+            RUN.resolve_inputs("/tmp", resolver=short)
+
+    def test_cold_cache_is_a_refusal(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with self.assertRaises(RUN.Refused):
+            RUN.resolve_inputs(d)    # real resolver, empty cache, offline: nothing is fetched
+
+    def test_builder_trust_is_the_generator_trust(self):
+        doc, _raw = RUN.config.load(RUN.EXAMPLE)
+        res = {n: {"path": "/c/" + n, "sha256": s} for n, s in SHAS.items() if n != "jumpbox-image"}
+        self.assertEqual(RUN.internal_trust(doc, res, SHAS["jumpbox-image"]), R.make_trust(SHAS))
+
+
+class RunnerMedia(unittest.TestCase):
+    RES = {n: {"path": "/c/" + n} for n in ("flatcar-image", "k3s-binary", "k3s-airgap-images")}
+
+    def test_exactly_the_four_paths_and_label(self):
+        pairs = RUN.media_map(self.RES, "/s/archive.tar")
+        self.assertEqual([d for _h, d in pairs], ["/" + p for _n, p in R.ARTIFACTS])
+        self.assertEqual(len(pairs), 4)
+        cmd = RUN.media_cmd("/s/m.iso", pairs)
+        self.assertEqual(cmd[cmd.index("-volid") + 1], "HOSS-ISO")
+        self.assertEqual(cmd.count("-map"), 4)
+        self.assertIn("/s/archive.tar", cmd)
+
+    def test_reread_parsers(self):
+        self.assertEqual(RUN.parse_find("'/a/b'\n'/c'\nnoise\n"), ["/a/b", "/c"])
+        self.assertEqual(RUN.parse_volid("Volume Id    : HOSS-ISO\n"), "HOSS-ISO")
+        self.assertIsNone(RUN.parse_volid("nothing"))
+
+    def test_extra_file_in_media_refused(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        iso = os.path.join(d, "m.iso")
+        want = ["/" + p for _n, p in R.ARTIFACTS]
+
+        def runner(cmd, **k):
+            if "-map" in cmd:
+                Path(iso).write_bytes(b"i")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if "-find" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "\n".join("'%s'" % p for p in want + ["/extra"]), "")
+            return subprocess.CompletedProcess(cmd, 0, "Volume Id : HOSS-ISO\n", "")
+        with self.assertRaises(RUN.Refused):
+            RUN.build_media(self.RES, "/s/a.tar", iso, runner=runner)
+
+
+class RunnerDisk(unittest.TestCase):
+    def test_fresh_sparse_exact_size_and_exclusive(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "t.raw")
+        RUN.new_target_disk(p)
+        st = os.stat(p)
+        self.assertEqual(st.st_size, 60 * 1024 ** 3)
+        self.assertEqual(st.st_mode & 0o777, 0o600)
+        with self.assertRaises(FileExistsError):
+            RUN.new_target_disk(p)
+
+
+class RunnerArgv(unittest.TestCase):
+    def live(self):
+        return RUN.live_argv("/s/vmlinuz", "/s/initrd", "/s/t.raw", "/s/m.iso", "/s/l.log", DSER, MSER)
+
+    def test_live_isolated(self):
+        a = self.live()
+        j = " ".join(a)
+        self.assertEqual(a[a.index("-nic") + 1], "none")
+        self.assertIn("-nodefaults", a)
+        for bad in ("hostfwd", "-netdev", "virtfs", "virtio-9p", "-cdrom", "restrict"):
+            self.assertNotIn(bad, j)
+        self.assertEqual(a[a.index("-m") + 1], str(RUN.LIVE_MEM_MIB))
+        self.assertEqual(sum(x.startswith("virtio-blk-pci") for x in a), 2)
+        self.assertIn(f"serial={DSER}", j)
+        self.assertIn(f"serial={MSER}", j)
+        media = [x for x in a if x.startswith("file=/s/m.iso")][0]
+        self.assertIn("readonly=on", media)
+        self.assertNotIn("readonly", [x for x in a if x.startswith("file=/s/t.raw")][0])
+
+    def test_live_guard_refuses_forwarding_and_nic(self):
+        a = self.live()
+        for extra in (["-netdev", "user,id=x,hostfwd=tcp::1-:2"], ["-virtfs", "x"]):
+            with self.assertRaises(RUN.Refused):
+                RUN.assert_live_isolated(a + extra)
+        b = list(a)
+        b[b.index("-nic") + 1] = "user"
+        with self.assertRaises(RUN.Refused):
+            RUN.assert_live_isolated(b)
+
+    def test_disk_only(self):
+        a = RUN.disk_only_argv("b1", "/w", "/w/t.raw", "/w/v.fd", DSER, ovmf_code="/o/c.fd")
+        j = " ".join(a)
+        for bad in ("-kernel", "-initrd", "-append", "-cdrom", "hostfwd", "ide-cd", "virtfs", "HOSS-ISO", "seed", "-nic"):
+            self.assertNotIn(bad, j)
+        self.assertIn("restrict=on", j)
+        devs = [x for x in a if x.startswith("virtio-blk-pci")]
+        self.assertEqual(len(devs), 1)
+        self.assertIn("bootindex=0", devs[0])
+        self.assertIn(f"serial={DSER}", devs[0])
+        self.assertIn("file=/w/t.raw,if=none,id=osdisk,format=raw", a)
+        self.assertIn("socket,id=ser,path=/w/b1.sock,server=on,wait=off,logfile=/w/b1.serial.log", a)
+        self.assertEqual(sum("if=pflash" in x for x in a), 2)
+
+    def test_disk_only_guard(self):
+        a = RUN.disk_only_argv("b1", "/w", "/w/t.raw", "/w/v.fd", DSER)
+        for extra in (["-kernel", "k"], ["-initrd", "i"], ["-append", "x"], ["-cdrom", "c"]):
+            with self.assertRaises(RUN.Refused):
+                RUN.assert_disk_only(a + extra, DSER)
+        with self.assertRaises(RUN.Refused):
+            RUN.assert_disk_only([x.replace("restrict=on", "") for x in a], DSER)
+        with self.assertRaises(RUN.Refused):
+            RUN.assert_disk_only(a, "HOSSIRDother")
+
+    def test_boot_uses_override_and_resets_it(self):
+        class FakeLab:
+            tmp, kvm, cmd_override = "/w", True, None
+        lab = FakeLab()
+        seen = []
+        orig = RUN.O.boot_installed
+        RUN.O.boot_installed = lambda l, *a, **k: seen.append(l.cmd_override) or ("vm", 1.0)
+        try:
+            RUN.boot_disk_only(lab, "b1", "/w/t.raw", "/w/v.fd", DSER, "pw", Args(mem=4096))
+        finally:
+            RUN.O.boot_installed = orig
+        self.assertIsNotNone(seen[0])
+        self.assertIsNone(lab.cmd_override)
+
+
+class RunnerVerdict(unittest.TestCase):
+    def serial(self, nonce=NONCE, drop=None, extra=()):
+        return "\n".join([f"HOSS-RH[{nonce}]: {m}" for m in R.EXPECTED if m != drop] + list(extra)) + "\n"
+
+    def test_pass_needs_everything(self):
+        self.assertEqual(RUN.final_verdict(self.serial(), NONCE, False, 0, True), (True, "ok"))
+        self.assertFalse(RUN.final_verdict(self.serial(), NONCE, True, 0, True)[0])
+        self.assertFalse(RUN.final_verdict(self.serial(), NONCE, False, 1, True)[0])
+        self.assertFalse(RUN.final_verdict(self.serial(), NONCE, False, None, True)[0])
+        self.assertFalse(RUN.final_verdict(self.serial(), NONCE, False, 0, False)[0])
+        self.assertFalse(RUN.final_verdict(self.serial(drop="STEP STATE_VERIFIED OK"), NONCE, False, 0, True)[0])
+        self.assertFalse(RUN.final_verdict(self.serial(nonce="0" * 16), NONCE, False, 0, True)[0])
+        self.assertFalse(RUN.final_verdict(self.serial(extra=["HOSS-RH[x]: RESULT PASS"]), NONCE, False, 0, True)[0])
+
+    def test_uses_the_installed_marker_set_not_the_state_rehearsals(self):
+        self.assertNotEqual(R.EXPECTED, RUN.S.EXPECTED)
+        text = "\n".join(f"HOSS-RH[{NONCE}]: {m}" for m in RUN.S.EXPECTED)
+        self.assertFalse(RUN.final_verdict(text, NONCE, False, 0, True)[0])
+
+
+class RunnerLiveLifecycle(unittest.TestCase):
+    class FakeProc:
+        pid, returncode = 99999999, 0
+
+        def poll(self):
+            return 0
+
+    def test_registered_before_run_and_torn_down_on_error(self):
+        lab = type("L", (), {"procs": []})()
+        torn = []
+        saved = RUN.S.run_vm, RUN.S.teardown, RUN.S.verified_gone
+
+        def boom(argv, log, nonce, deadline, popen=None):
+            popen(argv)
+            raise RuntimeError("interrupted")
+        RUN.S.run_vm, RUN.S.teardown, RUN.S.verified_gone = boom, torn.append, lambda p: True
+        try:
+            with self.assertRaises(RuntimeError):
+                RUN.run_live(["q"], "/l", 10, lab, popen=lambda *a, **k: self.FakeProc())
+        finally:
+            RUN.S.run_vm, RUN.S.teardown, RUN.S.verified_gone = saved
+        self.assertEqual((len(lab.procs), len(torn)), (1, 1))
+
+
+class RunnerSeed(unittest.TestCase):
+    def test_secrets_registered_and_hash_only_in_seed(self):
+        lab = type("L", (), {"secrets_": [], "new_keypair": lambda s, n: ("/k", "ssh-ed25519 AAAA test-x")})()
+        seed = RUN.make_seed(lab, hasher=lambda pw: "$6$salt$" + "h" * 20)
+        self.assertIn(seed["password"], lab.secrets_)
+        self.assertIn(seed["hash"], lab.secrets_)
+        self.assertTrue(RUN.secret_in("x " + seed["password"], lab.secrets_))
+        self.assertFalse(RUN.secret_in("clean", lab.secrets_))
+        self.assertNotIn(b"hostname", seed["bytes"])
+        self.assertNotIn(b"operators", seed["bytes"])
+        self.assertLessEqual(len(seed["bytes"]), R.SEED_MAX)
+        self.assertNotIn(seed["password"].encode(), seed["bytes"])
+
+
+class RunnerProbes(unittest.TestCase):
+    class FakeVM:
+        def __init__(self, rc, out):
+            self.rc, self.out = rc, out
+
+        def run(self, cmd, timeout=60):
+            return self.rc, self.out
+
+    def test_probe_exact_value(self):
+        rx = re.compile(r"[0-9]+")
+        self.assertEqual(RUN.probe(self.FakeVM(0, "12\n"), "f", "c", rx), "12")
+        for rc, out in ((1, "12"), (0, ""), (0, "12\n13"), (0, "err 12")):
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.probe(self.FakeVM(rc, out), "f", "c", rx)
+
+    def test_parsers(self):
+        self.assertEqual(RUN.parse_show("ActiveState=active\nResult=success\nRequires=a b\n")["Requires"], "a b")
+        self.assertIn("hoss-k3s.service", RUN.units_in("hoss-k3s.service loaded active running x\nfoo bar\n"))
+        self.assertTrue(RUN.HOME_RX.fullmatch("SEP ext4 /var/lib/hoss/jumpbox-home/home.img"))
+        self.assertFalse(RUN.HOME_RX.fullmatch("SEP xfs /var/lib/hoss/jumpbox-home/home.img"))
+
+    def test_compare_boots(self):
+        class FakeLab:
+            def step(self, n, ok, **k):
+                if not ok:
+                    raise AssertionError(n)
+        a = {"boot_id": "1", "instance_id": "i", "state_partuuid": "p", "state_label": "l", "state_disk_serial": "s"}
+        RUN.compare_boots(FakeLab(), a, dict(a, boot_id="2"))
+        with self.assertRaises(AssertionError):
+            RUN.compare_boots(FakeLab(), a, dict(a))
+        with self.assertRaises(AssertionError):
+            RUN.compare_boots(FakeLab(), a, dict(a, boot_id="2", instance_id="j"))
+
+
+class RunnerSource(unittest.TestCase):
+    def test_no_forwarding_ssh_or_shell(self):
+        code = "\n".join(l for l in RUN_TEXT.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("hostfwd=", code)
+        self.assertNotIn("sshpass", code)
+        self.assertNotIn('"ssh"', code)
+        self.assertNotIn("shell=True", code)
+        self.assertNotIn("os.system", code)
+        self.assertNotIn("urllib", code)
+        self.assertIn('if __name__ == "__main__":', RUN_TEXT)
+
+    def test_bounded_guarded_and_reuses_modules(self):
+        self.assertIn("signal.alarm(a.max_seconds)", RUN_TEXT)
+        self.assertIn("O.guarded(lab, body)", RUN_TEXT)
+        self.assertLessEqual(RUN.MAX_SECONDS_CAP, 7200)
+        self.assertIn("cmd_override = None", RUN_TEXT)
+        for m in ("qemu_installed_rehearsal", "qemu_state_rehearsal", "qemu_offline_boot_test"):
+            self.assertIn("import " + m, RUN_TEXT)
+        self.assertEqual(RUN.R.DISK_BYTES, 60 * 1024 ** 3)
+
+
 if __name__ == "__main__":
     unittest.main()

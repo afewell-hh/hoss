@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""#83 MANUAL host diagnostic (never called by CI or the product; UNRUN when authored): can the accepted private installed-disk
+rehearsal guest prepare a disk that then boots twice, disk-only, with no installation inputs?
+
+    qemu_installed_runner.py --cache CACHE_DIR --archive hoss-jumpbox-image.tar --sha256 ARCHIVE_SHA256 --out NEW_EVIDENCE_DIR
+                             [--max-seconds N] [--mem MIB] [--no-kvm]
+
+Host: unprivileged Ubuntu with KVM, OVMF, xorriso, qemu-system-x86_64, openssl, ssh-keygen and gpg. Nothing is downloaded: the pinned example
+config (examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml, Flatcar 4757.2.6) is resolved OFFLINE from --cache (hossfab.artifacts.resolve:
+sha256 of all four upstream inputs, GPG signature where the pin carries one) and the --archive is digest-checked against --sha256.
+
+What it does (reusing, unmodified: qemu_installed_rehearsal = guest generator/markers, qemu_state_rehearsal = isolated direct-kernel
+live boot argv/teardown, qemu_offline_boot_test = Lab/guarded cleanup/serial/boot_installed/readiness/leak checks):
+  1. trust: the exact internal builder (build.assemble_payload, layout per-identity/v1) must equal the generator's trust bytes;
+  2. a private data ISO labelled HOSS-ISO with exactly the four payload paths, a generated OEM overlay and an EPHEMERAL seed with a fresh test
+     identity (seed, password and keys stay in the private scratch dir and are redacted/never written to evidence);
+  3. ONE fresh private 60 GiB sparse raw disk (unique matching virtio serial), the media read-only, no caller disk, no shared tree;
+  4. isolated live boot (no NIC, no forwards) -> exact guest serial markers, exit 0, verified teardown of the owned process group;
+  5. disk-only UEFI boot twice (no kernel/initrd/seed/media arguments; #82 restricted networking WITHOUT forwards), each: state mount,
+     k3s Ready, both core images + the jumpbox archive imported, guest egress blocked, no failed units, no secret leaks;
+     both boots: distinct boot ids, same instance, same state binding (PARTUUID/label/disk serial), persistent marker,
+     home on its own loop filesystem, actual audit path/policy, hoss-state -> home -> k3s dependencies, NO operator activation.
+Bounded by --max-seconds (SIGALRM watchdog + per-phase deadlines), no retry. Every guest, helper process and scratch file is torn down and
+verified on success, failure and interruption. Not a product, activation, SSH, operator-slot, topology or two-instance acceptance.
+Exit: 0 pass, 1 failed, 2 refused (nothing created). Python 3 standard library plus the repo's own modules.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APPLIANCE = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, APPLIANCE)
+import qemu_installed_rehearsal as R      # noqa: E402  guest generator, markers, trust, OEM ignition
+import qemu_offline_boot_test as O        # noqa: E402  Lab, guarded, boot_installed, verify_node, leak scan ...
+import qemu_state_rehearsal as S          # noqa: E402  isolated live argv, oem cpio, run_vm/teardown/verified_gone
+from hossfab import artifacts, build as _build, config, payload   # noqa: E402
+from hossfab.errors import HossfabError   # noqa: E402
+
+EXAMPLE = os.path.join(APPLIANCE, "examples", "hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml")
+UPSTREAM = ["flatcar-live-iso", "flatcar-image", "k3s-binary", "k3s-airgap-images"]
+SIGNED = {"flatcar-live-iso", "flatcar-image"}   # the pins that carry a GPG signature; the k3s pins are digest-only upstream
+TOOLS = ("xorriso", "qemu-system-x86_64", "openssl", "ssh-keygen", "gpg")
+DEFAULT_SECONDS, MAX_SECONDS_CAP, MIN_SECONDS = 5400, 7200, 600
+LIVE_SECONDS = 2400
+LIVE_MEM_MIB = 6144
+SHA_RE = re.compile(r"[0-9a-f]{64}")
+UUID_ANY = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+JB_TAG = "localhost/hoss-jumpbox:appliance"
+HOME_MNT = "/var/lib/hoss/jumpbox-home/mnt"
+HOME_IMG = "/var/lib/hoss/jumpbox-home/home.img"
+AUDIT_LOG = "/var/lib/hoss/audit/audit.log"
+AUDIT_POLICY = "/etc/hoss/jumpbox/audit-policy.yaml"
+FORBIDDEN_NS = ("hoss-front", "hoss-backend", "hoss-jumpbox")
+FORBIDDEN_UNITS = ("hoss-jumpbox-reconcile.service", "hoss-jumpbox-reconcile.timer")
+REQUIRED_UNITS = ("hoss-state.service", "hoss-jumpbox-home.service", "hoss-k3s.service", "hoss-scrub.service")
+
+
+class Refused(Exception):
+    """Unsafe or unsatisfiable precondition: nothing may be created/launched."""
+
+
+# ------------------------------------------------------------------------------------------------------------------ preflight
+def preflight(a, which=shutil.which, kvm_ok=lambda: os.access("/dev/kvm", os.R_OK | os.W_OK), euid=os.geteuid, ovmf=lambda: (O.OVMF_CODE, O.OVMF_VARS)):
+    """Problems (empty = proceed). Nothing is created before this passes."""
+    errs = []
+    if euid() == 0:
+        errs.append("must run unprivileged (not root)")
+    if not SHA_RE.fullmatch(a.sha256 or ""):
+        errs.append("--sha256 must be 64 lowercase hex characters")
+    if not a.archive or os.path.islink(a.archive) or not os.path.isfile(a.archive) or os.path.getsize(a.archive) == 0:
+        errs.append("--archive must be an existing non-empty regular file (not a symlink)")
+    if not a.cache or os.path.islink(a.cache) or not os.path.isdir(a.cache):
+        errs.append("--cache must be an existing directory (not a symlink)")
+    if not a.out or os.path.lexists(a.out):
+        errs.append("--out must not exist (a new evidence directory is created)")
+    elif a.archive and os.path.abspath(a.archive).startswith(os.path.abspath(a.out) + os.sep):
+        errs.append("--archive must not live inside --out")
+    for t in TOOLS:
+        if not which(t):
+            errs.append(f"missing tool: {t}")
+    code, vars_ = ovmf()
+    if not code or not vars_:
+        errs.append("OVMF code/vars not found")
+    if not getattr(a, "no_kvm", False) and not kvm_ok():
+        errs.append("/dev/kvm is not accessible (KVM is required)")
+    ms, mem = a.max_seconds, a.mem
+    if not isinstance(ms, int) or isinstance(ms, bool) or not MIN_SECONDS <= ms <= MAX_SECONDS_CAP:
+        errs.append(f"--max-seconds must be an integer from {MIN_SECONDS} to {MAX_SECONDS_CAP}")
+    if not isinstance(mem, int) or isinstance(mem, bool) or not 2048 <= mem <= 32768:
+        errs.append("--mem must be an integer MiB from 2048 to 32768")
+    return errs
+
+
+# ------------------------------------------------------------------------------------------------------------------ offline inputs
+def resolve_inputs(cache, resolver=artifacts.resolve, example=EXAMPLE):
+    """OFFLINE resolution of the pinned example: digest (+signature where pinned) of all four upstream inputs. Returns (doc, resolved)."""
+    doc, _raw = config.load(example)
+    if [a["name"] for a in doc["artifacts"]] != UPSTREAM:
+        raise Refused("the example no longer lists exactly the four expected upstream inputs")
+    if doc["versions"]["flatcar"] != "v" + S.FLATCAR_VERSION:
+        raise Refused("the example is not the pinned Flatcar release")
+    doc["build"] = dict(doc["build"], cache_dir=os.path.abspath(cache), offline=True)
+    for a in doc["artifacts"]:
+        if (a["name"] in SIGNED) != bool(a.get("signature")):
+            raise Refused(f"signature pinning of {a['name']} changed")
+    live = next(a for a in doc["artifacts"] if a["name"] == "flatcar-live-iso")
+    if live["sha256"] != S.ISO_SHA256:
+        raise Refused("example live ISO digest differs from the one pinned by the live-boot module")
+    try:
+        res = resolver(doc, os.path.dirname(example))
+    except HossfabError as e:
+        raise Refused(f"offline resolution failed: {e}")
+    for n in UPSTREAM:
+        if n not in res or not SHA_RE.fullmatch(res[n]["sha256"]):
+            raise Refused(f"input {n} was not resolved")
+        if (n in SIGNED) != bool(res[n].get("signature_verified")):
+            raise Refused(f"input {n}: signature verification state is not as pinned")
+    return doc, res
+
+
+def internal_trust(doc, resolved, archive_sha, epoch=S.EPOCH):
+    """The exact internal builder trust (build.assemble_payload, per-identity layout). Must equal the generator's own trust bytes."""
+    res = dict(resolved)
+    res["jumpbox-image"] = {"sha256": archive_sha}
+    _art, _params, trust, _oem = _build.assemble_payload(doc, res, epoch, layout=payload.JUMPBOX_LAYOUT)
+    shas = {n: res[n]["sha256"] for n, _ in R.ARTIFACTS}
+    if trust != R.make_trust(shas, state_min_gib=doc["node"]["disk"]["state_min_gib"],
+                             label=doc["node"]["disk"]["state_partition_label"], host=doc["node"]["hostname_default"]):
+        raise Refused("builder trust differs from the generator's trust bytes")
+    return trust
+
+
+# ------------------------------------------------------------------------------------------------------------------ media
+def media_map(resolved, archive_copy):
+    """[(host_file, path_in_iso)] for exactly the four payload artifacts, in the builder's order."""
+    src = {"flatcar-image": resolved["flatcar-image"]["path"], "k3s-binary": resolved["k3s-binary"]["path"],
+           "k3s-airgap-images": resolved["k3s-airgap-images"]["path"], "jumpbox-image": archive_copy}
+    return [(src[n], "/" + p) for n, p in R.ARTIFACTS]
+
+
+def media_cmd(out_iso, pairs):
+    cmd = ["xorriso", "-outdev", out_iso, "-volid", "HOSS-ISO"]
+    for host, dest in pairs:
+        cmd += ["-map", host, dest]
+    return cmd
+
+
+def parse_find(text):
+    """xorriso -find output: one single-quoted path per line."""
+    return sorted(l.strip().strip("'") for l in text.splitlines() if l.strip().startswith("'/"))
+
+
+def parse_volid(text):
+    m = re.search(r"^Volume Id\s*:\s*(\S+)\s*$", text, re.M)
+    return m.group(1) if m else None
+
+
+def build_media(resolved, archive_copy, iso, runner=subprocess.run):
+    """Private data ISO HOSS-ISO with EXACTLY the four paths; verified by re-reading it."""
+    pairs = media_map(resolved, archive_copy)
+    r = runner(media_cmd(iso, pairs), capture_output=True, text=True, timeout=1200)
+    if r.returncode != 0 or not os.path.isfile(iso):
+        raise Refused("cannot build the private media ISO")
+    f = runner(["xorriso", "-indev", iso, "-find", "/", "-type", "f"], capture_output=True, text=True, timeout=300)
+    v = runner(["xorriso", "-indev", iso, "-pvd_info"], capture_output=True, text=True, timeout=300)
+    if f.returncode != 0 or v.returncode != 0:
+        raise Refused("cannot re-read the private media ISO")
+    if parse_find(f.stdout) != sorted(d for _h, d in pairs):
+        raise Refused("media ISO does not hold exactly the four payload paths")
+    if parse_volid(v.stdout) != "HOSS-ISO":
+        raise Refused("media ISO volume label is not HOSS-ISO")
+    os.chmod(iso, 0o400)
+    return [d for _h, d in pairs]
+
+
+def extract_live(iso_copy, scratch, runner=subprocess.run):
+    ex = os.path.join(scratch, "live")
+    os.mkdir(ex, 0o700)
+    for member in ("vmlinuz", "cpio.gz"):
+        dst = os.path.join(ex, member)
+        r = runner(["xorriso", "-osirrox", "on", "-indev", iso_copy, "-extract", f"/flatcar/{member}", dst], capture_output=True, timeout=300)
+        if r.returncode != 0 or not os.path.isfile(dst) or os.path.getsize(dst) == 0:
+            raise Refused(f"cannot extract /flatcar/{member} from the pinned live ISO")
+    return os.path.join(ex, "vmlinuz"), os.path.join(ex, "cpio.gz")
+
+
+# ------------------------------------------------------------------------------------------------------------------ seed / disk
+def make_seed(lab, hasher=None):
+    """Fresh test identity. Everything secret is registered for redaction and stays in memory / the private lab dir."""
+    hasher = hasher or O.passwd_hash
+    pw = secrets.token_urlsafe(18)
+    lab.secrets_.append(pw)
+    h = hasher(pw)
+    lab.secrets_.append(h)
+    key, pub = lab.new_keypair("rehearsal")
+    body = f'admin:\n  password_hash: "{h}"\n  ssh_authorized_keys:\n    - "{pub}"\n'.encode()
+    return {"bytes": body, "password": pw, "hash": h, "admin_key": key}
+
+
+def new_target_disk(path):
+    """The ONE fresh private sparse disk (exclusive create; an existing path is refused)."""
+    with open(path, "xb") as f:
+        f.truncate(R.DISK_BYTES)
+    os.chmod(path, 0o600)
+    st = os.stat(path)
+    if st.st_size != R.DISK_BYTES or st.st_blocks != 0:
+        raise Refused("target disk is not a fresh sparse file of the expected size")
+
+
+# ------------------------------------------------------------------------------------------------------------------ argv (isolation)
+def live_argv(vmlinuz, initrd, disk, media, log, diskser, mediaser, kvm=True, mem=LIVE_MEM_MIB):
+    argv = S.qemu_argv(vmlinuz, initrd, disk, media, log, diskser, mediaser, kvm=kvm)
+    argv[argv.index("-m") + 1] = str(mem)
+    assert_live_isolated(argv)
+    return argv
+
+
+def assert_live_isolated(argv):
+    j = " ".join(argv)
+    for bad in ("hostfwd", "-netdev", "virtfs", "-fsdev", "virtio-9p", "usb-storage", "ide-cd", "-cdrom", "-drive if=pflash", "bootindex"):
+        if bad in j:
+            raise Refused(f"live argv contains forbidden {bad!r}")
+    if "-nodefaults" not in argv or argv[argv.index("-nic") + 1] != "none":
+        raise Refused("live boot must have no default devices and no NIC")
+    devs = [x for x in argv if x.startswith("virtio-blk-pci")]
+    drives = [x for x in argv if x.startswith("file=") and "format=raw" in x]
+    if len(devs) != 2 or len(drives) != 2:
+        raise Refused("live boot must have exactly two virtio disks")
+    if sum("readonly=on" in d for d in drives) != 1:
+        raise Refused("exactly the media disk must be read-only")
+
+
+def disk_only_argv(name, workdir, disk, vars_fd, diskser, kvm=True, mem=8192, cpus=4, ovmf_code=None):
+    """UEFI boot of the installed disk ONLY: no kernel/initrd/append, no media, no seed, no forwards. #82 restricted user networking."""
+    ovmf_code = ovmf_code or O.OVMF_CODE
+    sock, log = os.path.join(workdir, f"{name}.sock"), os.path.join(workdir, f"{name}.serial.log")
+    argv = ["qemu-system-x86_64", "-machine", "q35" + (",accel=kvm" if kvm else ""), "-cpu", "host" if kvm else "max",
+            "-smp", str(cpus), "-m", str(mem), "-display", "none", "-no-reboot",
+            "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}", "-drive", f"if=pflash,format=raw,file={vars_fd}",
+            "-drive", f"file={disk},if=none,id=osdisk,format=raw",
+            "-device", f"virtio-blk-pci,drive=osdisk,bootindex=0,serial={diskser}",
+            "-netdev", "user,id=n0,restrict=on", "-device", "virtio-net-pci,netdev=n0",
+            "-chardev", f"socket,id=ser,path={sock},server=on,wait=off,logfile={log}", "-serial", "chardev:ser"]
+    assert_disk_only(argv, diskser)
+    return argv
+
+
+def assert_disk_only(argv, diskser):
+    j = " ".join(argv)
+    for bad in ("-kernel", "-initrd", "-append", "-cdrom", "ide-cd", "usb-storage", "qemu-xhci", "hostfwd", "virtfs", "-fsdev", "virtio-9p"):
+        if bad in j:
+            raise Refused(f"disk-only argv contains forbidden {bad!r}")
+    if "restrict=on" not in j:
+        raise Refused("disk-only boot must use restricted user networking")
+    devs = [x for x in argv if x.startswith("virtio-blk-pci")]
+    if len(devs) != 1 or "bootindex=0" not in devs[0] or f"serial={diskser}" not in devs[0]:
+        raise Refused("disk-only boot must have exactly the one installed disk, first in boot order, with its serial")
+
+
+# ------------------------------------------------------------------------------------------------------------------ live phase
+def final_verdict(serial, nonce, timed_out, returncode, torn_down):
+    """PASS needs the exact generator marker set AND qemu exit 0 AND no deadline hit AND verified teardown of the owned group."""
+    ok, reason = R.evaluate_serial(serial, nonce)
+    if timed_out:
+        return False, "deadline exceeded: " + reason
+    if returncode != 0:
+        return False, f"QEMU exit status {returncode!r} (must be 0); serial: {reason}"
+    if not torn_down:
+        return False, "teardown of the owned process group could not be verified"
+    return ok, reason
+
+
+def run_live(argv, log, deadline, lab, popen=subprocess.Popen):
+    """Isolated live guest. The process is registered with the lab BEFORE anything can interrupt; the group is torn down on every path."""
+    holder = []
+
+    def reg(*a, **k):
+        p = popen(*a, **k)
+        holder.append(p)
+        lab.procs.append(p)
+        return p
+    try:
+        timed_out, proc = S.run_vm(argv, log, None, deadline, popen=reg)
+    finally:
+        for p in holder:
+            S.teardown(p)
+    return timed_out, proc, S.verified_gone(proc)
+
+
+def secret_in(text, secrets_):
+    return any(s and s in text for s in secrets_)
+
+
+# ------------------------------------------------------------------------------------------------------------------ guest probes
+def parse_show(text):
+    d = {}
+    for l in text.splitlines():
+        if "=" in l:
+            k, v = l.split("=", 1)
+            d[k.strip()] = v.strip()
+    return d
+
+
+def units_in(text):
+    return {l.split()[0] for l in text.splitlines() if l.strip() and l.split()[0].endswith((".service", ".timer", ".socket", ".mount"))}
+
+
+def probe(vm, field, cmd, rx, timeout=60):
+    rc, out = vm.run(cmd, timeout)
+    if rc != 0:
+        raise O.InstrumentationError(f"probe {field} failed (exit {rc})")
+    v = out.strip()
+    if not v or "\n" in v or not rx.fullmatch(v):
+        raise O.InstrumentationError(f"probe {field} returned empty or malformed output")
+    return v
+
+
+STATE_SRC = "p=$(findmnt -n -o SOURCE --mountpoint /var/lib/hoss) && "
+HOME_PROBE = (f"m={HOME_MNT}; s=$(findmnt -n -o SOURCE --mountpoint $m) && t=$(findmnt -n -o FSTYPE --mountpoint $m) && "
+              f"b=$(losetup -nO BACK-FILE \"$s\") && [ \"$(stat -c %d $m)\" != \"$(stat -c %d /var/lib/hoss)\" ] && echo \"SEP $t $b\"")
+HOME_RX = re.compile(r"SEP ext4 " + re.escape(HOME_IMG))
+
+
+def count_probe(vm, field, cmd):
+    return probe(vm, field, f"n=$({cmd} || true); echo \"$n\"", re.compile(r"[0-9]+"))
+
+
+def installed_facts(lab, vm, tag, diskser):
+    """Exact-value probes of one installed boot. Raises on any instrumentation fault; returns the facts to compare across boots."""
+    f = {"boot_id": probe(vm, "boot_id", "cat /proc/sys/kernel/random/boot_id", UUID_ANY).lower()}
+    f["instance_id"] = probe(vm, "instance_id", "cat /var/lib/hoss/instance-id", UUID_ANY).lower()
+    f["state_partuuid"] = probe(vm, "state_partuuid", STATE_SRC + 'blkid -s PARTUUID -o value "$p"', UUID_ANY).lower()
+    f["state_label"] = probe(vm, "state_label", STATE_SRC + 'blkid -s LABEL -o value "$p"', re.compile(r"[A-Za-z0-9_-]+"))
+    f["state_disk_serial"] = probe(vm, "state_disk_serial", STATE_SRC + 'd=$(lsblk -no PKNAME "$p") && cat /sys/block/$d/serial', re.compile(r"[0-9A-Za-z]+"))
+    lab.step(f"{tag}: state is the HOSS-STATE partition on the rehearsal disk (serial {diskser[:7]}...)",
+             f["state_label"] == "HOSS-STATE" and f["state_disk_serial"] == diskser)
+    lab.step(f"{tag}: home on its own ext4 loop filesystem (not the state filesystem)", bool(HOME_RX.fullmatch(probe(vm, "home", HOME_PROBE, HOME_RX))))
+    slots = probe(vm, "home_slots", f"n=$(find {HOME_MNT} -mindepth 1 -maxdepth 1 ! -name lost+found | wc -l); echo $n", re.compile(r"[0-9]+"))
+    lab.step(f"{tag}: no operator home slots", slots == "0")
+    unit = probe(vm, "k3s_unit", "systemctl cat hoss-k3s.service --no-pager | grep -cF -- "
+                 f"'--kube-apiserver-arg=audit-log-path={AUDIT_LOG}'", re.compile(r"[0-9]+"))
+    pol = probe(vm, "k3s_policy", "systemctl cat hoss-k3s.service --no-pager | grep -cF -- "
+                f"'--kube-apiserver-arg=audit-policy-file={AUDIT_POLICY}'", re.compile(r"[0-9]+"))
+    rc, _ = vm.run(f"test -d /var/lib/hoss/audit && test -s {AUDIT_POLICY}", 30)
+    lab.step(f"{tag}: audit policy and log path are the actual k3s arguments", unit == "1" and pol == "1" and rc == 0)
+    deadline, seen = time.time() + 120, False
+    while time.time() < deadline:
+        rc, _ = vm.run(f"test -s {AUDIT_LOG}", 30)
+        if rc == 0:
+            seen = True
+            break
+        time.sleep(5)
+    lab.step(f"{tag}: audit log is being written at the actual path", seen)
+    props = {}
+    for u in ("hoss-state.service", "hoss-jumpbox-home.service", "hoss-k3s.service"):
+        rc, out = vm.run(f"systemctl show {u} -p ActiveState -p Result -p Requires -p After -p Before --no-pager", 30)
+        if rc != 0:
+            raise O.InstrumentationError(f"systemctl show {u} failed")
+        props[u] = parse_show(out)
+    ok_state = all(props[u].get("ActiveState") == "active" and props[u].get("Result") == "success" for u in props)
+    k, h = props["hoss-k3s.service"], props["hoss-jumpbox-home.service"]
+    deps = (set(("hoss-state.service", "hoss-scrub.service", "hoss-jumpbox-home.service")) <= set(k.get("Requires", "").split())
+            and set(("hoss-state.service", "hoss-jumpbox-home.service")) <= set(k.get("After", "").split())
+            and "hoss-state.service" in h.get("Requires", "").split() and "hoss-k3s.service" in h.get("Before", "").split())
+    lab.step(f"{tag}: hoss-state -> hoss-jumpbox-home -> hoss-k3s active with the expected dependencies", ok_state and deps)
+    return f
+
+
+def no_activation(lab, vm, tag):
+    rc, out = vm.run("systemctl list-units --all --no-legend --plain --no-pager 'hoss-*'", 60)
+    if rc != 0:
+        raise O.InstrumentationError("unit listing failed")
+    units = units_in(out)
+    lab.step(f"{tag}: only the expected hoss units, no reconcile unit/timer",
+             set(REQUIRED_UNITS) <= units and not (units & set(FORBIDDEN_UNITS)), units=sorted(units))
+    rc, out = vm.run("systemctl cat sshd.socket --no-pager", 30)
+    if rc != 0:
+        raise O.InstrumentationError("sshd.socket query failed")
+    lab.step(f"{tag}: sshd.socket has no host-admin port change", "2222" not in out)
+    rc, out = vm.run("/var/lib/hoss/bin/k3s kubectl get ns --no-headers -o custom-columns=N:.metadata.name", 60)
+    names = out.split()
+    if rc != 0 or "kube-system" not in names:
+        raise O.InstrumentationError("namespace listing failed or malformed")
+    lab.step(f"{tag}: no jumpbox/front/backend namespace", not set(names) & set(FORBIDDEN_NS))
+    rc, _ = vm.run("test ! -e /var/lib/hoss/jumpbox", 30)
+    lab.step(f"{tag}: no operator state directory", rc == 0)
+    rc, out = vm.run("ss -ltnH", 30)
+    if rc != 0:
+        raise O.InstrumentationError("listener query failed")
+    ports = {l.split()[3].rsplit(":", 1)[-1] for l in out.splitlines() if len(l.split()) >= 4}
+    lab.step(f"{tag}: no jumpbox listener ports (2200/2222)", not ports & {"2200", "2222"}, ports=sorted(ports))
+
+
+def jumpbox_archive_imported(lab, vm, tag, archive_sha):
+    rc, out = vm.run(O.CRICTL_CMD, 120)
+    O.check_images(rc, out)
+    tags = [O._norm_image(t) for i in json.loads(out)["images"] for t in i.get("repoTags", [])]
+    lab.step(f"{tag}: jumpbox image archive imported by k3s", JB_TAG in tags)
+    rc, out = vm.run("sha256sum /var/lib/hoss/k3s/agent/images/hoss-jumpbox-image.tar", 120)
+    lab.step(f"{tag}: persisted archive digest is the trusted one", rc == 0 and out.split()[:1] == [archive_sha])
+
+
+def compare_boots(lab, a, b):
+    lab.step("boot ids differ between the two boots", a["boot_id"] != b["boot_id"])
+    for k in ("instance_id", "state_partuuid", "state_label", "state_disk_serial"):
+        lab.step(f"same {k} across both boots", a[k] == b[k])
+
+
+# ------------------------------------------------------------------------------------------------------------------ orchestration
+def boot_disk_only(lab, name, disk, vars_fd, diskser, password, a):
+    lab.cmd_override = disk_only_argv(name, lab.tmp, disk, vars_fd, diskser, kvm=lab.kvm, mem=a.mem)
+    try:
+        return O.boot_installed(lab, name, disk, vars_fd, password)
+    finally:
+        lab.cmd_override = None
+
+
+def execute(lab, a):
+    """The whole diagnostic; raises on the first failed requirement. Everything lives under lab.tmp (removed by Lab.finish)."""
+    t_start = time.time()
+    scratch = lab.tmp
+    doc, res = resolve_inputs(a.cache)
+    lab.step("four upstream inputs resolved offline: digests verified, signatures verified where pinned", True,
+             inputs={n: {"sha256": res[n]["sha256"], "signature_verified": res[n]["signature_verified"]} for n in UPSTREAM})
+    arc = os.path.join(scratch, "archive.tar")
+    got = S.copy_hashed(a.archive, arc)
+    os.chmod(arc, 0o400)
+    lab.step("archive matches --sha256 (private read-only copy)", got == a.sha256)
+    trust = internal_trust(doc, res, a.sha256)
+    lab.step("exact internal builder trust equals the generator trust", True, trust_sha256=hashlib.sha256(trust).hexdigest())
+    iso_copy = os.path.join(scratch, "flatcar-live.iso")
+    lab.step("live ISO copy matches the pinned digest", S.copy_hashed(res["flatcar-live-iso"]["path"], iso_copy) == S.ISO_SHA256)
+    vmlinuz, cpio = extract_live(iso_copy, scratch)
+    media = os.path.join(scratch, "media.iso")
+    paths = build_media(res, arc, media)
+    lab.step("private media ISO HOSS-ISO holds exactly the four payload paths", True, paths=paths, sha256=O.sha256(media))
+    seed = make_seed(lab)
+    nonce, dser, mser = secrets.token_hex(8), "HOSSIRD" + secrets.token_hex(7)[:13], "HOSSIRM" + secrets.token_hex(7)[:13]
+    installer_text = open(R.INSTALLER).read()
+    script = R.guest_script(nonce, dser, mser, hashlib.sha256(seed["bytes"]).hexdigest(), installer_text)
+    ign = R.build_ignition(script, trust, seed["bytes"])
+    initrd = os.path.join(scratch, "initrd.img")
+    with open(initrd, "wb") as f:
+        f.write(open(cpio, "rb").read() + S.oem_cpio_gz(ign))
+    disk = os.path.join(scratch, "rehearsal.raw")
+    new_target_disk(disk)
+    vars_fd = os.path.join(scratch, "rehearsal.vars.fd")
+    shutil.copyfile(O.OVMF_VARS, vars_fd)
+    lab.ev["rehearsal"] = {"runner_sha256": O.sha256(os.path.abspath(__file__)), "generator_sha256": O.sha256(R.__file__),
+                           "installer_sha256": O.sha256(R.INSTALLER), "guest_script_sha256": hashlib.sha256(script.encode()).hexdigest(),
+                           "archive_sha256": a.sha256, "live_iso_sha256": S.ISO_SHA256, "media_sha256": O.sha256(media),
+                           "disk_bytes": R.DISK_BYTES, "disk_serial": dser, "media_serial": mser, "network_live": "none",
+                           "network_installed": "user,restrict=on (no forwards)"}
+    log = os.path.join(scratch, "live.serial.log")
+    argv = live_argv(vmlinuz, initrd, disk, media, log, dser, mser, kvm=lab.kvm, mem=LIVE_MEM_MIB)
+    left = a.max_seconds - (time.time() - t_start)
+    timed_out, proc, gone = run_live(argv, log, max(60, min(LIVE_SECONDS, int(left) - 1800)), lab)
+    serial = open(log, "rb").read().decode("utf-8", "replace")
+    if secret_in(serial, lab.secrets_):
+        raise O.InstrumentationError("a secret appeared on the live serial console; evidence withheld")
+    with open(os.path.join(lab.out, "live.serial.sanitized.log"), "w") as f:
+        f.write(lab.redact(O.ANSI.sub(b"", serial.encode()).decode("utf-8", "replace")))
+    ok, why = final_verdict(serial, nonce, timed_out, proc.returncode, gone)
+    lab.step("live rehearsal: exact markers, exit 0, owned process group verified gone", ok, reason=why)
+    for p in (initrd, media):                       # live inputs are removed before the disk-only boots
+        os.unlink(p)
+    seed["bytes"] = b""
+    facts = []
+    for i, name in enumerate(("rehearsal-boot1", "rehearsal-boot2")):
+        vm, t_login = boot_disk_only(lab, name, disk, vars_fd, dser, seed["password"], a)
+        tag = f"boot{i + 1}"
+        lab.step(f"{tag}: disk-only UEFI boot, root console login", True, seconds_to_login=round(t_login, 1))
+        O.check_state_mount(lab, vm, tag)
+        O.verify_node(lab, vm, tag)
+        jumpbox_archive_imported(lab, vm, tag, a.sha256)
+        facts.append(installed_facts(lab, vm, tag, dser))
+        no_activation(lab, vm, tag)
+        if i == 0:
+            rc, _ = vm.run("echo marker-$RANDOM > /var/lib/hoss/marker; cat /var/lib/hoss/marker > /var/lib/hoss/marker.ref; "
+                           "/var/lib/hoss/bin/k3s kubectl create configmap hoss-marker --from-literal=a=b && sync", 120)
+            lab.step(f"{tag}: persistent marker written", rc == 0)
+        else:
+            O.check_persistence(lab, vm, tag)
+        O.check_no_failed_units(lab, vm, tag)
+        O.check_no_secret_leaks(lab, vm, tag, seed)
+        if i == 0:
+            vm.send("reboot")
+            vm.wait_exit(180)
+        else:
+            vm.kill()
+        lab.save_log(vm)
+    compare_boots(lab, facts[0], facts[1])
+    lab.ev["facts_redacted"] = [{k: hashlib.sha256(v.encode()).hexdigest()[:12] for k, v in x.items()} for x in facts]
+    lab.ev["elapsed_seconds"] = round(time.time() - t_start, 1)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--cache", required=True, help="local hossfab artifact cache populated for the pinned 4757.2.6 example")
+    p.add_argument("--archive", required=True)
+    p.add_argument("--sha256", required=True)
+    p.add_argument("--out", required=True, help="NEW evidence directory")
+    p.add_argument("--max-seconds", type=int, default=DEFAULT_SECONDS)
+    p.add_argument("--mem", type=int, default=8192)
+    p.add_argument("--no-kvm", action="store_true", help="smoke only; far too slow for k3s Ready")
+    a = p.parse_args(argv)
+    errs = preflight(a)
+    if errs:
+        for e in errs:
+            print("installed-runner: REFUSED:", e, file=sys.stderr)
+        return 2
+    lab = O.Lab(None, a.out, kvm=not a.no_kvm, disk_gib=60, mem=a.mem)
+    lab_tmp = lab.tmp
+    lab.ev.update({"schema": "hoss.installed-runner-evidence/v1", "qemu": O.sh("qemu-system-x86_64", "--version").splitlines()[0],
+                   "host_kernel": os.uname().release, "max_seconds": a.max_seconds})
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM):
+        signal.signal(sig, O._raise_interrupt)
+    signal.alarm(a.max_seconds)
+
+    def body():
+        try:
+            execute(lab, a)
+        except Refused as e:
+            raise AssertionError(f"refused: {e}")
+    rc = O.guarded(lab, body)
+    signal.alarm(0)
+    if os.path.exists(lab_tmp):
+        print("installed-runner: WARNING: scratch directory could not be removed", file=sys.stderr)
+        rc = rc or 1
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
