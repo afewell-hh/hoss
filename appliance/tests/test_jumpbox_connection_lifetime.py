@@ -5825,6 +5825,113 @@ class SharedAdmissionOnStreamIntake(StreamIntakeThroughPoll):
     def test_inet_candidate_failed_worker_collection_frees_only_shared_capacity_while_inner_stays_poisoned(self):
         self.check_failed_cleanup_is_independent_of_the_inner_table(inet=True)
 
+    # -- one stable caller-owned endpoint handed from a poisoned broker to a clean one (same listener, same budget) ----------------------
+    def mk_second(self, name, cap, adm):
+        """A second broker with its OWN relay, inner table and collector and NO stream intake (it is attached later)."""
+        table = self.tables[name] = self.B.ConnectionReservations(cap)
+        b = self.B.Broker("unused", None, None, listener=self.lsock(name + "-relay"), collector=self.B.SupervisorCollector(table))
+        self.brokers.append(b)
+        return b
+
+    def handover_ready(self, adm, src, pid):
+        """Every piece of evidence must be present; anything missing or ambiguous is NOT ready (no handover)."""
+        if adm.snapshot() != {"used": 0, "capacity": 1, "pending": 0, "active": 0, "cleanup": 0, "held": 0}:
+            return False
+        if src.collector.pending() != 0 or src._rmap() != {} or len(adm._tasks) != 0:
+            return False
+        return pid is not None and self.ppid(pid) is None                # the held adopted descendant is really gone
+
+    def handover(self, adm, src, dst, stream, starter, pid):
+        if not self.handover_ready(adm, src, pid):
+            return False
+        src._stream_detach()
+        dst._stream_attach(stream, starter, adm)
+        return True
+
+    def test_unix_one_stable_endpoint_moves_from_the_poisoned_broker_to_a_clean_one_only_after_exact_cleanup(self):
+        B = self.B
+        adm = B.SharedAdmission(1)
+        self.counted(adm)
+        A = self.mkb("A", 1, adm, timeout=3.0)
+        Bk = self.mk_second("B", 1, adm)
+        both = [A, Bk]
+        stream, addr = self.stream_of["A"], self.addr["A"]
+        fd, sockname = stream.fileno(), stream.getsockname()
+        self.modes["A"], self.modes["B"] = "fail3", "nochild"
+        # 1. first independent client: worker exits 3 with a held adopted descendant
+        c1 = self.cli("A")
+        ln1 = Lines(c1.fileno())
+        self.assertTrue(self.pumpb(both, lambda: len(self.entries) == 1), "A never reached the starter")
+        self.assertEqual(self.entries, [("A", 1, 1)])
+        m = ln1.get(STEP)
+        self.assertIsInstance(m, dict, m)
+        g = m["gpid"]
+        sup = A.collector.pids()[0]
+        self.assertTrue(self.pumpb(both, lambda: self.ppid(g) == sup), "descendant was not adopted by the supervisor")
+        task = next(iter(adm._tasks))
+        res = task.res
+        # 2. while pending and held: no second worker, overlap refused, handover prohibited and nothing attached to B
+        c2 = self.cli("A")
+        ln2 = Lines(c2.fileno())
+        self.assertTrue(self.pumpb(both, lambda: ln2.get(0.05) == "eof"), "overlapping client was not refused")
+        self.pumpb(both, lambda: False, 0.3)
+        self.assertEqual((self.entries, adm.used(), A.collector.pending() >= 1, self.ppid(g)), ([("A", 1, 1)], 1, True, sup))
+        self.assertFalse(self.handover_ready(adm, A, g))
+        self.assertFalse(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), g))
+        self.assertEqual((A._stream is stream, Bk._stream, stream.fileno(), stream.getsockname()), (True, None, fd, sockname))
+        # 3. exact cleanup: release the descendant; the broker's own reap/report progress returns ONLY the outer budget
+        c1.sendall(b"release\n")
+        self.assertTrue(self.pumpb(both, lambda: self.handover_ready(adm, A, g)), "exact cleanup was never observed")
+        t = self.tables["A"]
+        self.assertEqual((t.held(), t.is_live(res), res.poisoned is not None), (1, True, True))   # original reservation still held
+        # 4. move the SAME listener: detach A, then attach it to B with the same budget; no rebind, no listener restart
+        self.assertTrue(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), g))
+        self.assertEqual((A._stream, Bk._stream is stream, stream.fileno(), stream.getsockname(), os.path.exists(addr)), (None, True, fd, sockname, True))
+        self.assertEqual(stream.gettimeout(), 0.0)                       # B's intake owns the non-blocking mode now
+        # 5. the next independent client reaches B through the same endpoint; A can never accept it
+        c3 = self.cli("A")
+        ln3 = Lines(c3.fileno())
+        self.assertTrue(self.pumpb(both, lambda: len(self.entries) == 2), "the same endpoint did not reach B")
+        self.assertEqual(self.entries[1], ("B", 1, 1))
+        self.assertEqual(len(self.reserves.get("A", [])), 1)             # A never started or reserved again
+        self.assertIsInstance(ln3.get(STEP), dict)                       # clean benign worker answered
+        self.assertTrue(self.pumpb(both, lambda: adm.used() == 0 and Bk.collector.pending() == 0), "B's task was not collected")
+        for _ in range(5):
+            A.poll(0.01)
+            Bk.poll(0.01)
+            self.assertEqual((adm.used(), t.held(), self.tables["B"].held(), t.is_live(res)), (0, 1, 0, True))   # no duplicate release
+        self.assertEqual(adm.snapshot(), {"used": 0, "capacity": 1, "pending": 0, "active": 0, "cleanup": 0, "held": 0})
+        self.assertEqual((A.collector.pending(), Bk.collector.pending(), A._rmap(), Bk._rmap()), (0, 0, {}, {}))
+        self.assertEqual((len(self.entries), len(self.admits)), (2, 3))  # at most two starts; one admit per accepted socket
+        # 6. stop: the caller keeps the listener, its timeout is restored, nothing is accepted any more
+        Bk.stop()
+        Bk.poll(0.05)
+        self.assertEqual((Bk._stream, stream.fileno(), stream.gettimeout(), stream.getsockname()), (None, fd, 3.0, sockname))
+        late = self.cli("A")
+        self.pumpb(both, lambda: False, 0.3)
+        self.assertEqual((Lines(late.fileno()).get(0.05), len(self.entries), adm.used(), t.held()), ("timeout", 2, 0, 1))
+
+    def test_unix_ambiguous_evidence_prohibits_the_endpoint_handover(self):
+        adm = self.B.SharedAdmission(1)
+        A = self.mkb("A", 1, adm, timeout=3.0)
+        Bk = self.mk_second("B", 1, adm)
+        both = [A, Bk]
+        stream = self.stream_of["A"]
+        self.modes["A"] = "ambig"                                        # a start that cannot be proven: the slot stays held
+        c1 = self.cli("A")
+        self.assertTrue(self.pumpb(both, lambda: len(self.entries) == 1))
+        for _ in range(5):
+            A.poll(0.01)
+            Bk.poll(0.01)
+        self.assertEqual((adm.used(), adm.snapshot()["held"]), (1, 1))
+        for pid in (None, os.getpid()):                                  # missing evidence, or evidence of a live process
+            self.assertFalse(self.handover(adm, A, Bk, stream, self.starter_for("B", adm), pid))
+        self.assertEqual((A._stream is stream, Bk._stream, stream.gettimeout()), (True, None, 0.0))
+        c2 = self.cli("A")
+        ln2 = Lines(c2.fileno())
+        self.assertTrue(self.pumpb(both, lambda: ln2.get(0.05) == "eof"), "A did not keep refusing")
+        self.assertEqual((self.entries, adm.used(), adm.snapshot()["held"]), ([("A", 1, 1)], 1, 1))
+
 
 for _n in dir(StreamIntakeThroughPoll):
     if _n.startswith("test") and _n not in SharedAdmissionOnStreamIntake.__dict__:
