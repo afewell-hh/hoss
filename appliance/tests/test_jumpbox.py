@@ -1314,3 +1314,161 @@ class LimitsDiagnosticRegistration(unittest.TestCase):
 
     def test_front_opt_in_does_not_enable_the_limits_runtime(self):
         self.assertEqual(self._opt_in_state(HOSS_FRONT_RUNTIME="1"), [True, False, False, True])
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("jq") and shutil.which("tar") and shutil.which("find"), "bash/jq/tar/find required")
+class PerIdentityStaging(unittest.TestCase):
+    """The PRODUCTION function stage_per_identity_layout, sliced out of hoss-install.sh and run directly on temporary inputs (no runtime
+    override, no disk work, nothing installed). `fail` is the only stand-in (the real one exits the whole installer). Fixture-level evidence;
+    written by an author who could not execute it, so the first CI run is its first execution."""
+
+    INSTALLER = os.path.join(ROOT, "installer", "hoss-install.sh")
+    TAGS = ("localhost/hoss-jumpbox:appliance", "localhost/hoss-front:appliance")
+    EXPECT = (("/opt/bin/hoss-topology", 0o755, "hoss-topology"), ("/etc/hoss/jumpbox/topology.yaml", 0o444, "topology.yaml"),
+              ("/etc/hoss/jumpbox/backend.yaml.tmpl", 0o444, "backend.yaml.tmpl"), ("/etc/hoss/jumpbox/audit-policy.yaml", 0o444, "audit-policy.yaml"))
+    NAMES = ("hoss-topology", "topology.yaml", "backend.yaml.tmpl", "audit-policy.yaml")
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-stage-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.assets = os.path.join(self.t, "assets")
+        self.reset_assets()
+        self.img = os.path.join(self.t, "stage-image")
+        self.archive(self.img)
+        self.out = os.path.join(self.t, "out", "layout")
+        os.makedirs(os.path.dirname(self.out))
+
+    def reset_assets(self):
+        shutil.rmtree(self.assets, ignore_errors=True)
+        os.makedirs(self.assets)
+        for name in self.NAMES:
+            shutil.copyfile(os.path.join(JB, "host", name), os.path.join(self.assets, name))
+
+    def archive(self, path, manifest=None, extra=(), drop=()):
+        import io
+        import tarfile
+        if manifest is None:
+            manifest = [{"Config": f"blobs/c{i}.json", "RepoTags": [t], "Layers": []} for i, t in enumerate(self.TAGS)]
+        members = [("manifest.json", json.dumps(manifest).encode())] + [(f"blobs/c{i}.json", b"{}") for i in range(2)] + list(extra)
+        with tarfile.open(path, "w") as tf:
+            for n, data in members:
+                if n in drop:
+                    continue
+                ti = tarfile.TarInfo(n)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+
+    def stage(self, out=None):
+        text = open(self.INSTALLER).read()
+        start = text.index("SJB_NAMES=(")
+        end = text.index("\n}\n", text.index("stage_per_identity_layout() {")) + 3
+        script = ('fail() { echo "REFUSED: $*" >&2; exit 1; }\nset -euo pipefail\numask 077\n' + text[start:end] +
+                  '\nstage_per_identity_layout "$1" "$2" "$3"\n')
+        return subprocess.run(["bash", "-c", script, "x", self.assets, self.img, out or self.out], capture_output=True, text=True, timeout=60)
+
+    def refused(self, label):
+        r = self.stage()
+        self.assertNotEqual(r.returncode, 0, label)
+        self.assertIn("REFUSED: per-identity staging", r.stderr, label)
+        self.assertFalse(os.path.exists(self.out), label + ": partial publish")
+        self.assertEqual(os.listdir(os.path.dirname(self.out)), [], label + ": leftover staging files")
+
+    def test_renders_real_bytes_modes_and_stages_image(self):
+        from urllib.parse import unquote
+        r = self.stage()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(os.listdir(self.out)), ["files.json", "hoss-jumpbox-image.tar"])
+        self.assertEqual(oct(os.stat(os.path.join(self.out, "files.json")).st_mode & 0o777), "0o600")
+        self.assertEqual(oct(os.stat(os.path.join(self.out, "hoss-jumpbox-image.tar")).st_mode & 0o777), "0o600")
+        self.assertEqual(open(os.path.join(self.out, "hoss-jumpbox-image.tar"), "rb").read(), open(self.img, "rb").read())
+        doc = json.load(open(os.path.join(self.out, "files.json")))
+        self.assertEqual(list(doc), ["files"])                                  # file entries only: no units, directories or seed data
+        files = doc["files"]
+        self.assertEqual([(f["path"], f["mode"]) for f in files], [(p, m) for p, m, _ in self.EXPECT])
+        for f, (_, _, src) in zip(files, self.EXPECT):
+            self.assertIs(f["overwrite"], True)
+            self.assertEqual(sorted(f), ["contents", "mode", "overwrite", "path"])
+            self.assertTrue(f["contents"]["source"].startswith("data:,"))
+            self.assertEqual(unquote(f["contents"]["source"][6:]).encode(), open(os.path.join(JB, "host", src), "rb").read())
+
+    def test_matches_the_live_payload_table_and_ships_no_legacy_entries(self):
+        self.assertEqual([(a[0], a[2]) for a in payload.PER_IDENTITY_ASSETS], [(n, m) for _, m, n in self.EXPECT])
+        self.assertEqual(self.stage().returncode, 0)
+        paths = [f["path"] for f in json.load(open(os.path.join(self.out, "files.json")))["files"]]
+        for legacy in ("/opt/bin/hoss-jumpbox", "/etc/hoss/jumpbox/manifests.yaml", "/etc/hoss/audit-policy.yaml"):
+            self.assertNotIn(legacy, paths)
+
+    def test_asset_set_must_be_exact(self):
+        a = lambda n: os.path.join(self.assets, n)
+        for label, mutate in (("legacy agent", lambda: open(a("hoss-jumpbox"), "w").write("x")),
+                              ("legacy manifests", lambda: open(a("manifests.yaml"), "w").write("x")),
+                              ("missing template", lambda: os.unlink(a("backend.yaml.tmpl"))),
+                              ("missing audit", lambda: os.unlink(a("audit-policy.yaml"))),
+                              ("extra file", lambda: open(a("note"), "w").write("x"))):
+            with self.subTest(label):
+                self.reset_assets()
+                mutate()
+                self.refused(label)
+
+    def test_malformed_assets_refused(self):
+        a = lambda n: os.path.join(self.assets, n)
+        for label, mutate in (("empty", lambda: open(a("topology.yaml"), "w").close()),
+                              ("nul", lambda: open(a("topology.yaml"), "wb").write(b"a\0b")),
+                              ("oversized", lambda: open(a("topology.yaml"), "wb").write(b"a" * 2097153)),
+                              ("not bash", lambda: open(a("hoss-topology"), "w").write("#!/bin/sh\necho x\n")),
+                              ("symlink", lambda: (os.unlink(a("topology.yaml")), os.symlink(a("backend.yaml.tmpl"), a("topology.yaml"))))):
+            with self.subTest(label):
+                self.reset_assets()
+                mutate()
+                self.refused(label)
+
+    def test_wrong_missing_duplicate_or_malformed_image_tags_refused(self):
+        T = self.TAGS
+        cfg = lambda i, tags: {"Config": f"blobs/c{i}.json", "RepoTags": tags, "Layers": []}
+        cases = {"one image": [cfg(0, [T[0]])],
+                 "missing front": [cfg(0, [T[0]]), cfg(1, ["localhost/hoss-other:appliance"])],
+                 "wrong tag": [cfg(0, [T[0]]), cfg(1, ["localhost/hoss-front:latest"])],
+                 "duplicate tag": [cfg(0, [T[0]]), cfg(1, [T[0]])],
+                 "extra tag": [cfg(0, [T[0], "x:y"]), cfg(1, [T[1]])],
+                 "three images": [cfg(0, [T[0]]), cfg(1, [T[1]]), cfg(0, ["a:b"])],
+                 "no tags": [cfg(0, []), cfg(1, [T[1]])],
+                 "null tags": [cfg(0, None), cfg(1, [T[1]])],
+                 "not an array": {"RepoTags": list(T)},
+                 "config path traversal": [{"Config": "../x", "RepoTags": [T[0]]}, cfg(1, [T[1]])],
+                 "config missing in archive": [{"Config": "blobs/nope.json", "RepoTags": [T[0]]}, cfg(1, [T[1]])]}
+        for label, manifest in cases.items():
+            with self.subTest(label):
+                self.archive(self.img, manifest=manifest)
+                self.refused(label)
+
+    def test_malformed_archives_refused(self):
+        open(self.img, "wb").write(b"not a tar archive at all")
+        self.refused("garbage")
+        open(self.img, "wb").close()
+        self.refused("empty")
+        self.archive(self.img, drop=("manifest.json",))
+        self.refused("no manifest")
+        self.archive(self.img, extra=[("manifest.json", b"[]")])
+        self.refused("duplicate manifest member")
+        self.archive(self.img, manifest=[{"Config": "blobs/c0.json", "RepoTags": [self.TAGS[0]], "pad": "x" * 1048577}])
+        self.refused("oversized manifest")
+        os.unlink(self.img)
+        self.refused("missing image")
+        real = os.path.join(self.t, "real")
+        self.archive(real)
+        os.symlink(real, self.img)
+        self.refused("symlinked image")
+
+    def test_existing_output_or_missing_parent_refused_without_touching_it(self):
+        os.makedirs(self.out)
+        open(os.path.join(self.out, "keep"), "w").write("x")
+        self.assertNotEqual(self.stage().returncode, 0)
+        self.assertEqual(os.listdir(self.out), ["keep"])
+        self.assertNotEqual(self.stage(out=os.path.join(self.t, "nope", "layout")).returncode, 0)
+
+    def test_function_is_defined_but_never_called_and_layout_refusal_is_still_first(self):
+        s = open(self.INSTALLER).read()
+        self.assertEqual([l for l in s.splitlines() if l.strip().startswith("stage_per_identity_layout") and "()" not in l and not l.startswith("#")], [])
+        self.assertLess(s.index("stage_per_identity_layout() {"), s.index("unsupported layout"))
+        self.assertLess(s.index("unsupported layout"), s.index("blkid -t LABEL=HOSS-ISO"))
+        self.assertNotIn("HOSS_JUMPBOX_STAGE", s)                                # no runtime override

@@ -30,6 +30,77 @@ mkdir -p "$WORK/seedmnt"
 STAGE=$WORK/stage
 rm -rf "$STAGE"; mkdir -m 0700 "$STAGE"
 
+# ---- per-identity layout STAGING boundary (#83) -- DEFINED ONLY, NOT CALLED by this installer ----
+# The unsupported-layout refusal below still fires first for every per-identity trust anchor, so nothing here runs on any build today.
+# When the layout is eventually accepted, this is the only place its host entries are prepared. It is NON-ACTIVATING: it renders inert
+# Ignition file entries (no units, no listener, no seed/secret/replica data) and stages the already digest-verified image archive for
+# k3s import, from private STAGE/asset copies only (never the media), offline, with bash/jq/tar/find/stat/mktemp/mv only.
+# Everything is built in a private sibling directory and published with ONE rename, so a refusal leaves nothing at OUT_DIR.
+#   stage_per_identity_layout ASSETS_DIR STAGED_IMAGE OUT_DIR   (OUT_DIR must not exist; its parent must be a plain directory)
+#   result: OUT_DIR/files.json ({files:[...]}, 0600) and OUT_DIR/hoss-jumpbox-image.tar (0600, byte-identical to STAGED_IMAGE)
+SJB_NAMES=(hoss-topology topology.yaml backend.yaml.tmpl audit-policy.yaml)
+SJB_DESTS=(/opt/bin/hoss-topology /etc/hoss/jumpbox/topology.yaml /etc/hoss/jumpbox/backend.yaml.tmpl /etc/hoss/jumpbox/audit-policy.yaml)
+SJB_MODES=(493 292 292 292)   # 0755 0444 0444 0444
+SJB_TAGS='["localhost/hoss-front:appliance","localhost/hoss-jumpbox:appliance"]'
+SJB_ASSET_MAX=2097152
+SJB_MANIFEST_MAX=1048576
+sjb_refuse() { rm -rf -- "${SJB_TMP:-}"; fail "per-identity staging: $*"; }
+stage_per_identity_layout() {
+  [ "$#" -eq 3 ] || fail "per-identity staging: internal usage error"
+  local assets=$1 img=$2 out=$3 parent i f sz listing cfg have
+  SJB_TMP=""
+  parent=$(dirname -- "$out")
+  [ -d "$parent" ] && [ ! -L "$parent" ] || sjb_refuse "output parent is not a plain directory"
+  [ ! -e "$out" ] && [ ! -L "$out" ] || sjb_refuse "output path already exists"
+  # 1. the four trusted assets, exactly (no legacy hoss-jumpbox/manifests.yaml, nothing else), regular, bounded, text
+  [ -d "$assets" ] && [ ! -L "$assets" ] || sjb_refuse "asset directory missing"
+  have=$(find "$assets" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | tr '\n' ' ') || sjb_refuse "cannot list assets"
+  [ "$have" = "audit-policy.yaml backend.yaml.tmpl hoss-topology topology.yaml " ] || sjb_refuse "asset set is not exactly the four per-identity assets"
+  for i in "${!SJB_NAMES[@]}"; do
+    f=$assets/${SJB_NAMES[$i]}
+    { [ -f "$f" ] && [ ! -L "$f" ]; } || sjb_refuse "asset is not a regular file: ${SJB_NAMES[$i]}"
+    sz=$(stat -c %s -- "$f") || sjb_refuse "cannot stat asset: ${SJB_NAMES[$i]}"
+    { [ "$sz" -gt 0 ] && [ "$sz" -le "$SJB_ASSET_MAX" ]; } || sjb_refuse "asset empty or too large: ${SJB_NAMES[$i]}"
+    [ "$(tr -d '\0' <"$f" | wc -c)" = "$sz" ] || sjb_refuse "asset contains NUL bytes: ${SJB_NAMES[$i]}"
+  done
+  [ "$(head -n 1 -- "$assets/hoss-topology")" = '#!/bin/bash' ] || sjb_refuse "controller is not a bash script"
+  # 2. the image archive (docker-save format, accepted packaging): exactly the two intended tags, once each
+  { [ -f "$img" ] && [ ! -L "$img" ] && [ -s "$img" ]; } || sjb_refuse "staged image archive missing or not a regular file"
+  listing=$(tar -tf "$img" 2>/dev/null) || sjb_refuse "image archive unreadable"
+  [ "$(printf '%s\n' "$listing" | grep -cFx manifest.json)" = 1 ] || sjb_refuse "image archive must contain exactly one manifest.json"
+  SJB_TMP=$(mktemp -d "$parent/.hoss-jbstage.XXXXXX") || sjb_refuse "cannot create private staging directory"
+  chmod 0700 "$SJB_TMP"
+  ( set +o pipefail; tar -xOf "$img" manifest.json 2>/dev/null | head -c $((SJB_MANIFEST_MAX + 1)) >"$SJB_TMP/manifest.json" ) || true
+  sz=$(stat -c %s -- "$SJB_TMP/manifest.json") || sjb_refuse "cannot read image manifest"
+  { [ "$sz" -gt 0 ] && [ "$sz" -le "$SJB_MANIFEST_MAX" ]; } || sjb_refuse "image manifest empty or too large"
+  jq -e --argjson want "$SJB_TAGS" '
+    type=="array" and length==2 and all(.[]; type=="object" and (.RepoTags|type)=="array" and (.RepoTags|length)==1 and (.RepoTags[0]|type)=="string"
+      and (.Config|type)=="string")
+    and ([.[].RepoTags[0]]|sort)==$want' "$SJB_TMP/manifest.json" >/dev/null 2>&1 \
+    || sjb_refuse "image archive must contain exactly the two intended image tags (missing, wrong, duplicate or malformed)"
+  while IFS= read -r cfg; do
+    [[ $cfg =~ ^[A-Za-z0-9._/-]{1,200}$ ]] && [[ $cfg != *..* ]] && [[ $cfg != /* ]] || sjb_refuse "image config path malformed"
+    [ "$(printf '%s\n' "$listing" | grep -cFx -- "$cfg")" = 1 ] || sjb_refuse "image config missing from the archive"
+  done < <(jq -r '.[].Config' "$SJB_TMP/manifest.json")
+  rm -f -- "$SJB_TMP/manifest.json"
+  # 3. render the inert file entries from the private copies (data URIs; no units, no seed/secret data)
+  mkdir -p "$SJB_TMP/src" || sjb_refuse "cannot prepare staging area"
+  : >"$SJB_TMP/entries.jsonl"
+  for i in "${!SJB_NAMES[@]}"; do
+    jq -nc --arg p "${SJB_DESTS[$i]}" --argjson m "${SJB_MODES[$i]}" --rawfile s "$assets/${SJB_NAMES[$i]}" \
+      '{path:$p,mode:$m,overwrite:true,contents:{source:("data:,"+($s|@uri))}}' >>"$SJB_TMP/entries.jsonl" || sjb_refuse "cannot render ${SJB_NAMES[$i]}"
+  done
+  rmdir "$SJB_TMP/src"
+  jq -s '{files:.}' "$SJB_TMP/entries.jsonl" >"$SJB_TMP/files.json" || sjb_refuse "cannot assemble file entries"
+  rm -f -- "$SJB_TMP/entries.jsonl"
+  jq -e '(.files|length)==4' "$SJB_TMP/files.json" >/dev/null 2>&1 || sjb_refuse "rendered entry count is wrong"
+  cp -- "$img" "$SJB_TMP/hoss-jumpbox-image.tar" && cmp -s -- "$img" "$SJB_TMP/hoss-jumpbox-image.tar" || sjb_refuse "cannot stage the image archive"
+  chmod 0600 "$SJB_TMP/files.json" "$SJB_TMP/hoss-jumpbox-image.tar"
+  # 4. single atomic publish
+  mv -T -- "$SJB_TMP" "$out" || sjb_refuse "cannot publish the staged layout"
+  SJB_TMP=""
+}
+
 # ---- 1. media + payload verification against the trust anchor carried by the booted initrd ----
 # The media volume is untrusted bytes: its manifest is informational only. Every payload file must match
 # a digest from $TRUST, so a replacement manifest + replacement payload on another volume cannot pass.
