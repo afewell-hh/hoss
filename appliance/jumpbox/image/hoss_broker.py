@@ -1118,11 +1118,12 @@ class _Child:
 class Broker:
     def __init__(self, sock_path, argv_for, allowed, getpeer=peer_uid, min_uid=MIN_UID, grace=GRACE, confine=None,
                  reap_orphans=False, per_peer=MAX_PER_PEER, identities=MAX_IDENTITIES, listener=None, collector=None,
-                 stream_listener=None, stream_starter=None):
+                 stream_listener=None, stream_starter=None, stream_admission=None):
         """argv_for(uid, cmd, tty) -> fixed transport argv; allowed(uid) -> bool (the control-owned route table);
         confine=(uid, gid) drops to the dedicated transport identity before exec (None in library tests).
-        stream_listener / stream_starter: OPTIONAL, DISABLED by default, no production caller. See _stream_attach."""
+        stream_listener / stream_starter / stream_admission: OPTIONAL, DISABLED by default, no production caller. See _stream_attach."""
         self._stream, self._stream_starter, self._stream_prev = None, None, None   # set first: every later path tolerates a partial build
+        self._stream_adm = None         # optional shared outer budget for the stream intake; once set it is never changed or dropped
         self.argv_for, self.allowed, self.getpeer, self.min_uid, self.grace = argv_for, allowed, getpeer, min_uid, grace
         self.confine, self.reap_orphans = confine, reap_orphans
         if collector is not None and type(collector) is not SupervisorCollector:
@@ -1142,8 +1143,8 @@ class Broker:
         try:
             self.listener.setblocking(False)
             self.sel.register(self.listener, selectors.EVENT_READ, ("accept", None))
-            if stream_listener is not None or stream_starter is not None:
-                self._stream_attach(stream_listener, stream_starter)
+            if stream_listener is not None or stream_starter is not None or stream_admission is not None:
+                self._stream_attach(stream_listener, stream_starter, stream_admission)
         except BaseException:
             # construction failed: leave NO registration behind; close only what this constructor created (the caller keeps its sockets)
             try:
@@ -1157,21 +1158,23 @@ class Broker:
                     pass
             raise
 
-    def _stream_attach(self, s, starter):
+    def _stream_attach(self, s, starter, admission=None):
         """Connect an OPTIONAL, already-listening, private AF_UNIX stream socket to poll(). The library never binds or listens, never
         closes the socket (the CALLER owns it, also on stop/shutdown/errors/construction failure) and never queues: at most ONE accept per
-        poll() goes straight to handoff_connection(conn, starter). Requires an explicit SupervisorCollector. The relay listener is a
-        different socket (same object or same underlying descriptor/inode is refused) and is unchanged."""
-        self._stream_register(s, starter, socket.AF_UNIX)
+        poll() goes straight to handoff_connection(conn, starter), or, with an explicit shared `admission` (a SharedAdmission instance,
+        possibly shared with other brokers), to admission.admit(self, conn, starter) exactly once. Requires an explicit
+        SupervisorCollector. The relay listener is a different socket (same object or same underlying descriptor/inode is refused) and is
+        unchanged."""
+        self._stream_register(s, starter, socket.AF_UNIX, admission)
 
-    def _candidate_stream_attach_inet(self, s, starter):
+    def _candidate_stream_attach_inet(self, s, starter, admission=None):
         """INTERNAL, DISABLED candidate (no production caller, no config/CLI, never called by main_front): attach an ALREADY listening
         AF_INET SOCK_STREAM socket through exactly the same registration/one-accept/handoff/detach logic as the private AF_UNIX intake.
         The constructor and _stream_attach stay AF_UNIX-only. Never binds/listens/closes; refuses a stopped/shut broker and replacing an
         existing intake (the existing registration and its timeout are left untouched)."""
-        self._stream_register(s, starter, socket.AF_INET)
+        self._stream_register(s, starter, socket.AF_INET, admission)
 
-    def _stream_register(self, s, starter, family):
+    def _stream_register(self, s, starter, family, admission=None):
         if self._stop or getattr(self, "_shut", False):
             raise ValueError("cannot attach a stream listener to a stopped or shut broker")
         if self._stream is not None:
@@ -1189,6 +1192,11 @@ class Broker:
         a, b = os.fstat(s.fileno()), os.fstat(self.listener.fileno())
         if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
             raise ValueError("stream_listener must not be a duplicate descriptor of the relay listener")
+        if admission is not None and type(admission) is not SharedAdmission:
+            raise TypeError("stream admission must be a SharedAdmission instance (or None: unchanged direct handoff)")
+        if self._stream_adm is not None and admission is not self._stream_adm:
+            # tasks already counted in the old budget are collected only through it; an unbudgeted or different start is never allowed
+            raise ValueError("this broker already has a stream admission budget; it cannot be changed or dropped")
         prev = s.gettimeout()
         try:
             s.setblocking(False)
@@ -1204,6 +1212,14 @@ class Broker:
                 pass
             raise
         self._stream, self._stream_starter, self._stream_prev = s, starter, prev
+        self._stream_adm = admission     # kept through detach/stop/shutdown: collection of its tasks continues from this broker's progress
+
+    def _stream_collect(self):
+        """Return the budget slots of tasks whose collection is complete NOW. Called only after this broker's own reap and report
+        processing; the budget judges each task from that task's own broker state, so another broker's progress is never assumed."""
+        adm = getattr(self, "_stream_adm", None)
+        if adm is not None:
+            adm.collect()
 
     def _stream_detach(self):
         """Stop watching the stream listener (idempotent). Never closes it; restores its previous blocking mode when still possible."""
@@ -1236,7 +1252,11 @@ class Broker:
             self._stream_detach()
             return
         # reservation happens inside handoff_connection BEFORE the starter; it closes `conn` on every outcome
-        self.handoff_connection(conn, self._stream_starter)
+        adm = getattr(self, "_stream_adm", None)
+        if adm is None:
+            self.handoff_connection(conn, self._stream_starter)
+        else:
+            adm.admit(self, conn, self._stream_starter)   # outer slot first; closes `conn` on every outcome; errors never fall back
 
     @staticmethod
     def _listen(path):
@@ -1658,6 +1678,7 @@ class Broker:
         self._escalate()
         self._reap()
         self._report_sweep()
+        self._stream_collect()
 
     def run(self):
         while not self._stop:
@@ -1700,9 +1721,11 @@ class Broker:
                 self._escalate(conflicts)
                 self._reap(orphans=relays)       # supervisor-only drain never broadens orphan processing
                 self._report_drain()
+                self._stream_collect()
                 time.sleep(0.02)
         finally:
             self._report_close_all()
+        self._stream_collect()
         conflicts = self._conflicts()
         for rec in list(self.children.values()):    # last resort
             if rec.pid not in conflicts:

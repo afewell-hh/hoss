@@ -5372,5 +5372,357 @@ for _n in dir(LibrarySupervisorHandoff):
         setattr(SharedAdmissionThroughHandoff, _n, None)                # inherited scenarios are not re-run here
 
 
+@unittest.skipUnless(LINUX, "Linux-only: PR_SET_CHILD_SUBREAPER and /proc/self/fd are Linux primitives")
+class SharedAdmissionOnStreamIntake(StreamIntakeThroughPoll):
+    """The DISABLED shared outer budget on the optional stream intake: real Broker.poll(), real private AF_UNIX and disabled-candidate
+    loopback AF_INET listeners, real clients, real supervisor and benign workers. The test NEVER calls admit()/collect() to advance the
+    intake (it only reads counters); admission happens in the broker's accept path and collection from the broker's own reap/report
+    progress. FIXTURE evidence for the outer task budget only: not production wiring, not per-UID NPROC, not idle sessions, not
+    8 identities x 4 sessions within 224 tasks, not an installed/listening frontend."""
+
+    def setUp(self):
+        super().setUp()
+        self.modes, self.entries, self.admits, self.reserves = {}, [], [], {}
+
+    def counted(self, adm):
+        """Count every admit() call made by the broker (the real method still runs)."""
+        orig = adm.admit
+
+        def counting(broker, conn, spawn):
+            self.admits.append(broker)
+            return orig(broker, conn, spawn)
+        p = mock.patch.object(adm, "admit", counting)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def starter_for(self, name, adm):
+        ok = {m: self.B.make_supervisor_spawn(_lib_worker(m)) for m in ("ok", "nochild")}
+
+        def spawn(res, conn, report):
+            self.entries.append((name, adm.used(), self.tables[name].held()))     # BOTH reservations exist before the starter runs
+            mode = self.modes.get(name, "ok")
+            if mode == "ambig":
+                return None                                                       # a start that cannot be proven: stays held
+            return ok[mode](res, conn, report)
+        return spawn
+
+    def mkb(self, name, cap, adm, inet=False, timeout=None):
+        if not hasattr(self, "tables"):
+            self.tables, self.addr, self.stream_of = {}, {}, {}
+        table = self.tables[name] = self.B.ConnectionReservations(cap)
+        relay = self.lsock(name + "-relay")
+        orig = table.reserve
+
+        def rec(starter, _o=orig, _n=name):
+            self.reserves.setdefault(_n, []).append(1)
+            return _o(starter)
+        table.reserve = rec
+        col = self.B.SupervisorCollector(table)
+        if inet:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.socks.append(s)
+            s.bind(("127.0.0.1", 0))
+            s.listen(8)
+            self.addr[name] = s.getsockname()
+            b = self.B.Broker("unused", None, None, listener=relay, collector=col)
+            self.brokers.append(b)
+            if timeout is not None:
+                s.settimeout(timeout)
+            b._candidate_stream_attach_inet(s, self.starter_for(name, adm), adm)
+        else:
+            s = self.lsock(name + "-stream")
+            self.addr[name] = os.path.join(self.dir, name + "-stream")
+            if timeout is not None:
+                s.settimeout(timeout)
+            b = self.B.Broker("unused", None, None, listener=relay, collector=col, stream_listener=s,
+                              stream_starter=self.starter_for(name, adm), stream_admission=adm)
+            self.brokers.append(b)
+        self.stream_of[name] = s
+        self.b = b
+        return b
+
+    def cli(self, name):
+        a = self.addr[name]
+        c = socket.socket(socket.AF_INET if isinstance(a, tuple) else socket.AF_UNIX, socket.SOCK_STREAM)
+        self.peers.append(c)
+        c.settimeout(STEP)
+        c.connect(a)
+        return c
+
+    def pumpb(self, brokers, cond, timeout=2 * STEP):
+        end = time.monotonic() + timeout
+        while not cond():
+            if time.monotonic() >= end:
+                return False
+            for b in brokers:
+                b.poll(0.01)
+        return True
+
+    @staticmethod
+    def ppid(pid):
+        try:
+            return int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            return None
+
+    def spy_fork(self):
+        forks = []
+
+        def f():
+            forks.append(1)
+            return _REAL_FORK()
+        p = mock.patch.object(os, "fork", f)
+        p.start()
+        self.addCleanup(p.stop)
+        return forks
+
+    # -- construction / registration ----------------------------------------------------------------------------------------------
+    def test_default_callers_unchanged_and_bad_admission_is_refused_before_registration(self):
+        B = self.B
+        t = B.ConnectionReservations(1)
+        relay, stream = self.lsock("relay"), self.lsock("stream")
+        stream.settimeout(3.0)
+        col = B.SupervisorCollector(t)
+        st = lambda *a: None
+        for bad in (object(), 1, "x", B.SharedAdmission):               # not an instance of the shared budget
+            with self.subTest(bad=repr(bad)[:20]):
+                with self.assertRaises(TypeError):
+                    B.Broker("unused", None, None, listener=relay, collector=col, stream_listener=stream, stream_starter=st,
+                             stream_admission=bad)
+                self.assertEqual((relay.fileno() != -1, stream.fileno() != -1, stream.gettimeout()), (True, True, 3.0))
+        with self.assertRaises(TypeError):                              # a budget without a listener/starter never registers anything
+            B.Broker("unused", None, None, listener=relay, collector=col, stream_admission=B.SharedAdmission(1))
+        self.assertEqual(stream.gettimeout(), 3.0)
+        b = B.Broker("unused", None, None, listener=relay, collector=col, stream_listener=stream, stream_starter=st)
+        self.brokers.append(b)
+        self.assertIsNone(b._stream_adm)                                # default: direct handoff, no budget
+
+    def test_detach_keeps_budget_and_a_different_or_missing_budget_cannot_replace_it(self):
+        B = self.B
+        adm, other = B.SharedAdmission(1), B.SharedAdmission(1)
+        b = self.mkb("A", 1, adm)
+        stream = self.stream_of["A"]
+        st = lambda *a: None
+        b._stream_detach()
+        self.assertEqual((b._stream, b._stream_adm is adm, stream.fileno() != -1), (None, True, True))
+        for bad in (None, other):
+            with self.assertRaises(ValueError):
+                b._stream_attach(stream, st, bad)
+            self.assertIsNone(b._stream)                                # nothing registered, nothing opened by the library
+        b._stream_attach(stream, st, adm)                               # the same budget may be re-attached
+        self.assertIs(b._stream, stream)
+        with self.assertRaises(ValueError):
+            b._stream_attach(stream, st, adm)                           # replacement of a live intake stays refused
+
+    def test_registration_failure_with_a_budget_leaves_nothing_behind(self):
+        import selectors
+        B = self.B
+        adm = B.SharedAdmission(1)
+        t = B.ConnectionReservations(1)
+        relay, stream = self.lsock("relay"), self.lsock("stream")
+        stream.settimeout(3.0)
+        orig, n = selectors.DefaultSelector.register, [0]
+
+        def second_fails(self_, fileobj, *a, **k):
+            n[0] += 1
+            if n[0] == 2:
+                raise OSError(errno.ENOMEM, "register")
+            return orig(self_, fileobj, *a, **k)
+        with mock.patch.object(selectors.DefaultSelector, "register", second_fails):
+            with self.assertRaises(OSError):
+                B.Broker("unused", None, None, listener=relay, collector=B.SupervisorCollector(t), stream_listener=stream,
+                         stream_starter=lambda *a: self.fail("started"), stream_admission=adm)
+        self.assertEqual((stream.fileno() != -1, relay.fileno() != -1, stream.gettimeout(), adm.used()), (True, True, 3.0, 0))
+        # the post-construction attach path: same failure leaves the broker without an intake AND without a budget
+        b = B.Broker("unused", None, None, listener=relay, collector=B.SupervisorCollector(t))
+        self.brokers.append(b)
+        with mock.patch.object(selectors.DefaultSelector, "register", side_effect=OSError(errno.ENOMEM, "register")):
+            with self.assertRaises(OSError):
+                b._stream_attach(stream, lambda *a: None, adm)
+        self.assertEqual((b._stream, b._stream_adm, stream.gettimeout(), adm.used()), (None, None, 3.0, 0))
+
+    # -- shared capacity across brokers, real poll, real sockets --------------------------------------------------------------------
+    def check_ambiguity_then_definite_no_start(self, inet):
+        B = self.B
+        adm = B.SharedAdmission(1)
+        self.counted(adm)
+        A = self.mkb("A", 1, adm, inet)
+        Bk = self.mkb("B", 1, adm, inet)
+        self.assertIsNot(A, Bk)
+        forks = self.spy_fork()
+        # 1. repeated DEFINITE no-start on B (report channel cannot be created): the starter is never entered, the outer slot comes back
+        for i in range(3):
+            c = self.cli("B")
+            ln = Lines(c.fileno())
+            with mock.patch.object(B, "ReportChannel", side_effect=OSError(errno.EMFILE, "too many open files")):
+                self.assertTrue(self.pumpb([A, Bk], lambda: ln.get(0.05) == "eof"), "definite no-start was not refused")
+            self.assertEqual((adm.used(), self.tables["B"].held(), self.entries, forks), (0, 0, [], []))
+        self.assertEqual(len(self.admits), 3)                           # exactly one admit per accepted socket
+        # 2. ONE ambiguous start on A: both reservations exist before the starter, and it is held for good
+        self.modes["A"] = "ambig"
+        cA = self.cli("A")
+        self.assertTrue(self.pumpb([A, Bk], lambda: len(self.entries) == 1), "A never reached the starter")
+        self.assertEqual(self.entries, [("A", 1, 1)])
+        self.assertEqual((adm.used(), adm.snapshot()["held"], self.tables["A"].held()), (1, 1, 1))
+        self.assertEqual(len(self.admits), 4)
+        # 3. B now closes without starter, fork or inner allocation, and the held slot is NOT released by time or polling
+        before = len(self.reserves.get("B", []))
+        cB = self.cli("B")
+        ln = Lines(cB.fileno())
+        self.assertTrue(self.pumpb([A, Bk], lambda: ln.get(0.05) == "eof"), "B was not refused at the shared capacity")
+        for _ in range(5):
+            A.poll(0.01)
+            Bk.poll(0.01)
+        self.assertEqual(len(self.admits), 5)
+        self.assertEqual(self.entries, [("A", 1, 1)])                   # no second starter entry
+        self.assertEqual((forks, len(self.reserves.get("B", [])) - before), ([], 0))   # no fork, no inner allocation on B
+        self.assertEqual((adm.used(), adm.snapshot()["held"], self.tables["A"].held(), self.tables["B"].held()), (1, 1, 1, 0))
+        self.assertEqual((Bk.collector.pending(), Bk._rmap(), A._rmap()), (0, {}, {}))
+
+    def test_two_unix_brokers_repeat_no_start_hold_ambiguity_then_refuse_without_effects(self):
+        self.check_ambiguity_then_definite_no_start(inet=False)
+
+    def test_two_inet_candidate_brokers_repeat_no_start_hold_ambiguity_then_refuse_without_effects(self):
+        self.check_ambiguity_then_definite_no_start(inet=True)
+
+    def check_overlap_and_reuse(self, inet):
+        B = self.B
+        adm = B.SharedAdmission(1)
+        self.counted(adm)
+        A = self.mkb("A", 1, adm, inet)
+        Bk = self.mkb("B", 1, adm, inet)
+        self.modes["B"] = "nochild"
+        both = [A, Bk]
+        cA = self.cli("A")
+        lnA = Lines(cA.fileno())
+        self.assertTrue(self.pumpb(both, lambda: len(self.entries) == 1), "A never reached the starter")
+        self.assertEqual(self.entries, [("A", 1, 1)])
+        m1, m2 = lnA.get(STEP), lnA.get(STEP)                            # explicit peer synchronisation: the worker is live and has a descendant
+        self.assertIsInstance(m1, dict, m1)
+        self.assertIsInstance(m2, dict, m2)
+        sup, g = A.collector.pids()[0], m2["gpid"]
+        self.assertTrue(self.pumpb(both, lambda: self.ppid(g) == sup), "descendant was not adopted by the supervisor")
+        self.assertEqual(adm.snapshot()["active"], 1)
+        # overlap on the OTHER broker is refused while the tree is held (no starter, no inner allocation)
+        cB = self.cli("B")
+        lnB = Lines(cB.fileno())
+        self.assertTrue(self.pumpb(both, lambda: lnB.get(0.05) == "eof"), "overlap was not refused")
+        self.assertEqual((self.entries, self.reserves.get("B"), self.tables["B"].held()), ([("A", 1, 1)], None, 0))
+        # no premature credit: held for as long as the descendant lives, however much both brokers poll
+        self.pumpb(both, lambda: False, 0.5)
+        self.assertEqual((adm.used(), self.tables["A"].held(), A.collector.pending()), (1, 1, 1))
+        self.assertEqual(self.ppid(g), sup)
+        # release: the broker's own reap + report processing returns the slot, once
+        cA.sendall(b"release\n")
+        self.assertTrue(self.pumpb(both, lambda: adm.used() == 0), "complete collection was never observed by the broker")
+        self.assertEqual((self.tables["A"].held(), A.collector.pending(), A._rmap(), self.ppid(g)), (0, 0, {}, None))
+        # eventual clean reuse on the other broker
+        cB2 = self.cli("B")
+        lnB2 = Lines(cB2.fileno())
+        self.assertTrue(self.pumpb(both, lambda: len(self.entries) == 2), "reuse on the other broker failed")
+        self.assertEqual(self.entries[1], ("B", 1, 1))
+        self.assertIsInstance(lnB2.get(STEP), dict)
+        self.assertTrue(self.pumpb(both, lambda: adm.used() == 0 and Bk.collector.pending() == 0), "reused task was not collected")
+        for _ in range(5):
+            A.poll(0.01)
+            Bk.poll(0.01)
+            self.assertEqual((adm.used(), self.tables["A"].held(), self.tables["B"].held()), (0, 0, 0))   # never twice, never negative
+        self.assertEqual(adm.snapshot(), {"used": 0, "capacity": 1, "pending": 0, "active": 0, "cleanup": 0, "held": 0})
+        self.assertEqual(len(self.admits), 3)                            # one admit per accepted socket
+
+    def test_unix_overlap_refusal_and_clean_reuse_on_the_other_broker(self):
+        self.check_overlap_and_reuse(inet=False)
+
+    def test_inet_candidate_overlap_refusal_and_clean_reuse_on_the_other_broker(self):
+        self.check_overlap_and_reuse(inet=True)
+
+    def test_relay_progress_and_one_accept_per_poll_are_preserved_with_a_budget(self):
+        adm = self.B.SharedAdmission(1)
+        self.counted(adm)
+        A = self.mkb("A", 1, adm)
+        self.modes["A"] = "ambig"
+        cs = [self.cli("A") for _ in range(3)]
+        lns = [Lines(c.fileno()) for c in cs]
+        A.poll(0.2)
+        self.assertEqual(len(self.admits), 1)                            # one accept (one admit) per poll
+        A.poll(0.2)
+        self.assertEqual(len(self.admits), 2)
+        rc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.peers.append(rc)
+        rc.connect(os.path.join(self.dir, "A-relay"))
+        rc.sendall(b"x")
+        rc.shutdown(socket.SHUT_WR)
+        self.assertTrue(self.pumpb([A], lambda: len(A.pending) == 1), "relay connection was not accepted next to a held budget")
+        self.assertTrue(self.pumpb([A], lambda: len(A.pending) == 0), "relay request was not resolved")
+        self.assertEqual((adm.used(), self.entries), (1, [("A", 1, 1)]))
+
+    # -- detach / stop / shutdown ---------------------------------------------------------------------------------------------------
+    def test_detach_while_work_remains_keeps_the_budget_and_collection_continues(self):
+        adm = self.B.SharedAdmission(1)
+        A = self.mkb("A", 1, adm, timeout=3.0)
+        stream = self.stream_of["A"]
+        c = self.cli("A")
+        ln = Lines(c.fileno())
+        self.assertTrue(self.pumpb([A], lambda: len(self.entries) == 1))
+        m1, m2 = ln.get(STEP), ln.get(STEP)
+        g = m2["gpid"]
+        sup = A.collector.pids()[0]
+        self.assertTrue(self.pumpb([A], lambda: self.ppid(g) == sup))
+        A.stop()
+        A.poll(0.05)                                                     # observed before any blocking select: the intake is unregistered
+        self.assertEqual((A._stream, A._stream_adm is adm, stream.fileno() != -1, stream.gettimeout()), (None, True, True, 3.0))
+        late = self.cli("A")                                             # nobody accepts any more; the caller still owns the listener
+        self.pumpb([A], lambda: False, 0.3)
+        self.assertEqual((Lines(late.fileno()).get(0.05), adm.used(), len(self.entries)), ("timeout", 1, 1))
+        c.sendall(b"release\n")
+        self.assertTrue(self.pumpb([A], lambda: adm.used() == 0), "collection stopped when the intake was detached")
+        self.assertEqual((self.tables["A"].held(), A.collector.pending()), (0, 0))
+
+    def test_shutdown_collects_a_released_task_within_its_bound_and_keeps_ambiguity_held(self):
+        adm = self.B.SharedAdmission(2)
+        A = self.mkb("A", 1, adm)
+        Bk = self.mkb("B", 1, adm)
+        stream = self.stream_of["A"]
+        c = self.cli("A")
+        ln = Lines(c.fileno())
+        self.assertTrue(self.pumpb([A, Bk], lambda: len(self.entries) == 1))
+        self.assertIsInstance(ln.get(STEP), dict)
+        m2 = ln.get(STEP)
+        self.assertTrue(self.pumpb([A, Bk], lambda: self.ppid(m2["gpid"]) == A.collector.pids()[0]))
+        self.modes["B"] = "ambig"
+        self.cli("B")
+        self.assertTrue(self.pumpb([A, Bk], lambda: len(self.entries) == 2))
+        self.assertEqual(adm.used(), 2)
+        c.sendall(b"release\n")
+        t0 = time.monotonic()
+        A.shutdown(deadline=STEP)                                        # bounded: collects the supervisor, judges the report, credits once
+        self.assertLess(time.monotonic() - t0, STEP + 5)
+        self.assertEqual((adm.used(), A.collector.pending(), A._rmap(), self.tables["A"].held()), (1, 0, {}, 0))
+        self.assertEqual((A._stream, A._stream_adm is adm, stream.fileno() != -1), (None, True, True))
+        t0 = time.monotonic()
+        Bk.shutdown(deadline=1.0)                                        # a held-only slot is not work: no spin, no release, no timeout
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertEqual((adm.used(), adm.snapshot()["held"], self.tables["B"].held()), (1, 1, 1))
+
+    def test_a_failing_budget_never_falls_back_to_an_unbudgeted_start(self):
+        adm = self.B.SharedAdmission(1)
+        A = self.mkb("A", 1, adm)
+        direct = []
+        orig = A.handoff_connection
+        p = mock.patch.object(A, "handoff_connection", lambda *a, **k: direct.append(a) or orig(*a, **k))
+        p.start()
+        self.addCleanup(p.stop)
+        c = self.cli("A")
+        with mock.patch.object(adm, "admit", side_effect=RuntimeError("budget failed")):
+            with self.assertRaises(RuntimeError):
+                self.pumpb([A], lambda: False, STEP)
+        self.assertEqual((direct, self.entries, self.tables["A"].held()), ([], [], 0))
+
+
+for _n in dir(StreamIntakeThroughPoll):
+    if _n.startswith("test") and _n not in SharedAdmissionOnStreamIntake.__dict__:
+        setattr(SharedAdmissionOnStreamIntake, _n, None)                # inherited scenarios are not re-run here
+
+
 if __name__ == "__main__":
     unittest.main()
