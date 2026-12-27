@@ -30,6 +30,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -332,6 +333,24 @@ HOME_PROBE = (f"m={HOME_MNT}; s=$(findmnt -n -o SOURCE --mountpoint $m) && t=$(f
 HOME_RX = re.compile(r"SEP ext4 " + re.escape(HOME_IMG))
 
 
+HOME_BASE = os.path.dirname(HOME_MNT)
+SLOTS_OK = "NOSLOTS"
+SLOTS_RX = re.compile(SLOTS_OK)
+
+
+def slots_cmd(base):
+    """Guest probe proving NO operator home slot exists. Exits non-zero with no output unless: slots/ and mnt/ are real non-symlink
+    directories, every enumeration succeeds (ls -A: hidden entries included; its exit status is checked, never piped away),
+    slots/ is empty, and mnt/ holds nothing but (optionally) a real lost+found directory. Subshell: a failure cannot end the console."""
+    b = shlex.quote(base)
+    return ("( b=" + b + "; export LC_ALL=C; "
+            'for d in "$b/slots" "$b/mnt"; do [ -d "$d" ] && [ ! -L "$d" ] || exit 11; done; '
+            's=$(ls -A -- "$b/slots") || exit 12; [ -z "$s" ] || exit 13; '
+            'm=$(ls -A -- "$b/mnt") || exit 14; '
+            'if [ -n "$m" ]; then [ "$m" = lost+found ] && [ -d "$b/mnt/lost+found" ] && [ ! -L "$b/mnt/lost+found" ] || exit 15; fi; '
+            "echo " + SLOTS_OK + " )")
+
+
 def count_probe(vm, field, cmd):
     return probe(vm, field, f"n=$({cmd} || true); echo \"$n\"", re.compile(r"[0-9]+"))
 
@@ -346,8 +365,8 @@ def installed_facts(lab, vm, tag, diskser):
     lab.step(f"{tag}: state is the HOSS-STATE partition on the rehearsal disk (serial {diskser[:7]}...)",
              f["state_label"] == "HOSS-STATE" and f["state_disk_serial"] == diskser)
     lab.step(f"{tag}: home on its own ext4 loop filesystem (not the state filesystem)", bool(HOME_RX.fullmatch(probe(vm, "home", HOME_PROBE, HOME_RX))))
-    slots = probe(vm, "home_slots", f"n=$(find {HOME_MNT} -mindepth 1 -maxdepth 1 ! -name lost+found | wc -l); echo $n", re.compile(r"[0-9]+"))
-    lab.step(f"{tag}: no operator home slots", slots == "0")
+    slots = probe(vm, "home_slots", slots_cmd(HOME_BASE), SLOTS_RX)
+    lab.step(f"{tag}: no operator home slots", slots == SLOTS_OK)
     unit = probe(vm, "k3s_unit", "systemctl cat hoss-k3s.service --no-pager | grep -cF -- "
                  f"'--kube-apiserver-arg=audit-log-path={AUDIT_LOG}'", re.compile(r"[0-9]+"))
     pol = probe(vm, "k3s_policy", "systemctl cat hoss-k3s.service --no-pager | grep -cF -- "

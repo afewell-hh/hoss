@@ -816,6 +816,111 @@ class RunnerProbes(unittest.TestCase):
             RUN.compare_boots(FakeLab(), a, dict(a, boot_id="2", instance_id="j"))
 
 
+class RunnerNoSlots(unittest.TestCase):
+    """The ACTUAL generated guest probe (RUN.slots_cmd) executed with sh on temporary fixtures. No slot provisioning, no guest."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hoss-noslots-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        os.makedirs(os.path.join(self.t, "slots"))
+        os.makedirs(os.path.join(self.t, "mnt"))
+
+    def p(self, *a):
+        return os.path.join(self.t, *a)
+
+    def run_probe(self, path=None):
+        env = dict(os.environ)
+        if path:
+            env["PATH"] = path + os.pathsep + env["PATH"]
+        r = subprocess.run(["sh", "-c", RUN.slots_cmd(self.t)], capture_output=True, text=True, timeout=30, env=env)
+        return r
+
+    def accepted(self, r):
+        return r.returncode == 0 and r.stdout.strip() == RUN.SLOTS_OK
+
+    def refused(self, r, label=""):
+        self.assertNotEqual(r.returncode, 0, (label, r.stdout, r.stderr))
+        self.assertFalse(RUN.SLOTS_OK in r.stdout, label)
+
+    def test_valid_control_empty_and_lost_found(self):
+        self.assertTrue(self.accepted(self.run_probe()))
+        os.makedirs(self.p("mnt", "lost+found"))
+        self.assertTrue(self.accepted(self.run_probe()))
+
+    def test_probe_is_wired_and_old_pipeline_gone(self):
+        self.assertIn("slots_cmd(HOME_BASE)", RUN_TEXT)
+        self.assertNotIn("wc -l); echo $n", RUN_TEXT.split("def installed_facts")[1])
+        self.assertEqual(RUN.HOME_BASE, "/var/lib/hoss/jumpbox-home")
+        self.assertTrue(RUN.slots_cmd(RUN.HOME_BASE).startswith("("))
+
+    def test_orphan_slot_artifacts_refused(self):
+        open(self.p("slots", "example.1000.size"), "w").close()
+        self.refused(self.run_probe(), "orphan size file")
+        os.unlink(self.p("slots", "example.1000.size"))
+        open(self.p("slots", ".hidden"), "w").close()
+        self.refused(self.run_probe(), "hidden entry")
+        os.unlink(self.p("slots", ".hidden"))
+        os.makedirs(self.p("slots", "alice.20001"))
+        self.refused(self.run_probe(), "slot dir")
+
+    def test_mnt_content_refused(self):
+        for name in ("alice.20001", ".hidden"):
+            os.makedirs(self.p("mnt", name))
+            self.refused(self.run_probe(), name)
+            os.rmdir(self.p("mnt", name))
+        open(self.p("mnt", "lost+found"), "w").close()      # lost+found must be a real directory
+        self.refused(self.run_probe(), "lost+found file")
+        os.unlink(self.p("mnt", "lost+found"))
+        os.makedirs(self.p("mnt", "lost+found"))
+        open(self.p("mnt", "other"), "w").close()
+        self.refused(self.run_probe(), "lost+found plus extra")
+
+    def test_missing_directories_refused_with_orphan_beside_empty_mnt(self):
+        open(self.p("slots", "example.1000.size"), "w").close()
+        shutil.rmtree(self.p("mnt"))
+        self.refused(self.run_probe(), "mnt missing + orphan")
+        os.unlink(self.p("slots", "example.1000.size"))
+        self.refused(self.run_probe(), "mnt missing")
+        os.makedirs(self.p("mnt"))
+        shutil.rmtree(self.p("slots"))
+        self.refused(self.run_probe(), "slots missing")
+
+    def test_symlinked_directories_refused(self):
+        real = self.p("elsewhere")
+        os.makedirs(real)
+        shutil.rmtree(self.p("slots"))
+        os.symlink(real, self.p("slots"))
+        self.refused(self.run_probe(), "slots symlink")
+        os.unlink(self.p("slots"))
+        os.makedirs(self.p("slots"))
+        shutil.rmtree(self.p("mnt"))
+        os.symlink(real, self.p("mnt"))
+        self.refused(self.run_probe(), "mnt symlink")
+        os.unlink(self.p("mnt"))
+        os.makedirs(self.p("mnt"))
+        os.symlink(real, self.p("mnt", "lost+found"))
+        self.refused(self.run_probe(), "lost+found symlink")
+
+    def test_nonzero_enumeration_with_empty_output_refused(self):
+        b = self.p("bin")
+        os.makedirs(b)
+        open(os.path.join(b, "ls"), "w").write("#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(b, "ls"), 0o755)
+        self.refused(self.run_probe(b), "ls fails silently")
+        # failure only for the second enumeration (mnt): slots listing succeeds with empty output
+        open(os.path.join(b, "ls"), "w").write('#!/bin/sh\ncase "$*" in *mnt*) exit 1;; *) exec /bin/ls "$@";; esac\n')
+        self.refused(self.run_probe(b), "mnt enumeration fails")
+        open(os.path.join(b, "ls"), "w").write('#!/bin/sh\ncase "$*" in *slots*) exit 1;; *) exec /bin/ls "$@";; esac\n')
+        self.refused(self.run_probe(b), "slots enumeration fails")
+
+    def test_runner_verdict_propagates_probe_errors(self):
+        class VM:
+            def run(self, cmd, timeout):
+                return 11, ""
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.probe(VM(), "home_slots", RUN.slots_cmd(RUN.HOME_BASE), RUN.SLOTS_RX)
+
+
 class RunnerImageInventory(unittest.TestCase):
     """jumpbox_archive_imported through the real O.check_images: BOTH exact tags, core tags and the persisted digest are required."""
     SHA = "ab" * 32
