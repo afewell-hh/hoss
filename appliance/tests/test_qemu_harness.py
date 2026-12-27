@@ -109,6 +109,56 @@ class TeardownTests(Base):
         self.assertEqual(self.evidence()["guests_started"], ["nosock"])
         self.assertFalse(pid_alive(pids[0]))
 
+    def _start_vm(self, code, wait=5.0):
+        vm = self.lab.vm("s", "d", "v")
+        vm.args = [sys.executable, "-c", code, vm.sock_path]
+        vm.start_wait = wait
+        return vm
+
+    def test_delayed_listen_connects_without_relaunch(self):
+        vm = self._start_vm("import socket,sys,time\ns=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);time.sleep(0.5);s.listen(1);time.sleep(30)")
+        t0 = time.monotonic()
+        vm.start()
+        self.assertGreaterEqual(time.monotonic() - t0, 0.4)
+        self.assertIsNotNone(vm.s)
+        self.assertIsNone(vm.proc.poll())
+        self.assertEqual(self.lab.vms.count(vm), 1)
+
+    def test_immediate_listen_connects(self):
+        vm = self._start_vm("import socket,sys,time\ns=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);s.listen(1);time.sleep(30)")
+        vm.start()
+        self.assertIsNotNone(vm.s)
+
+    def test_never_listening_times_out_closed_and_bounded(self):
+        vm = self._start_vm("import socket,sys,time\ns=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);time.sleep(30)", wait=0.6)
+        t0 = time.monotonic()
+        with self.assertRaises(ConnectionRefusedError):
+            vm.start()
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertIsNone(vm.s)
+        self.assertIsNone(vm.proc.poll())     # no relaunch; teardown is the caller's
+        gate.VM.kill(vm)
+
+    def test_early_exit_leaving_socket_reports_status_promptly(self):
+        vm = self._start_vm("import socket,sys\ns=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);sys.stderr.write('boom');sys.exit(7)", wait=10)
+        t0 = time.monotonic()
+        with self.assertRaises(RuntimeError) as cm:
+            vm.start()
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertIn("status 7", str(cm.exception))
+        self.assertIn("boom", str(cm.exception))
+        self.assertIsNone(vm.s)
+
+    def test_other_connect_error_fails_immediately(self):
+        vm = self._start_vm("import time;time.sleep(30)", wait=10)
+        vm.sock_path = "/" + "x" * 300          # ENAMETOOLONG/OSError: not transient
+        t0 = time.monotonic()
+        with self.assertRaises(OSError):
+            vm.start()
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertIsNone(vm.s)
+        gate.VM.kill(vm)
+
     def test_qemu_exiting_at_start_reports_start_error(self):
         def body():
             vm = self.lab.vm("dies", "d", "v")

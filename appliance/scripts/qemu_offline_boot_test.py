@@ -80,17 +80,43 @@ class VM:
 
     def start(self):
         self.proc = subprocess.Popen(self.args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        for _ in range(int(self.start_wait * 10)):
-            if os.path.exists(self.sock_path):
-                break
-            if self.proc.poll() is not None:
-                raise RuntimeError(f"{self.name}: qemu failed to start: " + self.proc.stderr.read().decode(errors="replace")[-400:])
-            time.sleep(0.1)
-        s = socket.socket(socket.AF_UNIX)
-        self.s = s
-        s.connect(self.sock_path)
-        s.setblocking(False)
-        self.t0 = time.time()
+        # ONE monotonic deadline covers path creation AND the actual connect. QEMU binds the socket before it listens, so
+        # ENOENT/ECONNREFUSED are transient while the child lives. No relaunch; any other error fails immediately.
+        end = time.monotonic() + self.start_wait
+        delay = 0.02
+        while True:
+            rc = self.proc.poll()
+            if rc is not None:     # even if the socket path still exists
+                raise RuntimeError(f"{self.name}: qemu failed to start: exited before the serial socket accepted a connection (status {rc}): "
+                                   + self._stderr_tail())
+            s = socket.socket(socket.AF_UNIX)
+            try:
+                s.connect(self.sock_path)
+            except (FileNotFoundError, ConnectionRefusedError) as e:
+                s.close()
+                if time.monotonic() >= end:
+                    raise type(e)(f"{self.name}: serial socket not accepting connections within {self.start_wait}s")
+                time.sleep(min(delay, max(0.0, end - time.monotonic())))
+                delay = min(delay * 2, 0.2)
+                continue
+            except BaseException:
+                s.close()
+                raise
+            s.setblocking(False)
+            self.s = s
+            self.t0 = time.time()
+            return
+
+    def _stderr_tail(self, limit=400):
+        """Bounded, non-blocking tail of the exited child's stderr (never waits on a pipe a grandchild might hold)."""
+        import select
+        try:
+            fd = self.proc.stderr.fileno()
+            r, _, _ = select.select([fd], [], [], 0.2)
+            data = os.read(fd, 4096) if r else b""
+        except (OSError, ValueError):
+            return ""
+        return data.decode(errors="replace")[-limit:]
 
     def ingest(self, d):
         """Normalize terminal controls AFTER reassembling reads, so a sequence split across socket reads is
