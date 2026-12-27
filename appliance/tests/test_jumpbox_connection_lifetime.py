@@ -25,6 +25,7 @@ import json
 import math
 import os
 import select
+import selectors
 import signal
 import socket
 import sys
@@ -6174,13 +6175,31 @@ class SingleBrokerCollectorLifetimes(SharedAdmissionOnStreamIntake):
         fd, sockname = stream.fileno(), stream.getsockname()
         self.assertIsInstance(addr, tuple)                              # loopback AF_INET, not AF_UNIX
         snap = lambda: (b.sel, b.listener, b.listener.fileno(), b.adm, b._stream, b._stream.fileno(), b._stream.getsockname(),
-                        b._stream_adm, b._stream_starter, sorted(k.fd for k in b.sel.get_map().values()), adm.capacity)
+                        b._stream_adm, b._stream_starter, adm.capacity)
         before = snap()
+        PERSIST = ("accept", "stream")
+
+        def regs():                                                      # every selector registration: (fileobj, fd, events, tag, data)
+            return [(k.fileobj, k.fd, k.events, k.data[0], k.data[1]) for k in b.sel.get_map().values()]
+
+        def persistent():                                                # the persistent entries, exact (order-insensitive)
+            return sorted((r for r in regs() if r[3] in PERSIST), key=lambda r: r[1])
+
+        def extras():                                                    # everything that is NOT a persistent registration
+            return [r for r in regs() if r[3] not in PERSIST]
+        base = persistent()
+        # exact idle baseline: the relay listener (accept) and the caller-owned stream listener (stream), nothing else, read-only masks
+        self.assertEqual(len(regs()), 2)
+        self.assertEqual(base, sorted([(b.listener, b.listener.fileno(), selectors.EVENT_READ, "accept", None),
+                                       (stream, fd, selectors.EVENT_READ, "stream", None)], key=lambda r: r[1]))
+        self.assertEqual(extras(), [])
         self.assertEqual((b._stream is stream, b._stream_adm is adm, stream.gettimeout()), (True, True, 0.0))
 
-        def attached(col):                                               # the original (or current) collector stays attached, all else stable
+        def attached(col, want=()):                                      # collector attached, persistent entries exact; transient exactly `want`
             self.assertIs(b.collector, col)
             self.assertEqual(snap(), before)
+            self.assertEqual(persistent(), base)
+            self.assertEqual(extras(), list(want))
 
         # in-poll probes: a transition attempted from INSIDE a completed-pass tail on otherwise-ready state must be refused
         orig_poll, orig_collect = b.poll, b._stream_collect
@@ -6225,7 +6244,10 @@ class SingleBrokerCollectorLifetimes(SharedAdmissionOnStreamIntake):
         self.assertEqual((self.entries, adm.used(), b.collector.pending() >= 1, self.ppid(g)), ([("A", 1, 1)], 1, True, sup))
         self.assertFalse(self.lifetime_ready(adm, b, ev))
         self.assertFalse(self.transition(adm, b, ev, col2))
-        attached(col1)
+        # exactly this reservation's report channel is registered in addition to the baseline (read mask, "report" tag, this res)
+        self.assertEqual(list(b._rmap()), [res])
+        ch = b._rmap()[res]
+        attached(col1, [(ch.rfd, ch.rfd, selectors.EVENT_READ, "report", res)])
         self.assertEqual(self.probes, [])                                # never ready yet: nothing probed
         # 3. exact cleanup by the broker's own reap/report progress; ONLY the outer budget returns
         c1.sendall(b"release\n")
@@ -6245,7 +6267,9 @@ class SingleBrokerCollectorLifetimes(SharedAdmissionOnStreamIntake):
         self.assertFalse(self.qz(b))
         self.assertFalse(self.lifetime_ready(adm, b, ev))
         self.assertFalse(self.transition(adm, b, ev, col2))
-        attached(col1)
+        # exactly the pending relay registration of the actual pending socket, nothing else beyond the baseline
+        (pconn,) = list(b.pending)
+        attached(col1, [(pconn, pconn.fileno(), selectors.EVENT_READ, "pending", None)])
         rc.close()
         self.assertTrue(self.pumpb([b], lambda: len(b.pending) == 0 and len(b._pst) == 0 and self.lifetime_ready(adm, b, ev)),
                         "pending relay work was not resolved")
