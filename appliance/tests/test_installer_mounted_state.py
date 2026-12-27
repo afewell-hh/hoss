@@ -220,6 +220,54 @@ class MountedState(unittest.TestCase):
         self.assertEqual(sorted(self.leftovers()), ["hoss-jumpbox-image.tar", "prior.tar"])
         self.assertEqual(open(p, "rb").read(), b"prior-bytes")
 
+    # --- retained images directory descriptor (SECURITY 5066858909, first slice). Audit/home and leaf-entry ownership stay OPEN. ---------
+    def swap_images(self):
+        """Shell snippet: move the validated images dir aside and put a replacement with an unrelated file in its place."""
+        im = os.path.join(self.mnt, "k3s/agent/images")
+        return f'mv "{im}" "{im}.orig" && mkdir "{im}" && echo unrelated > "{im}/unrelated"\n'
+
+    def test_replacement_after_publication_is_refused_and_rollback_cleans_the_original(self):
+        im = os.path.join(self.mnt, "k3s/agent/images")
+        self.shim("mkfs.ext4", f'#!/bin/bash\n{self.swap_images()}exit 1\n')   # runs after publication, before the initial rollback
+        r = self.run_fn()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(sorted(os.listdir(im)), ["unrelated"])                  # replacement holds nothing of ours, unrelated kept
+        self.assertEqual(open(os.path.join(im, "unrelated")).read(), "unrelated\n")
+        self.assertEqual(os.listdir(im + ".orig"), [])                           # published archive removed from the ORIGINAL directory
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "jumpbox-home")))
+
+    def test_replacement_before_publication_never_stages_into_the_detached_directory(self):
+        im = os.path.join(self.mnt, "k3s/agent/images")
+        real = shutil.which("cp")
+        self.shim("cp", f'#!/bin/bash\n{real} "$@" || exit 1\n{self.swap_images()}')   # swap after the copy, before publication
+        r = self.run_fn()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("replaced or moved", r.stderr)
+        self.assertEqual(os.listdir(im), ["unrelated"])
+        self.assertEqual(os.listdir(im + ".orig"), [])                           # temp removed from the original, nothing published
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
+
+    def test_success_is_unchanged_and_leaks_no_descriptor(self):
+        r = self.run_script('n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
+                            'n2=$(ls /proc/$$/fd | wc -l)\necho "rc=$rc"; echo "fds=$n1/$n2"; echo "ifd=[$PPS_IFD]"\n')
+        self.assertEqual(self.lineval(r.stdout, "rc"), "0", r.stdout + r.stderr)
+        n1, n2 = self.lineval(r.stdout, "fds").split("/")
+        self.assertEqual(n1, n2)
+        self.assertEqual(self.lineval(r.stdout, "ifd"), "[]")
+        self.assertEqual(open(os.path.join(self.mnt, "k3s/agent/images/hoss-jumpbox-image.tar"), "rb").read(), open(self.arc, "rb").read())
+
+    def test_refusal_and_terminal_75_close_the_descriptor(self):
+        real = shutil.which("rm")
+        self.shim("mkfs.ext4", "#!/bin/bash\nexit 1\n")
+        self.shim("rm", f'#!/bin/bash\nfor a; do case "$a" in */audit) exit 1;; esac; done\nexec {real} "$@"\n')
+        r = self.run_script('n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
+                            'n2=$(ls /proc/$$/fd | wc -l)\necho "rc=$rc"; echo "fds=$n1/$n2"\n')
+        self.assertEqual(self.lineval(r.stdout, "rc"), "75", r.stdout + r.stderr)
+        n1, n2 = self.lineval(r.stdout, "fds").split("/")
+        self.assertEqual(n1, n2)
+        self.assertIn("audit='audit'", r.stderr)                                 # retained diagnostics by basename
+
     def test_ambiguous_mount_source_refused(self):
         self.shim("findmnt", "#!/bin/bash\nprintf '/dev/vda10\\n/dev/vdb1\\n'\n")
         p = self.prior()

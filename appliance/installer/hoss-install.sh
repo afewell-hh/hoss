@@ -588,34 +588,55 @@ pps_fdmnt() {
 }
 # Child chain check: plain dir, same st_dev, SAME mnt_id as the open verified root, and mountpoint(1) ALSO returns 32 (the measured
 # status for a non-mountpoint here). 0 = a mount (refused), 1 = ERROR (refused), anything else refused. No fallback.
-pps_child() {   # MNT DIR ROOT_MNT_ID MDEV
-  local mnt=$1 d=$2 rmid=$3 mdev=$4 cfd mprc rel=${2#"$1"/}
+pps_child() {   # MNT DIR ROOT_MNT_ID MDEV [keep]
+  # keep=keep: on success the descriptor of DIR stays open in PPS_IFD (the caller owns closing it); on any failure it is closed here.
+  local mnt=$1 d=$2 rmid=$3 mdev=$4 keep=${5:-} cfd mprc rel=${2#"$1"/}
   { [ -d "$d" ] && [ ! -L "$d" ]; } || { pps_msg "required directory missing or not plain: $rel"; return 1; }
   [ "$(stat -c %d -- "$d")" = "$mdev" ] || { pps_msg "nested mount or redirect at $rel"; return 1; }
   exec {cfd}<"$d" || { pps_msg "cannot open $rel"; return 1; }
   if ! pps_fdmnt "$cfd"; then exec {cfd}<&-; pps_msg "mount identity of $rel unavailable or ambiguous"; return 1; fi
-  exec {cfd}<&-
-  [ "$PPS_MID" = "$rmid" ] || { pps_msg "different mount at $rel"; return 1; }
+  if [ "$PPS_MID" != "$rmid" ]; then exec {cfd}<&-; pps_msg "different mount at $rel"; return 1; fi
   mprc=0; mountpoint -q -- "$d" || mprc=$?
   case $mprc in
     32) ;;
-    0) pps_msg "nested mount at $rel"; return 1;;
-    *) pps_msg "cannot determine mount status of $rel (status $mprc)"; return 1;;
+    0) exec {cfd}<&-; pps_msg "nested mount at $rel"; return 1;;
+    *) exec {cfd}<&-; pps_msg "cannot determine mount status of $rel (status $mprc)"; return 1;;
   esac
+  if [ "$keep" = keep ]; then PPS_IFD=$cfd; else exec {cfd}<&-; fi
 }
-pps_chain() {   # MNT MDEV : descriptors are scoped to this function and always closed
-  local mnt=$1 mdev=$2 rfd rmid t d=$1 rc=0
+# The validated images directory is retained as an OPEN descriptor (PPS_IFD) for every archive operation and the initial rollback; all
+# of them go through PPS_IDIR=/proc/<this shell>/fd/<n> (the open directory itself, not a pathname that could be re-pointed).
+# PPS_IID is its dev:ino. Identity not establishable => refuse. Caller (pps_run / the public wrapper) closes it with pps_close_ifd.
+PPS_IFD=""; PPS_IDIR=""; PPS_IID=""
+pps_close_ifd() { if [ -n "$PPS_IFD" ]; then exec {PPS_IFD}<&-; fi; PPS_IFD=""; PPS_IDIR=""; PPS_IID=""; return 0; }
+# The images pathname must STILL name the retained directory (not replaced/renamed away). A second pathname check alone is never relied
+# on: operations already go through the descriptor; this only refuses to report success for a directory that is no longer in place.
+pps_dirsame() {   # IMAGES_PATH
+  local a b
+  a=$(stat -L -c '%d:%i' -- "$PPS_IDIR") && b=$(stat -c '%d:%i' -- "$1") && [ -n "$a" ] && [ "$a" = "$PPS_IID" ] && [ "$a" = "$b" ] \
+    && [ ! -L "$1" ] || { pps_msg "images directory was replaced or moved after validation"; return 1; }
+}
+pps_chain() {   # MNT MDEV : the root descriptor is scoped to this function; the images descriptor is kept (PPS_IFD) only on success
+  local mnt=$1 mdev=$2 rfd rmid t d=$1 rc=0 keep
   exec {rfd}<"$mnt" || { pps_msg "cannot open the mount root"; return 1; }
   if pps_fdmnt "$rfd"; then
     rmid=$PPS_MID
     for t in k3s agent images; do
-      d=$d/$t
-      pps_child "$mnt" "$d" "$rmid" "$mdev" || { rc=1; break; }
+      d=$d/$t; keep=""; [ "$t" != images ] || keep=keep
+      pps_child "$mnt" "$d" "$rmid" "$mdev" "$keep" || { rc=1; break; }
     done
   else
     pps_msg "mount identity of the root unavailable or ambiguous"; rc=1
   fi
   exec {rfd}<&-
+  if [ "$rc" -eq 0 ]; then
+    PPS_IDIR=/proc/$$/fd/$PPS_IFD
+    PPS_IID=$(stat -L -c '%d:%i' -- "$PPS_IDIR") || { pps_close_ifd; pps_msg "cannot establish the images directory identity"; return 1; }
+    if [ "${PPS_IID%%:*}" != "$mdev" ]; then pps_close_ifd; pps_msg "images directory is on a different filesystem"; return 1; fi
+    pps_dirsame "$d" || { pps_close_ifd; return 1; }
+  else
+    pps_close_ifd
+  fi
   return $rc
 }
 pps_run() {
@@ -639,7 +660,7 @@ pps_run() {
   mdev=$(stat -c %d -- "$mnt") || { pps_msg "cannot stat the mount"; return 1; }
   # 2. the existing image directory chain: plain directories on the SAME filesystem (a nested mount or symlink would redirect the bytes)
   pps_chain "$mnt" "$mdev" || return 1
-  images=$mnt/k3s/agent/images; final=$images/hoss-jumpbox-image.tar
+  images=$mnt/k3s/agent/images; final=$PPS_IDIR/hoss-jumpbox-image.tar   # archive operations go through the retained descriptor
   # 3. the source archive and nothing pre-existing at any output
   { [ -f "$arc" ] && [ ! -L "$arc" ] && [ -s "$arc" ]; } || { pps_msg "composed archive missing or not a regular file"; return 1; }
   [ "$(sha256sum -- "$arc" | cut -d' ' -f1)" = "$dig" ] || { pps_msg "archive does not match the trusted digest"; return 1; }
@@ -648,15 +669,18 @@ pps_run() {
   done
   # 4. image archive: private temp beside the target, verified, then published with an exact-target no-clobber hard link.
   #    GNU ln -T treats the destination as the file name itself, never as a directory to link into.
-  PPS_TMP=$(mktemp "$images/.hoss-jbimg.XXXXXX") || { PPS_TMP=""; pps_msg "cannot create a private temporary archive"; return 1; }
+  pps_dirsame "$images" || return 1
+  PPS_TMP=$(mktemp "$PPS_IDIR/.hoss-jbimg.XXXXXX") || { PPS_TMP=""; pps_msg "cannot create a private temporary archive"; return 1; }
   { cp -- "$arc" "$PPS_TMP" && chmod 0600 "$PPS_TMP" && sync; } || { pps_msg "cannot copy the archive"; return 1; }
   { cmp -s -- "$arc" "$PPS_TMP" && [ "$(sha256sum -- "$PPS_TMP" | cut -d' ' -f1)" = "$dig" ]; } \
     || { pps_msg "copied archive does not match the trusted digest"; return 1; }
+  pps_dirsame "$images" || return 1   # never publish into a directory that is no longer the validated one
   ln -T -- "$PPS_TMP" "$final" || { pps_msg "cannot publish the archive (output appeared)"; return 1; }
   PPS_TAR=$final
   rm -f -- "$PPS_TMP" || { pps_msg "cannot remove the temporary archive"; return 1; }
   PPS_TMP=""
   [ "$(sha256sum -- "$final" | cut -d' ' -f1)" = "$dig" ] || { pps_msg "installed archive does not match the trusted digest"; return 1; }
+  pps_dirsame "$images" || return 1   # success is not reported for a directory replaced meanwhile (rollback goes through the descriptor)
   # 5. private audit directory (mkdir fails if anything exists; created by this call, so owned)
   mkdir -m 0700 -- "$mnt/audit" || { pps_msg "cannot create the audit directory"; return 1; }
   PPS_AUDIT=$mnt/audit
@@ -689,13 +713,17 @@ prepare_mounted_state_for_rehearsal() {
   fi
   pps_run "$@" || rc=$?
   if [ "$rc" -ne 0 ]; then
+    # the initial rollback runs while the retained images descriptor is still open (the temp/archive are removed from the ORIGINAL dir)
     if ! pps_cleanup; then
       PPS_STOPPED=1
+      pps_close_ifd   # later calls refuse before any filesystem access; the saved paths are only ever printed by basename
       pps_msg "ROLLBACK INCOMPLETE: failed preparation left owned entries (tmp='${PPS_TMP##*/}' archive='${PPS_TAR##*/}' audit='${PPS_AUDIT##*/}' home='${PPS_HOME##*/}')" || :
       return "$PPS_INCOMPLETE"
     fi
+    pps_close_ifd
     return "$rc"
   fi
+  pps_close_ifd
   PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""
   return 0
 }
