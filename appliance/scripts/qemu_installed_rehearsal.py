@@ -172,7 +172,16 @@ rh_cleanup() {
   rm -rf -- "$STAGE" "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/config.ign.new" "$WORK/state-mount.sh" "$WORK/scrub.sh" \
     "$WORK/pi-layout" "$WORK/pi-fragment.json" "$WORK/pi-home.sh"
 }
-trap 'r=$?; rh_cleanup || CLEAN_BAD=1; if [ "$r" -eq 0 ] && [ "$CLEAN_BAD" -ne 0 ]; then r=1; fi; printf "HOSS-RH[%s]: END rc=%s\n" "$N" "$r"; sync; poweroff -f' EXIT
+# EXIT handler: a function (not an inline trap string) so the status variable is a plain local; `$?` is read first, before anything else runs.
+rh_exit() {
+  local r=$?
+  rh_cleanup || CLEAN_BAD=1
+  if [ "$r" -eq 0 ] && [ "$CLEAN_BAD" -ne 0 ]; then r=1; fi
+  printf 'HOSS-RH[%s]: END rc=%s\n' "$N" "$r"
+  sync
+  poweroff -f
+}
+trap rh_exit EXIT
 
 for t in jq tar find stat mktemp mv cp sgdisk mkfs.ext4 blkid lsblk blockdev wipefs flock udevadm mount umount partprobe fallocate sha256sum cmp \
          sync mountpoint findmnt df du awk basename dirname head tail cut tr sort readlink wc flatcar-install; do
@@ -184,12 +193,14 @@ ok TOOLS
 rh_trust_gate() {   # TRUST_FILE
   local t=$1
   { [ -f "$t" ] && [ ! -L "$t" ] && [ -s "$t" ]; } || fail "trust anchor missing or not a regular file"
-  jq -e --argjson want "$RH_WANT" --arg layout "$RH_LAYOUT" '
+  # --slurp: the file must hold EXACTLY ONE JSON document (a second document, even a valid one, or an empty file refuses).
+  jq -e -s --argjson want "$RH_WANT" --arg layout "$RH_LAYOUT" '
+    length==1 and (.[0] |
     type=="object" and (keys==["artifacts","params","schema"]) and .schema=="hossfab.hoss.dev/trust/v1"
     and (.params|type=="object") and (.params|keys==["hostname_default","jumpbox_layout","state_min_gib","state_partition_label"])
     and .params.jumpbox_layout==$layout
     and (.artifacts|type=="array") and ([.artifacts[]|[.name,.path_in_iso]]==$want)
-    and all(.artifacts[]; (keys==["name","path_in_iso","sha256"]) and (.sha256|type=="string" and test("^[0-9a-f]{64}$")))' "$t" >/dev/null 2>&1 \
+    and all(.artifacts[]; (keys==["name","path_in_iso","sha256"]) and (.sha256|type=="string" and test("^[0-9a-f]{64}$"))))' "$t" >/dev/null 2>&1 \
     || fail "trust anchor is not exactly the internal per-identity layout with the four pinned artifacts"
 }
 rh_trust_gate "$TRUST"   # gate-trust
@@ -207,7 +218,7 @@ rh_target_gate() {
   [ "$(blockdev --getro "$m")" = 1 ] || fail "media disk is not read-only"
   wf=$(wipefs -n "$d" 2>/dev/null) || fail "wipefs probe of the test target failed"
   [ -z "$wf" ] || fail "test target already carries a signature"
-  [ "$(lsblk -nr -o NAME "$d" | wc -l)" = 1 ] || fail "test target already has partitions"
+  [ "$(lsblk -nr -o NAME "$d" | wc -l)" -eq 1 ] || fail "test target already has partitions"
   ! grep -q "^$d" /proc/mounts || fail "test target is mounted"
   cmp -s -n 1048576 "$d" /dev/zero || fail "test target is not fresh (non-zero head)"
   c=0

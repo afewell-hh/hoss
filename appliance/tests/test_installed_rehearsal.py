@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -33,9 +34,62 @@ def script(with_slices=True):
 
 
 def fn_text(s, name):
-    m = re.search(r"^%s\(\) \{\n.*?\n\}\n" % re.escape(name), s, re.S | re.M)
+    # the opening line may carry an inline comment (e.g. `rh_trust_gate() {   # TRUST_FILE`)
+    m = re.search(r"^%s\(\) \{[^\n]*\n.*?\n\}\n" % re.escape(name), s, re.S | re.M)
     assert m, name
     return m.group(0)
+
+
+def _gnu_stat():
+    try:
+        r = subprocess.run(["stat", "-c", "%a %s %u", "/"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and len(r.stdout.split()) == 3
+
+
+HAVE_GNU_STAT = _gnu_stat()
+
+
+def strip_shell(text):
+    """Remove shell comments and the CONTENT of single-quoted strings (replaced by Q) so only live shell text remains.
+    Raises on an unterminated single quote so a parsing mistake fails loudly instead of hiding text."""
+    out, i, n, q = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if q:
+            if c == "'":
+                q = False
+                out.append("'")
+            else:
+                out.append("\n" if c == "\n" else "Q")
+        elif c == "'":
+            q = True
+            out.append("'")
+        elif c == "#" and (i == 0 or text[i - 1] in " \t\n;"):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        else:
+            out.append(c)
+        i += 1
+    if q:
+        raise ValueError("unterminated single quote")
+    return "".join(out)
+
+
+FORBIDDEN_CMDS = {"sshd", "ssh", "scp", "systemctl", "kubectl", "nc", "ncat", "socat", "curl", "wget", "reboot", "shutdown", "telinit",
+                  "hoss-topology", "hoss-jumpbox", "useradd", "adduser"}
+FORBIDDEN_WORDS = ("slots", "listen", "authorized_keys", "operators", "topology", "reconcile")
+_CMD_POS = re.compile(r"(?:^|[;&|({]|\$\(|\bthen\b|\bdo\b|\belse\b|!)[ \t]*([^\s;&|(){}\"'`]+)", re.M)
+
+
+def forbidden_in(text):
+    """Forbidden commands (checked at real command positions, by exact basename) and forbidden words in the live shell text."""
+    live = strip_shell(text)
+    found = [os.path.basename(m.group(1)) for m in _CMD_POS.finditer(live) if os.path.basename(m.group(1)) in FORBIDDEN_CMDS]
+    found += [w for w in FORBIDDEN_WORDS if w in live]
+    return found
 
 
 def bash(text, env=None, timeout=60):
@@ -57,7 +111,7 @@ class Slices(unittest.TestCase):
 
     def test_every_boundary_missing_or_duplicated_is_drift(self):
         bounds = ["SJB_NAMES=(", "\nstage_per_identity_layout() {\n", "\nemit_home_script() {\n", "\nrender_node_config() {\n", "PIC_AUDIT_POLICY=",
-                  "\ncompose_per_identity_node_config() {\n", 'PPS_TMP=""; PPS_TAR=""', "\nprepare_mounted_state_for_rehearsal() {\n",
+                  "\ncompose_per_identity_node_config() {\n", 'PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""; PPS_MID=""', "\nprepare_mounted_state_for_rehearsal() {\n",
                   "STATE_GUID=$(cat /proc/sys/kernel/random/uuid)", "\nSCRUB_SRC=", "\nKEYS_JSON=$(printf", 'say "verifying payload digests',
                   "\n# ---- 2. seed:", "# ---- 3. parse the verified bytes", "\n# ---- 4. target disk", 'say "installing Flatcar image to $DISK"',
                   "\nJB_HOME_UNIT=$'", "\nJB_HOME_DROPIN_SRC='"]
@@ -65,7 +119,7 @@ class Slices(unittest.TestCase):
             with self.subTest(marker=b[:40], kind="missing"):
                 self.assertEqual(INSTALLER_TEXT.count(b), 1)
                 with self.assertRaises(R.DriftError):
-                    R.build_slices(INSTALLER_TEXT.replace(b, b[:1] + "#" + b[1:] if len(b) > 1 else "#", 1))
+                    R.build_slices(INSTALLER_TEXT.replace(b, "", 1))    # the literal marker is removed (count becomes 0)
             with self.subTest(marker=b[:40], kind="duplicated"):
                 with self.assertRaises(R.DriftError):
                     R.build_slices(INSTALLER_TEXT + "\n" + b.strip("\n") + "\n")
@@ -135,11 +189,19 @@ class GeneratedScript(unittest.TestCase):
 
     def test_glue_has_no_activation_ssh_listener_slots_or_identities(self):
         glue = script(with_slices=False)
-        for bad in ("sshd", "ssh ", "systemctl", "kubectl", "topology", "reconcile", "slots", "listen", "hoss-jumpbox ", "authorized_keys",
-                    "nc ", "curl", "reboot", " add ", "operators"):
-            self.assertNotIn(bad, glue, bad)
+        self.assertEqual(forbidden_in(glue), [])
+        # negative controls: the detector really sees injected commands/words, and ignores `nc` inside `sync` and words in comments
+        for inj in ("nc -l 1", "x && ssh host id", "ok; systemctl start sshd", "y=$(curl http://x)", "  /usr/bin/kubectl get nodes",
+                    "if true; then reboot; fi", "echo hi | ncat h 1"):
+            with self.subTest(inj=inj):
+                self.assertTrue(forbidden_in(glue + "\n" + inj + "\n"), inj)
+        self.assertTrue(forbidden_in(glue + "\nmkdir /x/slots\n"))
+        self.assertEqual(forbidden_in("sync\n# operators ssh nc reboot\necho 'ssh nc reboot'\nfoo # curl\n"), [])
         self.assertNotIn("rm -rf \"$WORK\"", glue)      # never recursive removal over the mount point's parent
         self.assertIn("poweroff -f", glue)               # the guest powers off; it never reboots into the installed OS
+        trap = [l for l in glue.splitlines() if l.startswith("trap ")]
+        self.assertEqual(trap, ["trap rh_exit EXIT"])
+        self.assertNotIn("reboot", fn_text(glue, "rh_exit"))
 
     def test_trust_gate_is_internal_layout_only_and_derived_from_the_builder(self):
         s = script()
@@ -214,6 +276,21 @@ class TrustGate(unittest.TestCase):
             with self.subTest(label):
                 self.refused(self.mut(f))
 
+    def test_exactly_one_document_required(self):
+        good = json.dumps(self.good)
+        raw_made = R.make_trust(SHAS).decode()
+        self.gate(None, raw=raw_made)                         # success controls: the builder's own bytes and pretty-printed JSON pass
+        for ok_raw in (raw_made, json.dumps(self.good, indent=2) + "\n\n", "\n" + good):
+            r = self.gate(None, raw=ok_raw)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("GATE_OK", r.stdout)
+        for label, raw in (("two valid documents", good + "\n" + good), ("two valid, same line", good + good),
+                           ("empty object then valid", "{}\n" + good), ("valid then empty object", good + "\n{}"),
+                           ("valid then scalar", good + "\n1"), ("valid then garbage", good + "\nnot json"),
+                           ("valid then different valid", good + "\n" + json.dumps(self.mut(lambda d: d["params"].update(state_min_gib=9))))):
+            with self.subTest(label):
+                self.refused(None, raw=raw)
+
     def test_malformed_missing_trust_refused(self):
         self.refused(None, raw="not json")
         self.refused(None, raw="[]")
@@ -276,7 +353,15 @@ sgdisk() {{ echo sgdisk >>"$LOGW"; }}; mkfs.ext4() {{ echo mkfs >>"$LOGW"; }}; f
         self.assertIn("(STATE_MIN_GIB + 8) * 1073741824", self.fnt)
 
 
-@unittest.skipUnless(HAVE_BASH and HAVE_JQ and shutil.which("tar") and shutil.which("find"), "bash, jq, tar, find required")
+class Platform(unittest.TestCase):
+    def test_gnu_stat_available_on_linux(self):
+        # the production composition uses GNU `stat -c` unchanged; on Linux the real composition tests below must RUN, never skip
+        if sys.platform.startswith("linux"):
+            self.assertTrue(HAVE_GNU_STAT)
+
+
+@unittest.skipUnless(HAVE_BASH and HAVE_JQ and HAVE_GNU_STAT and shutil.which("tar") and shutil.which("find"),
+                     "bash, jq, GNU stat, tar, find required (runs on Linux)")
 class ComposeHelper(unittest.TestCase):
     """The REAL composition helper slices: a refusal aborts before the (shimmed) flatcar-install is ever reached."""
 
