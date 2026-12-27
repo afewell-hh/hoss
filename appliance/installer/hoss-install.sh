@@ -697,6 +697,9 @@ pps_run() {
   read -r blocks bsz < <(stat -c '%b %B' -- "$PPS_HOME/home.img") || { pps_msg "cannot stat the home filesystem"; return 1; }
   [ $((blocks * bsz)) -ge $((mib * 1048576)) ] || { pps_msg "home filesystem is not fully allocated after formatting"; return 1; }
   { printf '%s\n' $((mib * 1048576)) > "$PPS_HOME/size-bytes" && sync; } || { pps_msg "cannot record the home filesystem size"; return 1; }
+  # final handoff observation (after the last home sync, before ownership is discarded): the retained directory must still be the one
+  # at its expected location. Observation only: it does not bind ancestors or exclude concurrent changes.
+  pps_dirsame "$images" || return 1
   return 0
 }
 # Returns 0 on success; on any refusal removes exactly this call's owned entries and returns non-zero (never exits, never calls the

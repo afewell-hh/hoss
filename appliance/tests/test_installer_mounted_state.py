@@ -237,6 +237,31 @@ class MountedState(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
         self.assertFalse(os.path.exists(os.path.join(self.mnt, "jumpbox-home")))
 
+    def test_replacement_during_successful_home_work_is_refused_at_final_handoff(self):
+        """Real mkfs.ext4 succeeds; images is moved aside during the LAST home sync (after size-bytes is recorded). Only the final
+        handoff observation can catch it. Final observation only: ancestors / concurrent changes are not claimed."""
+        im = os.path.join(self.mnt, "k3s/agent/images")
+        flag = os.path.join(self.t, "swapped")
+        realsync = shutil.which("sync")
+        self.shim("sync", f'#!/bin/bash\nif [ -e "{self.mnt}/jumpbox-home/size-bytes" ] && [ ! -e "{flag}" ]; then : > "{flag}"\n'
+                          f'{self.swap_images()}fi\nexec {realsync} "$@"\n')
+        r = self.run_script('n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
+                            'n2=$(ls /proc/$$/fd | wc -l)\necho "rc=$rc"; echo "fds=$n1/$n2"; echo "ifd=[$PPS_IFD]"\n'
+                            'echo "pending=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n')
+        self.assertTrue(os.path.exists(flag), "late swap point was not reached: " + r.stdout + r.stderr)
+        self.assertEqual(self.lineval(r.stdout, "rc"), "1", r.stdout + r.stderr)   # refusal, not 75 and not success
+        self.assertIn("images directory was replaced or moved", r.stderr)
+        self.assertNotIn("cannot", r.stderr)                                      # refused on identity, not on a home-step failure
+        n1, n2 = self.lineval(r.stdout, "fds").split("/")
+        self.assertEqual(n1, n2)                                                   # no leaked descriptor
+        self.assertEqual(self.lineval(r.stdout, "ifd"), "[]")
+        self.assertEqual(self.lineval(r.stdout, "pending"), "[|||]")
+        self.assertEqual(os.listdir(im), ["unrelated"])                            # replacement and its contents untouched
+        self.assertEqual(open(os.path.join(im, "unrelated")).read(), "unrelated\n")
+        self.assertEqual(os.listdir(im + ".orig"), [])                             # original archive removed via the descriptor
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "jumpbox-home")))
+
     def test_replacement_before_publication_never_stages_into_the_detached_directory(self):
         im = os.path.join(self.mnt, "k3s/agent/images")
         real = shutil.which("cp")
