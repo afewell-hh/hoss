@@ -83,6 +83,17 @@ None. This PR requests no branch-protection, ruleset, secret or workflow changes
 
 "Done" is never an agent success message; merge comes before Done. Tracking record per story: `state | PR # | head SHA | checks | Codex status (pending/completed on head/old head) | open findings | blocker`. Any push resets Codex status to pending.
 
+### 4.1 Current checkpoint on the owning story
+
+Keep one lead-maintained checkpoint at the top of the owning story (or a single linked comment) so a fresh agent can find the current proof, the unresolved condition and the next authorized decision without replaying a long PR thread. It reuses the tracking record above and links existing PR evidence; it is not a second report or a new gate. Update it when the decision changes, not on every run. The epic only lists dependencies and links to the story. A bot reply, extra tests or a new head alone does not advance acceptance.
+
+Fields: operator result; last accepted proof and its limit; current revision and unresolved blocker; one owner and one bounded next decision with a falsifier; attempts left and stop rule.
+
+- **Each next assignment names what changes the acceptance decision.** After two attempts that do not advance the same condition, the lead checks a different explanation with a separate reader before more of the same. No unchanged replays. Offer a smaller independently useful slice or a specific escalation. There is no automatic permission to retry; time estimates prompt a check, never override a deadline, hard cap or hold.
+- **Roles (no mandatory extra agents or forms):** lead (owns the checkpoint, accepts evidence, merges); writer (implements the bounded change); independent reader (checks the checkpoint against the story and PR from scratch); evidence verifier (confirms actual current-head CODE and SECURITY receipts, findings, ordinary checks and runtime evidence separately). Evidence for a changed condition stays separate from earlier accepted evidence; accepted milestones and holds are preserved.
+
+**Historical example · 27 Dec 2026 UTC · no assignment.** [#82](https://github.com/afewell-hh/hoss/issues/82#issuecomment-7930132096) established installer acceptance only. In the [#83 private experiment at 2117cff](https://github.com/afewell-hh/hoss/issues/78#issuecomment-8113966404), two sequential SSH clients succeeded with one collector change. Both workers exited 255. That result proves neither clean release on the original collector nor operator access on an installed offline appliance after reboot. The HOSS lead checks the live #98 revision, CI, findings and prior decisions before any separate decision. Would the result hold without changing collectors? If the evidence depends on that change, leave the question open and examine another explanation or escalate. Zero retries are granted here. All holds remain, including #84 shared integration pending accepted #83 offline and two-instance evidence and merge.
+
 ## 5. Ticket / dispatch template
 
 Every new ticket or `@claude` dispatch includes: epic (#78) and dependencies; bounded deliverable and owned files; appropriate commands and acceptance evidence; Claude dedicated branch and linked PR; current-head Codex review; fixes; lead CI/evidence acceptance; merge before Done; cloud test-runner creation flags, scheduling verification and cleanup evidence when cloud runners are used (§5.1); and the single-account constraint (§0) with the one-node Flatcar/k3s and legacy-preservation context. The same list is in [AGENTS.md](../../AGENTS.md).

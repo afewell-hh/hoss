@@ -16,6 +16,8 @@ Context: work is tracked under epic #78 (one-node Flatcar/k3s). Legacy releases,
 10. Before pushing: `make review-kit` where applicable and `shellcheck` on shell you changed.
 11. **Disposable GCP test-runner lifecycle (owner rule, #89).** Create a runner only just before it is needed, never speculatively; keep no standby resources. EVERY VM creation passes explicit `--max-run-duration=8h --instance-termination-action=STOP` and the scheduling is verified after creation (e.g. `gcloud compute instances describe` shows the max run duration and termination action). Proactively STOP the VM as soon as active work ends. DELETE the VM, its disks and any task-created temporary network, firewall rule and IP resources once the task no longer needs them. The 8h timer is only a safety net, never the normal cleanup. Cloud resources are created only by the lead/owner or a human-run session, never from GitHub Actions, and Actions/agents never receive cloud credentials. Record cleanup evidence (see ticket template).
 
+12. **Current checkpoint.** Find the current proof, unresolved condition and next authorized decision in the lead-maintained checkpoint on the owning story ([delivery-control §4.1](docs/process/delivery-control.md)). Each assignment names what changes the acceptance decision; no unchanged replays; a new head, bot reply or extra tests alone do not advance acceptance.
+
 ## Ticket / dispatch template (every new ticket or `@claude` dispatch must include)
 - Epic (#78) and dependencies
 - Bounded deliverable and owned files
