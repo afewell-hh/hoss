@@ -200,14 +200,62 @@ topo_apply_service() {   # name uid gen
   rc=$?; rm -f "$t" "$s"; return $rc
 }
 
+# Extract ONE document of the given kind (Pod) from the canonical backend template, with identity checks.
+topo_render_doc() {   # kind name uid gen > document
+  local t rc
+  t=$(mktemp) || return 1
+  render "$2" "$3" "$4" > "$t" && [ -s "$t" ] \
+    && awk -v k="kind: $1" '/^---[ \t]*$/ {if (f) printf "%s", b; b = ""; f = 0; next} {b = b $0 "\n"; if ($0 == k) f = 1} END {if (f) printf "%s", b}' "$t" \
+    | { out=$(cat) && [ -n "$out" ] && grep -q "^  name: hjb-$2-$3\$" <<<"$out" && printf '%s\n' "$out"; }
+  rc=$?; rm -f "$t"; return $rc
+}
+
+# Replace ONE terminal (Failed/Succeeded, e.g. evicted) bare backend Pod: API-enforced UID-precondition delete (no force, no grace override),
+# bounded verified absence of THAT object, then create-only restore of the canonical Pod from existing state. PV/PVC/home data, the
+# credential Secret and every other identity's objects are never touched. A replacement (different UID) or any query/delete/verify failure
+# fails closed and leaves whatever is there untouched.
+topo_recover_terminal_pod() {   # name uid gen pod_name pod_uid
+  local n=$1 uid=$2 gen=$3 pn=$4 pu=$5 body doc i cur rc=0
+  [[ $pu =~ ^[0-9a-f-]{8,64}$ ]] && [ "$pn" = "hjb-$n-$uid" ] || { tlog "invalid recorded Pod name/UID; refusing recovery"; return 1; }
+  doc=$(mktemp) || return 1
+  topo_render_doc Pod "$n" "$uid" "$gen" > "$doc" && [ -s "$doc" ] || { rm -f "$doc"; tlog "cannot render canonical backend Pod for $n"; return 1; }
+  body=$(mktemp) || { rm -f "$doc"; return 1; }
+  printf '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"%s"}}\n' "$pu" > "$body" || { rm -f "$doc" "$body"; return 1; }
+  kc delete --raw "/api/v1/namespaces/$NSB/pods/$pn" -f "$body" >/dev/null 2>&1 || rc=1
+  rm -f "$body"
+  cur=""
+  for ((i = 0; i < WAIT; i++)); do
+    cur=$(kc get pod "$pn" -n "$NSB" --ignore-not-found -o 'jsonpath={.metadata.uid}') || { rm -f "$doc"; tlog "cannot verify terminal Pod $pn absent"; return 1; }
+    [ -z "$cur" ] && break
+    [ "$cur" = "$pu" ] || { rm -f "$doc"; tlog "Pod $pn was replaced by a different UID; left untouched"; return 1; }
+    sleep 1
+  done
+  if [ -n "$cur" ]; then rm -f "$doc"; tlog "terminal Pod $pn not verified gone within ${WAIT}s (delete rc=$rc); nothing restored"; return 1; fi
+  kc create -f "$doc" >/dev/null || { rm -f "$doc"; tlog "create-only restore of backend Pod for $n failed (possible replacement race); not retried unguarded"; return 1; }
+  rm -f "$doc"
+  tlog "terminal backend Pod for $n replaced"
+}
+
 # Start (idempotent) one identity's backend; refuse while ANY pod of that uid exists (old generation must be verified gone first).
 topo_apply_backend() {   # name
-  local n=$1 uid gen t out
+  local n=$1 uid gen t snap cnt=0 pn pu pg plu pa pph pdel
   uid=$(ident_field "$n" uid) && gen=$(ident_field "$n" gen) || return 1
-  out=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o name) || return 1
-  if [ -n "$out" ]; then
-    local cur; cur=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o jsonpath='{.items[0].metadata.labels.hoss\.dev/generation}') || return 1
-    [ "$cur" = "$gen" ] || { tlog "old-generation pod for uid $uid still present; refusing replacement"; return 1; }
+  # ONE coherent snapshot (name, object UID, labels, phase, deletionTimestamp) of every Pod carrying this identity's uid label.
+  snap=$(kc get pods -n "$NSB" -l "hoss.dev/uid=$uid" -o 'jsonpath={range .items[*]}{.metadata.name}|{.metadata.uid}|{.metadata.labels.hoss\.dev/generation}|{.metadata.labels.hoss\.dev/uid}|{.metadata.labels.app}|{.status.phase}|{.metadata.deletionTimestamp}{"\n"}{end}') || return 1
+  while IFS='|' read -r pn pu pg plu pa pph pdel; do
+    [ -n "$pn$pu$pg$plu$pa$pph$pdel" ] || continue
+    cnt=$((cnt+1))
+  done <<<"$snap"
+  if [ "$cnt" -gt 1 ]; then tlog "multiple backend pods for uid $uid; refusing"; return 1; fi
+  if [ "$cnt" -eq 1 ]; then
+    IFS='|' read -r pn pu pg plu pa pph pdel <<<"$snap"
+    [ "$pg" = "$gen" ] || { tlog "old-generation pod for uid $uid still present; refusing replacement"; return 1; }
+    { [ "$pn" = "hjb-$n-$uid" ] && [ "$plu" = "$uid" ] && [ "$pa" = hoss-backend ] && [[ $pu =~ ^[0-9a-f-]{8,64}$ ]]; } \
+      || { tlog "backend pod for uid $uid is not the canonical object for $n; refusing"; return 1; }
+    [ -z "$pdel" ] || { tlog "backend pod for $n is terminating; retry after it is gone"; return 1; }
+    case "$pph" in
+      Failed|Succeeded) topo_recover_terminal_pod "$n" "$uid" "$gen" "$pn" "$pu" || return 1;;
+    esac
     # Same generation: the Pod (and PV/PVC) are immutable and left alone, but the Service is reconciled from the canonical template.
     topo_apply_service "$n" "$uid" "$gen" || { tlog "backend Service reconcile failed for $n"; return 1; }
     return 0

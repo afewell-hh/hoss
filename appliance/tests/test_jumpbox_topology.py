@@ -135,9 +135,20 @@ FAKE = r'''#!/bin/bash
 [ "$1" = kubectl ] && shift
 S=$FAKE; echo "$*" >> "$S/calls"
 sel_ns() { :; }
+# every Pod object gets a unique server UID and a phase (Running unless a test rewrites <pod>.phase)
+mkpod_obj() { local c; c=$(cat "$S/objctr" 2>/dev/null || echo 0); c=$((c+1)); echo "$c" > "$S/objctr"; printf 'aaaaaaaa-%04x\n' "$c" > "$1.objuid"; echo Running > "$1.phase"; }
 verb=$1; shift
 case "$verb" in
-  create) echo "SECRET $5 $3"; exit 0;;   # create secret generic NAME -n NS ...
+  create)
+    if [ "$1" = -f ]; then   # create-only Pod (fails like AlreadyExists when the name is taken)
+      f=$2; nm=$(awk '/^metadata:/{m=1} m&&/^  name:/{print $2; exit}' "$f"); echo "CREATE $nm" >> "$S/pod_creates"
+      [ -e "$S/fail_create_pod" ] && exit 1
+      [ -e "$S/pods/hoss-backend/$nm" ] && exit 1
+      mkdir -p "$S/pods/hoss-backend"; touch "$S/pods/hoss-backend/$nm"
+      echo "$(grep -m1 'hoss.dev/uid:' "$f" | tr -d '" ' | cut -d: -f2) $(grep -m1 'hoss.dev/generation:' "$f" | tr -d '" ' | cut -d: -f2)" > "$S/pods/hoss-backend/$nm.meta"
+      mkpod_obj "$S/pods/hoss-backend/$nm"; exit 0
+    fi
+    echo "SECRET $5 $3"; exit 0;;   # create secret generic NAME -n NS ...
   label) cat "$3"; echo "LABELS ${*:4}"; exit 0;;
   apply)
     f=$2
@@ -160,10 +171,19 @@ case "$verb" in
       | while read -r ns nm; do
           mkdir -p "$S/pods/$ns"; touch "$S/pods/$ns/$nm"; echo "$nm" >> "$S/pod_applies"
           uid=$(grep -m1 'hoss.dev/uid:' "$f" | tr -d '" ' | cut -d: -f2); gen=$(grep -m1 'hoss.dev/generation:' "$f" | tr -d '" ' | cut -d: -f2)
-          echo "$uid $gen" > "$S/pods/$ns/$nm.meta"
+          echo "$uid $gen" > "$S/pods/$ns/$nm.meta"; mkpod_obj "$S/pods/$ns/$nm"
         done
     exit 0;;
   delete)
+    if [ "$1" = --raw ]; then   # API DeleteOptions with a UID precondition: pods only; 409 on mismatch; terminating pods linger when $S/linger_pod exists
+      uri=$2; body=$(cat "$4"); pn=${uri##*/}; echo "RAW $uri $body" >> "$S/raw_deletes"
+      [ -e "$S/fail_raw_delete" ] && exit 1
+      p="$S/pods/hoss-backend/$pn"; [ -e "$p" ] || exit 1
+      want=$(echo "$body" | grep -o '"uid":"[^"]*"' | cut -d'"' -f4)
+      [ "$want" = "$(cat "$p.objuid")" ] || exit 1
+      [ -e "$S/linger_pod" ] && exit 0
+      rm -f "$p" "$p".*; exit 0
+    fi
     kind=$1; shift; ns=""; name=""; sel=""
     while [ $# -gt 0 ]; do case "$1" in -n) ns=$2; shift;; -l) sel=$2; shift;; --ignore-not-found) ;; *) name=$1;; esac; shift; done
     [ -e "$S/fail_delete_$kind" ] && exit 1
@@ -180,11 +200,15 @@ case "$verb" in
     while [ $# -gt 0 ]; do case "$1" in -n) ns=$2; shift;; -l) sel=$2; shift;; -o) jp=$2; shift;; *) name=$1;; esac; shift; done
     case "$kind" in
       pods) [ -e "$S/fail_get" ] && exit 1
-            for p in "$S/pods/$ns"/*; do [ -e "$p" ] || continue; case "$p" in *.meta) continue;; esac
+            for p in "$S/pods/$ns"/*; do [ -e "$p" ] || continue; case "$p" in *.meta|*.objuid|*.phase|*.deleting) continue;; esac
               case "$sel" in hoss.dev/uid=*) [ -e "$p.meta" ] && [ "$(cut -d' ' -f1 "$p.meta")" = "${sel#*=}" ] || continue;; esac
-              case "$jp" in name) echo "pod/$(basename "$p")";; *) [ -e "$p.meta" ] && cut -d' ' -f2 "$p.meta";; esac; done; exit 0;;
+              case "$jp" in
+                name) echo "pod/$(basename "$p")";;
+                *range*) [ -e "$p.meta" ] && echo "$(basename "$p")|$(cat "$p.objuid")|$(cut -d' ' -f2 "$p.meta")|$(cut -d' ' -f1 "$p.meta")|hoss-backend|$(cat "$p.phase")|$(cat "$p.deleting" 2>/dev/null)";;
+                *) [ -e "$p.meta" ] && cut -d' ' -f2 "$p.meta";; esac; done; exit 0;;
       secrets) case "$jp" in *range*) for p in "$S/secrets/$ns"/*; do [ -e "$p" ] && echo "$(basename "$p")=$(cat "$p")"; done; exit 0;; esac; for p in "$S/secrets/$ns"/*; do [ -e "$p" ] && echo "secret/$(basename "$p")"; done; exit 0;;
-      pod) [ -e "$S/pods/$ns/$name" ] && [ ! -e "$S/notready" ] && echo true; exit 0;;
+      pod) case "$jp" in *metadata.uid*) [ -e "$S/fail_get_pod_uid" ] && exit 1; [ -e "$S/pods/$ns/$name" ] && cat "$S/pods/$ns/$name.objuid"; exit 0;; esac
+           [ -e "$S/pods/$ns/$name" ] && [ ! -e "$S/notready" ] && echo true; exit 0;;
       deployment) [ -e "$S/fail_get_deploy" ] && exit 1
                   [ -e "$S/deploy_replicas" ] || exit 0
                   case "$jp" in name) echo "deployment.apps/hoss-front";; *) cat "$S/deploy_replicas";; esac; exit 0;;
@@ -228,7 +252,7 @@ class Lifecycle(unittest.TestCase):
 
     def pods(self, ns="hoss-backend"):
         d = os.path.join(self.fake, "pods", ns)
-        return sorted(f for f in os.listdir(d) if not f.endswith(".meta")) if os.path.isdir(d) else []
+        return sorted(f for f in os.listdir(d) if not f.endswith((".meta", ".objuid", ".phase", ".deleting"))) if os.path.isdir(d) else []
 
     def routes(self):
         d = os.path.join(self.fake, "secrets", "hoss-front")
@@ -392,6 +416,128 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.lines("pod_applies"), p0)                               # still no Pod churn
         self.assertEqual(self.lines("bundle_attempts")[b0:], [])                      # still no new bundle publication
         self.assertEqual(self.routes(), ["front-bundle"])
+
+    # --- terminal (evicted) bare backend Pod recovery -----------------------------------------------------------------------------
+    def pod_file(self, name, ext):
+        return os.path.join(self.fake, "pods", "hoss-backend", f"{name}.{ext}")
+
+    def set_phase(self, name, phase):
+        open(self.pod_file(name, "phase"), "w").write(phase + "\n")
+
+    def objuid(self, name):
+        return open(self.pod_file(name, "objuid")).read().strip()
+
+    def test_terminal_pod_replaced_once_with_uid_precondition_and_followup_is_idempotent(self):
+        for phase in ("Failed", "Succeeded"):
+            with self.subTest(phase):
+                self.setUp()
+                self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+                old, bob_uid = self.objuid("hjb-alice-20001"), self.objuid("hjb-bob-20002")
+                self.set_phase("hjb-alice-20001", phase)
+                homes = os.path.join(self.state, "ident", "alice")
+                before_home = sorted(os.listdir(homes))
+                r = self.run_topo("topo_apply_all\n")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                raw = self.lines("raw_deletes")
+                self.assertEqual(len(raw), 1)
+                self.assertIn("/pods/hjb-alice-20001", raw[0])
+                self.assertIn('"preconditions":{"uid":"%s"}' % old, raw[0])
+                self.assertEqual(self.lines("pod_creates"), ["CREATE hjb-alice-20001"])   # create-only, no apply over a racing replacement
+                self.assertNotEqual(self.objuid("hjb-alice-20001"), old)
+                self.assertEqual(open(self.pod_file("hjb-alice-20001", "phase")).read().strip(), "Running")
+                self.assertEqual(self.objuid("hjb-bob-20002"), bob_uid)                    # healthy sibling untouched
+                self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])
+                self.assertEqual(self.lines("pod_applies"), ["hjb-alice-20001", "hjb-bob-20002"])   # no Pod apply after the initial creates
+                self.assertEqual(self.svc(), ["hjb-alice-20001", "hjb-bob-20002"])
+                self.assertEqual(self.routes(), ["front-bundle"])
+                self.assertEqual(sorted(os.listdir(homes)), before_home)                  # identity state / home slot name untouched
+                calls = "\n".join(self.lines("calls"))
+                self.assertNotIn("delete pv", calls); self.assertNotIn("delete pvc", calls)
+                self.assertFalse(os.path.exists(os.path.join(self.fake, "deleted_other")))
+                n_raw = len(self.lines("raw_deletes"))
+                self.assertEqual(self.run_topo("topo_apply_all\n").returncode, 0)          # follow-up: healthy, nothing more to do
+                self.assertEqual(len(self.lines("raw_deletes")), n_raw)
+                self.assertEqual(self.lines("pod_creates"), ["CREATE hjb-alice-20001"])
+
+    def test_terminal_recovery_failures_fail_closed_and_publish_nothing(self):
+        def setup():
+            self.setUp()
+            self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+            self.set_phase("hjb-alice-20001", "Failed")
+            shutil.rmtree(os.path.join(self.fake, "secrets"))
+            for f in ("raw_deletes", "pod_creates"):
+                p = os.path.join(self.fake, f)
+                if os.path.exists(p): os.unlink(p)
+        for label, flag, want_create in (("delete refused", "fail_raw_delete", False), ("verify query fails", "fail_get_pod_uid", False),
+                                         ("create fails", "fail_create_pod", True), ("not gone", "linger_pod", False)):
+            with self.subTest(label):
+                setup()
+                open(os.path.join(self.fake, flag), "w").close()
+                r = self.run_topo("topo_apply_all\n")
+                self.assertNotEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(bool(self.lines("pod_creates")), want_create)
+                self.assertEqual(self.routes(), [])                                       # nothing published
+
+    def test_terminal_pod_replaced_by_different_uid_during_recovery_is_left_untouched(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        self.set_phase("hjb-alice-20001", "Failed")
+        shutil.rmtree(os.path.join(self.fake, "secrets"))
+        # the Pod is "replaced" by a racing controller right after the guarded delete is accepted: lingering old object, then new UID
+        open(os.path.join(self.fake, "linger_pod"), "w").close()
+        r = self.run_topo('( sleep 0.5; echo aaaaaaaa-9999 > "$FAKE/pods/hoss-backend/hjb-alice-20001.objuid"; echo Running > "$FAKE/pods/hoss-backend/hjb-alice-20001.phase" ) &\n'
+                          'topo_apply_backend alice; echo rc=$?; wait\n', HOSS_TOPO_WAIT="5")
+        self.assertIn("rc=1", r.stdout)
+        self.assertIn("replaced by a different UID", r.stderr)
+        self.assertEqual(self.objuid("hjb-alice-20001"), "aaaaaaaa-9999")                 # replacement preserved
+        self.assertEqual(self.lines("pod_creates"), [])
+        self.assertEqual(len(self.lines("raw_deletes")), 1)                               # no second delete against the replacement
+
+    def test_malformed_multiple_and_terminating_backend_pods_refused_without_mutation(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        calls = os.path.join(self.fake, "calls")
+        def mutating(n0):
+            return [l for l in open(calls).read().splitlines()[n0:] if l.startswith(("apply", "delete", "create"))]
+        # multiple pods carrying the uid label
+        d = os.path.join(self.fake, "pods", "hoss-backend")
+        for ext, val in (("", ""), ("meta", "20001 gen0123456789\n"), ("objuid", "aaaaaaaa-7777\n"), ("phase", "Failed\n")):
+            open(os.path.join(d, "hjb-extra-20001" + ("." + ext if ext else "")), "w").write(val)
+        n0 = len(open(calls).read().splitlines())
+        r = self.run_topo("topo_apply_backend alice\n")
+        self.assertNotEqual(r.returncode, 0); self.assertIn("multiple backend pods", r.stderr)
+        self.assertEqual(mutating(n0), [])
+        for f in os.listdir(d):
+            if f.startswith("hjb-extra"): os.unlink(os.path.join(d, f))
+        # non-canonical name for the identity (terminal, but not ours to delete)
+        os.rename(self.pod_file("hjb-alice-20001", "meta"), self.pod_file("hjb-rogue-20001", "meta"))
+        for ext in ("objuid",):
+            os.rename(self.pod_file("hjb-alice-20001", ext), self.pod_file("hjb-rogue-20001", ext))
+        open(self.pod_file("hjb-rogue-20001", "phase"), "w").write("Failed\n")
+        os.rename(os.path.join(d, "hjb-alice-20001"), os.path.join(d, "hjb-rogue-20001"))
+        n0 = len(open(calls).read().splitlines())
+        r = self.run_topo("topo_apply_backend alice\n")
+        self.assertNotEqual(r.returncode, 0); self.assertIn("not the canonical object", r.stderr)
+        self.assertEqual(mutating(n0), [])
+        os.rename(os.path.join(d, "hjb-rogue-20001"), os.path.join(d, "hjb-alice-20001"))
+        for ext in ("meta", "objuid", "phase"):
+            os.rename(self.pod_file("hjb-rogue-20001", ext), self.pod_file("hjb-alice-20001", ext))
+        # terminating pod: retry later, no mutation
+        self.set_phase("hjb-alice-20001", "Failed")
+        open(self.pod_file("hjb-alice-20001", "deleting"), "w").write("2026-01-01T00:00:00Z\n")
+        n0 = len(open(calls).read().splitlines())
+        r = self.run_topo("topo_apply_backend alice\n")
+        self.assertNotEqual(r.returncode, 0); self.assertIn("terminating", r.stderr)
+        self.assertEqual(mutating(n0), [])
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "raw_deletes")))
+
+    def test_running_and_pending_same_generation_pods_are_never_replaced(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
+        old = self.objuid("hjb-alice-20001")
+        for phase in ("Running", "Pending"):
+            self.set_phase("hjb-alice-20001", phase)
+            self.assertEqual(self.run_topo("topo_apply_backend alice\n").returncode, 0)
+            self.assertEqual(self.objuid("hjb-alice-20001"), old)
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "raw_deletes")))
+        self.assertEqual(self.svc_applies()[-1], "hjb-alice-20001 pods=0")                # Service reconcile preserved
 
     def test_generation_mismatch_refused_without_any_mutation(self):
         self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
