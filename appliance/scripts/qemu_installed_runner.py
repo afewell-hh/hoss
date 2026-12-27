@@ -299,6 +299,16 @@ def run_live(argv, log, deadline, lab, popen=subprocess.Popen):
     return timed_out, proc, S.verified_gone(proc)
 
 
+def live_evidence(log, nonce):
+    """Nonsecret, bounded summary of whatever the live serial holds (also after a timeout/interrupt). Unreadable log -> marker 'unreadable'."""
+    try:
+        with open(log, "rb") as f:
+            text = f.read(8 * 1024 * 1024).decode("utf-8", "replace")
+    except OSError:
+        return {"last_marker": "unreadable", "fail_seen": False, "end_rc": None, "guest_hint": None}
+    return R.serial_summary(text, nonce)
+
+
 def secret_in(text, secrets_):
     return any(s and s in text for s in secrets_)
 
@@ -488,8 +498,14 @@ def execute(lab, a):
     log = os.path.join(scratch, "live.serial.log")
     argv = live_argv(vmlinuz, initrd, disk, media, log, dser, mser, kvm=lab.kvm, mem=LIVE_MEM_MIB)
     left = a.max_seconds - (time.time() - t_start)
-    timed_out, proc, gone = run_live(argv, log, max(60, min(LIVE_SECONDS, int(left) - 1800)), lab)
+    live = lab.ev["rehearsal"]["live"] = {"phase": "started"}
+    try:
+        timed_out, proc, gone = run_live(argv, log, max(60, min(LIVE_SECONDS, int(left) - 1800)), lab)
+    except BaseException as e:      # evidence of an interrupted live phase: only the exception class, never its text
+        live.update(phase="interrupted", exception=type(e).__name__, **live_evidence(log, nonce))
+        raise
     serial = open(log, "rb").read().decode("utf-8", "replace")
+    live.update(phase="finished", timed_out=timed_out, qemu_exit=proc.returncode, process_group_gone=gone, **live_evidence(log, nonce))
     if secret_in(serial, lab.secrets_):
         raise O.InstrumentationError("a secret appeared on the live serial console; evidence withheld")
     with open(os.path.join(lab.out, "live.serial.sanitized.log"), "w") as f:

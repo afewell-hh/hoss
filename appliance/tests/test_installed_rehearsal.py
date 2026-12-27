@@ -1057,5 +1057,116 @@ class RunnerSource(unittest.TestCase):
         self.assertEqual(RUN.R.DISK_BYTES, 60 * 1024 ** 3)
 
 
+@unittest.skipUnless(HAVE_BASH, "bash required")
+class ExitPathAndSerialOwnership(unittest.TestCase):
+    """Shutdown must always be attempted, success is never claimed without all markers, ttyS0 belongs to the live diagnostic only."""
+
+    def prelude(self, tdir):
+        s = script(with_slices=False)
+        pick = lambda rx: re.search(rx, s, re.M).group(0)
+        return ("set -euo pipefail\nN=%s\nCLEAN_BAD=0\n%s\n%s\n%s\n%s\n%s\n%s\n" % (
+            NONCE, pick(r"^RH_STEPS=.*$"), pick(r"^RH_DONE=0; RH_LAST=none$"), pick(r"^emit\(\).*$"), pick(r"^say\(\).*$"),
+            pick(r"^ok\(\).*$"), pick(r"^fail\(\).*$")) + fn_text(s, "rh_exit")
+                + "rh_cleanup() { echo CLEANUP >&2; }\nsync() { echo SYNC >>%s/sentinel; }\npoweroff() { echo POWEROFF \"$@\" >>%s/sentinel; }\n"
+                % (tdir, tdir) + "RH_PARK=0\ntrap rh_exit EXIT\n")
+
+    def run_body(self, body):
+        with tempfile.TemporaryDirectory() as t:
+            r = bash(self.prelude(t) + body, timeout=30)
+            sent = Path(t, "sentinel").read_text() if Path(t, "sentinel").exists() else ""
+            return r, sent
+
+    def steps_ok(self, n):
+        return "".join("ok %s\n" % s for s in R.STEPS[:n])
+
+    def test_normal_output_reaches_cleanup_sync_and_poweroff(self):
+        r, sent = self.run_body(self.steps_ok(len(R.STEPS)) + "emit 'HOSS-RH[%s]: RESULT PASS\\n' \"$N\"\nexit 0\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("END rc=0", r.stdout)
+        self.assertEqual(sent.split(), ["SYNC", "POWEROFF", "-f"])
+        self.assertIn("CLEANUP", r.stderr)
+        self.assertTrue(R.evaluate_serial(r.stdout.replace("HOSS-RH[%s]: RESULT PASS" % NONCE, "HOSS-RH[%s]: RESULT PASS" % NONCE), NONCE)[0])
+
+    def test_closed_stdout_and_stderr_still_sync_and_power_off(self):
+        # the lead's reproduction: output closed, then a failing exit. The handler must not stop at its first failed write.
+        r, sent = self.run_body("exec >&- 2>&-\nexit 1\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(sent.split(), ["SYNC", "POWEROFF", "-f"])
+
+    def test_failing_cleanup_and_failing_sync_do_not_prevent_poweroff(self):
+        r, sent = self.run_body("rh_cleanup() { return 1; }\nsync() { echo SYNC >>%s; return 1; }\nexit 0\n" % "/dev/null")
+        self.assertEqual(r.returncode, 1)          # clean-up failure turns a would-be success into a failure
+        self.assertIn("END rc=1", r.stdout)
+        self.assertIn("POWEROFF -f", sent)
+
+    def test_success_is_never_claimed_without_every_marker(self):
+        r, sent = self.run_body(self.steps_ok(3) + "exit 0\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("END rc=1", r.stdout)
+        self.assertFalse(R.evaluate_serial(r.stdout, NONCE)[0])
+        self.assertIn("POWEROFF -f", sent)
+
+    def test_poweroff_failure_falls_back_without_aborting(self):
+        r, sent = self.run_body("poweroff() { return 1; }\nexit 1\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("END rc=1", r.stdout)
+
+    def test_hint_has_stage_and_status_only(self):
+        r, _ = self.run_body(self.steps_ok(5) + "fail 'secret-looking text SHOULD NOT BE IN THE HINT'\n")
+        hints = [l for l in r.stdout.splitlines() if " NOTE hint " in l]
+        self.assertEqual(len(hints), 1)
+        self.assertRegex(hints[0], r"^HOSS-RH\[%s\]: NOTE hint last_ok=SEED_VERIFIED next=CONFIG_COMPOSED status=1 clean_bad=0$" % NONCE)
+        self.assertNotIn("SECRET".lower(), hints[0])
+        self.assertNotIn("secret", hints[0])
+        s = R.serial_summary(r.stdout, NONCE)
+        self.assertEqual((s["last_marker"], s["fail_seen"], s["end_rc"]), ("SEED_VERIFIED", True, "1"))
+        self.assertEqual(s["guest_hint"], {"last_ok": "SEED_VERIFIED", "next": "CONFIG_COMPOSED", "status": 1, "clean_bad": False})
+
+    def test_generated_handler_is_a_single_exit_trap_and_ignores_errexit(self):
+        s = script(with_slices=False)
+        h = fn_text(s, "rh_exit")
+        self.assertIn("set +e", h)
+        self.assertIn("poweroff -f", h)
+        self.assertNotIn("reboot", h)
+        self.assertEqual([l for l in s.splitlines() if l.startswith("trap ")], ["trap rh_exit EXIT"])
+
+    def test_serial_summary_on_partial_and_foreign_input(self):
+        part = "\r\n".join(["HOSS-RH[%s]: STEP TOOLS OK" % NONCE, "HOSS-RH[%s]: STEP TRUST_GATE OK" % NONCE, "HOSS-RH[%s]: NOTE x" % NONCE,
+                            "HOSS-RH[other]: STEP TARGET_OWNED OK", "login:"])
+        self.assertEqual(R.serial_summary(part, NONCE), {"last_marker": "TRUST_GATE", "fail_seen": False, "end_rc": None, "guest_hint": None})
+        self.assertEqual(R.serial_summary("", NONCE)["last_marker"], "none")
+
+    def test_live_ignition_masks_serial_getty_and_installer_text_does_not(self):
+        ign = json.loads(R.build_ignition(script(), R.make_trust(SHAS), SEED))
+        units = {u["name"]: u for u in ign["systemd"]["units"]}
+        self.assertIs(units["serial-getty@ttyS0.service"]["mask"], True)
+        self.assertTrue(units["hoss-installed-rehearsal.service"]["enabled"])
+        self.assertEqual(sorted(units), ["hoss-installed-rehearsal.service", "serial-getty@ttyS0.service"])
+        # the mask is live-only: it is not part of the guest script, the node config slices or the installed-boot argv
+        self.assertNotIn("serial-getty", script())
+        self.assertNotIn("serial-getty", "".join(R.build_slices(INSTALLER_TEXT).values()))
+        self.assertNotIn("serial-getty", RUN_TEXT.split("def disk_only_argv")[1].split("def assert_disk_only")[0])
+
+
+class RunnerLiveEvidence(unittest.TestCase):
+    def test_evidence_from_partial_serial_and_unreadable_log(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, "live.log")
+            Path(p).write_text("HOSS-RH[%s]: STEP TOOLS OK\r\nlocalhost login:\r\n" % NONCE)
+            e = RUN.live_evidence(p, NONCE)
+            self.assertEqual((e["last_marker"], e["fail_seen"], e["end_rc"]), ("TOOLS", False, None))
+            self.assertEqual(RUN.live_evidence(os.path.join(t, "missing"), NONCE)["last_marker"], "unreadable")
+
+    def test_execute_records_live_evidence_before_the_verdict_and_on_interrupt(self):
+        txt = Path(RUN.__file__).read_text()
+        ex = txt[txt.index("def execute("):txt.index("def main(")]
+        self.assertLess(ex.index('"phase": "started"'), ex.index("run_live(argv"))
+        self.assertLess(ex.index('phase="finished"'), ex.index("final_verdict(serial"))
+        self.assertIn("process_group_gone=gone", ex)
+        self.assertIn("timed_out=timed_out", ex)
+        self.assertIn('phase="interrupted", exception=type(e).__name__', ex)
+        self.assertNotIn("str(e)", ex[ex.index('"phase": "started"'):ex.index("final_verdict(serial")])
+
+
 if __name__ == "__main__":
     unittest.main()

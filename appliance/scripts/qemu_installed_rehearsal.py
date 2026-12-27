@@ -162,10 +162,14 @@ RUN=/run; LOG=$RUN/hoss-rh-install.log; WORK=$RUN/hoss-rh; MEDIA=$RUN/hoss-rh-me
 TRUST=/opt/hoss/trust.json; JBASSETS=/opt/hoss/jumpbox; SEED_SRC=/opt/hoss/rehearsal-seed.yaml; SEED_MAX=@SEED_MAX@
 JUMPBOX=true   # input of the sliced payload loop only (it then expects the 4th artifact); reset to false before the seed parser
 DISK=""; MEDIADEV=""; CLEAN_BAD=0
-say() { printf 'HOSS-RH[%s]: NOTE %s\n' "$N" "$*"; }
-ok() { printf 'HOSS-RH[%s]: STEP %s OK\n' "$N" "$1"; }
+RH_STEPS=(@STEPLIST@); RH_DONE=0; RH_LAST=none
+# Serial output that can never abort the caller: the inherited stdout first, then a fresh open of the console; a failure of both is ignored.
+# shellcheck disable=SC2059
+emit() { { printf "$@"; } 2>/dev/null || { printf "$@" >/dev/ttyS0; } 2>/dev/null || :; }
+say() { emit 'HOSS-RH[%s]: NOTE %s\n' "$N" "$*"; }
+ok() { emit 'HOSS-RH[%s]: STEP %s OK\n' "$N" "$1"; RH_LAST=$1; RH_DONE=$((RH_DONE+1)); }
 # NEVER removes $WORK recursively: the state filesystem is mounted below it.
-fail() { printf 'HOSS-RH[%s]: FAIL %s\n' "$N" "$*"; exit 1; }
+fail() { emit 'HOSS-RH[%s]: FAIL %s\n' "$N" "$*"; exit 1; }
 rh_cleanup() {
   if mountpoint -q "$WORK/state" 2>/dev/null; then sync; umount "$WORK/state" || { CLEAN_BAD=1; say "state unmount failed"; }; fi
   if mountpoint -q "$MEDIA" 2>/dev/null; then umount "$MEDIA" || CLEAN_BAD=1; fi
@@ -175,11 +179,19 @@ rh_cleanup() {
 # EXIT handler: a function (not an inline trap string) so the status variable is a plain local; `$?` is read first, before anything else runs.
 rh_exit() {
   local r=$?
+  # Nothing below may end the handler early: errexit is off and every step is individually allowed to fail. Shutdown is always attempted.
+  set +e +u +o pipefail
   rh_cleanup || CLEAN_BAD=1
   if [ "$r" -eq 0 ] && [ "$CLEAN_BAD" -ne 0 ]; then r=1; fi
-  printf 'HOSS-RH[%s]: END rc=%s\n' "$N" "$r"
-  sync
-  poweroff -f
+  # success is claimed only when every STEP marker was emitted by this run
+  if [ "$r" -eq 0 ] && [ "$RH_DONE" -ne "${#RH_STEPS[@]}" ]; then r=1; fi
+  # bounded, nonsecret hint: stage names and a status number only (never a command, path, value or message text)
+  emit 'HOSS-RH[%s]: NOTE hint last_ok=%s next=%s status=%s clean_bad=%s\n' "$N" "$RH_LAST" "${RH_STEPS[$RH_DONE]:-none}" "$r" "$CLEAN_BAD"
+  emit 'HOSS-RH[%s]: END rc=%s\n' "$N" "$r"
+  sync || :
+  # only if the normal power off FAILED: last-resort immediate power off through sysrq; then park (QEMU's deadline tears the guest down)
+  poweroff -f || { { echo o >/proc/sysrq-trigger; } 2>/dev/null || :; }
+  sleep "${RH_PARK:-30}" || :
 }
 trap rh_exit EXIT
 
@@ -307,7 +319,7 @@ ok STATE_VERIFIED
 sync; umount "$WORK/state" || fail "cannot unmount at the end"
 ! mountpoint -q "$WORK/state" || fail "still mounted at the end"
 ok FINAL_UNMOUNT
-printf 'HOSS-RH[%s]: RESULT PASS\n' "$N"
+emit 'HOSS-RH[%s]: RESULT PASS\n' "$N"
 exit 0
 '''
 
@@ -327,7 +339,8 @@ def guest_script(nonce, diskser, mediaser, seed_sha, installer_text, with_slices
         raise ValueError("artifact table is not safe to embed")
     s = GUEST
     for k, v in (("NONCE", nonce), ("DISKSER", diskser), ("MEDIASER", mediaser), ("DISK_BYTES", str(DISK_BYTES)), ("SEED_SHA", seed_sha),
-                 ("MIB", str(HOME_MIB)), ("INODES", str(HOME_INODES)), ("SEED_MAX", str(SEED_MAX)), ("LAYOUT", LAYOUT), ("WANT", want)):
+                 ("MIB", str(HOME_MIB)), ("INODES", str(HOME_INODES)), ("SEED_MAX", str(SEED_MAX)), ("LAYOUT", LAYOUT), ("WANT", want),
+                 ("STEPLIST", " ".join(STEPS))):
         s = s.replace(f"@{k}@", v)
     sl = build_slices(installer_text) if with_slices else {k: "" for k in SLICE_PLACEHOLDERS}
     for name in SLICE_PLACEHOLDERS:
@@ -345,6 +358,8 @@ def make_trust(shas, state_min_gib=STATE_MIN_GIB, label="HOSS-STATE", host="hoss
     params = {"state_min_gib": state_min_gib, "state_partition_label": label, "hostname_default": host, "jumpbox_layout": LAYOUT}
     return payload.trust_bytes([(n, p, shas[n]) for n, p in ARTIFACTS], params)
 
+
+LIVE_MASKED_UNIT = "serial-getty@ttyS0.service"
 
 UNIT = """[Unit]
 Description=HOSS installed-disk rehearsal guest (standalone, no network)
@@ -371,7 +386,10 @@ def build_ignition(script, trust, seed):
         with open(os.path.join(payload.JUMPBOX_HOST, name), "rb") as fh:
             files.append(f(f"{JBASSETS_DIR}/{name}", mode, fh.read()))
     ign = {"ignition": {"version": "3.3.0"}, "storage": {"files": files},
-           "systemd": {"units": [{"name": "hoss-installed-rehearsal.service", "enabled": True, "contents": UNIT}]}}
+           # The live diagnostic owns ttyS0 exclusively: the live serial getty is masked in THIS (live-only) OEM Ignition. The installed
+           # disk is written by flatcar-install with a different config, so its getty is untouched.
+           "systemd": {"units": [{"name": "hoss-installed-rehearsal.service", "enabled": True, "contents": UNIT},
+                                 {"name": LIVE_MASKED_UNIT, "mask": True}]}}
     return (json.dumps(ign, indent=1, sort_keys=True) + "\n").encode()
 
 
@@ -392,6 +410,32 @@ def evaluate_serial(text, nonce):
     if got != EXPECTED:
         return False, "marker sequence differs from the expected one"
     return True, "ok"
+
+
+HINT_RE = re.compile(r"hint last_ok=([A-Za-z_]+) next=([A-Za-z_]+) status=([0-9]{1,3}) clean_bad=([01])")
+
+
+def serial_summary(text, nonce):
+    """Bounded nonsecret facts from the live serial, valid even for a partial/timed-out run: the last completed STEP marker, whether
+    FAIL/END were seen, and the guest's own hint (stage names + status numbers only). Only this run's nonce is read."""
+    pre = f"HOSS-RH[{nonce}]: "
+    last, fail, end, hint = "none", False, None, None
+    for line in text.replace("\r", "").split("\n"):
+        if not line.startswith(pre):
+            continue
+        body = line[len(pre):].rstrip()
+        m = re.fullmatch(r"STEP ([A-Z_]+) OK", body)
+        if m and m.group(1) in STEPS:
+            last = m.group(1)
+        elif body.startswith("FAIL"):
+            fail = True
+        elif re.fullmatch(r"END rc=[0-9]{1,3}", body):
+            end = body[len("END rc="):]
+        else:
+            h = HINT_RE.fullmatch(body[len("NOTE "):]) if body.startswith("NOTE ") else None
+            if h and h.group(1) in STEPS + ("none",) and h.group(2) in STEPS + ("none",):
+                hint = {"last_ok": h.group(1), "next": h.group(2), "status": int(h.group(3)), "clean_bad": h.group(4) == "1"}
+    return {"last_marker": last, "fail_seen": fail, "end_rc": end, "guest_hint": hint}
 
 
 def main(argv=None):
