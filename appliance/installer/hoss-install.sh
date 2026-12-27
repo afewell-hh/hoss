@@ -557,7 +557,7 @@ pps_cleanup() {   # removes only entries this call created; reports (and fails) 
   return $rc
 }
 pps_run() {
-  local mnt=$1 arc=$2 dig=$3 guid=$4 mib=$5 inodes=$6 src got d mdev blocks bsz t images final
+  local mnt=$1 arc=$2 dig=$3 guid=$4 mib=$5 inodes=$6 src got d mdev blocks bsz t images final mprc
   [[ $dig =~ ^[0-9a-f]{64}$ ]] || { pps_msg "trusted digest malformed"; return 1; }
   [[ $guid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || { pps_msg "state binding malformed"; return 1; }
   [[ $mib =~ ^[1-9][0-9]{0,6}$ && $inodes =~ ^[1-9][0-9]{0,8}$ ]] || { pps_msg "invalid home limits"; return 1; }
@@ -580,7 +580,15 @@ pps_run() {
   for t in k3s agent images; do
     d=$d/$t
     { [ -d "$d" ] && [ ! -L "$d" ]; } || { pps_msg "required directory missing or not plain: ${d#"$mnt"/}"; return 1; }
-    { [ "$(stat -c %d -- "$d")" = "$mdev" ] && ! mountpoint -q -- "$d"; } || { pps_msg "nested mount or redirect at ${d#"$mnt"/}"; return 1; }
+    [ "$(stat -c %d -- "$d")" = "$mdev" ] || { pps_msg "nested mount or redirect at ${d#"$mnt"/}"; return 1; }
+    # util-linux mountpoint -q: 0 = is a mountpoint, 1 = NOT a mountpoint, 32 = error. Only an affirmative 1 proves a plain child;
+    # a mount (0), an error (32) or any other status is refused (never inferred from "nonzero").
+    mprc=0; mountpoint -q -- "$d" || mprc=$?
+    case $mprc in
+      1) ;;
+      0) pps_msg "nested mount at ${d#"$mnt"/}"; return 1;;
+      *) pps_msg "cannot determine mount status of ${d#"$mnt"/} (status $mprc)"; return 1;;
+    esac
   done
   images=$d; final=$images/hoss-jumpbox-image.tar
   # 3. the source archive and nothing pre-existing at any output

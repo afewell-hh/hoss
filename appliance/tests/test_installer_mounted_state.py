@@ -32,7 +32,9 @@ class MountedState(unittest.TestCase):
         self.dig = hashlib.sha256(open(self.arc, "rb").read()).hexdigest()
         self.bin = os.path.join(self.t, "bin")
         os.makedirs(self.bin)
-        self.shim("mountpoint", f'#!/bin/bash\nfor a; do :; done\ngrep -qxF "$a" "{self.t}/mounts"\n')
+        # util-linux semantics: 0 mountpoint, 1 not a mountpoint, 32 error; "mpstatus" lines "<path> <code>" force a status
+        self.shim("mountpoint", f'#!/bin/bash\nfor a; do :; done\nf=$(grep -F "$a " "{self.t}/mpstatus" 2>/dev/null | head -n1 | cut -d" " -f2)\n'
+                  f'[ -z "$f" ] || exit "$f"\ngrep -qxF "$a" "{self.t}/mounts" && exit 0\nexit 1\n')
         self.shim("findmnt", "#!/bin/bash\necho /dev/vda10\n")
         self.shim("blkid", f'#!/bin/bash\necho "$(cat "{self.t}/guid")"\n')
         open(os.path.join(self.t, "mounts"), "w").write(self.mnt + "\n")
@@ -171,6 +173,41 @@ class MountedState(unittest.TestCase):
         os.unlink(imgs)
         self.assertNotEqual(self.run_fn().returncode, 0)             # missing: never created here
         self.assertFalse(os.path.exists(imgs))
+
+    def test_child_mountpoint_requires_affirmative_not_a_mount_status(self):
+        p = self.prior()
+        sentinel = os.path.join(self.t, "cp-called")
+        real = shutil.which("cp")
+        self.shim("cp", f'#!/bin/bash\n: > "{sentinel}"\nexec {real} "$@"\n')
+        shim_mktemp = os.path.join(self.t, "mktemp-called")
+        realmk = shutil.which("mktemp")
+        self.shim("mktemp", f'#!/bin/bash\n: > "{shim_mktemp}"\nexec {realmk} "$@"\n')
+        for rel in ("k3s", "k3s/agent", "k3s/agent/images"):
+            child = os.path.join(self.mnt, rel)
+            for code in (0, 2, 32, 127, 255):
+                with self.subTest(depth=rel, status=code):
+                    open(os.path.join(self.t, "mpstatus"), "w").write(f"{child} {code}\n")
+                    r = self.run_fn()
+                    self.assertNotEqual(r.returncode, 0, r.stdout)
+                    self.assertIn("rc=", r.stdout)
+                    self.assertFalse(os.path.exists(sentinel), "copy reached")
+                    self.assertFalse(os.path.exists(shim_mktemp), "temporary file created")
+                    self.assert_intact(p)
+        # error text distinguishes an error from a real nested mount
+        open(os.path.join(self.t, "mpstatus"), "w").write(f"{self.mnt}/k3s 32\n")
+        self.assertIn("cannot determine", self.run_fn().stderr)
+        open(os.path.join(self.t, "mpstatus"), "w").write(f"{self.mnt}/k3s 0\n")
+        self.assertIn("nested mount", self.run_fn().stderr)
+        # status 1 (the normal plain child) is the only accepted one, and the positive path still publishes
+        open(os.path.join(self.t, "mpstatus"), "w").write(f"{self.mnt}/k3s 1\n{self.mnt}/k3s/agent 1\n{self.mnt}/k3s/agent/images 1\n")
+        r = self.run_fn()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(sentinel))
+
+    def test_root_mount_error_status_is_refused(self):
+        open(os.path.join(self.t, "mpstatus"), "w").write(f"{self.mnt} 32\n")
+        self.assertNotEqual(self.run_fn().returncode, 0)
+        self.assertEqual(self.outputs(), [False, False, False])
 
     def test_existing_outputs_are_never_overwritten_or_followed(self):
         imgs = os.path.join(self.mnt, "k3s/agent/images")
