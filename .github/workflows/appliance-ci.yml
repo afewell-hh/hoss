@@ -54,11 +54,11 @@ on:
         default: false
         type: boolean
       build_jumpbox_image:
-        description: Build the unpublished image (true) or also check persistence in isolated Flatcar (state)
+        description: Build the unpublished image (true) or test offline storage (state) or two disk boots (installed)
         required: false
         default: 'false'
         type: choice
-        options: ['false', 'true', state]
+        options: ['false', 'true', state, installed]
       real_flatcar_preflight:
         description: Verify and scan the pinned real Flatcar disk image and complete base ISO
         required: false
@@ -912,9 +912,9 @@ jobs:
   jumpbox-image:
     name: unpublished jumpbox image
     needs: appliance-tests
-    if: github.event_name == 'workflow_dispatch' && (inputs.build_jumpbox_image == 'true' || inputs.build_jumpbox_image == 'state')
+    if: github.event_name == 'workflow_dispatch' && (inputs.build_jumpbox_image == 'true' || inputs.build_jumpbox_image == 'state' || inputs.build_jumpbox_image == 'installed')
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: ${{ inputs.build_jumpbox_image == 'installed' && 135 || 35 }}
     steps:
       - name: Checkout exact source ref
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -1076,6 +1076,52 @@ jobs:
                               "--iso", iso["path"], "--archive", str(archive),
                               "--sha256", manifest["artifact_sha256"], "--out", str(out / "state-evidence")],
                              check=True, env=dict(os.environ, TMPDIR=tmp))
+          PY
+      - name: Install offline and verify two isolated disk boots without operator activation
+        if: inputs.build_jumpbox_image == 'installed'
+        timeout-minutes: 115
+        env:
+          PYTHONPATH: ${{ github.workspace }}/appliance
+        run: |
+          set -Eeuo pipefail
+          test "$(id -u)" -ne 0
+          test -c /dev/kvm
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends acl qemu-system-x86 xorriso python3-yaml gnupg ovmf openssh-client openssl
+          if ! test -r /dev/kvm || ! test -w /dev/kvm; then
+            acl=$(getfacl -p /dev/kvm)
+            trap 'printf "%s\n" "$acl" | sudo setfacl --restore=-' EXIT
+            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          fi
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys, tempfile
+          from hossfab import artifacts, config
+
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          out = root / "hoss-jumpbox-output"
+          manifest = json.loads((out / "build-manifest.json").read_text())
+          assert manifest["source_sha"] == os.environ["GITHUB_SHA"]
+          archive = out / "hoss-jumpbox-image.tar"
+          assert artifacts.sha256_file(archive) == manifest["artifact_sha256"]
+          doc, _, _ = config.check("appliance/examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml", sys.stderr)
+          with tempfile.TemporaryDirectory(dir=root, prefix="hoss-installed-") as tmp:
+              cache = pathlib.Path(tmp) / "cache"
+              doc["build"] = dict(doc["build"], cache_dir=str(cache), offline=False)
+              pins = artifacts.resolve(doc, tmp)
+              evidence = out / "installed-evidence"
+              print(json.dumps({"source": manifest["source_sha"], "archive": manifest["artifact_sha256"],
+                                "pins": {k: v["sha256"] for k, v in pins.items()}}), flush=True)
+              subprocess.run([sys.executable, "appliance/scripts/qemu_installed_runner.py",
+                              "--cache", str(cache), "--archive", str(archive),
+                              "--sha256", manifest["artifact_sha256"], "--out", str(evidence),
+                              "--max-seconds", "5400"], check=True, env=dict(os.environ, TMPDIR=tmp))
+              result = json.loads((evidence / "evidence.json").read_text())
+              assert result["result"] == "PASS" and result["guests_surviving_cleanup"] == []
+              assert result["guests_started"] == ["rehearsal-boot1", "rehearsal-boot2"]
+              assert result["rehearsal"]["archive_sha256"] == manifest["artifact_sha256"]
+              assert not result.get("cleanup_errors") and not result.get("teardown_failed")
+          assert not pathlib.Path(tmp).exists()
+          print("Installed test cache and scratch removed")
           PY
       - name: Remove owned build resources and verify absence
         if: always()
