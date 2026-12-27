@@ -98,8 +98,7 @@ class Ledger(unittest.TestCase):
         return dict(l.split("=", 1) for l in open(self.sp("pending", n + ".add")).read().split())
 
     def pods(self):
-        d = os.path.join(self.fake, "pods", "hoss-backend")
-        return sorted(f for f in os.listdir(d) if not f.endswith(".meta")) if os.path.isdir(d) else []
+        return TT.Lifecycle.pods(self)   # shared reader: ignores the fake's .meta/.objuid/.phase/.deleting bookkeeping, not real Pods
 
     def cred_secrets(self):
         d = os.path.join(self.fake, "secrets", "hoss-backend")
@@ -1252,8 +1251,7 @@ class Rotation(unittest.TestCase):
     calls = Producer.calls
 
     def pods(self):
-        d = os.path.join(self.fake, "pods", "hoss-backend")
-        return sorted(f for f in os.listdir(d) if not f.endswith(".meta")) if os.path.isdir(d) else []
+        return TT.Lifecycle.pods(self)   # shared reader (see Ledger.pods)
 
     def kill_at(self, phase):
         return f'eval "orig_$(declare -f rot_put)"\nrot_put() {{ [ "$R_phase" = {phase} ] && kill -KILL $$; orig_rot_put "$@"; }}\n'
