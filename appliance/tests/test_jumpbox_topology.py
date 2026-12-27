@@ -177,8 +177,11 @@ case "$verb" in
   delete)
     if [ "$1" = --raw ]; then   # API DeleteOptions with a UID precondition: pods only; 409 on mismatch; terminating pods linger when $S/linger_pod exists
       uri=$2; body=$(cat "$4"); pn=${uri##*/}; echo "RAW $uri $body" >> "$S/raw_deletes"
+      p="$S/pods/hoss-backend/$pn"
+      # fail_raw_delete_gone: the call reports failure although the object really disappeared (a following lookup would find nothing)
+      if [ -e "$S/fail_raw_delete_gone" ]; then rm -f "$p" "$p".*; exit 1; fi
       [ -e "$S/fail_raw_delete" ] && exit 1
-      p="$S/pods/hoss-backend/$pn"; [ -e "$p" ] || exit 1
+      [ -e "$p" ] || exit 1
       want=$(echo "$body" | grep -o '"uid":"[^"]*"' | cut -d'"' -f4)
       [ "$want" = "$(cat "$p.objuid")" ] || exit 1
       [ -e "$S/linger_pod" ] && exit 0
@@ -197,7 +200,7 @@ case "$verb" in
     esac; exit 0;;
   get)
     kind=$1; shift; ns=""; name=""; sel=""; jp=""
-    while [ $# -gt 0 ]; do case "$1" in -n) ns=$2; shift;; -l) sel=$2; shift;; -o) jp=$2; shift;; *) name=$1;; esac; shift; done
+    while [ $# -gt 0 ]; do case "$1" in -n) ns=$2; shift;; -l) sel=$2; shift;; -o) jp=$2; shift;; --ignore-not-found) ;; *) name=$1;; esac; shift; done
     case "$kind" in
       pods) [ -e "$S/fail_get" ] && exit 1
             for p in "$S/pods/$ns"/*; do [ -e "$p" ] || continue; case "$p" in *.meta|*.objuid|*.phase|*.deleting) continue;; esac
@@ -207,7 +210,10 @@ case "$verb" in
                 *range*) [ -e "$p.meta" ] && echo "$(basename "$p")|$(cat "$p.objuid")|$(cut -d' ' -f2 "$p.meta")|$(cut -d' ' -f1 "$p.meta")|hoss-backend|$(cat "$p.phase")|$(cat "$p.deleting" 2>/dev/null)";;
                 *) [ -e "$p.meta" ] && cut -d' ' -f2 "$p.meta";; esac; done; exit 0;;
       secrets) case "$jp" in *range*) for p in "$S/secrets/$ns"/*; do [ -e "$p" ] && echo "$(basename "$p")=$(cat "$p")"; done; exit 0;; esac; for p in "$S/secrets/$ns"/*; do [ -e "$p" ] && echo "secret/$(basename "$p")"; done; exit 0;;
-      pod) case "$jp" in *metadata.uid*) [ -e "$S/fail_get_pod_uid" ] && exit 1; [ -e "$S/pods/$ns/$name" ] && cat "$S/pods/$ns/$name.objuid"; exit 0;; esac
+      pod) case "$jp" in *metadata.uid*) [ -e "$S/fail_get_pod_uid" ] && exit 1
+             # deterministic race: during verification a racing controller swaps in a replacement object with another UID (one-shot)
+             if [ -e "$S/swap_uid" ] && [ -e "$S/pods/$ns/$name" ]; then mv "$S/swap_uid" "$S/pods/$ns/$name.objuid"; echo Running > "$S/pods/$ns/$name.phase"; fi
+             [ -e "$S/pods/$ns/$name" ] && cat "$S/pods/$ns/$name.objuid"; exit 0;; esac
            [ -e "$S/pods/$ns/$name" ] && [ ! -e "$S/notready" ] && echo true; exit 0;;
       deployment) [ -e "$S/fail_get_deploy" ] && exit 1
                   [ -e "$S/deploy_replicas" ] || exit 0
@@ -433,6 +439,7 @@ class Lifecycle(unittest.TestCase):
                 self.setUp()
                 self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
                 old, bob_uid = self.objuid("hjb-alice-20001"), self.objuid("hjb-bob-20002")
+                applies0 = self.lines("pod_applies")                                       # setup legitimately applied Alice (and Alice again with Bob)
                 self.set_phase("hjb-alice-20001", phase)
                 homes = os.path.join(self.state, "ident", "alice")
                 before_home = sorted(os.listdir(homes))
@@ -447,7 +454,7 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(open(self.pod_file("hjb-alice-20001", "phase")).read().strip(), "Running")
                 self.assertEqual(self.objuid("hjb-bob-20002"), bob_uid)                    # healthy sibling untouched
                 self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])
-                self.assertEqual(self.lines("pod_applies"), ["hjb-alice-20001", "hjb-bob-20002"])   # no Pod apply after the initial creates
+                self.assertEqual(self.lines("pod_applies"), applies0)                      # no Pod apply during recovery
                 self.assertEqual(self.svc(), ["hjb-alice-20001", "hjb-bob-20002"])
                 self.assertEqual(self.routes(), ["front-bundle"])
                 self.assertEqual(sorted(os.listdir(homes)), before_home)                  # identity state / home slot name untouched
@@ -458,34 +465,44 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(self.run_topo("topo_apply_all\n").returncode, 0)          # follow-up: healthy, nothing more to do
                 self.assertEqual(len(self.lines("raw_deletes")), n_raw)
                 self.assertEqual(self.lines("pod_creates"), ["CREATE hjb-alice-20001"])
+                self.assertEqual(self.lines("pod_applies"), applies0)                      # nor in the follow-up
 
     def test_terminal_recovery_failures_fail_closed_and_publish_nothing(self):
         def setup():
             self.setUp()
             self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
-            self.set_phase("hjb-alice-20001", "Failed")
-            shutil.rmtree(os.path.join(self.fake, "secrets"))
-            for f in ("raw_deletes", "pod_creates"):
-                p = os.path.join(self.fake, f)
-                if os.path.exists(p): os.unlink(p)
-        for label, flag, want_create in (("delete refused", "fail_raw_delete", False), ("verify query fails", "fail_get_pod_uid", False),
-                                         ("create fails", "fail_create_pod", True), ("not gone", "linger_pod", False)):
+            self.set_phase("hjb-alice-20001", "Failed")       # published front-bundle stays EXACTLY as it was (unchanged bundle: no teardown-all path)
+        for label, flag, want_create, env in (
+                ("delete refused", "fail_raw_delete", False, {}),
+                ("delete reports failure but object is gone", "fail_raw_delete_gone", False, {}),
+                ("verify query fails", "fail_get_pod_uid", False, {}),
+                ("create fails", "fail_create_pod", True, {}),
+                ("not gone", "linger_pod", False, {}),
+                ("zero verification attempts (WAIT=0)", None, False, {"HOSS_TOPO_WAIT": "0"})):
             with self.subTest(label):
                 setup()
-                open(os.path.join(self.fake, flag), "w").close()
-                r = self.run_topo("topo_apply_all\n")
+                if flag:
+                    open(os.path.join(self.fake, flag), "w").close()
+                b0, c0, bundle = len(self.lines("bundle_attempts")), len(self.lines("calls")), self.routes()
+                r = self.run_topo("topo_apply_all\n", **env)
                 self.assertNotEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(bool(self.lines("pod_creates")), want_create)
-                self.assertEqual(self.routes(), [])                                       # nothing published
+                self.assertEqual(self.lines("bundle_attempts")[b0:], [])                  # no bundle publication attempt at all
+                self.assertEqual(self.routes(), ["front-bundle"]); self.assertEqual(self.routes(), bundle)   # original route intact
+                self.assertEqual(len(self.lines("raw_deletes")), 1)                       # the exact guarded delete was observed
+                self.assertIn('"preconditions":{"uid":"aaaaaaaa-', self.lines("raw_deletes")[0])
+                new = self.lines("calls")[c0:]
+                self.assertFalse([c for c in new if c.startswith("delete ") and not c.startswith("delete --raw")], new)   # no full teardown
 
     def test_terminal_pod_replaced_by_different_uid_during_recovery_is_left_untouched(self):
         self.assertEqual(self.run_topo(self.add("alice", 20001)).returncode, 0)
         self.set_phase("hjb-alice-20001", "Failed")
         shutil.rmtree(os.path.join(self.fake, "secrets"))
-        # the Pod is "replaced" by a racing controller right after the guarded delete is accepted: lingering old object, then new UID
+        # the guarded delete is accepted (old object lingers), then the fake swaps in a replacement with another UID during verification
         open(os.path.join(self.fake, "linger_pod"), "w").close()
-        r = self.run_topo('( sleep 0.5; echo aaaaaaaa-9999 > "$FAKE/pods/hoss-backend/hjb-alice-20001.objuid"; echo Running > "$FAKE/pods/hoss-backend/hjb-alice-20001.phase" ) &\n'
-                          'topo_apply_backend alice; echo rc=$?; wait\n', HOSS_TOPO_WAIT="5")
+        open(os.path.join(self.t, "swap"), "w").write("aaaaaaaa-9999\n")
+        os.rename(os.path.join(self.t, "swap"), os.path.join(self.fake, "swap_uid"))
+        r = self.run_topo('topo_apply_backend alice; echo rc=$?\n', HOSS_TOPO_WAIT="5")
         self.assertIn("rc=1", r.stdout)
         self.assertIn("replaced by a different UID", r.stderr)
         self.assertEqual(self.objuid("hjb-alice-20001"), "aaaaaaaa-9999")                 # replacement preserved
