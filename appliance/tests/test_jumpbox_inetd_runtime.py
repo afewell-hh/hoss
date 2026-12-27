@@ -60,7 +60,7 @@ EVIDENCE_PATH = "/run/hoss/inetd-evidence"
 DIAG_PATH = "/run/hoss/inetd-diag"
 WS_PATH = "/run/hoss/inetd-wstatus"
 VERSION = 1
-DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz", "sx", "fc", "ro", "qz", "ra"}
+DIAG_KEYS = {"v", "event", "n", "held", "pending", "rmap", "tag", "pl", "rd", "drop", "tr", "trc", "eof", "ex", "lost", "pz", "sx", "fc", "ro", "qz", "ra", "oc", "oz"}
 WS_KEYS = {"v", "event", "n", "bin"}
 # fixed supervisor exit meaning (SUP_OK / SUP_WORKER_FAILED / SUP_WORKER_SIGNALED / SUP_REPORT / anything else)
 DIAG_SX = ("none", "ok", "worker_failed", "worker_signaled", "report", "other")
@@ -82,7 +82,14 @@ MAX_WS_BLOB = MAX_WS_RECORD * MAX_WS_RECORDS
 # the original _finish exactly once with ro true and its removal/release confirmed against the SAVED pid/uid/token. Any missing, stale, ambiguous
 # or repeated admission/finish, wrong identity or changed state is 0. Relay evidence only: never SSH ancestry, worker completion, retirement
 # or reuse authority. Never emits a raw pid/uid/token.
-DIAG_BOOLS = ("pl", "rd", "drop", "tr", "trc", "eof", "lost", "fc", "ro", "qz", "ra")
+# "oc" / "oz": outer SharedAdmission(1) task-accounting observation on the private candidate stream attach (budget bound to THIS broker, cycle,
+# table and reservation; read only through the budget's public snapshot(), never collected or changed by the observer):
+#   oc = 1 iff, at starter entry, the cycle's exact reservation is live and the only inner reservation (held() == 1) and the attached budget
+#        shows exactly one task, in the pending phase (used 1/1, pending 1, active/cleanup/held 0);
+#   oz = 1 iff that oc was observed this cycle AND, on a completed poll of the same open cycle (the broker's own poll ran the collection),
+#        the same budget is back at zero. Recomputed every poll, reset before the original poll runs (an interrupted poll records 0).
+# Unknown, substituted, stale or malformed observations are 0. Independent of qz/ra/ro/fc and of the inner release condition.
+DIAG_BOOLS = ("pl", "rd", "drop", "tr", "trc", "eof", "lost", "fc", "ro", "qz", "ra", "oc", "oz")
 DIAG_TAGS = ("started", "poll", "report_event", "terminal_report", "channel_eof", "exit", "lost", "relay_done")
 DIAG_EX = ("none", "zero", "nonzero", "signaled", "other")
 DIAG_PZ = ("none", "ambiguous_start", "bad_report", "abnormal_exit", "status_lost", "eof_no_report", "other")
@@ -113,6 +120,7 @@ _AUX_LINES = (
     "_lsn.bind(('0.0.0.0', 2200))",
     "_lsn.listen(1)",
     "b.collector = SupervisorCollector(ConnectionReservations(1))",
+    "_ob = SharedAdmission(1)   # DIAGNOSTIC: the optional outer task budget for this private candidate attach (the broker's own collection returns its slot)",
     "_inner = _candidate_inetd_starter()",
     "_st = {'n': 0, 'open': False}",
     "def _ev(event):",
@@ -149,11 +157,13 @@ _AUX_LINES = (
     "_rq = {'seen': 0}   # per-cycle count of observed Broker._finish entries (not emitted)",
     "_adm = {'cnt': 0, 'amb': False, 'rec': None, 'sv': None}   # per-cycle relay-admission observation (never emitted raw)",
     "_EXP = {1: 20002, 2: 20001}   # expected front uid per cycle: cycle 1 operator op2, cycle 2 operator op1 (fixture constants)",
+    "_obs = {'one': False}   # per-cycle: the single pending outer claim was observed at starter entry (never emitted raw)",
     "def _dg_reset():",
     "    _cn.clear()",
     "    _rq['seen'] = 0",
+    "    _obs['one'] = False",
     "    _adm.update({'cnt': 0, 'amb': False, 'rec': None, 'sv': None})",
-    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none', 'sx': 'none', 'fc': 0, 'ro': 0, 'qz': 0, 'ra': 0})",
+    "    _cn.update({'pl': 0, 'rd': 0, 'drop': 0, 'tr': 0, 'trc': 0, 'eof': 0, 'ex': 'none', 'lost': 0, 'pz': 'none', 'sx': 'none', 'fc': 0, 'ro': 0, 'qz': 0, 'ra': 0, 'oc': 0, 'oz': 0})",
     "_dg_reset()",
     "_re0 = b._report_event",
     "def _re(res):",
@@ -230,6 +240,10 @@ _AUX_LINES = (
     "    _st['res'] = res   # the exact reservation of THIS connection (fc is attributed only to it)",
     "    _cyc['o'] = (_st['n'], b.collector.table, res)   # independent capture of (cycle number, table, reservation); written only here",
     "    _dg_reset()",
+    "    try:",
+    "        _cn['oc'] = _oc()   # outer pending claim at starter entry; a missing helper or any failure is 0",
+    "    except Exception:",
+    "        _cn['oc'] = 0",
     "    _ev('starter')",
     "    try:",
     "        return _inner(res, conn, report)",
@@ -238,10 +252,12 @@ _AUX_LINES = (
     "_poll0 = b.poll",
     "def _poll(timeout=0.1):",
     "    _cn['qz'] = 0   # never a stale positive: callbacks inside the original poll, and a raising poll, record 0",
+    "    _cn['oz'] = 0   # likewise for the outer-budget return observation",
     "    _poll0(timeout)",
     "    if _st['open']:",
     "        _cn['pl'] = 1",
     "        _cn['qz'] = _qz()   # completed poll of the open cycle only",
+    "        _cn['oz'] = _oz()   # same budget observed back at zero by the broker's own poll progress (read only)",
     "        _snap('poll')",
     "    if _st['open'] and b.collector.table.held() == 0:",
     "        _st['open'] = False",
@@ -259,6 +275,30 @@ _AUX_LINES = (
     "and b.collector.table is _o[1] and _st.get('res') is _o[2] and _o[1].is_live(_o[2]) is True)",
     "    except Exception:",
     "        return False",
+    "_BK = ('used', 'capacity', 'pending', 'active', 'cleanup', 'held')",
+    "def _oc():",
+    "    try:",
+    "        _o = _cyc.get('o')",
+    "        if not (_cyc_ok(_o) and b._stream_adm is _ob and b.collector.table is _o[1]):",
+    "            return 0",
+    "        _s = _ob.snapshot()",
+    "        _ok = (type(_s) is dict and all(type(_s.get(_k)) is int for _k in _BK) and _s['used'] == 1 and _s['capacity'] == 1 "
+    "and _s['pending'] == 1 and _s['active'] == 0 and _s['cleanup'] == 0 and _s['held'] == 0 and _o[1].held() == 1)",
+    "        _obs['one'] = _ok is True",
+    "        return 1 if _ok else 0",
+    "    except Exception:",
+    "        return 0",
+    "def _oz():",
+    "    try:",
+    "        _o = _cyc.get('o')",
+    "        if not (_o is not None and _obs['one'] is True and _st.get('open') is True and _st.get('n') == _o[0] and b._stream_adm is _ob "
+    "and b.collector.table is _o[1] and _st.get('res') is _o[2]):",
+    "            return 0",
+    "        _s = _ob.snapshot()",
+    "        return 1 if (type(_s) is dict and all(type(_s.get(_k)) is int for _k in _BK) and _s['used'] == 0 and _s['capacity'] == 1 "
+    "and _s['pending'] == 0 and _s['active'] == 0 and _s['cleanup'] == 0 and _s['held'] == 0) else 0",
+    "    except Exception:",
+    "        return 0",
     "def _qz():",
     "    try:",
     "        _o = _cyc.get('o')",
@@ -351,7 +391,7 @@ _AUX_LINES = (
     "        if _adm['amb'] is not False or _adm['cnt'] > 1:",
     "            _cn['ra'] = 0   # ambiguity invalidates any earlier positive immediately",
     "b._request = _req",
-    "b._candidate_stream_attach_inet(_lsn, _starter)",
+    "b._candidate_stream_attach_inet(_lsn, _starter, _ob)",
 )
 AUX_REPLACEMENT = ("\n" + " " * 8).join(_AUX_LINES)
 # Observation only, inserted BEFORE the original `if wstatus is None:` check of _collect_and_report (the anchor text is kept verbatim after it):

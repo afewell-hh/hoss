@@ -220,7 +220,7 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(new.count("b.start_aux("), 0)                       # the authentication sshd is not started in the copy
         self.assertEqual(orig.count("b.start_aux("), 1)
         for needle in ("_candidate_inetd_starter()", "ConnectionReservations(1)", "SupervisorCollector(", "('0.0.0.0', 2200)",
-                       "b._candidate_stream_attach_inet(_lsn, _starter)", "_lsn.close()"):
+                       "b._candidate_stream_attach_inet(_lsn, _starter, _ob)", "_ob = SharedAdmission(1)", "_lsn.close()"):
             self.assertEqual(new.count(needle), orig.count(needle) + 1, needle)      # added exactly once by the instrumentation
         self.assertEqual(new.count("os.O_NOFOLLOW"), orig.count("os.O_NOFOLLOW") + 3)    # the two root-only evidence files
         self.assertNotIn("FRONT_SSHD, pre=", new)
@@ -646,9 +646,17 @@ class InetdFixtureLogic(unittest.TestCase):
     def drec(n=1, tag="poll", held=1, pending=0, rmap=1, **kw):
         import json
         d = {"v": 1, "event": "diag", "n": n, "tag": tag, "held": held, "pending": pending, "rmap": rmap,
-             "pl": 1, "rd": 0, "drop": 0, "tr": 0, "trc": 0, "eof": 0, "ex": "none", "lost": 0, "pz": "none", "sx": "none", "fc": 0, "ro": 0, "qz": 0, "ra": 0}
+             "pl": 1, "rd": 0, "drop": 0, "tr": 0, "trc": 0, "eof": 0, "ex": "none", "lost": 0, "pz": "none", "sx": "none", "fc": 0, "ro": 0, "qz": 0, "ra": 0, "oc": 0, "oz": 0}
         d.update(kw)
-        return json.dumps(d)
+        return json.dumps(d, separators=(",", ":"))   # the emitter's COMPACT wire encoding (default spaces would add ~45 bytes per record)
+
+    @staticmethod
+    def mut(line, old, new):
+        """Whitespace-sensitive mutation of a compact wire line that is guaranteed to change it (never a silent no-op)."""
+        assert old in line, old
+        out = line.replace(old, new)
+        assert out != line
+        return out
 
     def dblob(self, *lines):
         return ("".join(l + "\n" for l in lines)).encode()
@@ -720,7 +728,7 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(s["status"], "ok")
         self.assertEqual([(c["n"], c["category"]) for c in s["connections"]], [(1, "clean_release"), (2, "event_reads_missing")])
         for c in s["connections"]:
-            self.assertEqual(set(c), {"n", "category", "held", "pending", "rmap", "ex", "pz", "pl", "rd", "drop", "tr", "trc", "eof", "lost", "sx", "fc", "ro", "qz", "ra", "worker"})
+            self.assertEqual(set(c), {"n", "category", "held", "pending", "rmap", "ex", "pz", "pl", "rd", "drop", "tr", "trc", "eof", "lost", "sx", "fc", "ro", "qz", "ra", "oc", "oz", "worker"})
             self.assertTrue(all(type(c[k]) is bool for k in I.DIAG_BOOLS))
         many = self.dblob(*[self.drec(n, "started") for n in range(1, 13)])
         s = I.diag_summary(many)
@@ -736,8 +744,8 @@ class InetdFixtureLogic(unittest.TestCase):
             "diag_truncated": good.encode(),
             "diag_malformed": b"\xff\xfe\n",
             "diag_record_malformed": b"not json\n",
-            "diag_record_schema": (good.replace('"pz": "none"', '"pz": "secret-looking"') + "\n").encode(),
-            "diag_record_version": (good.replace('"v": 1', '"v": 2') + "\n").encode(),
+            "diag_record_schema": (self.mut(good, '"pz":"none"', '"pz":"secret-looking"') + "\n").encode(),
+            "diag_record_version": (self.mut(good, '"v":1', '"v":2') + "\n").encode(),
             "diag_record_too_large": (good + " " * 300 + "\n").encode(),
             "diag_too_large": b"x" * (I.MAX_DIAG_BLOB + 1),
             "diag_too_many_records": (good + "\n").encode() * (I.MAX_DIAG_RECORDS + 1),
@@ -746,9 +754,9 @@ class InetdFixtureLogic(unittest.TestCase):
             with self.subTest(code):
                 s = I.diag_summary(blob)
                 self.assertEqual(s, {"status": "refused", "reason": code})
-        for line in ('{"v": 1, "event": "diag"}', '[1]', good.replace('"pl": 1', '"pl": true'), good.replace('"pl": 1', '"pl": 2'),
-                     good.replace('"tag": "started"', '"tag": "other"'), good.replace('"n": 1', '"n": -1'), good[:-1] + ', "extra": 1}',
-                     good.replace('"n": 1', '"n": 1, "n": 2')):
+        for line in ('{"v":1,"event":"diag"}', '[1]', self.mut(good, '"pl":1', '"pl":true'), self.mut(good, '"pl":1', '"pl":2'),
+                     self.mut(good, '"tag":"started"', '"tag":"other"'), self.mut(good, '"n":1', '"n":-1'), good[:-1] + ',"extra":1}',
+                     self.mut(good, '"n":1', '"n":1,"n":2')):
             with self.subTest(line):
                 self.assertEqual(I.diag_summary((line + "\n").encode())["status"], "refused")
 
@@ -1607,17 +1615,17 @@ class InetdFixtureLogic(unittest.TestCase):
             self.assertEqual(I.parse_diag_record(self.drec(1, "poll", qz=v))["qz"], v)
         for bad in ('2', '-1', 'true', '"1"', 'null', '1.0', '[1]'):
             with self.subTest(bad):
-                line = self.drec(1, "poll").replace('"qz": 0', '"qz": ' + bad)
+                line = self.mut(self.drec(1, "poll"), '"qz":0', '"qz":' + bad)
                 self.assertEqual(I.diag_summary((line + "\n").encode()), {"status": "refused", "reason": "diag_record_schema"})
         import json
         d = json.loads(self.drec(1, "poll"))
         del d["qz"]
         self.assertEqual(I.diag_summary((json.dumps(d) + "\n").encode())["reason"], "diag_record_schema")
-        self.assertEqual(I.diag_summary((self.drec(1, "poll")[:-1] + ', "qz": 1}\n').encode())["status"], "refused")   # duplicate key
+        self.assertEqual(I.diag_summary((self.drec(1, "poll")[:-1] + ',"qz":1}\n').encode())["status"], "refused")   # duplicate key
         c = I.diag_summary(self.dblob(self.drec(1, "poll", qz=1)))["connections"][0]
         self.assertIs(c["qz"], True)
         worst = dict(json.loads(self.drec(1000, "terminal_report")), held=1000, pending=1000, rmap=1000, pl=1, rd=1, drop=1, tr=1, trc=1,
-                     eof=1, lost=1, ex="signaled", pz="ambiguous_start", sx="worker_signaled", fc=1, ro=1, qz=1, ra=1)
+                     eof=1, lost=1, ex="signaled", pz="ambiguous_start", sx="worker_signaled", fc=1, ro=1, qz=1, ra=1, oc=1, oz=1)
         self.assertLessEqual(len(json.dumps(worst, separators=(",", ":"))), I.MAX_DIAG_RECORD)   # 232 bytes by hand count; 256 kept
 
     def test_ro_stays_zero_for_nonzero_signaled_or_malformed_status(self):
@@ -1824,16 +1832,16 @@ class InetdFixtureLogic(unittest.TestCase):
             self.assertEqual(I.parse_diag_record(self.drec(1, "exit", ro=v))["ro"], v)
         for bad in ('2', '-1', 'true', '"1"', 'null', '1.0', '[1]'):
             with self.subTest(bad):
-                line = self.drec(1, "exit").replace('"ro": 0', '"ro": ' + bad)
+                line = self.mut(self.drec(1, "exit"), '"ro":0', '"ro":' + bad)
                 self.assertEqual(I.diag_summary((line + "\n").encode()), {"status": "refused", "reason": "diag_record_schema"})
         d = json.loads(self.drec(1, "exit"))
         del d["ro"]
         self.assertEqual(I.diag_summary((json.dumps(d) + "\n").encode())["reason"], "diag_record_schema")     # missing: strict refusal
-        self.assertEqual(I.diag_summary((self.drec(1, "exit")[:-1] + ', "ro": 1}\n').encode())["status"], "refused")   # duplicate key
-        self.assertEqual(I.diag_summary((self.drec(1, "exit", ro=1).replace('"event": "diag"', '"event": "diag", "x": 1') + "\n").encode())["status"], "refused")
+        self.assertEqual(I.diag_summary((self.drec(1, "exit")[:-1] + ',"ro":1}\n').encode())["status"], "refused")   # duplicate key
+        self.assertEqual(I.diag_summary((self.mut(self.drec(1, "exit", ro=1), '"event":"diag"', '"event":"diag","x":1') + "\n").encode())["status"], "refused")
         # longest schema combination, serialized exactly as the emitter does (compact), with newline accounting
         worst = dict(json.loads(self.drec(1000, "relay_done")), held=1000, pending=1000, rmap=1000, pl=1, rd=1, drop=1, tr=1, trc=1, eof=1,
-                     lost=1, ex="nonzero", pz="ambiguous_start", sx="worker_signaled", fc=1, ro=1, qz=1, ra=1)
+                     lost=1, ex="nonzero", pz="ambiguous_start", sx="worker_signaled", fc=1, ro=1, qz=1, ra=1, oc=1, oz=1)
         for pz in I.DIAG_PZ:
             for tag in I.DIAG_TAGS:
                 for ex in I.DIAG_EX:
@@ -1856,17 +1864,17 @@ class InetdFixtureLogic(unittest.TestCase):
             self.assertEqual(I.parse_diag_record(self.drec(1, "exit", fc=v))["fc"], v)
         for bad in ('2', '-1', 'true', '"1"', 'null', '1.0', '[1]'):
             with self.subTest(bad):
-                line = self.drec(1, "exit").replace('"fc": 0', '"fc": ' + bad)
+                line = self.mut(self.drec(1, "exit"), '"fc":0', '"fc":' + bad)
                 self.assertEqual(I.diag_summary((line + "\n").encode()), {"status": "refused", "reason": "diag_record_schema"})
         import json
         d = json.loads(self.drec(1, "exit"))
         del d["fc"]
         self.assertEqual(I.diag_summary((json.dumps(d) + "\n").encode())["reason"], "diag_record_schema")      # missing field: strict refusal
-        self.assertEqual(I.diag_summary((self.drec(1, "exit")[:-1] + ', "fc": 1}\n').encode())["status"], "refused")   # duplicate key
+        self.assertEqual(I.diag_summary((self.drec(1, "exit")[:-1] + ',"fc":1}\n').encode())["status"], "refused")   # duplicate key
         # the worst-case record stays within the bound
         # the emitter writes COMPACT separators; measure the actual serialized boundary (with ro) rather than the spaced test helper
         worst = self.drec(1000, "terminal_report", held=1000, pending=1000, rmap=1000, pl=1, rd=1, drop=1, tr=1, trc=1, eof=1, lost=1,
-                          ex="nonzero", pz="abnormal_exit", sx="worker_signaled", fc=1, ro=1, qz=1, ra=1)
+                          ex="nonzero", pz="abnormal_exit", sx="worker_signaled", fc=1, ro=1, qz=1, ra=1, oc=1, oz=1)
         compact = json.dumps(json.loads(worst), separators=(",", ":"))
         self.assertLessEqual(len(compact), I.MAX_DIAG_RECORD)
         self.assertEqual(I.parse_diag_record(compact)["fc"], 1)
@@ -2204,19 +2212,19 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertIn("ra", I.DIAG_BOOLS)
         for bad in ('2', '-1', 'true', '"1"', 'null', '1.0', '[1]'):
             with self.subTest(bad):
-                line = self.drec(1, "poll").replace('"ra": 0', '"ra": ' + bad)
+                line = self.mut(self.drec(1, "poll"), '"ra":0', '"ra":' + bad)
                 self.assertEqual(I.diag_summary((line + "\n").encode()), {"status": "refused", "reason": "diag_record_schema"})
         d = json.loads(self.drec(1, "poll"))
         del d["ra"]
         self.assertEqual(I.diag_summary((json.dumps(d) + "\n").encode())["reason"], "diag_record_schema")
-        self.assertEqual(I.diag_summary((self.drec(1, "poll")[:-1] + ', "ra": 1}\n').encode())["status"], "refused")   # duplicate key
+        self.assertEqual(I.diag_summary((self.drec(1, "poll")[:-1] + ',"ra":1}\n').encode())["status"], "refused")   # duplicate key
         self.assertIs(I.diag_summary(self.dblob(self.drec(1, "poll", ra=1)))["connections"][0]["ra"], True)
         # status categories are unchanged by the new field
         for ro in (0, 1):
             a = json.loads(self.drec(1, "exit", ro=ro, ex="nonzero", pz="abnormal_exit", sx="worker_failed"))
             self.assertEqual(I.categorize(dict(a, ra=0)), I.categorize(dict(a, ra=1)))
         worst = dict(json.loads(self.drec(1000, "terminal_report")), held=1000, pending=1000, rmap=1000, pl=1, rd=1, drop=1, tr=1, trc=1,
-                     eof=1, lost=1, ex="signaled", pz="ambiguous_start", sx="worker_signaled", fc=1, ro=1, qz=1, ra=1)
+                     eof=1, lost=1, ex="signaled", pz="ambiguous_start", sx="worker_signaled", fc=1, ro=1, qz=1, ra=1, oc=1, oz=1)
         self.assertLessEqual(len(json.dumps(worst, separators=(",", ":"))), I.MAX_DIAG_RECORD)
 
     def test_fc_edit_is_observation_only(self):
@@ -2237,6 +2245,209 @@ class InetdFixtureLogic(unittest.TestCase):
         self.assertEqual(sorted(calls), [("_eof", ["res"], 0), ("_ex", ["res"], 0), ("_lost", ["res"], 0), ("_tr", ["res"], 0)])
         self.assertIn("_st['res'] = res", s)
         compile(I.instrumented_broker_text(), "hoss_broker.py", "exec")
+
+    # ---- oc / oz: outer SharedAdmission(1) task accounting on the private candidate attach (offline; real production table, stub budget) --------
+    def _oa_env(self, budget_state=None):
+        """_ro_env (real table, actual injected _starter/_cyc_ok/_oc/_oz) + the actual injected _poll wrapper + a budget whose ONLY surface is
+        the public snapshot(). The cycle is then (re)started on the same single reservation."""
+        import types
+        I, B, b, ns, path, rec = self._ro_env()
+        b.pending, b._pst, b._stop = {}, {}, False
+        state = {"polls": 0, "raise": False}
+
+        def real_poll(timeout=0.1):
+            state["polls"] += 1
+            if state["raise"]:
+                raise RuntimeError("x")
+        b.poll = real_poll
+        lines = list(I._AUX_LINES)
+        i = next(k for k, l in enumerate(lines) if l.startswith("_poll0 = "))
+        j = next(k for k, l in enumerate(lines) if l == "b.poll = _poll")
+        exec(compile("\n".join(lines[i:j + 1]) + "\n", "aux_poll", "exec"), ns)
+        budget = types.SimpleNamespace(s=dict(used=1, capacity=1, pending=1, active=0, cleanup=0, held=0), calls=[])
+        budget.s.update(budget_state or {})
+
+        def snapshot():
+            budget.calls.append("snapshot")
+            return budget.s if not isinstance(budget.s, dict) else dict(budget.s)
+        budget.snapshot = snapshot
+        ns["_ob"] = budget
+        b._stream_adm = budget
+        return I, B, b, ns, path, budget, state
+
+    def _oa_start(self, ns):
+        ns["_starter"](self._qres, None, None)             # a new cycle on the one live inner reservation (held() == 1)
+        return ns["_cn"]["oc"]
+
+    def test_oc_oz_positive_only_for_one_pending_claim_then_zero_after_the_brokers_own_poll(self):
+        I, B, b, ns, path, budget, state = self._oa_env()
+        self.assertEqual(self._oa_start(ns), 1)
+        r = self._last(I, path)[2]
+        self.assertEqual((r["tag"], r["oc"], r["oz"]), ("started", 1, 0))
+        b.poll()
+        self.assertEqual(state["polls"], 1)                                     # the ORIGINAL poll ran once
+        r = self._last(I, path)[2]
+        self.assertEqual((r["tag"], r["oc"], r["oz"], r["qz"]), ("poll", 1, 0, 0))   # budget still at one: no oz
+        budget.s.update(used=0, pending=0)                                      # the broker's own collection returned the slot (not the observer)
+        b.poll()
+        r = self._last(I, path)[2]
+        self.assertEqual((r["oc"], r["oz"], r["held"]), (1, 1, 1))              # inner failed reservation stays held; oz independent of it
+        self.assertEqual(set(budget.calls), {"snapshot"})                       # the observer only ever read the public snapshot
+        self.assertEqual(set(r), I.DIAG_KEYS)
+        # recomputed every poll, never latched
+        budget.s.update(used=1, pending=1)
+        b.poll()
+        self.assertEqual(self._last(I, path)[2]["oz"], 0)
+
+    def test_oc_oz_independent_of_qz_ra_ro_fc(self):
+        I, B, b, ns, path, budget, state = self._oa_env()
+        self.assertEqual(self._oa_start(ns), 1)
+        budget.s.update(used=0, pending=0)
+        b.poll()
+        r = self._last(I, path)[2]
+        self.assertEqual((r["oc"], r["oz"], r["qz"], r["ra"], r["ro"], r["fc"]), (1, 1, 0, 0, 0, 0))
+
+    def test_oc_refuses_every_other_budget_shape_and_substitution(self):
+        shapes = {"used2": dict(used=2), "pending0": dict(pending=0, active=1), "active": dict(pending=0, active=1), "cleanup": dict(cleanup=1),
+                  "held": dict(held=1), "cap2": dict(capacity=2), "bool_used": dict(used=True), "str_pending": dict(pending="1"),
+                  "none": dict(used=None), "float": dict(used=1.0), "missing": None, "not_a_dict": "x"}
+        for label, over in shapes.items():
+            with self.subTest(label):
+                I, B, b, ns, path, budget, state = self._oa_env()
+                if label == "missing":
+                    del budget.s["capacity"]
+                elif label == "not_a_dict":
+                    budget.s = "x"
+                else:
+                    budget.s.update(over)
+                self.assertEqual(self._oa_start(ns), 0)
+                budget.s = dict(used=0, capacity=1, pending=0, active=0, cleanup=0, held=0)
+                b.poll()
+                self.assertEqual(self._last(I, path)[2]["oz"], 0)               # no oc this cycle: a zero budget alone proves nothing
+        # a different budget object attached to the broker, a raising snapshot, or a second inner reservation
+        for label in ("substituted", "no_attr", "raising", "second_reservation"):
+            with self.subTest(label):
+                I, B, b, ns, path, budget, state = self._oa_env()
+                if label == "substituted":
+                    b._stream_adm = object()
+                elif label == "no_attr":
+                    del b._stream_adm
+                elif label == "raising":
+                    budget.snapshot = lambda: (_ for _ in ()).throw(RuntimeError("x"))
+                else:
+                    ns["_tb"].reserve(lambda r: B.SupervisorHandle(9191))
+                self.assertEqual(self._oa_start(ns), 0)
+                self.assertEqual(self._last(I, path)[2]["oc"], 0)
+
+    def test_oz_refuses_stale_substituted_interrupted_and_malformed_observations(self):
+        def setup(mutate=None):
+            I, B, b, ns, path, budget, state = self._oa_env()
+            self.assertEqual(self._oa_start(ns), 1)
+            budget.s.update(used=0, pending=0)
+            if mutate:
+                mutate(b, ns, budget, state)
+            return I, B, b, ns, path, budget, state
+        cases = {
+            "substituted_budget": lambda b, ns, bud, st: setattr(b, "_stream_adm", object()),
+            "stale_reservation": lambda b, ns, bud, st: ns["_cyc"].update({"o": (ns["_st"]["n"], ns["_tb"], object())}),
+            "stale_cycle": lambda b, ns, bud, st: ns["_cyc"].update({"o": (99, ns["_tb"], ns["_st"]["res"])}),
+            "stale_table": lambda b, ns, bud, st: ns["_cyc"].update({"o": (ns["_st"]["n"], object(), ns["_st"]["res"])}),
+            "cycle_closed": lambda b, ns, bud, st: ns["_st"].update({"open": False}),
+            "oc_never_observed": lambda b, ns, bud, st: ns["_obs"].update({"one": False}),
+            "malformed_bool": lambda b, ns, bud, st: bud.s.update(used=False),
+            "malformed_nonzero": lambda b, ns, bud, st: bud.s.update(active=1),
+            "malformed_capacity": lambda b, ns, bud, st: bud.s.update(capacity=2),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label):
+                I, B, b, ns, path, budget, state = setup(mutate)
+                b.poll()
+                self.assertEqual(ns["_cn"]["oz"], 0)
+                if label != "cycle_closed":
+                    self.assertEqual(self._last(I, path)[2]["oz"], 0)
+        # interrupted poll: reset before the original poll, never retained
+        I, B, b, ns, path, budget, state = setup()
+        b.poll()
+        self.assertEqual(self._last(I, path)[2]["oz"], 1)
+        state["raise"] = True
+        with self.assertRaises(RuntimeError):
+            b.poll()
+        self.assertEqual(ns["_cn"]["oz"], 0)
+        ns["_starter"](self._qres, None, None)                                  # a new cycle resets both
+        self.assertEqual(ns["_cn"]["oz"], 0)
+        # a previous cycle's oc never carries over to the next
+        budget.s.update(used=2)
+        self.assertEqual(ns["_oc"](), 0)
+
+    def test_oc_oz_observer_never_collects_or_changes_state(self):
+        I = self.rt()
+        s = "\n".join(I._AUX_LINES)
+        w = s[s.index("_BK = ("):s.index("def _qz():")]
+        self.assertEqual(w.count("_ob.snapshot()"), 2)
+        for forbidden in (".collect(", ".admit(", ".used(", "_tasks", "_busy", "state =", ".state", "waitpid", "os.kill", "killpg", "sleep",
+                          "close(", "release(", "pop(", "del ", "setattr", "_complete", "_stream_collect", "children[", "poison", "retire"):
+            self.assertNotIn(forbidden, w, forbidden)
+        p = s[s.index("def _poll(timeout=0.1):"):s.index("b.poll = _poll")]
+        self.assertEqual(p.count("_poll0(timeout)"), 1)
+        self.assertLess(p.index("_cn['oz'] = 0"), p.index("_poll0(timeout)"))
+        self.assertLess(p.index("_poll0(timeout)"), p.index("_cn['oz'] = _oz()"))
+        self.assertNotIn("collect", p)
+        self.assertEqual(s.count("SharedAdmission(1)"), 1)
+        self.assertEqual(s.count("b._candidate_stream_attach_inet(_lsn, _starter, _ob)"), 1)
+        self.assertEqual(s.count("b._candidate_stream_attach_inet("), 1)        # one attach, no second start path or retry
+        self.assertEqual(s.count("_inner(res, conn, report)"), 1)
+        # the exact inner release condition is unchanged
+        self.assertIn("if _st['open'] and b.collector.table.held() == 0:", s)
+        for k in ("oc", "oz"):
+            self.assertIn(k, I.DIAG_KEYS)
+            self.assertIn(k, I.DIAG_BOOLS)
+
+    def test_oc_oz_parser_is_strict_reset_and_worst_case_fits_compact_encoding(self):
+        I = self.rt()
+        import json
+        for k in ("oc", "oz"):
+            for v in (0, 1):
+                self.assertEqual(I.parse_diag_record(self.drec(1, "poll", **{k: v}))[k], v)
+            for bad in ('2', '-1', 'true', '"1"', 'null', '1.0', '[1]'):
+                with self.subTest(k=k, bad=bad):
+                    line = self.mut(self.drec(1, "poll"), '"%s":0' % k, '"%s":%s' % (k, bad))
+                    self.assertEqual(I.diag_summary((line + "\n").encode()), {"status": "refused", "reason": "diag_record_schema"})
+            d = json.loads(self.drec(1, "poll"))
+            del d[k]
+            self.assertEqual(I.diag_summary((json.dumps(d) + "\n").encode())["reason"], "diag_record_schema")
+            self.assertEqual(I.diag_summary((self.drec(1, "poll")[:-1] + ',"%s":1}\n' % k).encode())["status"], "refused")   # duplicate key
+            self.assertIs(I.diag_summary(self.dblob(self.drec(1, "poll", **{k: 1})))["connections"][0][k], True)
+        extra = json.loads(self.drec(1, "poll"))
+        extra["x"] = 1
+        self.assertEqual(I.diag_summary((json.dumps(extra, separators=(",", ":")) + "\n").encode())["reason"], "diag_record_schema")
+        # worst case, serialized exactly as the emitter does (compact), over every enum combination, and with the lead's anchors
+        worst = dict(json.loads(self.drec(1000, "terminal_report")), held=1000, pending=1000, rmap=1000, pl=1, rd=1, drop=1, tr=1, trc=1,
+                     eof=1, lost=1, ex="nonzero", pz="ambiguous_start", sx="worker_signaled", fc=1, ro=1, qz=1, ra=1, oc=1, oz=1)
+        best = 0
+        for pz in I.DIAG_PZ:
+            for tag in I.DIAG_TAGS:
+                for ex in I.DIAG_EX:
+                    for sx in I.DIAG_SX:
+                        best = max(best, len(json.dumps(dict(worst, pz=pz, tag=tag, ex=ex, sx=sx), separators=(",", ":"))))
+        self.assertLessEqual(best, I.MAX_DIAG_RECORD)
+        self.assertEqual(I.MAX_DIAG_RECORD, 256)
+        # the abnormal_exit fixture used elsewhere: compact wire form fits; the spaced form would not have been a valid wire record
+        fx = self.drec(1, "exit", held=1, ex="nonzero", pz="abnormal_exit", sx="worker_failed", rd=1, drop=1, rmap=0)
+        self.assertLessEqual(len(fx), I.MAX_DIAG_RECORD)
+        self.assertGreater(len(json.dumps(json.loads(fx))), len(fx))
+        # reset: both outcomes are reported independently as plain booleans; a new starter resets both to zero
+        c = I.diag_summary(self.dblob(self.drec(1, "poll", oc=1, oz=1)))["connections"][0]
+        self.assertEqual((c["oc"], c["oz"]), (True, True))
+        c = I.diag_summary(self.dblob(self.drec(1, "poll", oc=1, oz=0)))["connections"][0]
+        self.assertEqual((c["oc"], c["oz"]), (True, False))
+        I2, B, b, ns, path, budget, state = self._oa_env()
+        self.assertEqual(self._oa_start(ns), 1)
+        budget.s.update(used=0, pending=0)
+        b.poll()
+        self.assertEqual(ns["_cn"]["oz"], 1)
+        budget.s.update(used=2)
+        ns["_starter"](self._qres, None, None)
+        self.assertEqual((ns["_cn"]["oc"], ns["_cn"]["oz"]), (0, 0))
 
 
 if __name__ == "__main__":
