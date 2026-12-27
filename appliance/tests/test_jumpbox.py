@@ -1659,10 +1659,50 @@ class PerIdentityComposition(unittest.TestCase):
     def run_script(self, call, *args):
         return subprocess.run(["bash", "-c", self.script(call), "x", *args], capture_output=True, text=True, timeout=120)
 
-    def compose(self, assets=None, img=None, wd=None, out=None):
-        return self.run_script('compose_per_identity_node_config "$1" "$2" "$3" "$4" \'$6$salt$hash\' \'["ssh-ed25519 AAAAkey admin"]\' hoss-appliance '
+    def compose(self, assets=None, img=None, wd=None, out=None, keys='["ssh-ed25519 AAAAkey admin"]'):
+        return self.run_script('compose_per_identity_node_config "$1" "$2" "$3" "$4" \'$6$salt$hash\' "$5" hoss-appliance '
                                '0123abcd-0000-0000-0000-000000000000 "data:,ksum" "data:,mount" "data:,scrub"',
-                               assets or self.assets, img or self.img, wd or self.wd, out or self.out)
+                               assets or self.assets, img or self.img, wd or self.wd, out or self.out, keys)
+
+    def test_late_renderer_refusal_cleans_owned_scratch_and_keeps_caller_entries(self):
+        keep = os.path.join(self.wd, "keep.txt")
+        open(keep, "w").write("mine")
+        for p in (self.out, self.out + ".new"):
+            open(p, "w").write("stale")
+        r = self.compose(keys="INVALID")                        # layout/fragment/home built fine; the ONE renderer refuses late
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("REFUSED:", r.stderr)
+        self.assertFalse(os.path.exists(self.out))
+        self.assertFalse(os.path.exists(self.out + ".new"))
+        self.assertEqual(os.listdir(self.wd), ["keep.txt"])     # pi-layout, pi-fragment.json, pi-home.sh all removed; caller file kept
+        self.assertEqual(open(keep).read(), "mine")
+
+    def test_preexisting_fragment_or_home_script_is_refused_and_preserved(self):
+        for name in ("pi-fragment.json", "pi-home.sh"):
+            with self.subTest(name):
+                p = os.path.join(self.wd, name)
+                open(p, "w").write("caller-owned")
+                open(self.out, "w").write("stale")
+                r = self.compose()
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("already exists", r.stderr)
+                self.assertEqual(open(p).read(), "caller-owned")
+                self.assertFalse(os.path.exists(self.out))
+                self.assertEqual(os.listdir(self.wd), [name])
+                os.unlink(p)
+
+    def test_invalid_workdir_is_validated_before_any_removal(self):
+        real = os.path.join(self.t, "realwd")
+        os.makedirs(real)
+        for n in ("pi-fragment.json", "pi-home.sh"):
+            open(os.path.join(real, n), "w").write("keep")
+        link = os.path.join(self.t, "linkwd")
+        os.symlink(real, link)
+        r = self.compose(wd=link)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not a plain directory", r.stderr)
+        self.assertEqual(sorted(os.listdir(real)), ["pi-fragment.json", "pi-home.sh"])
+        self.assertEqual(open(os.path.join(real, "pi-home.sh")).read(), "keep")
 
     @staticmethod
     def dec(f):

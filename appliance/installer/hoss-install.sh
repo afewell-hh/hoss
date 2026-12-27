@@ -489,14 +489,26 @@ render_node_config() {
 #   WORKDIR must be an existing private directory; WORKDIR/pi-layout must not exist. Any refusal removes OUT, the layout and the fragment.
 PIC_AUDIT_POLICY=/etc/hoss/jumpbox/audit-policy.yaml
 PIC_K3S_EXTRA=" --kube-apiserver-arg=audit-policy-file=$PIC_AUDIT_POLICY --kube-apiserver-arg=audit-log-path=/var/lib/hoss/audit/audit.log --kube-apiserver-arg=audit-log-maxage=30 --kube-apiserver-arg=audit-log-maxbackup=5 --kube-apiserver-arg=audit-log-maxsize=50"
-pic_refuse() { rm -rf -- "${PIC_LAYOUT:-}" "${PIC_FRAG:-}" "${PIC_HOME:-}" "${PIC_OUT:-}" "${PIC_OUT:-}.new"; fail "per-identity composition: $*"; }
+#   Cleanup contract: PIC_LAYOUT/PIC_FRAG/PIC_HOME are set ONLY after the work directory was validated and the entry was verified absent,
+#   so pic_refuse removes exactly the scratch this call created (plus OUT and OUT.new). Pre-existing caller entries are refused and kept.
+pic_refuse() {
+  local p
+  for p in "$PIC_LAYOUT" "$PIC_FRAG" "$PIC_HOME"; do [ -z "$p" ] || rm -rf -- "$p"; done
+  [ -z "$PIC_OUT" ] || rm -f -- "$PIC_OUT" "$PIC_OUT.new"
+  fail "per-identity composition: $*"
+}
+PIC_OUT=""; PIC_LAYOUT=""; PIC_FRAG=""; PIC_HOME=""
 compose_per_identity_node_config() {
   [ "$#" -eq 11 ] || fail "per-identity composition: internal usage error"
   local wd=$3 guard g home_src
-  PIC_OUT=$4; PIC_LAYOUT=$wd/pi-layout; PIC_FRAG=$wd/pi-fragment.json; PIC_HOME=$wd/pi-home.sh
-  rm -f -- "$PIC_OUT" "$PIC_OUT.new" "$PIC_FRAG" "$PIC_HOME" || fail "per-identity composition: cannot clear previous output"
-  { [ -d "$wd" ] && [ ! -L "$wd" ]; } || pic_refuse "work directory is not a plain directory"
-  [ ! -e "$PIC_LAYOUT" ] && [ ! -L "$PIC_LAYOUT" ] || { PIC_LAYOUT=""; pic_refuse "layout directory already exists"; }
+  PIC_OUT=$4; PIC_LAYOUT=""; PIC_FRAG=""; PIC_HOME=""
+  [ -n "$PIC_OUT" ] || fail "per-identity composition: empty output path"
+  rm -f -- "$PIC_OUT" "$PIC_OUT.new" || fail "per-identity composition: cannot clear previous output"
+  { [ -n "$wd" ] && [ -d "$wd" ] && [ ! -L "$wd" ]; } || pic_refuse "work directory is not a plain directory"
+  [ ! -e "$wd/pi-layout" ] && [ ! -L "$wd/pi-layout" ] || pic_refuse "layout directory already exists"
+  [ ! -e "$wd/pi-fragment.json" ] && [ ! -L "$wd/pi-fragment.json" ] || pic_refuse "fragment file already exists"
+  [ ! -e "$wd/pi-home.sh" ] && [ ! -L "$wd/pi-home.sh" ] || pic_refuse "home script file already exists"
+  PIC_LAYOUT=$wd/pi-layout; PIC_FRAG=$wd/pi-fragment.json; PIC_HOME=$wd/pi-home.sh
   stage_per_identity_layout "$1" "$2" "$PIC_LAYOUT"
   jq -e --arg p "$PIC_AUDIT_POLICY" '[.files[] | select(.path==$p and .mode==292)] | length==1' "$PIC_LAYOUT/files.json" >/dev/null 2>&1 \
     || pic_refuse "staged audit policy entry missing"
@@ -511,7 +523,9 @@ compose_per_identity_node_config() {
        {path:"/opt/bin/hoss-jumpbox-home.sh",mode:493,overwrite:true,contents:{source:$h}},
        {path:"/etc/systemd/system/hoss-k3s.service.d/10-jumpbox-home.conf",mode:420,overwrite:true,contents:{source:$d}}]),
      units: [{name:"hoss-jumpbox-home.service",enabled:true,contents:$hu}]}' >"$PIC_FRAG" ) || pic_refuse "cannot assemble the fragment"
-  render_node_config "$PIC_FRAG" "$PIC_OUT" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "$PIC_K3S_EXTRA" || exit 1
+  # The renderer refuses through the common exiting fail(); a subshell contains that exit (global traps/fail untouched) so the
+  # refusal path below still cleans the owned scratch and the stale/partial output.
+  ( render_node_config "$PIC_FRAG" "$PIC_OUT" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "$PIC_K3S_EXTRA" ) || pic_refuse "node config rendering refused"
   jq -e '([.storage.files[].path] | length == (unique|length)) and ([.systemd.units[].name] | length == (unique|length))' "$PIC_OUT" >/dev/null 2>&1 \
     || pic_refuse "duplicate config path or unit"
   rm -f -- "$PIC_FRAG" "$PIC_HOME"
