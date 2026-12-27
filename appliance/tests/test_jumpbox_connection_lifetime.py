@@ -6103,5 +6103,248 @@ for _n in dir(StreamIntakeThroughPoll):
         setattr(SharedAdmissionOnStreamIntake, _n, None)                # inherited scenarios are not re-run here
 
 
+class SingleBrokerCollectorLifetimes(SharedAdmissionOnStreamIntake):
+    """Bridge of the verified TWO-broker endpoint handover to the actual private inetd topology: ONE real Broker, ONE relay listener, ONE
+    caller-owned loopback AF_INET candidate stream listener (existing inet=True fixture path, `_candidate_stream_attach_inet`) and ONE
+    SharedAdmission(1) stay exactly as they are. Only the broker's collector (a distinct one-shot collector/table LIFETIME) is replaced,
+    once, by the TEST between two completed poll passes, after the first lifetime's failed worker was observed fully cleaned up.
+    TEST-ONLY design check for the private diagnostic: no production edit, no SSH, no installed compatibility claim, no activation.
+    Benign workers only; every wait is bounded; the transition is a fixture function, never called by the library."""
+
+    def setUp(self):
+        super().setUp()
+        self._in_poll = 0
+        self.probes = []
+        self._ev = None
+
+    # -- fixture-only predicates (the same broker-quiescence facts the private diagnostic's _qz judges) ---------------------------------
+    @staticmethod
+    def qz(b):
+        return (b.collector.pending() == 0 and len(b._rmap()) == 0 and len(b.children) == 0 and len(b.pending) == 0
+                and len(b._pst) == 0 and len(b.adm.live) == 0 and b._stop is False and getattr(b, "_shut", False) is False)
+
+    def lifetime_ready(self, adm, b, ev, reader=None):
+        """Positive evidence only: the ORIGINAL collection rules (handover_ready: independently captured adoption, original handle, exact
+        broker-driven reap, clean failed_worker_cleanup_observed on the original live poisoned reservation, slot returned, no reports /
+        child / pending work, definite ENOENT of the retained descendant) AND broker-wide quiescence, with everything still attached."""
+        if not self.handover_ready(adm, b, ev, reader):
+            return False
+        rec = self._rec
+        return (self.qz(b) and b.collector is rec.collector and b._stream is rec.stream and b._stream_adm is adm
+                and b._stream_starter is getattr(self, "_starter", None) and b._stream_starter is not None)
+
+    def transition(self, adm, b, ev, new_col, reader=None):
+        """Fixture-only, once-only replacement of the broker's collector by a FRESH one-shot lifetime. Never inside poll."""
+        if self._in_poll or getattr(self, "_moved", True) or getattr(self, "_rec", None) is None:
+            return False
+        rec = self._rec
+        if type(new_col) is not self.B.SupervisorCollector or new_col is rec.collector:
+            return False
+        nt = new_col.table
+        if type(nt) is not self.B.ConnectionReservations or nt is rec.table:
+            return False
+        if nt.held() != 0 or new_col.pending() != 0 or new_col.pids() != []:
+            return False
+        if not self.lifetime_ready(adm, b, ev, reader):
+            return False
+        self._moved = True                                               # permitted once
+        b.collector = new_col
+        return True
+
+    def fresh_lifetime(self, tag):
+        t = self.B.ConnectionReservations(1)
+        orig = t.reserve
+
+        def rec(starter, _o=orig):
+            self.reserves.setdefault(tag, []).append(1)
+            return _o(starter)
+        t.reserve = rec
+        return t, self.B.SupervisorCollector(t)
+
+    def test_inet_one_broker_serves_two_independent_clients_through_two_one_shot_collector_lifetimes(self):
+        B = self.B
+        adm = B.SharedAdmission(1)
+        self.counted(adm)
+        b = self.mkb("A", 1, adm, inet=True, timeout=3.0)               # existing inet=True path: _stream_adm/starter/registration attached
+        stream, addr, relay = self.stream_of["A"], self.addr["A"], b.listener
+        self._starter = b._stream_starter
+        t1, col1 = self.tables["A"], b.collector
+        t2, col2 = self.fresh_lifetime("A2")
+        t3, col3 = self.fresh_lifetime("A3")
+        fd, sockname = stream.fileno(), stream.getsockname()
+        self.assertIsInstance(addr, tuple)                              # loopback AF_INET, not AF_UNIX
+        snap = lambda: (b.sel, b.listener, b.listener.fileno(), b.adm, b._stream, b._stream.fileno(), b._stream.getsockname(),
+                        b._stream_adm, b._stream_starter, sorted(k.fd for k in b.sel.get_map().values()), adm.capacity)
+        before = snap()
+        self.assertEqual((b._stream is stream, b._stream_adm is adm, stream.gettimeout()), (True, True, 0.0))
+
+        def attached(col):                                               # the original (or current) collector stays attached, all else stable
+            self.assertIs(b.collector, col)
+            self.assertEqual(snap(), before)
+
+        # in-poll probes: a transition attempted from INSIDE a completed-pass tail on otherwise-ready state must be refused
+        orig_poll, orig_collect = b.poll, b._stream_collect
+
+        def polling(*a, **k):
+            self._in_poll += 1
+            try:
+                return orig_poll(*a, **k)
+            finally:
+                self._in_poll -= 1
+
+        def probing():
+            orig_collect()
+            if self.lifetime_ready(adm, b, self._ev):
+                self.probes.append(self.transition(adm, b, self._ev, col2))
+        for p in (mock.patch.object(b, "poll", polling), mock.patch.object(b, "_stream_collect", probing)):
+            p.start()
+            self.addCleanup(p.stop)
+
+        # 1. first independent client: worker exits 3 with a held adopted descendant (explicit peer synchronisation)
+        self.modes["A"] = "fail3"
+        c1 = self.cli("A")
+        ln1 = Lines(c1.fileno())
+        self.assertTrue(self.pumpb([b], lambda: len(self.entries) == 1), "the broker never reached the starter")
+        self.assertEqual(self.entries, [("A", 1, 1)])
+        m = ln1.get(STEP)
+        self.assertIsInstance(m, dict, m)
+        g = m["gpid"]
+        sup = b.collector.pids()[0]
+        self.assertTrue(self.pumpb([b], lambda: self.ppid(g) == sup), "descendant was not adopted by the supervisor")
+        task = next(iter(adm._tasks))
+        res = task.res
+        ev = self._ev = self.capture(adm, b, g)
+        self.assertIsNotNone(ev, "evidence could not be bound to the actual task")
+        self.assertEqual((ev.task is task, ev.res is res, ev.handle is task.sup, ev.handle.pid == sup, ev.pid, ev.collector is col1,
+                          ev.table is t1), (True, True, True, True, g, True, True))
+        # 2. while pending/held: overlap refused, no second start, transition refused, the original collector remains attached
+        c2 = self.cli("A")
+        ln2 = Lines(c2.fileno())
+        self.assertTrue(self.pumpb([b], lambda: ln2.get(0.05) == "eof"), "overlapping client was not refused")
+        self.pumpb([b], lambda: False, 0.3)
+        self.assertEqual((self.entries, adm.used(), b.collector.pending() >= 1, self.ppid(g)), ([("A", 1, 1)], 1, True, sup))
+        self.assertFalse(self.lifetime_ready(adm, b, ev))
+        self.assertFalse(self.transition(adm, b, ev, col2))
+        attached(col1)
+        self.assertEqual(self.probes, [])                                # never ready yet: nothing probed
+        # 3. exact cleanup by the broker's own reap/report progress; ONLY the outer budget returns
+        c1.sendall(b"release\n")
+        self.assertTrue(self.pumpb([b], lambda: self.lifetime_ready(adm, b, ev)), "exact cleanup was never observed")
+        attached(col1)
+        self.assertEqual((t1.held(), t1.is_live(res), res.poisoned is not None, res.outcome, res.cleanup), (1, True, True, "worker_failed", "clean"))
+        self.assertTrue(t1.failed_worker_cleanup_observed(res))
+        self.assertEqual(adm.snapshot(), {"used": 0, "capacity": 1, "pending": 0, "active": 0, "cleanup": 0, "held": 0})
+        self.assertTrue(self.probes, "no in-poll probe ran on otherwise-ready state")
+        self.assertFalse(any(self.probes))                               # every in-poll attempt was refused
+        attached(col1)
+        # 4a. pending relay work (real relay connection, no data yet): not quiescent, refused, original collector attached
+        rc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.peers.append(rc)
+        rc.connect(os.path.join(self.dir, "A-relay"))
+        self.assertTrue(self.pumpb([b], lambda: len(b.pending) == 1 and len(b._pst) == 1), "relay work was not accepted as pending")
+        self.assertFalse(self.qz(b))
+        self.assertFalse(self.lifetime_ready(adm, b, ev))
+        self.assertFalse(self.transition(adm, b, ev, col2))
+        attached(col1)
+        rc.close()
+        self.assertTrue(self.pumpb([b], lambda: len(b.pending) == 0 and len(b._pst) == 0 and self.lifetime_ready(adm, b, ev)),
+                        "pending relay work was not resolved")
+        attached(col1)
+        # 4b. each other piece of outstanding broker state (injected, restored immediately; no poll in between): refused
+        k = object()
+        cases = (("children", lambda: b.children.__setitem__(-1, object()), lambda: b.children.pop(-1, None)),
+                 ("pst", lambda: b._pst.__setitem__(k, object()), lambda: b._pst.pop(k, None)),
+                 ("pending", lambda: b.pending.__setitem__(k, 0.0), lambda: b.pending.pop(k, None)),
+                 ("adm-live", lambda: b.adm.live.__setitem__(99999, {object()}), lambda: b.adm.live.pop(99999, None)),
+                 ("stop", lambda: setattr(b, "_stop", True), lambda: setattr(b, "_stop", False)),
+                 ("shut", lambda: setattr(b, "_shut", True), lambda: delattr(b, "_shut")))
+        for label, apply, undo in cases:
+            with self.subTest(outstanding=label):
+                apply()
+                try:
+                    self.assertFalse(self.lifetime_ready(adm, b, ev))
+                    self.assertFalse(self.transition(adm, b, ev, col2))
+                    self.assertIs(b.collector, col1)
+                finally:
+                    undo()
+                self.assertTrue(self.lifetime_ready(adm, b, ev))
+        # 4c. ambiguous / unknown evidence or a wrong binding on otherwise-ready state: refused, nothing changes
+        def eperm(pid): raise PermissionError(13, "denied")
+        def eio(pid): raise OSError(5, "io")
+        for label, reader in (("permission", eperm), ("oserror", eio), ("empty", lambda pid: ""), ("garbage", lambda pid: "1 (x) S"),
+                              ("short", lambda pid: "1 (x) S 1 1")):
+            with self.subTest(lookup=label):
+                self.assertFalse(self.lifetime_ready(adm, b, ev, reader))
+                self.assertFalse(self.transition(adm, b, ev, col2, reader))
+                attached(col1)
+        queried = []
+        def gone_any(pid): queried.append(pid); raise FileNotFoundError(2, "no such process")
+        for label, e in (("pid", ev.copy(pid=g + 1)), ("start", ev.copy(start=ev.start + 1))):
+            with self.subTest(changed=label):
+                self.assertFalse(self.transition(adm, b, e, col2, gone_any))
+                attached(col1)
+        self.assertEqual(queried, [])                                    # strict match first: no pid was ever queried
+        other = B.SharedAdmission(1)
+        for label, e in (("no-evidence", None), ("handle-by-number", ev.copy(handle=sup)), ("fresh-handle", ev.copy(handle=B.SupervisorHandle(sup))),
+                         ("wrong-res", ev.copy(res=object())), ("wrong-table", ev.copy(table=t2)), ("wrong-collector", ev.copy(collector=col2)),
+                         ("wrong-src", ev.copy(src=object())), ("wrong-budget", ev.copy(adm=other)), ("wrong-task", ev.copy(task=object())),
+                         ("bool-pid", ev.copy(pid=True)), ("float-start", ev.copy(start=float(ev.start)))):
+            with self.subTest(binding=label):
+                self.assertFalse(self.transition(adm, b, e, col2))
+                attached(col1)
+        # 4d. unusable replacement lifetimes: the old/failed collector or table, non-collectors, a lifetime that is not fresh
+        reused = B.SupervisorCollector(t1)
+        for label, nc in (("none", None), ("object", object()), ("same-collector", col1), ("old-table", reused)):
+            with self.subTest(replacement=label):
+                self.assertFalse(self.transition(adm, b, ev, nc))
+                attached(col1)
+        self.assertTrue(self.lifetime_ready(adm, b, ev))                 # still ready: only the replacement (or state) was refused
+        # 5. the ONE transition, outside poll, between completed passes: only the collector changes
+        self.assertEqual(self._in_poll, 0)
+        self.assertTrue(self.transition(adm, b, ev, col2))
+        self.tables["A"] = t2                                            # the attached starter reads the CURRENT lifetime's table
+        attached(col2)
+        self.assertEqual((t1.held(), t1.is_live(res), res.poisoned is not None, t1.failed_worker_cleanup_observed(res)), (1, True, True, True))
+        self.assertEqual((col1.pending(), col1.pids(), t2.held(), col2.pending(), col2.pids()), (0, [], 0, 0, []))
+        self.assertEqual((b.pending, b._pst, b.children, b._rmap(), adm.used()), ({}, {}, {}, {}, 0))
+        # repeated transition, in any form, is refused and nothing is mutated
+        for nc in (col3, col2, col1):
+            self.assertFalse(self.transition(adm, b, ev, nc))
+            attached(col2)
+        self.assertFalse(self.lifetime_ready(adm, b, ev))                # the capture is consumed: no second move is ever ready
+        # 6. an independent second benign worker through the SAME endpoint, served and collected by normal broker poll
+        self.modes["A"] = "nochild"
+        c3 = self.cli("A")
+        ln3 = Lines(c3.fileno())
+        self.assertTrue(self.pumpb([b], lambda: len(self.entries) == 2), "the same endpoint did not start the second worker")
+        self.assertEqual(self.entries[1], ("A", 1, 1))                   # outer slot 1, FRESH table holds exactly this reservation
+        self.assertEqual((len(self.reserves.get("A", [])), len(self.reserves.get("A2", [])), self.reserves.get("A3")), (1, 1, None))
+        m3 = ln3.get(STEP)                                               # explicit peer synchronisation
+        self.assertIsInstance(m3, dict, m3)
+        self.assertTrue(self.pumpb([b], lambda: adm.used() == 0 and col2.pending() == 0), "the second task was not collected")
+        for _ in range(5):
+            b.poll(0.01)
+            self.assertEqual((adm.used(), t1.held(), t2.held(), t1.is_live(res)), (0, 1, 0, True))   # no duplicate release, old never credited
+        self.assertEqual(adm.snapshot(), {"used": 0, "capacity": 1, "pending": 0, "active": 0, "cleanup": 0, "held": 0})
+        self.assertEqual((col1.pending(), col2.pending(), b._rmap(), len(b.children), len(b.pending), len(b._pst)), (0, 0, {}, 0, 0, 0))
+        self.assertEqual((len(self.entries), len(self.admits)), (2, 3))  # exactly two starts; one admit per accepted stream socket
+        attached(col2)
+        self.assertFalse(any(self.probes))
+        # 7. stop: the caller keeps the listener (timeout restored), nothing is accepted, and a further transition is refused
+        b.stop()
+        b.poll(0.05)
+        self.assertEqual((b._stream, stream.fileno(), stream.gettimeout(), stream.getsockname(), b._stream_adm is adm), (None, fd, 3.0, sockname, True))
+        self.assertFalse(self.transition(adm, b, ev, col3))
+        self.assertIs(b.collector, col2)
+        late = self.cli("A")
+        self.pumpb([b], lambda: False, 0.3)
+        self.assertEqual((Lines(late.fileno()).get(0.05), len(self.entries), adm.used(), t1.held(), t2.held()), ("timeout", 2, 0, 1, 0))
+
+
+for _n in dir(SharedAdmissionOnStreamIntake):
+    if _n.startswith("test") and _n not in SingleBrokerCollectorLifetimes.__dict__:
+        setattr(SingleBrokerCollectorLifetimes, _n, None)               # inherited scenarios are not re-run here
+
+
 if __name__ == "__main__":
     unittest.main()
