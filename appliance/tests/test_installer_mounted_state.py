@@ -361,6 +361,24 @@ class MountedState(unittest.TestCase):
                 r = self.refused_before_write(p, fdinfo={depth: os.path.join(self.t, "no-such-dir")})
                 self.assertIn("unavailable or ambiguous", r.stderr)
 
+    def test_split_digit_mnt_id_is_ambiguous_at_each_depth_with_valid_77_elsewhere(self):
+        p = self.prior()
+        good = self.fake_fdinfo("good77", "pos:\t0\nmnt_id:\t77\n")
+        for sep_name, sep in (("space", " "), ("tab", "\t")):
+            bad = self.fake_fdinfo("split-" + sep_name, f"pos:\t0\nmnt_id:\t7{sep}7\n")
+            for depth in (1, 2, 3, 4):
+                with self.subTest(sep=sep_name, depth=depth):
+                    fd = {i: good for i in (1, 2, 3, 4)}
+                    fd[depth] = bad
+                    r = self.refused_before_write(p, fdinfo=fd)
+                    self.assertIn("unavailable or ambiguous", r.stderr)
+                    self.assertNotIn("different mount", r.stderr)
+
+    def test_surrounding_blanks_around_single_mnt_id_are_accepted(self):
+        d = self.fake_fdinfo("blanks", "pos:\t0\nmnt_id: \t77 \t\n")
+        r = self.run_fn(fdinfo={1: d, 2: d, 3: d, 4: d})
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_root_and_children_with_equal_fake_ids_are_accepted_only_when_all_match(self):
         d = self.fake_fdinfo("same", "pos:\t0\nmnt_id:\t77\n")
         r = self.run_fn(fdinfo={1: d, 2: d, 3: d, 4: d})

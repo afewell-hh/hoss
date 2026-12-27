@@ -581,7 +581,7 @@ pps_fdmnt() {
   PPS_MID=""
   while IFS= read -r l; do
     case $l in
-      mnt_id:*) n=$((n + 1)); v=${l#mnt_id:}; v=${v//[[:space:]]/}; PPS_MID=$v;;
+      mnt_id:*) n=$((n + 1)); v=${l#mnt_id:}; v=${v#"${v%%[![:blank:]]*}"}; v=${v%"${v##*[![:blank:]]}"}; PPS_MID=$v;;
     esac
   done <"$PPS_FDINFO/$fd" || rc=1
   [ "$rc" -eq 0 ] && [ "$n" -eq 1 ] && [[ $PPS_MID =~ ^[1-9][0-9]{0,9}$ ]] || { PPS_MID=""; return 1; }
