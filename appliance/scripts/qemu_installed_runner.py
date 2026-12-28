@@ -653,12 +653,28 @@ def check_installed_payload(lab, vm, tag, expected):
     lab.step(f"{tag}: installed per-identity assets are exact regular root-owned files, trusted modes and digests", not fp, problems=fp)
 
 
+CRI_ID_RX = re.compile(r"sha256:[0-9a-f]{64}")
+
+
 def jumpbox_archive_imported(lab, vm, tag, archive_sha):
     rc, out = vm.run(O.CRICTL_CMD, 120)
     O.check_images(rc, out)
-    tags = [O._norm_image(t) for i in json.loads(out)["images"] for t in i.get("repoTags", [])]
+    seen = {}   # normalized tag -> list of CRI image ids carrying it (one entry per occurrence)
+    for i in json.loads(out)["images"]:
+        for t in i.get("repoTags", []):
+            seen.setdefault(O._norm_image(t), []).append(i.get("id"))
+    ids = {}
     for name, want in (("jumpbox backend", JB_TAG), ("front", FRONT_TAG)):   # BOTH images of the one digest-bound archive
-        lab.step(f"{tag}: {name} image ({want}) imported by k3s", want in tags)
+        occ = seen.get(want, [])
+        iid = occ[0] if len(occ) == 1 else None
+        ok = len(occ) == 1 and isinstance(iid, str) and CRI_ID_RX.fullmatch(iid) is not None
+        ids[want] = iid if ok else None
+        # observed tag + CRI id are recorded for lead comparison with build-manifest.json archive_config_ids (not a source/operator proof)
+        lab.step(f"{tag}: {name} image ({want}) imported by k3s exactly once with a full sha256 CRI id", ok,
+                 observed_tag=want, observed_cri_id=ids[want], occurrences=len(occ))
+    lab.step(f"{tag}: the two imported images have distinct CRI ids",
+             ids[JB_TAG] is not None and ids[FRONT_TAG] is not None and ids[JB_TAG] != ids[FRONT_TAG],
+             backend_cri_id=ids[JB_TAG], front_cri_id=ids[FRONT_TAG])
     rc, out = vm.run("sha256sum /var/lib/hoss/k3s/agent/images/hoss-jumpbox-image.tar", 120)
     lab.step(f"{tag}: persisted archive digest is the trusted one", rc == 0 and out.split()[:1] == [archive_sha])
 

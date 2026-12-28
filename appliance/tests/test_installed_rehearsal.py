@@ -1055,6 +1055,7 @@ class RunnerImageInventory(unittest.TestCase):
 
         def step(self, n, ok, **k):
             self.steps.append((n, bool(ok)))
+            self.evidence = getattr(self, "evidence", []) + [(n, k)]
             if not ok:
                 raise AssertionError(n)
 
@@ -1067,9 +1068,17 @@ class RunnerImageInventory(unittest.TestCase):
                 return self.digest_line
             return self.inv
 
-    def inv(self, tags, rc=0):
+    IDA, IDB = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+
+    def inv(self, tags, rc=0, ids=None):
+        """Core images carry no id (unrelated handling unchanged). Target tags get ids from `ids` (default: distinct per tag);
+        an id of None omits the field."""
         core = list(RUN.O.REQUIRED_IMAGES)
-        return rc, json.dumps({"images": [{"repoTags": [t]} for t in core + list(tags)]})
+        ims = [{"repoTags": [t]} for t in core]
+        for n, t in enumerate(tags):
+            iid = ids[n] if ids is not None else (self.IDA if n % 2 == 0 else self.IDB)
+            ims.append({"id": iid, "repoTags": [t]} if iid is not None else {"repoTags": [t]})
+        return rc, json.dumps({"images": ims})
 
     def run_it(self, inv, digest=None):
         d = (0, (digest or self.SHA) + "  /var/lib/hoss/k3s/agent/images/hoss-jumpbox-image.tar")
@@ -1083,9 +1092,38 @@ class RunnerImageInventory(unittest.TestCase):
     def test_both_images_and_digest_accepted(self):
         self.assertEqual(RUN.FRONT_TAG, "localhost/hoss-front:appliance")
         lab = self.run_it(self.inv(self.both()))
-        self.assertEqual(len(lab.steps), 3)
+        self.assertEqual(len(lab.steps), 4)
         self.assertTrue(all(ok for _, ok in lab.steps))
-        self.run_it(self.inv(["docker.io/" + RUN.JB_TAG, "docker.io/" + RUN.FRONT_TAG]))   # registry-normalised
+        ev = [k for _, k in lab.evidence]
+        self.assertEqual((ev[0]["observed_tag"], ev[0]["observed_cri_id"]), (RUN.JB_TAG, self.IDA))
+        self.assertEqual((ev[1]["observed_tag"], ev[1]["observed_cri_id"]), (RUN.FRONT_TAG, self.IDB))
+        self.assertEqual((ev[2]["backend_cri_id"], ev[2]["front_cri_id"]), (self.IDA, self.IDB))
+        lab = self.run_it(self.inv(["docker.io/" + RUN.JB_TAG, "docker.io/" + RUN.FRONT_TAG]))   # registry-normalised
+        self.assertEqual(lab.evidence[0][1]["observed_tag"], RUN.JB_TAG)
+
+    def test_id_pair_defects_refused(self):
+        s1 = "sha256:" + "1" * 64
+        for label, ids in (("same id", [s1, s1]), ("missing id", [s1, None]), ("missing backend id", [None, s1]),
+                           ("no prefix", [s1, "2" * 64]), ("uppercase", [s1, "sha256:" + "A" * 64]),
+                           ("short", [s1, "sha256:" + "2" * 63]), ("long", [s1, "sha256:" + "2" * 65]),
+                           ("non-hex", [s1, "sha256:" + "g" * 64]), ("non-string", [s1, 5]),
+                           ("trailing newline", [s1, "sha256:" + "2" * 64 + "\n"])):
+            with self.subTest(label), self.assertRaises(AssertionError):
+                self.run_it(self.inv(self.both(), ids=ids))
+
+    def test_duplicate_tag_refused_including_normalized_alias(self):
+        for label, tags in (("exact duplicate backend", self.both() + [RUN.JB_TAG]),
+                            ("alias duplicate backend", self.both() + ["docker.io/" + RUN.JB_TAG]),
+                            ("alias duplicate front", self.both() + ["docker.io/" + RUN.FRONT_TAG]),
+                            ("exact duplicate front", self.both() + [RUN.FRONT_TAG])):
+            with self.subTest(label), self.assertRaises(AssertionError):
+                self.run_it(self.inv(tags, ids=[self.IDA, self.IDB, "sha256:" + "3" * 64]))
+        # one image entry carrying both aliases of one tag is also ambiguous
+        two = (0, json.dumps({"images": [{"repoTags": [t]} for t in RUN.O.REQUIRED_IMAGES] +
+                              [{"id": self.IDA, "repoTags": [RUN.JB_TAG, "docker.io/" + RUN.JB_TAG]},
+                               {"id": self.IDB, "repoTags": [RUN.FRONT_TAG]}]}))
+        with self.assertRaises(AssertionError):
+            self.run_it(two)
 
     def test_each_missing_or_wrong_tag_refused(self):
         for label, tags in (("front missing", [RUN.JB_TAG]), ("backend missing", [RUN.FRONT_TAG]), ("neither", []),
