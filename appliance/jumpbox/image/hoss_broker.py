@@ -1980,7 +1980,7 @@ def make_argv_for(relay_dir, ssh_bin):
     return argv_for
 
 
-def main_front(argv=None):
+def main_front(argv=None, _pilot=None):
     """FRONTEND IMAGE entry (hoss_front_entry.py). Same fixed-path/PID-1 rules as main(), plus: the root/control-owned staged material
     (sshd config in the read-only image, host key, authorized-keys dir, account files) must already be present and safe BEFORE the
     listener is bound and BEFORE the authentication sshd is started; the broker then supervises that sshd as a trusted child. Takes no
@@ -2021,6 +2021,11 @@ def main_front(argv=None):
     b.transport_limits = True
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, lambda *_: b.stop())
+    if _pilot is not None:
+        # INTERNAL explicit integration hook (never set by hoss_front_entry's default invocation, no environment/CLI/config switch):
+        # everything above (PID 1, staging, validation, routes, confinement, limits, signals) has already run unchanged. The pilot takes
+        # over from here INSTEAD of the authentication sshd and never falls back to it.
+        return _pilot(b)
     try:
         b.start_aux(FRONT_SSHD, pre=limits_pre(OP_NPROC, OP_NOFILE))
     except (OSError, subprocess.SubprocessError) as e:

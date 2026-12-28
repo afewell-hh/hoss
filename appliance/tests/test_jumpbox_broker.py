@@ -2824,6 +2824,8 @@ def _handoff_child(conn, report, close_fds=(), close_socks=(), close_readers=())
                     os._exit(0)
                 if c == b"f":
                     os._exit(3)
+                if c == b"F":        # exactly SUP_WORKER_FAILED (10): the supervisor's own worker-failed status
+                    os._exit(10)
                 if c == b"x":
                     conn.settimeout(5)
                     d = conn.recv(16)
@@ -3444,6 +3446,308 @@ class BrokerConnectionHandoff(unittest.TestCase):
         seg = src[src.index("    def handoff_connection("):src.index("    def _aux_check(self):")]
         for forbidden in ("waitpid(", "os.wait", "os.kill", "killpg", ".listen(", ".accept("):
             self.assertNotIn(forbidden, seg, forbidden)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# Guarded internal PID1 pilot (hoss_front_entry._guarded_inet_pilot / _pilot_run + the one main_front hook). Library-level: real Broker,
+# real SharedAdmission/collector/table, a real loopback TCP listener on an ephemeral port, benign fixture children only. UNRUN by the agent.
+def _load_entry():
+    path = os.path.join(JB, "image", "hoss_front_entry.py")
+    spec = importlib.util.spec_from_file_location("hoss_front_entry_under_test", path)
+    m = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(sys.modules, {"hoss_broker": B}):
+        spec.loader.exec_module(m)
+    return m
+
+
+E = _load_entry()
+
+
+class GuardedPilotEntry(unittest.TestCase):
+    """Orders and verdicts of the guarded pilot. The default entry is unchanged; the pilot is reachable only by an explicit call."""
+
+    def setUp(self):
+        self.pids, self.writers, self.socks, self.clients = [], [], [], []
+        self.spawned = []
+        self.err = None
+        self.done = False
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        for c in self.clients:
+            try:
+                c.close()
+            except OSError:
+                pass
+        for w in self.writers:
+            try:
+                os.close(w)
+            except OSError:
+                pass
+        left = drain_owned_children(self.pids, os.waitpid, os.kill, time.monotonic, time.sleep, deadline=3.0, grace=3.0)
+        for s in self.socks:
+            s.close()
+        self.assertEqual(left, [], "fixture children not reaped")
+
+    # ---- default entry unchanged / pilot not reachable ----------------------------------------------------------------------------
+    def entry_src(self):
+        with open(os.path.join(JB, "image", "hoss_front_entry.py")) as fh:
+            return fh.read()
+
+    def test_default_invocation_is_unchanged_and_the_pilot_has_no_caller_or_switch(self):
+        import ast
+        s = self.entry_src()
+        main_block = s[s.index('if __name__ == "__main__":'):]
+        self.assertEqual(main_block.strip(), 'if __name__ == "__main__":\n    sys.exit(hoss_broker.main_front(sys.argv))')
+        self.assertNotIn("os.environ", s)
+        self.assertNotIn("getenv", s)
+        self.assertNotIn("argparse", s)
+        tree = ast.parse(s)
+        callers = {}
+        for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+            for c in [n for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]:
+                callers.setdefault(c.func.id, set()).add(fn.name)
+        self.assertNotIn("_guarded_inet_pilot", callers)          # nothing in the module calls it
+        self.assertNotIn("_pilot_run", callers)
+        # the stock image and the broker never mention the pilot
+        for rel in ("Containerfile.front", "hoss_broker.py", "hoss_front_stage.py", "sshd_config.front", "entrypoint.sh"):
+            with open(os.path.join(JB, "image", rel)) as fh:
+                t = fh.read()
+            self.assertNotIn("_guarded_inet_pilot", t, rel)
+            self.assertNotIn("_pilot_run", t, rel)
+        self.assertIn('ENTRYPOINT ["/usr/bin/python3", "-E", "-s", "/opt/hoss/hoss_front_entry.py"]',
+                      open(os.path.join(JB, "image", "Containerfile.front")).read())
+
+    def test_hook_is_after_all_setup_and_before_the_authentication_sshd(self):
+        with open(SRC) as fh:
+            s = fh.read()
+        mf = s[s.index("def main_front("):s.index("def main(argv=None)")]
+        self.assertTrue(mf.startswith("def main_front(argv=None, _pilot=None):"))
+        self.assertEqual(mf.count("_pilot("), 1)
+        i = mf.index("return _pilot(b)")
+        for earlier in ("len(argv) != 1", "os.getpid() != 1", "stage_from_bundle()", "check_chain(CONTROL_ROOT", "load_routes(RELAY_DIR)",
+                        "Broker(SOCK_PATH", "transport_limits = True", "signal.signal(s"):
+            self.assertLess(mf.index(earlier), i, earlier)
+        self.assertLess(i, mf.index("start_aux(FRONT_SSHD"))
+        self.assertNotIn("SharedAdmission", mf)
+        self.assertNotIn("_candidate", mf)
+        self.assertNotIn("os.environ", mf)
+
+    def test_pilot_is_refused_without_arguments_rules_and_outside_pid1_before_it_is_called(self):
+        called = []
+        self.assertEqual(B.main_front(["x", "y"], _pilot=lambda b: called.append(b)), 64)
+        self.assertEqual(B.main_front(["x"], _pilot=lambda b: called.append(b)), 78)       # this test process is not PID 1
+        self.assertEqual(called, [])
+        r = subprocess.run([sys.executable, "-E", "-s", "-c", "import sys; sys.path.insert(0, %r); import hoss_front_entry; "
+                            "sys.exit(hoss_front_entry._guarded_inet_pilot())" % os.path.join(JB, "image")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 78, r.stderr)
+        self.assertIn("PID 1", r.stderr)
+
+    def test_pilot_body_order_and_ownership_in_source(self):
+        s = self.entry_src()
+        body = s[s.index("def _pilot_run("):s.index("def _guarded_inet_pilot(")]
+        order = [body.index(x) for x in ("lsn.bind(", "lsn.listen(1)", "hoss_broker.SharedAdmission(PILOT_OUTER)",
+                                         "_candidate_inetd_starter()", "b._candidate_stream_attach_inet(lsn, starter, outer)",
+                                         "PILOT_MARKER", "b.poll()", "b.shutdown()", "lsn.close()")]
+        self.assertEqual(order, sorted(order))
+        for forbidden in ("start_aux", "FRONT_SSHD", "subprocess", "Popen", "os.fork", "os.exec", "limits_pre", "make_stdio_worker"):
+            self.assertNotIn(forbidden, s, forbidden)                 # no standalone sshd, no second staging/limits/exec path, no fallback
+        self.assertNotIn("stage_from_bundle", s)
+        self.assertIn("finally:", body)
+        self.assertEqual((E.PILOT_OUTER, E.PILOT_INNER, E.PILOT_PORT), (1, 1, 2200))
+
+    # ---- scenario driver: the real _pilot_run, stepped between real poll() calls ---------------------------------------------------
+    def new_broker(self):
+        ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socks.append(ls)
+        self.b = B.Broker("unused", None, None, listener=ls)
+
+    def free_port(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        p = s.getsockname()[1]
+        s.close()
+        return p
+
+    def starter_factory(self):
+        def factory():
+            def spawn(res, conn, report):
+                self.spawned.append("spawn")
+                pid, w = _handoff_child(conn, report, close_fds=self.writers, close_socks=self.socks + self.clients,
+                                        close_readers=[c.rfd for c in self.b._rmap().values()])
+                self.pids.append(pid)
+                self.writers.append(w)
+                return pid
+            return spawn
+        return factory
+
+    def connect(self):
+        c = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.clients.append(c)
+        return c
+
+    def until(self, cond, limit=400):
+        for _ in range(limit):
+            if cond():
+                return
+            yield
+        raise AssertionError("condition not reached within the bounded number of polls")
+
+    def refused(self, c):
+        try:
+            c.settimeout(0.02)
+            return c.recv(1) == b""
+        except socket.timeout:
+            return False
+        except OSError:
+            return True
+
+    def finish_children(self):
+        for w in self.writers:
+            try:
+                os.write(w, b"c")
+            except OSError:
+                pass
+        yield from self.until(lambda: self.b.collector.pending() == 0, 600)
+
+    def drive(self, scenario):
+        import io
+        self.new_broker()
+        self.port = self.free_port()
+        gen = scenario()
+        orig = self.b.poll
+
+        def step(timeout=0.1):
+            orig(0.02)
+            if self.done:
+                return
+            try:
+                next(gen)
+            except StopIteration:
+                self.done = True
+                self.b.stop()
+            except BaseException as e:
+                self.err = e
+                self.done = True
+                self.b.stop()
+        self.b.poll = step
+        err = io.StringIO()
+        with mock.patch.object(E, "PILOT_PORT", self.port), mock.patch.object(B, "_candidate_inetd_starter", self.starter_factory()), \
+                mock.patch.object(sys, "stderr", err):
+            rc = E._pilot_run(self.b)
+        self.assertIsNone(self.err, repr(self.err))
+        self.assertTrue(self.done)
+        self.assertEqual(rc, 70)
+        self.assertNotIn("guarded inet pilot failed", err.getvalue())
+        self.assertEqual(err.getvalue().count(E.PILOT_MARKER), 1)
+        # the pilot-owned listener is closed on exit and the stream intake detached
+        self.assertIsNone(self.b._stream)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", self.port), timeout=2).close()
+        return err.getvalue()
+
+    def outer(self):
+        return self.b._stream_adm
+
+    def test_saturation_is_refused_before_any_worker_and_clean_completion_recovers_without_renewal(self):
+        def scenario():
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == 1)
+            self.assertEqual(self.outer().snapshot()["used"], 1)
+            c2 = self.connect()
+            yield from self.until(lambda: self.refused(c2))
+            self.assertEqual(self.spawned, ["spawn"])                 # the second connection never spawned anything
+            self.assertEqual(self.b.collector.table.held(), 1)
+            os.write(self.writers[0], b"R")
+            os.write(self.writers[0], b"c")
+            first = self.b.collector
+            yield from self.until(lambda: self.outer().used() == 0)
+            self.assertIs(self.b.collector, first)                    # a clean path frees its own slot: no replacement at all
+            self.assertEqual(first.table.held(), 0)
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            yield from self.finish_children()
+        out = self.drive(scenario)
+        self.assertNotIn(E.PILOT_RENEW_MARKER, out)
+
+    def test_verified_failed_drain_renews_the_inner_lifetime_and_never_frees_the_poisoned_slot(self):
+        def scenario():
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == 1)
+            old = self.b.collector
+            old_table = old.table
+            res = list(old_table._live)[0]
+            os.write(self.writers[0], b"R")
+            os.write(self.writers[0], b"F")                           # clean frame judged through EOF + exactly SUP_WORKER_FAILED
+            yield from self.until(lambda: self.b.collector is not old)
+            self.assertEqual(self.outer().used(), 0)
+            # the old poisoned reservation was dropped with its table: still live, still poisoned, never freed or credited
+            self.assertTrue(old_table.is_live(res))
+            self.assertIsNotNone(res.poisoned)
+            self.assertEqual(old_table.held(), 1)
+            self.assertEqual((self.b.collector.table.held(), self.b.collector.table.capacity), (0, 1))
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            yield from self.finish_children()
+        out = self.drive(scenario)
+        self.assertEqual(out.count(E.PILOT_RENEW_MARKER), 1)
+
+    def test_failed_or_ambiguous_collection_stays_held_with_no_renewal_and_no_spawn(self):
+        cases = {
+            "abnormal_exit_not_worker_failed": (b"R", b"f"),     # clean frame but exit 3: poisoned for another reason
+            "worker_failed_without_frame": (b"F",),              # exit 10 but EOF without a terminal frame: cleanup never observed
+        }
+        for name, cmds in cases.items():
+            with self.subTest(name):
+                self.reset()
+
+                def scenario(cmds=cmds):
+                    self.connect()
+                    yield from self.until(lambda: len(self.spawned) == 1)
+                    first = self.b.collector
+                    for c in cmds:
+                        os.write(self.writers[0], c)
+                    yield from self.until(lambda: first.pending() == 0)
+                    for _ in range(30):                              # keep polling well past completion: nothing may change
+                        yield
+                    self.assertIs(self.b.collector, first)
+                    self.assertEqual(first.table.held(), 1)
+                    self.assertEqual(self.outer().used(), 1)         # the outer task is still held
+                    c2 = self.connect()
+                    yield from self.until(lambda: self.refused(c2))
+                    self.assertEqual(self.spawned, ["spawn"])        # nothing was ever started for the later connection
+                out = self.drive(scenario)
+                self.assertNotIn(E.PILOT_RENEW_MARKER, out)
+
+    def reset(self):
+        """Fresh per-case state inside one test method (children reaped, descriptors closed)."""
+        for w in self.writers:
+            try:
+                os.close(w)
+            except OSError:
+                pass
+        left = drain_owned_children(self.pids, os.waitpid, os.kill, time.monotonic, time.sleep, deadline=3.0, grace=3.0)
+        self.assertEqual(left, [], "fixture children not reaped")
+        for c in self.clients:
+            c.close()
+        for s in self.socks:
+            s.close()
+        self.writers, self.pids, self.clients, self.socks = [], [], [], []
+        self.spawned, self.err, self.done = [], None, False
+
+    def test_renewal_is_refused_while_anything_is_outstanding(self):
+        def scenario():
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == 1)
+            self.assertFalse(E._drained_failed_inner(self.b, self.outer()))           # a live, uncollected worker: never
+            yield from self.finish_children()
+        self.drive(scenario)
+
+    def test_renewal_budget_is_bounded(self):
+        s = self.entry_src()
+        self.assertEqual(E.PILOT_MAX_RENEWALS, 16)
+        self.assertIn("renewals < PILOT_MAX_RENEWALS", s)
 
 
 if __name__ == "__main__":

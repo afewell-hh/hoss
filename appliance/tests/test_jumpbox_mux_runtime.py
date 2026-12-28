@@ -29,7 +29,18 @@ import test_jumpbox_limits_runtime as L
 
 ON = os.environ.get("HOSS_MUX_RUNTIME") == "1"
 RUN_ID_ENV = "HOSS_MUX_RUN_ID"
-SCOPE = "stock front image; channel-vs-connection accounting only; no worker release, no UID bound, no production credit; not installed"
+SCOPE = ("stock front image bytes, GUARDED internal PID1 pilot entry via explicit entrypoint override (ONE-slot pilot: outer=1 inner=1, "
+         "NOT a production sizing decision); channel-vs-connection accounting only; no 8x4 capacity, no UID bound, no operator acceptance, "
+         "no production credit; not installed")
+# The guarded pilot is reached ONLY by this explicit override of the stock image's entrypoint (no environment/CLI/config switch, no
+# rewritten source). The code string is a literal; nothing from the environment selects it.
+GUARDED_ENTRYPOINT = "/usr/bin/python3"
+GUARDED_CODE = "import sys; sys.path.insert(0, '/opt/hoss'); import hoss_front_entry; sys.exit(hoss_front_entry._guarded_inet_pilot())"
+GUARDED_ARGS = ("-E", "-s", "-c", GUARDED_CODE)
+GUARDED_MARKER = b"hoss-broker: guarded inet pilot active (single listener 2200; outer=1 inner=1; no authentication sshd)"
+GUARDED_FAILED = b"hoss-broker: guarded inet pilot failed"
+GUARDED_RENEW_RE = re.compile(rb"guarded inet pilot inner lifetime renewed after verified drain \(([0-9]{1,3})\)")
+GUARDED_SEP = "@@"
 MAX_DEBUG = 65536
 CTL_RE = re.compile(r"^/tmp/hossmux-[a-z0-9][a-z0-9-]{7,31}/c$")
 MASTER_RE = re.compile(r"Master running \(pid=([0-9]{1,10})\)")
@@ -386,6 +397,45 @@ def bounded_log_count(blob, tail=LOG_TAIL):
     return n
 
 
+def guarded_run_argv(base, image):
+    """The stock `docker run` argv with ONLY the entrypoint overridden: `--entrypoint` before the image, the literal args after it.
+    Fails closed if the base argv does not end with the image (nothing is guessed)."""
+    base = list(base)
+    if not base or base[-1] != image or "--entrypoint" in base:
+        raise MuxError("front_argv_unexpected")
+    return base[:-1] + ["--entrypoint", GUARDED_ENTRYPOINT, image] + list(GUARDED_ARGS)
+
+
+def judge_guarded(inspect_text, log_blob):
+    """Positive evidence that THIS front runs the guarded pilot and not the default entry. inspect_text is
+    `<Config.Entrypoint json>@@<Config.Cmd json>` of the owned container, log_blob its (bounded) startup log. Exact match only."""
+    if type(inspect_text) is not str or inspect_text.count(GUARDED_SEP) != 1:
+        raise MuxError("guarded_inspect_malformed")
+    ep, cmd = inspect_text.strip().split(GUARDED_SEP)
+    try:
+        ep, cmd = json.loads(ep), json.loads(cmd)
+    except ValueError:
+        raise MuxError("guarded_inspect_malformed")
+    if ep != [GUARDED_ENTRYPOINT] or cmd != list(GUARDED_ARGS):
+        raise MuxError("guarded_entrypoint_not_overridden")
+    if len(log_blob) > MAX_LOG:
+        raise MuxError("guarded_log_too_large")
+    lines = _lines(log_blob)
+    if GUARDED_FAILED in log_blob:
+        raise MuxError("guarded_pilot_failed")
+    if lines.count(GUARDED_MARKER) != 1:
+        raise MuxError("guarded_marker_missing_or_repeated")
+    return {"ok": True, "mode": "guarded_inet_pilot", "entrypoint_overridden": True, "default_entry_fallback": False,
+            "marker_count": 1, "outer_budget": 1, "inner_budget": 1, "scope": "one-slot pilot; not a production sizing decision"}
+
+
+def count_renewals(log_blob):
+    """Lower bound of inner lifetime renewals visible in a bounded log tail (never an exact count claim)."""
+    if len(log_blob) > MAX_LOG:
+        raise MuxError("guarded_log_too_large")
+    return len(GUARDED_RENEW_RE.findall(log_blob))
+
+
 def measure_idle_expiry(ctl, start, check, log_count, now=time.monotonic, sleep=time.sleep, poll=IDLE_POLL, log_polls=IDLE_LOG_POLLS):
     """start() launches the idle master; check() -> (rc, out, err) is `ssh -O check`; log_count() -> int server-side matches so far.
     The client NEVER requests shutdown here. Fixed reason codes only; every ambiguity fails closed."""
@@ -478,10 +528,47 @@ class MuxRuntime(L.LimitsRuntime):
 
     @classmethod
     def _patch_context(cls, ctx):
-        cls.ev["context"] = {"stock": True, "instrumented": False}      # the production build context, byte for byte
+        cls.ev["context"] = {"stock": True, "instrumented": False,      # the production build context, byte for byte
+                             "entry": "guarded_inet_pilot_via_explicit_entrypoint_override", "pilot_scope": "outer=1 inner=1"}
+
+    @classmethod
+    def _front_run_argv(cls):
+        """Stock argv (read-only rootfs, caps, limits, mounts, no published port) with ONLY the entrypoint overridden to the guarded pilot."""
+        return guarded_run_argv(super()._front_run_argv(), cls.image)
 
     def _await_ready(self):
         F.FrontRuntime._await_ready(self)                              # the default positive readiness, unchanged
+
+    def _guarded_logs(self, tail=None):
+        cls = type(self)
+        argv = ["docker", "logs"] + (["--tail", str(tail)] if tail else []) + [cls.front]
+        try:
+            r = self._sh(argv, timeout=60)
+        except subprocess.TimeoutExpired:
+            raise MuxError("guarded_log_timeout")
+        if r.returncode != 0:
+            raise MuxError("guarded_log_failed")
+        return r.stdout + r.stderr
+
+    def _check_guarded_entry(self):
+        """Fail closed unless the owned front positively runs the guarded pilot (entrypoint override + runtime marker, no default fallback)."""
+        cls = type(self)
+        try:
+            r = self._sh(["docker", "inspect", "--format", "{{json .Config.Entrypoint}}%s{{json .Config.Cmd}}" % GUARDED_SEP, cls.front], timeout=30)
+        except subprocess.TimeoutExpired:
+            raise MuxError("guarded_inspect_timeout")
+        if r.returncode != 0:
+            raise MuxError("guarded_inspect_failed")
+        cls.ev["guarded"] = judge_guarded(r.stdout.decode("utf-8", "replace"), self._guarded_logs())
+
+    def _record_guarded_renewals(self):
+        cls = type(self)
+        try:
+            n = count_renewals(self._guarded_logs(LOG_TAIL))
+        except MuxError as e:
+            cls.ev.setdefault("guarded", {})["renewals_observed_error"] = str(e)
+            return
+        cls.ev.setdefault("guarded", {})["inner_renewals_observed_at_least"] = n
 
     # -- helpers
     def _dest(self):
@@ -630,9 +717,15 @@ class MuxRuntime(L.LimitsRuntime):
         self.idle_ctl = idle_ctl_path(cls.run_id)
         self.idle_made = False
         self.mux_procs = []
+        self.addCleanup(self._record_guarded_renewals)             # registered first: runs last, while the owned front still exists
         self.addCleanup(self._teardown)
         self.addCleanup(self._idle_cleanup)
         state = {}
+        try:
+            self._check_guarded_entry()
+        except MuxError as e:
+            cls.ev["guarded"] = {"ok": False, "reason": str(e)}
+            self.fail("guarded entry not positively evidenced: %s" % e)
         try:
             self._check_effective_idle_policy()
         except MuxError as e:
@@ -1250,6 +1343,72 @@ class MuxLogic(unittest.TestCase):
         self.assertLess(body.index("_check_effective_idle_policy"), body.index("measure_idle_expiry"))
         self.assertLess(body.index("measure_idle_expiry"), body.index("orchestrate(self, state)"))
         self.assertIn("_idle_cleanup", body)
+
+    # ---- guarded pilot entry (explicit entrypoint override on the stock image) ----------------------------------------------------------
+    def good_inspect(self):
+        return json.dumps([GUARDED_ENTRYPOINT]) + GUARDED_SEP + json.dumps(list(GUARDED_ARGS))
+
+    def test_guarded_run_argv_changes_only_the_entrypoint_and_fails_closed(self):
+        base = ["docker", "run", "-d", "--name", "n", "--read-only", "IMG"]
+        got = guarded_run_argv(base, "IMG")
+        self.assertEqual(got[:-7], base[:-1])
+        self.assertEqual(got[-7:], ["--entrypoint", GUARDED_ENTRYPOINT, "IMG", "-E", "-s", "-c", GUARDED_CODE])
+        self.assertEqual(got.count("IMG"), 1)
+        self.assertNotIn("-p", got)                                   # no published host port is added
+        for bad in ([], ["docker", "run", "OTHER"], ["docker", "run", "--entrypoint", "x", "IMG"]):
+            with self.assertRaises(MuxError) as cm:
+                guarded_run_argv(bad, "IMG")
+            self.assertEqual(str(cm.exception), "front_argv_unexpected")
+        self.assertEqual(base, ["docker", "run", "-d", "--name", "n", "--read-only", "IMG"])       # input untouched
+
+    def test_guarded_code_is_literal_and_reaches_only_the_internal_pilot(self):
+        self.assertEqual(GUARDED_CODE.count("_guarded_inet_pilot"), 1)
+        for forbidden in ("environ", "getenv", "argv"):
+            self.assertNotIn(forbidden, GUARDED_CODE)
+        self.assertEqual(GUARDED_ARGS[:3], ("-E", "-s", "-c"))
+
+    def test_guarded_evidence_is_positive_exact_and_fails_closed(self):
+        log = b"startup\n" + GUARDED_MARKER + b"\nmore\n"
+        r = judge_guarded(self.good_inspect(), log)
+        self.assertEqual((r["ok"], r["mode"], r["entrypoint_overridden"], r["default_entry_fallback"]), (True, "guarded_inet_pilot", True, False))
+        self.assertEqual((r["outer_budget"], r["inner_budget"]), (1, 1))
+        for ins, lg, code in (
+                (json.dumps(["/usr/bin/python3", "-E", "-s", "/opt/hoss/hoss_front_entry.py"]) + GUARDED_SEP + "null", log, "guarded_entrypoint_not_overridden"),
+                (json.dumps([GUARDED_ENTRYPOINT]) + GUARDED_SEP + "null", log, "guarded_entrypoint_not_overridden"),
+                ("garbage", log, "guarded_inspect_malformed"),
+                (GUARDED_SEP + GUARDED_SEP, log, "guarded_inspect_malformed"),
+                ("{" + GUARDED_SEP + "[", log, "guarded_inspect_malformed"),
+                (self.good_inspect(), b"no marker\n", "guarded_marker_missing_or_repeated"),
+                (self.good_inspect(), log + GUARDED_MARKER + b"\n", "guarded_marker_missing_or_repeated"),
+                (self.good_inspect(), log + GUARDED_FAILED + b": OSError\n", "guarded_pilot_failed"),
+                (self.good_inspect(), b"x" * (MAX_LOG + 1), "guarded_log_too_large"),
+                (None, log, "guarded_inspect_malformed")):
+            with self.assertRaises(MuxError) as cm:
+                judge_guarded(ins, lg)
+            self.assertEqual(str(cm.exception), code)
+        # a marker embedded in another line is not the marker
+        with self.assertRaises(MuxError):
+            judge_guarded(self.good_inspect(), b"x" + GUARDED_MARKER + b"\n")
+
+    def test_count_renewals_is_a_bounded_lower_bound(self):
+        self.assertEqual(count_renewals(b""), 0)
+        blob = b"hoss-broker: guarded inet pilot inner lifetime renewed after verified drain (1)\nnoise\n" \
+               b"hoss-broker: guarded inet pilot inner lifetime renewed after verified drain (2)\n"
+        self.assertEqual(count_renewals(blob), 2)
+        with self.assertRaises(MuxError):
+            count_renewals(b"x" * (MAX_LOG + 1))
+
+    def test_guarded_entry_is_checked_before_any_measurement_and_stays_stock(self):
+        import inspect
+        body = inspect.getsource(MuxRuntime.test_mux_four_channels_one_master_then_replace)
+        self.assertLess(body.index("_check_guarded_entry"), body.index("_check_effective_idle_policy"))
+        self.assertLess(body.index("_record_guarded_renewals"), body.index("_teardown"))
+        self.assertIn("guarded", SCOPE)
+        self.assertIn("outer=1 inner=1", SCOPE)
+        for claim in ("no 8x4 capacity", "no UID bound", "no operator acceptance"):
+            self.assertIn(claim, SCOPE)
+        cls_src = inspect.getsource(MuxRuntime)
+        self.assertIn('"instrumented": False', cls_src)
 
     def test_fixture_is_separately_opted_in_stock_and_has_no_inherited_cases(self):
         own = [n for n in dir(MuxRuntime) if n.startswith("test_") and callable(getattr(MuxRuntime, n))]
