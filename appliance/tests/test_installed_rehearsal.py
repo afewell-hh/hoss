@@ -1309,6 +1309,108 @@ class HomeFailureDiagnosis(unittest.TestCase):
         for vm in (self.VM(self.FAILED, (1, "")), self.VM(self.FAILED, diag_exc=RUN.O.InstrumentationError("x"))):
             self.assertEqual(self.run_diag(vm)["reason"], "unknown")
 
+    def test_parser_never_attributes_size_change_or_contradiction_to_sparseness(self):
+        P = RUN.parse_home_diag
+        d = P(self.line({"size_changed"}, alloc="sparse", size="match"))
+        self.assertEqual((d["reason"], d["sparse_explanation"]), ("size_changed", "unknown"))
+        d = P(self.line({"not_fully_allocated"}, alloc="full", size="match"))
+        self.assertEqual((d["reason"], d["sparse_explanation"]), ("not_fully_allocated", "unknown"))
+        # allocation reported against a non-matching/unknown size is discarded
+        for size in ("mismatch", "unknown"):
+            d = P(self.line({"not_fully_allocated"}, alloc="sparse", size=size))
+            self.assertEqual((d["alloc"], d["sparse_explanation"]), ("unknown", "unknown"))
+            d = P(self.line({"loop_mount_failed"}, alloc="full", size=size))
+            self.assertEqual((d["alloc"], d["sparse_explanation"]), ("unknown", "unknown"))
+        d = P(self.line({"loop_mount_failed"}, alloc="sparse"))
+        self.assertEqual(d["sparse_explanation"], "unknown")
+
+    @staticmethod
+    def _bash_diag(case, base, bin_, env=None):
+        e = dict(os.environ, PATH=bin_ + os.pathsep + os.environ["PATH"], **(env or {}))
+        r = subprocess.run(["bash", "-c", RUN.home_diag_cmd(base)], capture_output=True, text=True, timeout=60, env=e)
+        return r
+
+    def run_bash(self, record=None, stat_s="4096", stat_b="8 512", stat_fail=(), journal="", img=True, **kw):
+        """Executes the REAL home_diag_cmd in Bash against a local temp dir with fake journalctl/stat (no network, no guest)."""
+        with tempfile.TemporaryDirectory() as t:
+            base, b = os.path.join(t, "home"), os.path.join(t, "bin")
+            os.makedirs(base)
+            os.makedirs(b)
+            if img:
+                open(os.path.join(base, "home.img"), "wb").write(b"x" * 16)
+            if record is not None:
+                open(os.path.join(base, "size-bytes"), "w").write(record)
+            open(os.path.join(t, "journal"), "w").write(journal)
+            for name, body in (("journalctl", f'#!/bin/bash\ncat "{t}/journal"\n'),
+                               ("stat", '#!/bin/bash\n'
+                                        'case "$2" in\n'
+                                        '  "%s") case "$HSTAT_FAIL" in *s*) exit 1;; esac; printf "%s\\n" "$HSTAT_S";;\n'
+                                        '  "%b %B") case "$HSTAT_FAIL" in *b*) exit 1;; esac; printf "%s\\n" "$HSTAT_B";;\n'
+                                        '  *) exec /usr/bin/stat "$@";;\n'
+                                        'esac\n')):
+                p = os.path.join(b, name)
+                open(p, "w").write(body)
+                os.chmod(p, 0o755)
+            env = {"HSTAT_S": stat_s, "HSTAT_B": stat_b, "HSTAT_FAIL": "".join(stat_fail)}
+            r = self._bash_diag(None, base, b, env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertEqual(len(r.stdout.strip().splitlines()), 1, r.stdout)
+        m = RUN.DIAG_RX.fullmatch(r.stdout.strip())
+        self.assertIsNotNone(m, r.stdout)
+        return dict(zip(("jr", "c", "img", "size", "alloc"), m.groups()))
+
+    def test_bash_normal_cases(self):
+        d = self.run_bash(record="4096\n")
+        self.assertEqual((d["img"], d["size"], d["alloc"]), ("present", "match", "full"))
+        d = self.run_bash(record="4096", stat_b="2 512")
+        self.assertEqual((d["size"], d["alloc"]), ("match", "sparse"))
+        d = self.run_bash(record="4096", stat_b="1 4096")
+        self.assertEqual((d["size"], d["alloc"]), ("match", "full"))
+        d = self.run_bash(record="4096", img=False)
+        self.assertEqual((d["img"], d["size"], d["alloc"]), ("missing", "unknown", "unknown"))
+
+    def test_bash_absent_record_is_unknown_not_mismatch_or_sparse(self):
+        d = self.run_bash(record=None, stat_s="4096", stat_b="8 512")
+        self.assertEqual((d["size"], d["alloc"]), ("unknown", "unknown"))
+
+    def test_bash_size_change_is_mismatch_and_allocation_stays_unknown(self):
+        d = self.run_bash(record="8192", stat_s="4096", stat_b="8 512")
+        self.assertEqual((d["size"], d["alloc"]), ("mismatch", "unknown"))
+        out = RUN.parse_home_diag(self.line({"size_changed"}, size=d["size"], alloc=d["alloc"]))
+        self.assertEqual(out["sparse_explanation"], "unknown")
+
+    def test_bash_failed_stat_stays_unknown_for_dependents(self):
+        d = self.run_bash(record="4096", stat_fail="s")
+        self.assertEqual((d["size"], d["alloc"]), ("unknown", "unknown"))
+        d = self.run_bash(record="4096", stat_fail="b")
+        self.assertEqual((d["size"], d["alloc"]), ("match", "unknown"))
+        d = self.run_bash(record="4096", stat_fail="sb")
+        self.assertEqual((d["size"], d["alloc"]), ("unknown", "unknown"))
+
+    def test_bash_malformed_record_or_stat_output_is_unknown_with_no_stderr(self):
+        for rec in ("abc", "40x6", "04096", "-4096", "0", "", "4096 4096", "9" * 30, "4096\n4096\n", "4096;id"):
+            with self.subTest(record=rec):
+                d = self.run_bash(record=rec)
+                self.assertEqual((d["size"], d["alloc"]), ("unknown", "unknown"))
+        for s in ("garbage", "", "04096", "0", "-1", "4096 1", "9" * 30):
+            with self.subTest(stat_s=s):
+                d = self.run_bash(record="4096", stat_s=s)
+                self.assertEqual((d["size"], d["alloc"]), ("unknown", "unknown"))
+        for b in ("garbage", "", "8", "8 512 1", "x 512", "8 y", "8 0", "08 512", "-8 512", "8  512", "99999999999999999999 512", "8 99999999999"):
+            with self.subTest(stat_b=b):
+                d = self.run_bash(record="4096", stat_b=b)
+                self.assertEqual((d["size"], d["alloc"]), ("match", "unknown"))
+
+    def test_bash_journal_counts_feed_exact_reason_without_raw_text(self):
+        msg = dict((c, m) for c, m in RUN.HOME_REASONS)["not_fully_allocated"]
+        d = self.run_bash(record="4096", stat_b="2 512", journal=f"hoss-jumpbox-home: {msg}\nsecret-token-xyz\n")
+        out = RUN.parse_home_diag(f"DIAG jr={d['jr']} c={d['c']} img={d['img']} size={d['size']} alloc={d['alloc']}")
+        self.assertEqual((out["reason"], out["sparse_explanation"]), ("not_fully_allocated", "supported"))
+        self.assertNotIn("secret", json.dumps(out))
+        out = RUN.parse_home_diag(f"DIAG jr={d['jr']} c={d['c']} img={d['img']} size=match alloc=full")
+        self.assertEqual(out["sparse_explanation"], "unknown")   # conflicting allocation observation never disproves
+
     def test_hostile_show_fields_become_unknown(self):
         d = self.run_diag(self.VM((0, "ActiveState=failed\nResult=$(id) /etc/x\nExecMainStatus=99999\n")))
         self.assertEqual((d["service_result"], d["exit_status"]), ("unknown", "unknown"))

@@ -384,17 +384,31 @@ SHOW_RX = {"ActiveState": re.compile(r"(active|inactive|activating|deactivating|
            "Result": re.compile(r"[a-z-]{1,24}"), "ExecMainStatus": re.compile(r"[0-9]{1,3}")}
 
 
-def home_diag_cmd():
+def home_diag_cmd(base="/var/lib/hoss/jumpbox-home"):
+    """Read-only guest probe. Each measurement is validated separately (command success, digits only, bounded length, no leading
+    zeros, no stderr); anything missing/invalid stays 'unknown' for it and for every dependent measurement. Allocation is only
+    computed when the size already matches the record."""
     msgs = " ".join(shlex.quote(m) for _, m in HOME_REASONS)
-    return ("( export LC_ALL=C; B=/var/lib/hoss/jumpbox-home; I=$B/home.img; "
+    return (f"( export LC_ALL=C; B={shlex.quote(base)}; I=$B/home.img; "
             f"j=$(journalctl -b -u {HOME_UNIT} -o cat --no-pager -n 300 2>/dev/null) && jr=ok || jr=unavailable; "
             'c=""; for m in ' + msgs + '; do n=$(printf "%s\\n" "$j" | grep -cxF -- "hoss-jumpbox-home: $m" || true); '
             'case "$n" in ""|*[!0-9]*) n=x;; esac; c="$c,$n"; done; c=${c#,}; '
             'img=missing; size=unknown; alloc=unknown; '
             'if [ -f "$I" ] && [ ! -L "$I" ]; then img=present; '
-            'sz=$(stat -c %s "$I" 2>/dev/null); bl=$(stat -c "%b %B" "$I" 2>/dev/null); want=$(head -c 24 "$B/size-bytes" 2>/dev/null); '
-            'case "$sz$want" in ""|*[!0-9]*) ;; *) if [ "$sz" = "$want" ]; then size=match; else size=mismatch; fi;; esac; '
-            'set -- $bl; case "$1$2$want" in ""|*[!0-9]*) ;; *) if [ $(( $1 * $2 )) -ge "$want" ]; then alloc=full; else alloc=sparse; fi;; esac; '
+            # file size: command must succeed; positive decimal without leading zero, at most 15 digits
+            'sz=$(stat -c %s "$I" 2>/dev/null) || sz=""; '
+            'case "$sz" in [1-9]*) case "$sz" in *[!0-9]*) sz="";; esac; [ "${#sz}" -le 15 ] || sz="";; *) sz="";; esac; '
+            # recorded size: head must succeed; a record longer than the bounded read is invalid (never truncated into a number)
+            'want=$(head -c 24 "$B/size-bytes" 2>/dev/null) || want=""; '
+            'case "$want" in [1-9]*) case "$want" in *[!0-9]*) want="";; esac; [ "${#want}" -le 15 ] || want="";; *) want="";; esac; '
+            'if [ -n "$sz" ] && [ -n "$want" ]; then if [ "$sz" = "$want" ]; then size=match; else size=mismatch; fi; fi; '
+            # allocation only against a matching size; block count and block size validated separately
+            'if [ "$size" = match ]; then bl=$(stat -c "%b %B" "$I" 2>/dev/null) || bl=""; '
+            'nb=${bl%% *}; bs=${bl#* }; '
+            'case "$bl" in ""|*" "*" "*|*" ") nb=""; bs="";; *" "*) ;; *) nb=""; bs="";; esac; '
+            'case "$nb" in 0|[1-9]*) case "$nb" in *[!0-9]*) nb="";; esac; [ "${#nb}" -le 15 ] || nb="";; *) nb="";; esac; '
+            'case "$bs" in [1-9]*) case "$bs" in *[!0-9]*) bs="";; esac; [ "${#bs}" -le 9 ] || bs="";; *) bs="";; esac; '
+            'if [ -n "$nb" ] && [ -n "$bs" ]; then if [ $(( nb * bs )) -ge "$want" ]; then alloc=full; else alloc=sparse; fi; fi; fi; '
             'elif [ -e "$I" ] || [ -L "$I" ]; then img=unknown; fi; '
             'echo "DIAG jr=$jr c=$c img=$img size=$size alloc=$alloc" )')
 
@@ -411,15 +425,17 @@ def parse_home_diag(text):
     if len(ms) != 1:
         return d
     jr, counts, img, size, alloc = ms[0].groups()
+    if size != "match":
+        alloc = "unknown"   # allocation is only meaningful against a matching size; never trust a conflicting report
     d.update(image=img, size=size, alloc=alloc)
     cs = counts.split(",")
     if jr == "ok" and len(cs) == len(HOME_REASONS) and "x" not in cs:
         hit = {c for (c, _), n in zip(HOME_REASONS, cs) if int(n) > 0}
         d["reason"] = next(iter(hit)) if len(hit) == 1 else ("ambiguous" if hit else "unknown")
     r = d["reason"]
-    if r in ALLOC_REASONS and alloc == "sparse":
+    if r == "not_fully_allocated" and size == "match" and alloc == "sparse":
         d["sparse_explanation"] = "supported"
-    elif (r in MOUNT_REASONS or r == "not_fully_allocated") and alloc == "full" and size == "match":
+    elif r in MOUNT_REASONS and size == "match" and alloc == "full":
         d["sparse_explanation"] = "disproved"
     return d
 
