@@ -25,6 +25,7 @@ Python 3 standard library only. Library classes take explicit fixture dependenci
 entry main() takes no arguments and reads no path/uid/target from argv or the environment.
 """
 import array
+import collections
 import ctypes
 import json
 import math
@@ -996,6 +997,10 @@ class SharedAdmission:
     def used(self):
         return len(self._tasks)
 
+    def outstanding_for(self, broker):
+        """Tasks of ANY state (pending, active, held) attributable to exactly this broker object. A lookup only; it never frees anything."""
+        return sum(1 for t in self._tasks if t.broker is broker)
+
     def snapshot(self):
         """Bounded counts only: every task is counted once; 'cleanup' = started but its supervisor is no longer being waited on."""
         c = {"used": len(self._tasks), "capacity": self.capacity, "pending": 0, "active": 0, "cleanup": 0, "held": 0}
@@ -1113,6 +1118,265 @@ class SharedAdmission:
             return n
         finally:
             self._busy = False
+
+
+class RollingBudget:
+    """At most `limit` events in any `window` monotonic seconds. Storage is ONE deque of at most `limit` timestamps of events that actually
+    happened (a refused or deferred attempt is never recorded). A stamp expires exactly `window` seconds after it was taken; a clock that
+    went backwards is a doubt and closes the budget. It makes no drain judgement: it can only further restrict an already verified event."""
+    __slots__ = ("_stamps", "_limit", "_window", "_now")
+
+    def __init__(self, limit, window, now=time.monotonic):
+        if type(limit) is not int or limit < 1 or not isinstance(window, (int, float)) or not window > 0 or not callable(now):
+            raise ValueError("explicit positive limit, window and clock required")
+        self._stamps = collections.deque(maxlen=limit)
+        self._limit, self._window, self._now = limit, window, now
+
+    def eligible(self):
+        t = self._now()
+        st = self._stamps
+        if st and t < st[-1]:
+            return False
+        while st and t - st[0] >= self._window:
+            st.popleft()
+        return len(st) < self._limit
+
+    def record(self):
+        self._stamps.append(self._now())
+
+    def __len__(self):
+        return len(self._stamps)
+
+
+class SlotLifetime:
+    """One independently owned one-slot lifetime: its own Broker, SupervisorCollector and ConnectionReservations(1). Identity only."""
+    __slots__ = ("index", "broker", "collector", "table", "generation", "suspect", "noted")
+
+    def __init__(self, index, broker):
+        self.index, self.broker = index, broker
+        self.collector = broker.collector
+        self.table = broker.collector.table
+        self.generation = 0
+        self.suspect = False     # provenance doubt (foreign replacement, shared pid): never admitted to again, never renewed
+        self.noted = False       # one deferral note per exhaustion episode
+
+
+class LifetimeSet:
+    """DISABLED library component (no caller, no config, no entrypoint, no manifest): N INDEPENDENT one-slot lifetimes under one finite
+    shared outer budget and one shared rolling renewal budget. It exists so that ONE verified failed drain can be replaced while the other
+    lifetimes stay active, without ever freeing, reviving or crediting a poisoned reservation.
+
+    * Each lifetime is a real Broker (polled for real) with its own one-slot table/collector. A lifetime is NEVER shared: a connection
+      is handed to exactly one lifetime through SharedAdmission.admit(broker, conn, starter), the same path the single-lifetime stream
+      intake uses (outer slot BEFORE the starter, inner reservation BEFORE any spawn).
+    * Admission picks a lifetime only when that lifetime has no task of any state (pending/active/held), no live reservation and no wait
+      entry. Otherwise the connection is closed with NO outer claim and NO starter (saturation, including pending and cleanup phases).
+    * A lifetime is replaced (its collector+table swapped for a fresh one-slot pair; the old pair is simply dropped) ONLY when, for THAT
+      lifetime alone: nothing of it is outstanding anywhere (no outer task, wait entry, report channel, relay or pending request) and its
+      sole live reservation is poisoned for exactly the worker-failed reason with the single clean frame judged through EOF
+      (failed_worker_cleanup_observed: exact SUP_WORKER_FAILED wait status + clean frame through EOF). Any doubt, ambiguity, other
+      poison, missing frame or provenance conflict keeps the lifetime held for good: no time, pid or unrelated-activity inference.
+      Another lifetime's state is never consulted and never credited.
+    * Renewals share ONE RollingBudget (default 16 per 60 s). When it is closed, a verified drain simply waits (one note per episode);
+      every predicate is re-checked at rotation time. State is bounded: <= N lifetimes, <= `limit` timestamps, a few counters.
+    * Lifetime brokers must not reap orphans: a wildcard wait of one lifetime could consume another lifetime's supervisor status.
+    * shutdown(): stop accepting, shut every lifetime under ONE monotonic budget, collect once more. The listener is caller-owned and is
+      never closed here. Single-threaded, like the Broker event loop.
+    Residual (NOT proven here): production wiring, per-UID NPROC, sizing and activation are separate decisions."""
+
+    def __init__(self, brokers, starter, listener, renew_limit=16, renew_window=60.0, now=time.monotonic):
+        if not callable(starter):
+            raise TypeError("starter must be callable: starter(res, conn, report)")
+        brokers = list(brokers)
+        if not brokers:
+            raise ValueError("at least one lifetime is required")
+        seen = set()
+        for b in brokers:
+            if type(b) is not Broker:
+                raise TypeError("every lifetime must be a Broker")
+            col = b.collector
+            if type(col) is not SupervisorCollector or type(col.table) is not ConnectionReservations:
+                raise TypeError("every lifetime needs an explicit SupervisorCollector over a ConnectionReservations")
+            if col.table.capacity != 1 or col.table.held() != 0 or col.pending() != 0:
+                raise ValueError("every lifetime must start with a fresh, empty one-slot table")
+            if b.reap_orphans or b.aux is not None or b._stream is not None or b._stop or getattr(b, "_shut", False):
+                raise ValueError("lifetime broker must be idle: no orphan reaping, no auxiliary, no stream intake, not stopped")
+            ids = (id(b), id(col), id(col.table))
+            if seen.intersection(ids):
+                raise ValueError("lifetimes must be distinct (broker, collector and table are never shared)")
+            seen.update(ids)
+        if not isinstance(listener, socket.socket) or listener.type != socket.SOCK_STREAM \
+                or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1:
+            raise TypeError("listener must be an already listening SOCK_STREAM socket (caller-owned; never bound or closed here)")
+        for b in brokers:
+            if listener is b.listener or listener.fileno() == b.listener.fileno():
+                raise ValueError("listener must be distinct from every relay listener")
+        self.outer = SharedAdmission(len(brokers))
+        self._lts = [SlotLifetime(i, b) for i, b in enumerate(brokers)]
+        self._starter = starter
+        self._budget = RollingBudget(renew_limit, renew_window, now)
+        self._lsn, self._prev = listener, listener.gettimeout()
+        self._sel = selectors.DefaultSelector()
+        self._stop = self._shut = self._detached = False
+        self.refused = self.starts = self.renewals = self.deferred = 0
+        try:
+            listener.setblocking(False)
+            self._sel.register(listener, selectors.EVENT_READ)
+        except BaseException:
+            try:
+                listener.settimeout(self._prev)
+            except OSError:
+                pass
+            self._sel.close()
+            raise
+
+    # -- observation --------------------------------------------------------------------------------------------------------------
+    def lifetimes(self):
+        return list(self._lts)
+
+    def snapshot(self):
+        """Bounded counts only."""
+        return {"lifetimes": len(self._lts), "used": self.outer.used(), "held": sum(l.table.held() for l in self._lts),
+                "suspect": sum(1 for l in self._lts if l.suspect), "refused": self.refused, "starts": self.starts,
+                "renewals": self.renewals, "deferred": self.deferred, "window": len(self._budget)}
+
+    def stop(self):
+        self._stop = True
+
+    def _detach(self):
+        if self._detached:
+            return
+        self._detached = True
+        try:
+            self._sel.unregister(self._lsn)
+        except (KeyError, ValueError, OSError):
+            pass
+        try:
+            self._lsn.settimeout(self._prev)
+        except OSError:
+            pass
+
+    # -- admission ----------------------------------------------------------------------------------------------------------------
+    def _coherent(self, lt):
+        b = lt.broker
+        return (not lt.suspect and b.collector is lt.collector and lt.collector.table is lt.table
+                and not b._stop and not getattr(b, "_shut", False))
+
+    def _free(self):
+        for lt in self._lts:
+            if not self._coherent(lt):
+                if not lt.suspect and lt.broker.collector is not lt.collector:
+                    lt.suspect = True        # replaced behind our back: provenance lost for good
+                continue
+            if lt.table.held() == 0 and lt.collector.pending() == 0 and self.outer.outstanding_for(lt.broker) == 0:
+                return lt
+        return None
+
+    def _accept(self):
+        try:
+            conn, _ = self._lsn.accept()
+        except (BlockingIOError, InterruptedError, ConnectionAbortedError):
+            return
+        except OSError:
+            sys.stderr.write("hoss-broker: lifetime set accept failed; intake detached\n")
+            self._detach()
+            return
+        lt = None if (self._stop or self._shut) else self._free()
+        if lt is None:
+            self.refused += 1                 # no outer claim, no inner reservation, no starter, no fork
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+
+        def counted(res, c, report):
+            self.starts += 1
+            return self._starter(res, c, report)
+        try:
+            self.outer.admit(lt.broker, conn, counted)      # closes `conn` on every outcome; errors are never retried
+        except BaseException:
+            try:
+                conn.close()
+            except (OSError, AttributeError):
+                pass
+            raise
+
+    # -- recovery -----------------------------------------------------------------------------------------------------------------
+    def _drained_failed(self, lt):
+        """True ONLY when THIS lifetime holds exactly one live reservation that is a fully collected failed worker and NOTHING of this
+        lifetime is outstanding anywhere. Pure observation; every doubt is False."""
+        if not self._coherent(lt):
+            return False
+        b, col, table = lt.broker, lt.collector, lt.table
+        if self.outer.outstanding_for(b) != 0 or col.pending() != 0 or col.pids():
+            return False
+        if b._rmap() or b.children or b.pending or getattr(b, "_pst", None):
+            return False
+        live = list(table._live)
+        if len(live) != 1 or table.held() != 1:
+            return False
+        res = live[0]
+        if type(res) is not ConnectionReservation or res.poisoned is None:
+            return False
+        sup = res.supervisor
+        if type(sup) is not SupervisorHandle or col.is_waiting(sup) or col.is_bound(res, sup):
+            return False
+        return bool(res.outcome == "worker_failed" and res.cleanup == "clean" and table.failed_worker_cleanup_observed(res))
+
+    def _overlap(self):
+        owners = {}
+        for lt in self._lts:
+            for pid in lt.collector.pids():
+                owners.setdefault(pid, []).append(lt)
+        for lts in owners.values():
+            if len(lts) > 1:
+                for lt in lts:
+                    lt.suspect = True        # one pid claimed by several lifetimes: nobody may judge or renew it
+
+    def _renew(self, lt):
+        if not self._drained_failed(lt):
+            lt.noted = False
+            return
+        if not self._budget.eligible():
+            if not lt.noted:
+                lt.noted = True
+                self.deferred += 1
+            return
+        col = SupervisorCollector(ConnectionReservations(1))
+        self._budget.record()
+        lt.broker.collector, lt.collector, lt.table = col, col, col.table    # the old poisoned pair is dropped, never freed or credited
+        lt.generation += 1
+        lt.noted = False
+        self.renewals += 1
+
+    def poll(self, timeout=0.1):
+        """One step: at most one accept, one real poll() of every lifetime broker, one outer collection, then per-lifetime recovery."""
+        if (self._stop or self._shut) and not self._detached:
+            self._detach()
+        if self._detached:
+            time.sleep(min(max(timeout, 0.0), 0.02))
+        else:
+            for _ in self._sel.select(timeout):
+                self._accept()
+        for lt in self._lts:
+            lt.broker.poll(0)
+        self.outer.collect()
+        self._overlap()
+        for lt in self._lts:
+            self._renew(lt)
+
+    def shutdown(self, deadline=None):
+        self._shut = True
+        self._detach()
+        end = time.monotonic() + (deadline if deadline is not None else GRACE + 5)
+        for lt in self._lts:
+            lt.broker.shutdown(deadline=max(0.0, end - time.monotonic()))
+        self.outer.collect()
+        try:
+            self._sel.close()
+        except OSError:
+            pass
 
 
 class _Child:

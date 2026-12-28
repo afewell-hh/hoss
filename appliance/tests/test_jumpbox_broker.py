@@ -3959,5 +3959,388 @@ class GuardedPilotEntry(unittest.TestCase):
         self.assertEqual(out.count(E.PILOT_RENEW_MARKER), 16)
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------
+# LifetimeSet: independent one-slot lifetimes, per-lifetime verified-drain replacement, shared finite budgets. DISABLED library component.
+# Real Brokers polled for real, real SharedAdmission/collectors/tables, private AF_UNIX listeners, benign fixture children. UNRUN by the agent.
+class RollingBudgetUnit(unittest.TestCase):
+    def test_exact_limit_expiry_doubt_and_bounded_storage(self):
+        t = [100.0]
+        w = B.RollingBudget(3, 60.0, now=lambda: t[0])
+        self.assertEqual(w._stamps.maxlen, 3)
+        for _ in range(3):
+            self.assertTrue(w.eligible())
+            w.record()
+            t[0] += 1.0                                              # stamps 100, 101, 102
+        self.assertFalse(w.eligible())
+        self.assertEqual(len(w), 3)                                  # checks never add or credit
+        t[0] = 159.999
+        self.assertFalse(w.eligible())
+        t[0] = 160.0                                                 # exactly 60s: exactly one stamp expires
+        self.assertTrue(w.eligible())
+        w.record()
+        self.assertFalse(w.eligible())
+        t[0] = 50.0                                                  # clock went backwards: a doubt, closed
+        self.assertFalse(w.eligible())
+        for bad in ((0, 60.0), (1, 0), (1, -1), ("x", 60.0)):
+            with self.assertRaises(ValueError):
+                B.RollingBudget(*bad)
+
+
+class LifetimeSetRecovery(unittest.TestCase):
+    N = 2
+
+    def setUp(self):
+        self.pids, self.writers, self.socks, self.clients = [], [], [], []
+        self.spawned, self.w_of = [], {}
+        self.clock = [1000.0]
+        self.ls = None
+        self.lsn = None
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        for c in self.clients:
+            try:
+                c.close()
+            except OSError:
+                pass
+        for w in self.writers:
+            try:
+                os.close(w)
+            except OSError:
+                pass
+        left = drain_owned_children(self.pids, os.waitpid, os.kill, time.monotonic, time.sleep, deadline=3.0, grace=3.0)
+        for s in self.socks:
+            s.close()
+        self.assertEqual(left, [], "fixture children not reaped")
+
+    # ---- fixtures ------------------------------------------------------------------------------------------------------------------
+    def mk_listener(self, backlog=8):
+        d = tempfile.mkdtemp(prefix="hossjb-ls-")
+        self.addCleanup(shutil.rmtree, d, True)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socks.append(s)
+        s.bind(os.path.join(d, "s.sock"))
+        s.listen(backlog)
+        return s, os.path.join(d, "s.sock")
+
+    def mk_broker(self, capacity=1):
+        rl, _ = self.mk_listener(1)             # a REAL bound relay listener (an unbound AF_UNIX socket makes poll() spin)
+        return B.Broker("unused", None, None, listener=rl,
+                        collector=B.SupervisorCollector(B.ConnectionReservations(capacity)))
+
+    def make(self, **kw):
+        self.lsn, self.path = self.mk_listener()
+        self.ls = B.LifetimeSet([self.mk_broker() for _ in range(self.N)], self.spawn, self.lsn,
+                                now=lambda: self.clock[0], **kw)
+
+    def spawn(self, res, conn, report):
+        idx = [i for i, lt in enumerate(self.ls.lifetimes()) if res in lt.table._live]
+        self.assertEqual(len(idx), 1)           # the reservation belongs to exactly one lifetime
+        readers = [c.rfd for lt in self.ls.lifetimes() for c in lt.broker._rmap().values()]
+        pid, w = _handoff_child(conn, report, close_fds=self.writers, close_socks=self.socks + self.clients, close_readers=readers)
+        self.pids.append(pid)
+        self.writers.append(w)
+        self.w_of[idx[0]] = w
+        self.spawned.append(idx[0])
+        return pid
+
+    def connect(self):
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(5)
+        c.connect(self.path)
+        self.clients.append(c)
+        return c
+
+    def cmd(self, i, *cs):
+        for c in cs:
+            try:
+                os.write(self.w_of[i], c)
+            except OSError:
+                pass
+
+    def exchange(self, i, c, data):
+        self.cmd(i, b"x")
+        c.settimeout(5)
+        c.sendall(data)
+        return c.recv(32)
+
+    def refused(self, c):
+        try:
+            c.settimeout(0.02)
+            return c.recv(1) == b""
+        except socket.timeout:
+            return False
+        except OSError:
+            return True
+
+    def until(self, cond, limit=400):
+        for _ in range(limit):
+            if cond():
+                return
+            yield
+        raise AssertionError("condition not reached within the bounded number of polls")
+
+    def finish(self, i):
+        lt = self.ls.lifetimes()[i]
+        self.cmd(i, b"R", b"c")
+        yield from self.until(lambda: lt.table.held() == 0 and self.ls.outer.outstanding_for(lt.broker) == 0, 600)
+
+    def idle(self, n=40):
+        for _ in range(n):
+            yield
+
+    def drive(self, scenario, shutdown_deadline=3.0, **kw):
+        self.make(**kw)
+        gen = scenario()
+        try:
+            for _ in range(6000):
+                self.ls.poll(0.01)
+                try:
+                    next(gen)
+                except StopIteration:
+                    break
+            else:
+                self.fail("scenario did not complete")
+        finally:
+            if shutdown_deadline is not None:
+                self.ls.shutdown(deadline=shutdown_deadline)
+
+    # ---- two simultaneous connections, saturation before any start -----------------------------------------------------------------
+    def test_two_simultaneous_connections_saturate_before_any_start_and_both_pass_data(self):
+        def scenario():
+            c1, c2 = self.connect(), self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            self.assertEqual(self.spawned, [0, 1])                   # one connection per independent lifetime
+            s = self.ls.snapshot()
+            self.assertEqual((s["used"], s["held"], s["starts"], s["lifetimes"]), (2, 2, 2, 2))
+            c3 = self.connect()
+            yield from self.until(lambda: self.refused(c3))
+            self.assertEqual(self.spawned, [0, 1])                   # nothing was started for the refused connection
+            s = self.ls.snapshot()
+            self.assertEqual((s["starts"], s["refused"], s["used"], s["held"]), (2, 1, 2, 2))
+            self.assertEqual(self.exchange(0, c1, b"ab"), b"pong:ab")
+            self.assertEqual(self.exchange(1, c2, b"cd"), b"pong:cd")
+            yield from self.finish(0)
+            yield from self.finish(1)
+            self.assertEqual(self.ls.snapshot()["used"], 0)
+            self.assertEqual(self.ls.snapshot()["renewals"], 0)      # clean completion frees its own slot: no replacement at all
+        self.drive(scenario)
+
+    # ---- one verified failed drain is replaced while the other lifetime stays active -----------------------------------------------
+    def test_verified_failed_drain_replaces_only_that_lifetime_while_the_other_stays_active(self):
+        def scenario():
+            c1, c2 = self.connect(), self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            lt0, lt1 = self.ls.lifetimes()
+            old_col0, old_table0, col1 = lt0.collector, lt0.table, lt1.collector
+            res0, res1 = list(old_table0._live)[0], list(lt1.table._live)[0]
+            self.cmd(0, b"R", SUP_FAILED_CMD)                        # exact SUP_WORKER_FAILED + clean frame through EOF
+            yield from self.until(lambda: lt0.generation == 1)
+            self.assertIsNot(lt0.collector, old_col0)
+            self.assertIs(lt0.broker.collector, lt0.collector)
+            # the poisoned reservation was dropped with its table: still live, still poisoned, never freed or credited
+            self.assertTrue(old_table0.is_live(res0))
+            self.assertIsNotNone(res0.poisoned)
+            self.assertEqual(old_table0.held(), 1)
+            self.assertEqual((lt0.table.held(), lt0.table.capacity), (0, 1))
+            # the OTHER lifetime was never touched and was never credited
+            self.assertEqual((lt1.generation, lt1.collector is col1, lt1.table.held(), res1.poisoned), (0, True, 1, None))
+            self.assertEqual((self.ls.outer.used(), self.ls.snapshot()["renewals"]), (1, 1))
+            self.assertEqual(self.exchange(1, c2, b"zz"), b"pong:zz")      # still active, still passing data
+            c3 = self.connect()
+            yield from self.until(lambda: len(self.spawned) == 3)
+            self.assertEqual(self.spawned[-1], 0)                    # the replaced lifetime serves the next connection
+            c4 = self.connect()
+            yield from self.until(lambda: self.refused(c4))          # both lifetimes busy again: refused before any start
+            self.assertEqual(len(self.spawned), 3)
+            self.assertEqual(self.exchange(0, c3, b"yy"), b"pong:yy")
+            self.assertEqual(self.exchange(1, c2, b"ww"), b"pong:ww")
+            yield from self.finish(0)
+            yield from self.finish(1)
+            self.assertEqual((self.ls.snapshot()["used"], self.ls.snapshot()["held"]), (0, 0))
+        self.drive(scenario)
+
+    # ---- ambiguity stays held ------------------------------------------------------------------------------------------------------
+    def _held_case(self, cmds):
+        def scenario():
+            c1, c2 = self.connect(), self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            lt0, lt1 = self.ls.lifetimes()
+            col0 = lt0.collector
+            self.cmd(0, *cmds)
+            yield from self.until(lambda: col0.pending() == 0)
+            yield from self.idle(30)
+            self.clock[0] += 100000.0                                # time alone must never revive ambiguity
+            yield from self.idle(30)
+            self.assertEqual((lt0.generation, lt0.collector is col0, lt0.table.held()), (0, True, 1))
+            self.assertEqual(self.ls.snapshot()["renewals"], 0)
+            self.assertEqual(self.ls.outer.outstanding_for(lt0.broker), 1)       # its outer task is still held
+            self.assertFalse(self.ls._drained_failed(lt0))
+            self.assertEqual(self.exchange(1, c2, b"zz"), b"pong:zz")             # the other lifetime is unaffected
+            c3 = self.connect()
+            yield from self.until(lambda: self.refused(c3))
+            self.assertEqual(self.spawned, [0, 1])
+            yield from self.finish(1)
+            c4 = self.connect()                                       # a clean lifetime is reused; the held one never is
+            yield from self.until(lambda: len(self.spawned) == 3)
+            self.assertEqual(self.spawned[-1], 1)
+            yield from self.finish(1)
+        self.drive(scenario)
+
+    def test_other_poison_stays_held_and_is_never_replaced(self):
+        self._held_case((b"R", b"f"))                                # clean frame but exit 3: poisoned for another reason
+
+    def test_worker_failed_without_a_frame_stays_held_and_is_never_replaced(self):
+        self._held_case((SUP_FAILED_CMD,))                           # exit 10 but EOF without a frame: cleanup never observed
+
+    def test_provenance_conflict_freezes_both_lifetimes_forever(self):
+        def scenario():
+            c1, c2 = self.connect(), self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            lt0, lt1 = self.ls.lifetimes()
+            ent = ("r", "h")
+            lt0.collector._wait[4242] = ent                          # one pid claimed by two lifetimes
+            lt1.collector._wait[4242] = ent
+            self.ls._overlap()
+            lt0.collector._wait.pop(4242), lt1.collector._wait.pop(4242)
+            self.assertTrue(lt0.suspect and lt1.suspect)
+            self.assertIsNone(self.ls._free())
+            self.assertFalse(self.ls._drained_failed(lt0) or self.ls._drained_failed(lt1))
+            yield from self.idle(5)
+            yield from self.finish(0)                                # frozen lifetimes still collect their own clean evidence
+            yield from self.finish(1)
+        self.drive(scenario)
+
+    # ---- clean recovery needs no replacement and credits nobody else ---------------------------------------------------------------
+    def test_clean_completion_reuses_its_own_slot_without_renewal_or_cross_credit(self):
+        def scenario():
+            c1, c2 = self.connect(), self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            lt0, lt1 = self.ls.lifetimes()
+            col0, res1 = lt0.collector, list(lt1.table._live)[0]
+            yield from self.finish(0)
+            self.assertEqual((lt0.generation, lt0.collector is col0, lt0.table.held()), (0, True, 0))
+            self.assertEqual((lt1.table.held(), res1.terminal, res1.exit_ok, res1.poisoned), (1, None, None, None))   # untouched
+            self.assertEqual(self.ls.outer.used(), 1)
+            c3 = self.connect()
+            yield from self.until(lambda: len(self.spawned) == 3)
+            self.assertEqual(self.spawned[-1], 0)
+            self.assertEqual(self.exchange(1, c2, b"ok"), b"pong:ok")
+            yield from self.finish(0)
+            yield from self.finish(1)
+            self.assertEqual(self.ls.snapshot()["renewals"], 0)
+        self.drive(scenario)
+
+    # ---- shared rolling renewal budget: bounded, deterministic rollover ---------------------------------------------------------------
+    def test_shared_rolling_budget_defers_exact_limit_then_rolls_over_deterministically(self):
+        def scenario():
+            # round 1 (t=1000): both lifetimes fail and are replaced -> 2 stamps
+            self.connect(), self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            lt0, lt1 = self.ls.lifetimes()
+            self.cmd(0, b"R", SUP_FAILED_CMD)
+            self.cmd(1, b"R", SUP_FAILED_CMD)
+            yield from self.until(lambda: lt0.generation == 1 and lt1.generation == 1)
+            self.clock[0] = 1001.0
+            # round 2 (t=1001): both fail again; the shared budget has ONE slot left: lifetime 0 renews, lifetime 1 is deferred
+            self.connect(), self.connect()
+            yield from self.until(lambda: len(self.spawned) == 4)
+            self.assertEqual(self.spawned, [0, 1, 0, 1])
+            held1 = lt1.collector
+            res1 = list(lt1.table._live)[0]
+            self.cmd(0, b"R", SUP_FAILED_CMD)                        # sequenced: which drain reaches the budget first is not a race
+            yield from self.until(lambda: lt0.generation == 2)
+            self.cmd(1, b"R", SUP_FAILED_CMD)
+            yield from self.until(lambda: self.ls.snapshot()["deferred"] == 1)
+            yield from self.idle(40)
+            self.assertEqual((lt1.generation, lt1.collector is held1), (1, True))
+            self.assertTrue(self.ls._drained_failed(lt1))            # verified drain, yet closed: only the budget defers it
+            s = self.ls.snapshot()
+            self.assertEqual((s["renewals"], s["deferred"], s["window"]), (3, 1, 3))      # one note per episode, bounded storage
+            # the replaced lifetime keeps serving while the other waits for the window
+            c5 = self.connect()
+            yield from self.until(lambda: len(self.spawned) == 5)
+            self.assertEqual(self.spawned[-1], 0)
+            c6 = self.connect()
+            yield from self.until(lambda: self.refused(c6))
+            self.assertEqual(len(self.spawned), 5)
+            self.assertEqual(self.exchange(0, c5, b"ab"), b"pong:ab")
+            self.clock[0] = 1059.9                                   # oldest stamp is 59.9s old: no premature renewal
+            yield from self.idle(40)
+            self.assertIs(lt1.collector, held1)
+            self.clock[0] = 1060.0                                   # exactly 60s: the two t=1000 stamps expire, predicates re-checked
+            yield from self.until(lambda: lt1.generation == 2)
+            self.assertTrue(lt1.table is not held1.table and held1.table.is_live(res1) and res1.poisoned is not None)   # never revived
+            s = self.ls.snapshot()
+            self.assertEqual((s["renewals"], s["deferred"]), (4, 1))
+            self.assertLessEqual(s["window"], 3)
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == 6)
+            self.assertEqual(self.spawned[-1], 1)
+            yield from self.finish(0)
+            yield from self.finish(1)
+        self.drive(scenario, renew_limit=3, renew_window=60.0)
+
+    # ---- shutdown ------------------------------------------------------------------------------------------------------------------
+    def test_shutdown_is_bounded_stops_intake_never_credits_and_leaves_the_listener_to_its_owner(self):
+        def scenario():
+            self.connect(), self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+        self.drive(scenario, shutdown_deadline=None)
+        t0 = time.monotonic()
+        self.ls.shutdown(deadline=1.0)                               # both fixture supervisors are still running
+        self.assertLess(time.monotonic() - t0, 5.0)
+        s = self.ls.snapshot()
+        self.assertEqual((s["used"], s["held"]), (2, 2))             # a shutdown alone never frees or credits anything
+        self.assertNotEqual(self.lsn.fileno(), -1)                   # the caller-owned listener is not closed here
+        self.connect()
+        self.ls.poll(0.01)
+        self.assertEqual(self.ls.snapshot()["starts"], 2)            # no intake after shutdown
+
+    # ---- construction refuses anything shared or unsafe ----------------------------------------------------------------------------
+    def test_construction_refuses_shared_or_unsafe_lifetimes(self):
+        lsn, _ = self.mk_listener()
+        a, b = self.mk_broker(), self.mk_broker()
+        with self.assertRaises(ValueError):
+            B.LifetimeSet([a, a], self.spawn, lsn)
+        shared = self.mk_broker()
+        shared.collector = a.collector
+        with self.assertRaises(ValueError):
+            B.LifetimeSet([a, shared], self.spawn, lsn)
+        orph = self.mk_broker()
+        orph.reap_orphans = True
+        with self.assertRaises(ValueError):
+            B.LifetimeSet([orph], self.spawn, lsn)
+        with self.assertRaises(ValueError):
+            B.LifetimeSet([self.mk_broker(capacity=2)], self.spawn, lsn)
+        with self.assertRaises(ValueError):
+            B.LifetimeSet([], self.spawn, lsn)
+        with self.assertRaises(TypeError):
+            B.LifetimeSet([object()], self.spawn, lsn)
+        with self.assertRaises(TypeError):
+            B.LifetimeSet([b], None, lsn)
+        with self.assertRaises(ValueError):
+            B.LifetimeSet([b], self.spawn, b.listener)               # the relay listener is never the intake
+        self.assertIsNone(lsn.gettimeout())                          # refused constructions leave the listener untouched
+
+    # ---- the pilot, the default entry and every deployment surface are unchanged -------------------------------------------------------
+    def test_disabled_component_and_pilot_are_untouched(self):
+        with open(SRC) as fh:
+            src = fh.read()
+        import ast
+        cls = [n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "LifetimeSet"]
+        self.assertEqual(len(cls), 1)
+        seg = ast.get_source_segment(src, cls[0])
+        for forbidden in ("AF_INET", "socket.socket(", "os.fork", "waitpid", "waitid", "os.kill", "killpg", "Popen", "os.environ"):
+            self.assertNotIn(forbidden, seg, forbidden)
+        self.assertNotIn("LifetimeSet(", src)                        # nothing in the module constructs it
+        for rel in ("hoss_front_entry.py", "Containerfile.front", "entrypoint.sh", "hoss_front_stage.py", "sshd_config.front"):
+            with open(os.path.join(JB, "image", rel)) as fh:
+                self.assertNotIn("LifetimeSet", fh.read(), rel)
+        self.assertEqual((E.PILOT_OUTER, E.PILOT_INNER, E.PILOT_PORT, E.PILOT_MAX_RENEWALS, E.PILOT_RENEW_WINDOW), (1, 1, 2200, 16, 60.0))
+        mf = src[src.index("def main_front("):src.index("def main(argv=None)")]
+        self.assertNotIn("LifetimeSet", mf)
+
+
 if __name__ == "__main__":
     unittest.main()
