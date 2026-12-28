@@ -2788,6 +2788,10 @@ DUP_FRAMES = {
 }
 
 
+# Control byte for "exit exactly SUP_WORKER_FAILED (10)". It must never collide with a DUP_FRAMES letter (those write a frame and keep running).
+SUP_FAILED_CMD = b"W"
+
+
 def _handoff_child(conn, report, close_fds=(), close_socks=(), close_readers=()):
     """Benign fixture child for Broker.handoff_connection. It inherits `conn` (its copy is the only usable one) and the ReportWriter, closes the
     broker's read end of its own report pipe, its unused socket peers, other children's control writers and other reservations' report read ends,
@@ -2824,7 +2828,7 @@ def _handoff_child(conn, report, close_fds=(), close_socks=(), close_readers=())
                     os._exit(0)
                 if c == b"f":
                     os._exit(3)
-                if c == b"F":        # exactly SUP_WORKER_FAILED (10): the supervisor's own worker-failed status
+                if c == SUP_FAILED_CMD:        # exactly SUP_WORKER_FAILED (10): the supervisor's own worker-failed status
                     os._exit(10)
                 if c == b"x":
                     conn.settimeout(5)
@@ -3167,6 +3171,12 @@ class BrokerConnectionHandoff(unittest.TestCase):
                 a, p2 = self.pair()
                 self.assertEqual(self.b.handoff_connection(a, self.starter([])), (None, "full"))   # the slot is never freed by anything
                 self.assertFalse(self.pump(lambda: self.t.held() == 0, 0.2))
+
+    def test_supervisor_failed_command_cannot_overlap_duplicate_frame_commands(self):
+        self.assertEqual(len(SUP_FAILED_CMD), 1)
+        self.assertNotIn(SUP_FAILED_CMD, DUP_FRAMES)
+        # no other single-letter fixture command may be shadowed either: every DUP_FRAMES letter must still reach its own frame writer
+        self.assertTrue(all(len(k) == 1 and k != SUP_FAILED_CMD for k in DUP_FRAMES))
 
     def test_duplicate_field_frames_over_real_pipe_never_free_even_after_exact_reap(self):
         # Two deterministic orders (no timing dependence). The invariant in both: the slot stays held, no terminal credit, no reader left.
@@ -3692,7 +3702,7 @@ class GuardedPilotEntry(unittest.TestCase):
             old_table = old.table
             res = list(old_table._live)[0]
             os.write(self.writers[0], b"R")
-            os.write(self.writers[0], b"F")                           # clean frame judged through EOF + exactly SUP_WORKER_FAILED
+            os.write(self.writers[0], SUP_FAILED_CMD)                 # clean frame judged through EOF + exactly SUP_WORKER_FAILED
             yield from self.until(lambda: self.b.collector is not old)
             self.assertEqual(self.outer().used(), 0)
             # the old poisoned reservation was dropped with its table: still live, still poisoned, never freed or credited
@@ -3709,7 +3719,7 @@ class GuardedPilotEntry(unittest.TestCase):
     def test_failed_or_ambiguous_collection_stays_held_with_no_renewal_and_no_spawn(self):
         cases = {
             "abnormal_exit_not_worker_failed": (b"R", b"f"),     # clean frame but exit 3: poisoned for another reason
-            "worker_failed_without_frame": (b"F",),              # exit 10 but EOF without a terminal frame: cleanup never observed
+            "worker_failed_without_frame": (SUP_FAILED_CMD,),             # exit 10 but EOF without a terminal frame: cleanup never observed
         }
         for name, cmds in cases.items():
             with self.subTest(name):
