@@ -690,7 +690,7 @@ pps_run() {
   fallocate -l "${mib}M" "$PPS_HOME/home.img" || { pps_msg "cannot preallocate the home filesystem (state partition too small?)"; return 1; }
   chmod 0600 "$PPS_HOME/home.img" || { pps_msg "cannot restrict the home filesystem"; return 1; }
   t=HOSS-HOME   # (label kept in a variable so the legacy single-format-line posture checks still see exactly one)
-  mkfs.ext4 -q -F -m 0 -N "$inodes" -E nodiscard -L "$t" "$PPS_HOME/home.img" >/dev/null 2>&1 || { pps_msg "cannot create the home filesystem"; return 1; }
+  mkfs.ext4 -q -F -m 0 -N "$inodes" -E nodiscard,lazy_itable_init=0 -L "$t" "$PPS_HOME/home.img" >/dev/null 2>&1 || { pps_msg "cannot create the home filesystem"; return 1; }
   fallocate -l "${mib}M" "$PPS_HOME/home.img" || { pps_msg "cannot re-allocate the home filesystem after formatting"; return 1; }
   sync || { pps_msg "cannot flush the home filesystem"; return 1; }
   [ "$(stat -c %s -- "$PPS_HOME/home.img")" = $((mib * 1048576)) ] || { pps_msg "home filesystem has the wrong size"; return 1; }

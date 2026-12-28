@@ -328,6 +328,41 @@ class MountedState(unittest.TestCase):
         self.assertEqual(self.leftovers(), ["hoss-jumpbox-image.tar"])
         self.assertEqual(sorted(os.listdir(self.mnt)), ["audit", "jumpbox-home", "k3s"])    # no slots, no credentials, nothing else
 
+    def test_rehearsal_format_initialises_inode_tables_eagerly_and_nothing_else_changed(self):
+        text = open(INSTALLER).read()
+        body = slice_fn(text)
+        fmt = [l for l in body.splitlines() if "mkfs.ext4 -q" in l]
+        self.assertEqual(len(fmt), 1)
+        self.assertIn('-m 0 -N "$inodes" -E nodiscard,lazy_itable_init=0 -L "$t"', fmt[0])
+        # ordering unchanged: format -> re-allocate -> sync -> size check -> allocation check -> size record
+        for a, b in (("-E nodiscard,lazy_itable_init=0", "cannot re-allocate the home filesystem after formatting"),
+                     ("cannot re-allocate", "home filesystem has the wrong size"),
+                     ("home filesystem has the wrong size", "not fully allocated after formatting"),
+                     ("not fully allocated after formatting", "size-bytes")):
+            self.assertLess(body.index(a), body.index(b), (a, b))
+        # the legacy (public) formats are untouched
+        legacy = [l for l in text.splitlines() if "mkfs.ext4" in l and "HOSS-HOME" in l and "-E nodiscard" in l]
+        self.assertEqual(len(legacy), 1)
+        self.assertNotIn("lazy_itable_init", legacy[0])
+        self.assertEqual(text.count("lazy_itable_init=0"), 1)
+
+    def test_real_format_with_the_flag_keeps_allocation_and_sparse_guard_rejects_loss(self):
+        d = os.path.join(self.t, "real")
+        os.makedirs(d)
+        img = os.path.join(d, "home.img")
+        subprocess.run(["fallocate", "-l", "8M", img], check=True)
+        r = subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-N", "512", "-E", "nodiscard,lazy_itable_init=0", "-L", "HOSS-HOME", img],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)           # the option is accepted by the real tool
+        subprocess.run(["fallocate", "-l", "8M", img], check=True)
+        st = os.stat(img)
+        self.assertEqual(st.st_size, 8 * 1048576)
+        self.assertGreaterEqual(st.st_blocks * 512, st.st_size)
+        # where the filesystem supports hole punching, the guard arithmetic (blocks*512 >= size) must flag the loss
+        if subprocess.run(["fallocate", "-p", "-o", "0", "-l", "1M", img], capture_output=True).returncode == 0:
+            st = os.stat(img)
+            self.assertLess(st.st_blocks * 512, st.st_size)
+
     def test_wrong_digest_binding_and_mount_refused_with_nothing_created(self):
         cases = [dict(dig="0" * 64), dict(guid="ffffffff-0000-0000-0000-000000000000"), dict(mib="0"), dict(inodes="x")]
         for kw in cases:

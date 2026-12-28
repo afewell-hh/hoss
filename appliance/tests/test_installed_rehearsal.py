@@ -1358,7 +1358,43 @@ class HomeFailureDiagnosis(unittest.TestCase):
         self.assertEqual(len(r.stdout.strip().splitlines()), 1, r.stdout)
         m = RUN.DIAG_RX.fullmatch(r.stdout.strip())
         self.assertIsNotNone(m, r.stdout)
-        return dict(zip(("jr", "c", "img", "size", "alloc"), m.groups()))
+        return dict(zip(("jr", "c", "img", "size", "alloc", "deficit"), m.groups()))
+
+    def test_bash_deficit_bucket_is_finite_and_consistent_with_allocation(self):
+        d = self.run_bash(record="4096", stat_b="1 4096")
+        self.assertEqual((d["alloc"], d["deficit"]), ("full", "zero"))
+        d = self.run_bash(record="4096", stat_b="2 512")
+        self.assertEqual((d["alloc"], d["deficit"]), ("sparse", "le256k"))
+        d = self.run_bash(record="4096", stat_b="0 512")                       # nothing allocated, small file: still within 256 KiB
+        self.assertEqual((d["alloc"], d["deficit"]), ("sparse", "le256k"))
+        d = self.run_bash(record="262144", stat_s="262144", stat_b="0 512")     # exactly 256 KiB missing
+        self.assertEqual(d["deficit"], "le256k")
+        d = self.run_bash(record="262145", stat_s="262145", stat_b="0 512")     # one byte more
+        self.assertEqual(d["deficit"], "gt256k")
+        d = self.run_bash(record="8388608", stat_s="8388608", stat_b="16 512")  # large loss of an 8 MiB image
+        self.assertEqual((d["alloc"], d["deficit"]), ("sparse", "gt256k"))
+        for kw in (dict(record="4096", stat_b="garbage"), dict(record="4096", stat_fail="b"), dict(record="4096", stat_b="8 0"),
+                   dict(record="8192", stat_s="4096", stat_b="8 512"), dict(record=None, stat_s="4096")):
+            with self.subTest(kw=kw):
+                self.assertEqual(self.run_bash(**kw)["deficit"], "unknown")
+
+    def test_parse_deficit_is_validated_and_backward_compatible(self):
+        c = ",".join("1" if code == "not_fully_allocated" else "0" for code, _ in RUN.HOME_REASONS)
+        base = f"DIAG jr=ok c={c} img=present size=match alloc=sparse"
+        for suffix, want in ((" deficit=le256k", "le256k"), (" deficit=gt256k", "gt256k"), (" deficit=unknown", "unknown"),
+                             ("", "unknown"),                               # evidence from before this field stays valid
+                             (" deficit=zero", "unknown")):                 # conflicts with a sparse verdict -> ambiguous -> unknown
+            with self.subTest(suffix=suffix):
+                out = RUN.parse_home_diag(base + suffix)
+                self.assertEqual((out["reason"], out["deficit"], out["sparse_explanation"]), ("not_fully_allocated", want, "supported"))
+        full = f"DIAG jr=ok c={c} img=present size=match alloc=full"
+        self.assertEqual(RUN.parse_home_diag(full + " deficit=zero")["deficit"], "zero")
+        self.assertEqual(RUN.parse_home_diag(full + " deficit=gt256k")["deficit"], "unknown")
+        self.assertEqual(RUN.parse_home_diag(f"DIAG jr=ok c={c} img=present size=mismatch alloc=sparse deficit=le256k")["deficit"], "unknown")
+        for bad in (" deficit=12345", " deficit=le256k;id", " deficit=LE256K", " deficit="):
+            with self.subTest(bad=bad):
+                self.assertEqual(RUN.parse_home_diag(base + bad)["deficit"], "unknown")
+                self.assertEqual(RUN.parse_home_diag(base + bad)["reason"], "unknown")   # unparseable line: nothing trusted
 
     def test_bash_normal_cases(self):
         d = self.run_bash(record="4096\n")

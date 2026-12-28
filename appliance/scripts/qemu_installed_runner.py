@@ -393,7 +393,7 @@ def home_diag_cmd(base="/var/lib/hoss/jumpbox-home"):
             f"j=$(journalctl -b -u {HOME_UNIT} -o cat --no-pager -n 300 2>/dev/null) && jr=ok || jr=unavailable; "
             'c=""; for m in ' + msgs + '; do n=$(printf "%s\\n" "$j" | grep -cxF -- "hoss-jumpbox-home: $m" || true); '
             'case "$n" in ""|*[!0-9]*) n=x;; esac; c="$c,$n"; done; c=${c#,}; '
-            'img=missing; size=unknown; alloc=unknown; '
+            'img=missing; size=unknown; alloc=unknown; dfc=unknown; '
             'if [ -f "$I" ] && [ ! -L "$I" ]; then img=present; '
             # file size: command must succeed; positive decimal without leading zero, at most 15 digits
             'sz=$(stat -c %s "$I" 2>/dev/null) || sz=""; '
@@ -408,26 +408,33 @@ def home_diag_cmd(base="/var/lib/hoss/jumpbox-home"):
             'case "$bl" in ""|*" "*" "*|*" ") nb=""; bs="";; *" "*) ;; *) nb=""; bs="";; esac; '
             'case "$nb" in 0|[1-9]*) case "$nb" in *[!0-9]*) nb="";; esac; [ "${#nb}" -le 15 ] || nb="";; *) nb="";; esac; '
             'case "$bs" in [1-9]*) case "$bs" in *[!0-9]*) bs="";; esac; [ "${#bs}" -le 9 ] || bs="";; *) bs="";; esac; '
-            'if [ -n "$nb" ] && [ -n "$bs" ]; then if [ $(( nb * bs )) -ge "$want" ]; then alloc=full; else alloc=sparse; fi; fi; fi; '
+            'if [ -n "$nb" ] && [ -n "$bs" ]; then if [ $(( nb * bs )) -ge "$want" ]; then alloc=full; else alloc=sparse; fi; '
+            # allocation deficit bucket (want - allocated bytes), only when both block measurements validated: finite, never a raw number
+            'dv=$(( want - nb * bs )); if [ "$dv" -le 0 ]; then dfc=zero; elif [ "$dv" -le 262144 ]; then dfc=le256k; else dfc=gt256k; fi; fi; fi; '
             'elif [ -e "$I" ] || [ -L "$I" ]; then img=unknown; fi; '
-            'echo "DIAG jr=$jr c=$c img=$img size=$size alloc=$alloc" )')
+            'echo "DIAG jr=$jr c=$c img=$img size=$size alloc=$alloc deficit=$dfc" )')
 
 
 DIAG_RX = re.compile(r"DIAG jr=(ok|unavailable) c=((?:[0-9]{1,6}|x)(?:,(?:[0-9]{1,6}|x))*) img=(present|missing|unknown) "
-                     r"size=(match|mismatch|unknown) alloc=(full|sparse|unknown)")
+                     r"size=(match|mismatch|unknown) alloc=(full|sparse|unknown)(?: deficit=(zero|le256k|gt256k|unknown))?")
 
 
 def parse_home_diag(text):
     """Finite, validated summary; anything unparseable, hostile or ambiguous stays 'unknown'. Never echoes input text."""
-    d = {"reason": "unknown", "image": "unknown", "size": "unknown", "alloc": "unknown", "sparse_explanation": "unknown"}
+    d = {"reason": "unknown", "image": "unknown", "size": "unknown", "alloc": "unknown", "sparse_explanation": "unknown",
+         "deficit": "unknown"}
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     ms = [m for m in (DIAG_RX.fullmatch(l) for l in lines) if m]
     if len(ms) != 1:
         return d
-    jr, counts, img, size, alloc = ms[0].groups()
+    jr, counts, img, size, alloc, deficit = ms[0].groups()
     if size != "match":
         alloc = "unknown"   # allocation is only meaningful against a matching size; never trust a conflicting report
-    d.update(image=img, size=size, alloc=alloc)
+    deficit = deficit or "unknown"
+    # the deficit must agree with the allocation verdict (full <-> zero, sparse <-> positive bucket); a conflict stays unknown
+    if alloc == "unknown" or (alloc == "full") != (deficit == "zero") or (alloc == "sparse" and deficit == "unknown"):
+        deficit = "unknown"
+    d.update(image=img, size=size, alloc=alloc, deficit=deficit)
     cs = counts.split(",")
     if jr == "ok" and len(cs) == len(HOME_REASONS) and "x" not in cs:
         hit = {c for (c, _), n in zip(HOME_REASONS, cs) if int(n) > 0}
