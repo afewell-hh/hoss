@@ -5,8 +5,10 @@ The default invocation (`__main__`) is unchanged: hoss_broker.main_front(sys.arg
 INTERNAL, guarded pilot function, `_guarded_inet_pilot`, that the Containerfile, the default entrypoint, the environment, the command line
 and every config never reach. Only an explicit `--entrypoint` override naming it (the isolated stock-image diagnostic) calls it. It is
 NOT activated, NOT installed, and makes no production sizing, UID-isolation or operator-acceptance claim."""
+import collections
 import socket
 import sys
+import time
 
 import hoss_broker
 
@@ -15,9 +17,12 @@ import hoss_broker
 PILOT_OUTER = 1
 PILOT_INNER = 1
 PILOT_PORT = 2200
-PILOT_MAX_RENEWALS = 16         # hard bound on inner lifetimes after the first; no history is kept beyond this counter
+PILOT_MAX_RENEWALS = 16         # at most this many inner-lifetime renewals within any PILOT_RENEW_WINDOW seconds (rolling)
+PILOT_RENEW_WINDOW = 60.0       # monotonic seconds; storage is a deque of at most PILOT_MAX_RENEWALS timestamps (no other history)
 PILOT_MARKER = "hoss-broker: guarded inet pilot active (single listener 2200; outer=1 inner=1; no authentication sshd)"
 PILOT_RENEW_MARKER = "hoss-broker: guarded inet pilot inner lifetime renewed after verified drain"
+PILOT_RENEW_DEFERRED = "hoss-broker: guarded inet pilot inner renewal deferred rolling window full (%d)"
+_clock = time.monotonic         # indirection so tests can drive deterministic time; production never rebinds it
 # Pilot-only admission evidence (counts and fixed words only; never addresses, keys, commands or output). Each kind is logged at most
 # PILOT_EVENT_CAP times; the cumulative number in every line is exact, so a missing line is detectable as a gap.
 PILOT_EVENT_CAP = 32
@@ -56,6 +61,33 @@ def _drained_failed_inner(b, outer):
     if type(sup) is not hoss_broker.SupervisorHandle or col.is_waiting(sup) or col.is_bound(res, sup):
         return False
     return bool(res.outcome == "worker_failed" and res.cleanup == "clean" and table.failed_worker_cleanup_observed(res))
+
+
+class _RenewWindow:
+    """Rolling renewal limiter: at most `limit` renewals in any `window` monotonic seconds. Holds ONLY a bounded deque of timestamps of
+    renewals that actually happened (a refused, failed or ambiguous attempt is never recorded, so it never earns or costs credit). It
+    makes NO drain judgement: it can only further restrict a renewal that _renew_inner already verified."""
+    __slots__ = ("_stamps", "_limit", "_window", "_now")
+
+    def __init__(self, now=None, limit=PILOT_MAX_RENEWALS, window=PILOT_RENEW_WINDOW):
+        self._stamps = collections.deque(maxlen=limit)
+        self._limit, self._window = limit, window
+        self._now = now if now is not None else (lambda: _clock())
+
+    def eligible(self):
+        t = self._now()
+        st = self._stamps
+        if st and t < st[-1]:                       # a clock that went backwards is a doubt: closed
+            return False
+        while st and t - st[0] >= self._window:     # a stamp expires exactly `window` seconds after it was taken, never earlier
+            st.popleft()
+        return len(st) < self._limit
+
+    def record(self):
+        self._stamps.append(self._now())
+
+    def __len__(self):
+        return len(self._stamps)
 
 
 def _renew_inner(b, outer):
@@ -131,18 +163,32 @@ def _pilot_run(b):
         sys.stderr.write(PILOT_MARKER + "\n")
         sys.stderr.flush()
         renewals = 0
+        deferred = 0
+        noted = False                                                # one deferral line per exhaustion episode
+        window = _RenewWindow()
         last_used = 0
         while not b._stop:
-            b.poll()
+            b.poll()                                                 # always polled: stop and the stream stay responsive while closed
             used = outer.used()
             if used == 0 and last_used > 0:
                 counters.released += 1
                 _emit(PILOT_RELEASED, counters.released)
             last_used = used
-            if renewals < PILOT_MAX_RENEWALS and not b._stop and _renew_inner(b, outer):
+            if b._stop:
+                break
+            if not window.eligible():
+                # New starts stay closed (the poisoned slot is simply not replaced). Only note, once per episode, that a verified drain
+                # is waiting for the window; every drain predicate is re-checked at the moment of any later rotation.
+                if not noted and _drained_failed_inner(b, outer):
+                    noted = True
+                    deferred += 1
+                    _emit(PILOT_RENEW_DEFERRED, deferred)
+                continue
+            if _renew_inner(b, outer):                               # re-verifies every drain predicate at rotation time
+                window.record()
+                noted = False
                 renewals += 1
-                sys.stderr.write("%s (%d)\n" % (PILOT_RENEW_MARKER, renewals))
-                sys.stderr.flush()
+                _emit(PILOT_RENEW_MARKER + " (%d)", renewals)
     except Exception as e:
         sys.stderr.write("hoss-broker: guarded inet pilot failed: %s\n" % type(e).__name__)
     finally:

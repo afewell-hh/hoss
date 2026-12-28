@@ -3837,10 +3837,126 @@ class GuardedPilotEntry(unittest.TestCase):
             yield from self.finish_children()
         self.drive(scenario)
 
-    def test_renewal_budget_is_bounded(self):
+    def test_renewal_budget_is_a_bounded_rolling_window(self):
         s = self.entry_src()
-        self.assertEqual(E.PILOT_MAX_RENEWALS, 16)
-        self.assertIn("renewals < PILOT_MAX_RENEWALS", s)
+        self.assertEqual((E.PILOT_MAX_RENEWALS, E.PILOT_RENEW_WINDOW), (16, 60.0))
+        self.assertIn("window.eligible()", s)
+        self.assertNotIn("renewals < PILOT_MAX_RENEWALS", s)          # the permanent lifetime ceiling is gone
+        w = E._RenewWindow(now=lambda: 0.0)
+        self.assertEqual(w._stamps.maxlen, E.PILOT_MAX_RENEWALS)      # storage is bounded independently of the (capped) diagnostics
+
+    def test_rolling_window_unit_exact_limit_expiry_and_doubt(self):
+        t = [100.0]
+        w = E._RenewWindow(now=lambda: t[0])
+        for i in range(16):
+            self.assertTrue(w.eligible(), i)
+            w.record()
+            t[0] += 1.0                                               # stamps at 100..115
+        self.assertFalse(w.eligible())                                # 16 within 60s: closed
+        self.assertEqual(len(w), 16)                                  # eligibility checks never add or credit anything
+        t[0] = 159.999                                                # oldest stamp (100) is 59.999s old: still no renewal
+        self.assertFalse(w.eligible())
+        t[0] = 160.0                                                  # exactly 60s: exactly one slot is free again
+        self.assertTrue(w.eligible())
+        w.record()
+        self.assertFalse(w.eligible())                                # stamp 101 is only 59s old at 160: window full again
+        t[0] = 161.0
+        self.assertTrue(w.eligible())
+        self.assertLessEqual(len(w), 16)
+        t[0] = 50.0                                                   # a clock that went backwards is a doubt: closed
+        self.assertFalse(w.eligible())
+
+    def test_ceiling_is_gone_exact_limit_defers_then_rolls_over_with_deterministic_time(self):
+        clock = [1000.0]
+
+        def scenario():
+            n = E.PILOT_MAX_RENEWALS
+            for i in range(n):                                        # 16 verified-drain renewals at t=1000..1015
+                self.connect()
+                yield from self.until(lambda i=i: len(self.spawned) == i + 1)
+                old = self.b.collector
+                os.write(self.writers[i], b"R")
+                os.write(self.writers[i], SUP_FAILED_CMD)
+                yield from self.until(lambda old=old: self.b.collector is not old)
+                clock[0] += 1.0
+            # the 17th lifetime fails as well; the window is full (16 renewals in the last 60s), so it is NOT replaced
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == n + 1)
+            held = self.b.collector
+            os.write(self.writers[n], b"R")
+            os.write(self.writers[n], SUP_FAILED_CMD)
+            yield from self.until(lambda: held.pending() == 0)
+            self.assertTrue(E._drained_failed_inner(self.b, self.outer()))      # verified drain, yet closed: only the window defers it
+            for _ in range(40):
+                yield
+            self.assertIs(self.b.collector, held)
+            self.connect()                                            # new starts stay closed while deferred
+            for _ in range(40):
+                yield
+            self.assertEqual(len(self.spawned), n + 1)
+            clock[0] = 1059.9                                         # oldest renewal (t=1000) is 59.9s old: no premature renewal
+            for _ in range(40):
+                yield
+            self.assertIs(self.b.collector, held)
+            clock[0] = 1060.0                                         # exactly 60s: one slot, drain predicates re-checked, rotation
+            yield from self.until(lambda: self.b.collector is not held)
+            self.assertEqual((self.b.collector.table.held(), self.b.collector.table.capacity), (0, 1))
+            self.assertTrue(held.table.is_live(list(held.table._live)[0]))      # the old poisoned slot is still never freed or credited
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == n + 2)           # usable again beyond the old 16-renewal ceiling
+            yield from self.finish_children()
+        with mock.patch.object(E, "_clock", lambda: clock[0]):
+            out = self.drive(scenario)
+        self.assertEqual(out.count(E.PILOT_RENEW_MARKER), 17)
+        self.assertIn(E.PILOT_RENEW_MARKER + " (17)", out)
+        self.assertEqual(out.count(E.PILOT_RENEW_DEFERRED % 1), 1)                # one deferral note per episode, none repeated
+        self.assertNotIn(E.PILOT_RENEW_DEFERRED % 2, out)
+
+    def test_ambiguous_poison_is_never_revived_by_the_window_and_shutdown_while_closed_is_prompt(self):
+        clock = [1000.0]
+
+        def scenario():
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == 1)
+            first = self.b.collector
+            os.write(self.writers[0], b"R")
+            os.write(self.writers[0], b"f")                           # clean frame, exit 3: poisoned for another reason
+            yield from self.until(lambda: first.pending() == 0)
+            clock[0] += 100000.0                                      # an empty, long-expired window must not revive ambiguity
+            for _ in range(40):
+                yield
+            self.assertIs(self.b.collector, first)
+            self.assertEqual(first.table.held(), 1)
+            self.assertFalse(E._drained_failed_inner(self.b, self.outer()))
+        with mock.patch.object(E, "_clock", lambda: clock[0]):
+            out = self.drive(scenario)
+        self.assertNotIn(E.PILOT_RENEW_MARKER, out)
+        self.assertNotIn(E.PILOT_RENEW_DEFERRED % 1, out)
+
+    def test_shutdown_while_window_is_closed_still_exits_cleanly(self):
+        clock = [1000.0]
+
+        def scenario():
+            for i in range(E.PILOT_MAX_RENEWALS):
+                self.connect()
+                yield from self.until(lambda i=i: len(self.spawned) == i + 1)
+                old = self.b.collector
+                os.write(self.writers[i], b"R")
+                os.write(self.writers[i], SUP_FAILED_CMD)
+                yield from self.until(lambda old=old: self.b.collector is not old)
+            n = E.PILOT_MAX_RENEWALS
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == n + 1)
+            held = self.b.collector
+            os.write(self.writers[n], b"R")
+            os.write(self.writers[n], SUP_FAILED_CMD)
+            yield from self.until(lambda: held.pending() == 0)
+            for _ in range(10):
+                yield
+            self.assertIs(self.b.collector, held)                     # closed; the scenario now ends -> stop() while closed
+        with mock.patch.object(E, "_clock", lambda: clock[0]):
+            out = self.drive(scenario)                                # drive() asserts rc 70, no pilot failure, listener closed
+        self.assertEqual(out.count(E.PILOT_RENEW_MARKER), 16)
 
 
 if __name__ == "__main__":

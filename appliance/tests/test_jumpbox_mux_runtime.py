@@ -521,6 +521,78 @@ def judge_saturation(c0, c1, c2, c3, probe_rc, pid_before, pid_after, incumbent_
             "scope": "one-slot pilot; no activation, no capacity increase, no 8x4 claim"}
 
 
+DEFER_RE = re.compile(rb"hoss-broker: guarded inet pilot inner renewal deferred rolling window full \(([0-9]{1,3})\)")
+WORKLOAD_MAX = 22              # sequential sessions at most; with the earlier admissions this stays below EVENT_CAP (32) admission lines
+WORKLOAD_TARGET_RENEWALS = 17  # the old permanent ceiling was 16 renewals: a session admitted after the 17th proves it is gone
+WORKLOAD_WAIT_MAX = 75         # one window-deferral episode (window is 60s) plus margin; at most once per deferral line
+WORKLOAD_POLL = 5.0
+WORKLOAD_DEADLINE = 330        # whole phase, finite and inside the 20-minute job limit with the earlier phases
+WORKLOAD_SETTLE_POLLS = 20     # x0.5s: previous session's release must be positively logged before the next one starts
+
+
+def count_deferrals(log_blob):
+    """Number of 'rolling window full' deferral notes in a bounded log tail (exact cumulative numbering is checked as a lower bound)."""
+    if len(log_blob) > MAX_LOG:
+        raise MuxError("guarded_log_too_large")
+    nums = [int(m) for m in DEFER_RE.findall(log_blob)]
+    return max(nums) if nums else 0
+
+
+def workload_session_argv(client, front, user, key, i):
+    """ONE plain, bounded, authenticated, non-mux session with an exact, checkable output (no shell loops, no persistence)."""
+    return ["docker", "exec", client, "timeout", "-k", "2", str(SAT_PROBE_TIMEOUT), "ssh", "-i", key, "-o", "IdentitiesOnly=yes",
+            "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "StrictHostKeyChecking=yes",
+            "-o", "UserKnownHostsFile=/keys/known_hosts", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=8",
+            "-o", "LogLevel=ERROR", "-p", "2200", "-T", "--", "%s@%s" % (user, front), "echo WL-%d; id -un" % i]
+
+
+def workload_expected(i):
+    return ("WL-%d\nop1\n" % i).encode()
+
+
+def run_workload(io, now=time.monotonic, sleep=time.sleep):
+    """Bounded sequential workload beyond the old 16-renewal ceiling. io.settle() waits (bounded) for the previous session's positively
+    logged release; io.session(i) -> exact-success bool; io.renewals()/io.deferrals() read the pilot's own log. A failure is retried ONLY
+    (a) once after a short pause when no deferral evidence exists, or (b) within one bounded wait when the pilot positively logged a NEW
+    window deferral. Every other deviation raises a fixed code. Success needs a session that was admitted after >= 17 renewals."""
+    start = now()
+    done = waits = quick_retries = 0
+    seen_defer = io.deferrals()
+    proven = False
+    for i in range(1, WORKLOAD_MAX + 1):
+        if now() - start > WORKLOAD_DEADLINE:
+            raise MuxError("workload_deadline_exceeded")
+        io.settle()
+        before = io.renewals()
+        ok = io.session(i)
+        if not ok:
+            d = io.deferrals()
+            if d > seen_defer:                                    # the pilot itself says the rolling window is what is closed
+                seen_defer = d
+                end = now() + WORKLOAD_WAIT_MAX
+                while not ok and now() < end:
+                    sleep(WORKLOAD_POLL)
+                    ok = io.session(i)
+                if not ok:
+                    raise MuxError("workload_window_wait_timeout")
+                waits += 1
+            else:
+                sleep(2.0)
+                quick_retries += 1
+                if quick_retries > 2 or not io.session(i):
+                    raise MuxError("workload_session_failed_without_deferral_evidence")
+        done += 1
+        if before >= WORKLOAD_TARGET_RENEWALS:
+            proven = True
+            break
+    if not proven:
+        raise MuxError("old_ceiling_not_exceeded")
+    return {"ok": True, "sessions_completed": done, "window_waits": waits, "quick_retries": quick_retries,
+            "renewals_before_last_session_at_least": before, "old_ceiling_renewals": 16, "renewals_target": WORKLOAD_TARGET_RENEWALS,
+            "max_sessions": WORKLOAD_MAX, "window": "at most 16 renewals per 60 monotonic seconds",
+            "scope": "one-slot pilot; no activation, no capacity increase, no 8x4 claim"}
+
+
 def measure_idle_expiry(ctl, start, check, log_count, now=time.monotonic, sleep=time.sleep, poll=IDLE_POLL, log_polls=IDLE_LOG_POLLS):
     """start() launches the idle master; check() -> (rc, out, err) is `ssh -O check`; log_count() -> int server-side matches so far.
     The client NEVER requests shutdown here. Fixed reason codes only; every ambiguity fails closed."""
@@ -784,6 +856,40 @@ class MuxRuntime(L.LimitsRuntime):
         res["counts"] = {"before": c0, "after_refusal": c1, "after_drain": c2, "after_fresh": c3}
         return res
 
+    # io interface used by run_workload()
+    def settle(self):
+        for i in range(WORKLOAD_SETTLE_POLLS):
+            c = self._admission_counts()
+            if c["released"] >= c["admitted"]:
+                return
+            time.sleep(0.5)
+        raise MuxError("workload_settle_timeout")
+
+    def session(self, i):
+        cls = type(self)
+        user, front = self._dest()
+        try:
+            r = self._sh(workload_session_argv(cls.cl, front, user, "/keys/c20001", i), timeout=SAT_PROBE_TIMEOUT + 15)
+        except subprocess.TimeoutExpired:
+            return False
+        return r.returncode == 0 and r.stdout == workload_expected(i)
+
+    def renewals(self):
+        return count_renewals(self._guarded_logs())
+
+    def deferrals(self):
+        return count_deferrals(self._guarded_logs())
+
+    def _workload_phase(self):
+        """After the saturation phase: verified drain of its last master, then a bounded sequential workload of fresh authenticated sessions
+        that must continue past the old 16-renewal ceiling. Separate structured result; earlier evidence is never altered."""
+        if getattr(self, "ctl_made", False):
+            self._teardown()                               # verified drain of the previous master (exit acknowledged, path removed)
+            self.ctl_made = False
+        res = run_workload(self)
+        res["admission_counts"] = self._admission_counts()
+        return res
+
     def _check_effective_idle_policy(self):
         """Packaged sshd -T on the staged front, exact config path, bounded. Configured value only, NOT measured expiration."""
         cls = type(self)
@@ -885,6 +991,11 @@ class MuxRuntime(L.LimitsRuntime):
         except MuxError as e:
             cls.ev["saturation"] = {"ok": False, "reason": str(e)}
             self.fail("saturation/recovery check failed: %s" % e)
+        try:                                                      # separate structured result: sessions beyond the old lifetime ceiling
+            cls.ev["workload"] = self._workload_phase()
+        except MuxError as e:
+            cls.ev["workload"] = {"ok": False, "reason": str(e)}
+            self.fail("beyond-old-ceiling workload failed: %s" % e)
         g = cls.ev.get("guarded")                                # a completed run must carry the positive guarded evidence
         self.assertTrue(isinstance(g, dict) and g.get("ok") is True and g.get("mode") == "guarded_inet_pilot", "guarded evidence missing")
 
@@ -1675,6 +1786,110 @@ class MuxLogic(unittest.TestCase):
         order = [p.index(x) for x in ("c0 = self._admission_counts()", "second_transport_argv", 'open_channel("f"', "self._teardown()",
                                       "self._start_master()", 'open_channel("g"', "judge_saturation(")]
         self.assertEqual(order, sorted(order))
+
+    # ---- beyond-the-old-ceiling workload (pure judgement over a fake io and fake time; no sleeps, no docker) ----
+    class WIo:
+        def __init__(self, ren=None, defer=None, fails=()):
+            self.n = 0
+            self.ren = ren or (lambda n: n)          # renewals visible before the n-th settle
+            self.defer = defer or (lambda calls: 0)
+            self.fails = list(fails)                 # results consumed per session() call (True/False); default True
+            self.calls = 0
+            self.settles = 0
+
+        def settle(self):
+            self.settles += 1
+
+        def renewals(self):
+            return self.ren(self.settles)
+
+        def deferrals(self):
+            return self.defer(self.calls)
+
+        def session(self, i):
+            self.calls += 1
+            return self.fails.pop(0) if self.fails else True
+
+    @staticmethod
+    def clock():
+        t = [0.0]
+
+        def now():
+            return t[0]
+
+        def sleep(s):
+            t[0] += s
+        return now, sleep
+
+    def test_workload_proves_a_session_after_the_17th_renewal_and_is_bounded(self):
+        now, sleep = self.clock()
+        io = self.WIo(ren=lambda s: s - 1)           # renewals before session s == s-1: session 18 is the first after 17
+        r = run_workload(io, now, sleep)
+        self.assertEqual((r["ok"], r["sessions_completed"], r["window_waits"]), (True, 18, 0))
+        self.assertLessEqual(r["sessions_completed"], WORKLOAD_MAX)
+        self.assertLess(WORKLOAD_MAX + 4, EVENT_CAP)                       # admission lines stay below the evidence cap
+
+    def test_workload_fails_closed_when_the_ceiling_is_not_exceeded(self):
+        now, sleep = self.clock()
+        with self.assertRaises(MuxError) as cm:
+            run_workload(self.WIo(ren=lambda s: min(s - 1, 16)), now, sleep)    # renewals stall at the old ceiling
+        self.assertEqual(str(cm.exception), "old_ceiling_not_exceeded")
+
+    def test_workload_waits_once_per_new_window_deferral_boundedly(self):
+        now, sleep = self.clock()
+        # session 17 is refused (False) and the pilot logged deferral #1: bounded wait, then the retry succeeds
+        io = self.WIo(ren=lambda s: s - 1, defer=lambda calls: 1 if calls >= 17 else 0, fails=[True] * 16 + [False, False, True])
+        r = run_workload(io, now, sleep)
+        self.assertEqual((r["ok"], r["window_waits"]), (True, 1))
+        self.assertLessEqual(now(), WORKLOAD_WAIT_MAX + 5 * WORKLOAD_POLL)
+
+    def test_workload_never_waits_without_positive_deferral_evidence_and_retries_are_bounded(self):
+        now, sleep = self.clock()
+        with self.assertRaises(MuxError) as cm:                          # a failure with no deferral line: one short retry only
+            run_workload(self.WIo(fails=[False, False]), now, sleep)
+        self.assertEqual(str(cm.exception), "workload_session_failed_without_deferral_evidence")
+        self.assertLessEqual(now(), 2.0)
+        # a deferral that never clears: the wait is bounded and fails closed
+        io = self.WIo(defer=lambda calls: 1 if calls >= 1 else 0, fails=[False] * 100)
+        with self.assertRaises(MuxError) as cm:
+            run_workload(io, now, sleep)
+        self.assertEqual(str(cm.exception), "workload_window_wait_timeout")
+        self.assertLessEqual(io.calls, 2 + WORKLOAD_WAIT_MAX // WORKLOAD_POLL + 1)
+
+    def test_workload_overall_deadline(self):
+        now, sleep = self.clock()
+        io = self.WIo(ren=lambda s: 0)
+        orig = io.session
+
+        def slow(i):
+            sleep(WORKLOAD_DEADLINE / 2 + 1)
+            return orig(i)
+        io.session = slow
+        with self.assertRaises(MuxError) as cm:
+            run_workload(io, now, sleep)
+        self.assertEqual(str(cm.exception), "workload_deadline_exceeded")
+
+    def test_deferral_count_and_session_argv_are_bounded_and_exact(self):
+        self.assertEqual(count_deferrals(b""), 0)
+        blob = b"hoss-broker: guarded inet pilot inner renewal deferred rolling window full (1)\nnoise\n" \
+               b"hoss-broker: guarded inet pilot inner renewal deferred rolling window full (2)\n"
+        self.assertEqual(count_deferrals(blob), 2)
+        with self.assertRaises(MuxError):
+            count_deferrals(b"x" * (MAX_LOG + 1))
+        a = workload_session_argv("CL", "front", "p1", "/keys/k", 7)
+        self.assertIn("ControlPath=none", a)
+        self.assertNotIn("-M", a)
+        self.assertEqual(a[-3:], ["--", "p1@front", "echo WL-7; id -un"])
+        self.assertEqual(workload_expected(7), b"WL-7\nop1\n")
+
+    def test_workload_phase_follows_saturation_with_verified_drain_and_separate_evidence(self):
+        import inspect
+        t = inspect.getsource(MuxRuntime.test_mux_four_channels_one_master_then_replace)
+        self.assertLess(t.index("_saturation_phase"), t.index("_workload_phase"))
+        self.assertLess(t.index("_workload_phase"), t.index('cls.ev.get("guarded")'))
+        self.assertIn('cls.ev["workload"]', t)
+        p = inspect.getsource(MuxRuntime._workload_phase)
+        self.assertLess(p.index("self._teardown()"), p.index("run_workload(self)"))
 
     def test_fixture_is_separately_opted_in_stock_and_has_no_inherited_cases(self):
         own = [n for n in dir(MuxRuntime) if n.startswith("test_") and callable(getattr(MuxRuntime, n))]
