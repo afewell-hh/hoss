@@ -781,23 +781,27 @@ def wait_node_converged(vm, timeout=600, interval=10, clock=None, sleep=None):
             raise TimeoutError("node did not converge (Ready + hoss-k3s active) within the readiness budget")
         sleep(min(interval, r))
 
-    while True:
-        if left() <= 0:
+    def probe(cmd):
+        # remaining time is checked before EACH probe; the probe timeout is the remaining budget (never extended to a minimum)
+        r = left()
+        if r <= 0:
             raise TimeoutError("node did not converge (Ready + hoss-k3s active) within the readiness budget")
-        rc, out = vm.run(NODES_CMD, max(1, min(60, left())))
+        return vm.run(cmd, min(60, r))
+
+    while True:
+        rc, out = probe(NODES_CMD)
         if not (rc == 0 and NODE_READY_RE.search(out)):
             nap()
             continue
-        rc, active = vm.run(ACTIVE_CMD, max(1, min(60, left())))
-        words = active.split()
-        state = words[-1] if words else ""
+        rc, active = probe(ACTIVE_CMD)
+        state = active.strip()      # the COMPLETE stripped response must be one state word: no last-token acceptance
         if rc == 3 and state == "activating":
             nap()
             continue
         if not (rc == 0 and state == "active"):
             return ("bad", state if re.fullmatch(r"[a-z-]{1,20}", state) else "unrecognised")
-        rc, out = vm.run(NODES_CMD, max(1, min(60, left())))   # Ready must still hold after the transition
-        if left() < 0:
+        rc, out = probe(NODES_CMD)   # Ready must still hold after the transition
+        if left() <= 0:
             raise TimeoutError("node converged only after the readiness budget")
         if rc == 0 and NODE_READY_RE.search(out):
             return ("ok", clock() - t0, out)

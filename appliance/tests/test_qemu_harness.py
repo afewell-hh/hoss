@@ -1356,6 +1356,33 @@ class NodeConvergenceTests(Base):
                 self.assertEqual(r[0], "bad"); self.assertEqual(sleeps, [])
                 self.assertEqual(sum(1 for c, _ in vm.calls if c == gate.ACTIVE_CMD), 1)
 
+    def test_multiline_or_multiword_state_is_never_accepted_by_last_token(self):
+        for ans in ((0, "failed\nactive"), (0, "failed active"), (3, "failed\nactivating"), (0, "active\nfailed"), (0, "inactive\nactive\n")):
+            with self.subTest(ans=ans):
+                r, vm, sleeps = self.drive([self.READY_OUT], [ans])
+                self.assertEqual(r, ("bad", "unrecognised")); self.assertEqual(sleeps, [])
+        r, _vm, _s = self.drive([self.READY_OUT, self.READY_OUT], [(0, "active\n")])      # surrounding whitespace alone is fine
+        self.assertEqual(r[0], "ok")
+
+    def test_no_probe_starts_after_the_deadline_and_none_is_extended(self):
+        for step in (0.4, 0.99, 1.0):
+            with self.subTest(step=step):
+                clock = [0.0]
+                class V:
+                    calls = []
+                    def run(s, cmd, timeout=60):
+                        s.calls.append((cmd, timeout, clock[0]))
+                        clock[0] += step
+                        return (0, "hoss-1 Ready x") if "get nodes" in cmd else (0, "active")
+                vm = V()
+                try:
+                    gate.wait_node_converged(vm, 1.0, clock=lambda: clock[0], sleep=lambda s: None)
+                except TimeoutError:
+                    pass
+                for _c, t, started in vm.calls:
+                    self.assertLess(started, 1.0)                      # never started at/after the deadline
+                    self.assertLessEqual(t, 1.0 - started + 1e-9)      # never extended to a 1s minimum
+
     def test_deadline_is_one_budget_including_commands_and_sleeps(self):
         r, vm, sleeps = self.drive([self.READY_OUT], [(3, "activating")], timeout=60)
         self.assertIsInstance(r, TimeoutError)

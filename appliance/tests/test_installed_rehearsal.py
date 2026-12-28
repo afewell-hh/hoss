@@ -1588,11 +1588,20 @@ class InstalledPayloadEvidence(unittest.TestCase):
         self.assertEqual({n: (d, m) for n, d, m in zip(names, dests, modes)}, RUN.SJB_INSTALLED)
 
     def test_drifted_ignition_is_refused(self):
-        with self.assertRaises(R.DriftError):
+        with self.assertRaises(RUN.R.DriftError):
             RUN.expected_installed_assets(self.live, R.make_trust({**SHAS, "jumpbox-image": "55" * 32}))
 
     def test_good_output_passes(self):
         self.assertEqual(RUN.evaluate_payload(0, self.out(), self.exp), ([], []))
+
+    def test_duplicate_file_paths_are_refused_in_any_order(self):
+        d = next(iter(self.exp)); m, s = self.exp[d]
+        good = f"F {d} 0 0 {format(m, 'o')} {s}"
+        for first, second in ((f"N {d} missing", good), (good, f"N {d} missing"), (good, good), (f"N {d} missing", f"N {d} symlink")):
+            with self.subTest(first=first, second=second):
+                out = self.out(over={d: first + "\n" + second})
+                with self.assertRaises(RUN.O.InstrumentationError):
+                    RUN.evaluate_payload(0, out, self.exp)
 
     def test_unexpected_topology_or_legacy_state_is_reported(self):
         for absent in (("PRESENT", "ABSENT"), ("ABSENT", "PRESENT")):

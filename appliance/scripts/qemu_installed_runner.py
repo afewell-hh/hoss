@@ -36,7 +36,6 @@ import signal
 import subprocess
 import sys
 import time
-from urllib.parse import unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APPLIANCE = os.path.dirname(HERE)
@@ -578,7 +577,7 @@ def expected_installed_assets(live_ign, trust):
         raise Refused("per-identity asset set differs from the trusted installed destination mapping")
     out = {}
     for name, e in zip(names, entries):
-        raw = unquote(e["contents"]["source"][len("data:,"):]).encode()
+        raw = R.unquote(e["contents"]["source"][len("data:,"):]).encode()
         if not raw:
             raise Refused("per-identity asset is empty")
         dest, mode = SJB_INSTALLED[name]
@@ -615,10 +614,14 @@ def evaluate_payload(rc, out, expected):
             continue
         m = _PL_RX[1].fullmatch(l)
         if m:
+            if m.group(1) in files:
+                raise O.InstrumentationError("payload probe repeated a path")
             files[m.group(1)] = ("F",) + m.groups()[1:]
             continue
         m = _PL_RX[2].fullmatch(l)
         if m:
+            if m.group(1) in files:
+                raise O.InstrumentationError("payload probe repeated a path")
             files[m.group(1)] = ("N", m.group(2))
             continue
         raise O.InstrumentationError("payload probe returned a malformed line")
