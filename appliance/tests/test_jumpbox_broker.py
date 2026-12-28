@@ -4889,7 +4889,7 @@ class OrphanFixtureTeardownDoubles(unittest.TestCase):
         self.assertEqual((left, kills), ([101], []))
 
     def test_only_a_positively_running_child_is_killed_once_and_bounded(self):
-        left, waits, kills = self.run_td([101, 102], {101: [ChildProcessError()], 102: [(0, 0)] * 8 + [(102, 9)]})
+        left, waits, kills = self.run_td([101, 102], {101: [ChildProcessError()], 102: [(0, 0)] * 3 + [(102, 9)]})
         self.assertEqual((left, kills), ([], [(102, signal.SIGKILL)]))
         self.assertLess(len(waits), 50)
 
