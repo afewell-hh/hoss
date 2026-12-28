@@ -28,7 +28,7 @@ import os
 import re
 import secrets
 import sys
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APPLIANCE = os.path.dirname(HERE)
@@ -377,15 +377,57 @@ WantedBy=multi-user.target
 """
 
 
-def build_ignition(script, trust, seed):
-    """OEM Ignition for the later live boot: trust anchor, the four per-identity assets, the pinned seed and the guest script."""
+def carried_assets(live_ign, trust):
+    """Strictly validate the builder's exact live Ignition bytes and return ONLY its four per-identity asset entries, verbatim.
+
+    Nothing is reconstructed, extracted or read from disk: the entries come from the same Ignition bytes the caller already bound to
+    the builder's OEM. Refuses (DriftError) on any deviation: unknown keys, missing/extra/duplicate/legacy files, other modes,
+    overwrite != true, non-inline data sources, or a trust entry that differs from `trust`."""
+    try:
+        ign = json.loads(live_ign)
+    except (ValueError, TypeError) as e:
+        raise DriftError("live Ignition is not valid JSON") from e
+    if not isinstance(ign, dict) or set(ign) != {"ignition", "storage", "systemd"}:
+        raise DriftError("live Ignition has unexpected top-level keys")
+    st = ign["storage"]
+    if not isinstance(st, dict) or set(st) != {"files"} or not isinstance(st["files"], list):
+        raise DriftError("live Ignition storage is not exactly a file list")
+    units = ign["systemd"].get("units") if isinstance(ign["systemd"], dict) else None
+    if not isinstance(units, list) or [u.get("name") if isinstance(u, dict) else None for u in units] != ["hoss-install.service"]:
+        raise DriftError("live Ignition units are not exactly the installer unit")
+    expected = {"/opt/hoss/hoss-install.sh": 0o755, "/opt/hoss/trust.json": 0o444}
+    for name, dest, mode in payload.PER_IDENTITY_ASSETS:
+        if dest != f"{JBASSETS_DIR}/{name}":
+            raise DriftError("asset destination contract changed")
+        expected[dest] = mode
+    files = st["files"]
+    paths = [x.get("path") if isinstance(x, dict) else None for x in files]
+    if len(set(paths)) != len(paths):
+        raise DriftError("live Ignition has duplicate file entries")
+    if sorted(map(str, paths)) != sorted(expected):
+        raise DriftError("live Ignition file set is not exactly installer, trust and the four per-identity assets")
+    by = {}
+    for x in files:
+        if set(x) != {"path", "mode", "overwrite", "contents"} or type(x["mode"]) is not int or x["mode"] != expected[x["path"]]:
+            raise DriftError("live Ignition entry has unexpected fields or mode")
+        c = x["contents"]
+        if x["overwrite"] is not True or not isinstance(c, dict) or set(c) != {"source"} or not isinstance(c["source"], str) \
+                or not c["source"].startswith("data:,"):
+            raise DriftError("live Ignition entry is not an inline overwrite data source")
+        by[x["path"]] = x
+    if unquote(by["/opt/hoss/trust.json"]["contents"]["source"][len("data:,"):]).encode() != trust:
+        raise DriftError("live Ignition trust differs from the verified trust")
+    return [json.loads(json.dumps(by[dest])) for _n, dest, _m in payload.PER_IDENTITY_ASSETS]
+
+
+def build_ignition(script, trust, seed, live_ign):
+    """OEM Ignition for the later live boot: trust anchor, the four per-identity asset entries carried VERBATIM from the verified builder
+    live Ignition (live_ign), the pinned seed and the guest script. No fallback: live_ign is required."""
     def f(path, mode, raw):
         return {"path": path, "mode": mode, "overwrite": True, "contents": {"source": "data:," + quote(raw.decode(), safe="")}}
     files = [f("/opt/hoss/rehearsal-guest.sh", 0o700, script.encode()), f("/opt/hoss/trust.json", 0o444, trust),
              f("/opt/hoss/rehearsal-seed.yaml", 0o600, seed)]
-    for name, _dest, mode in payload.PER_IDENTITY_ASSETS:
-        with open(os.path.join(payload.JUMPBOX_HOST, name), "rb") as fh:
-            files.append(f(f"{JBASSETS_DIR}/{name}", mode, fh.read()))
+    files.extend(carried_assets(live_ign, trust))
     ign = {"ignition": {"version": "3.3.0"}, "storage": {"files": files},
            # The live diagnostic owns ttyS0 exclusively: the live serial getty is masked in THIS (live-only) OEM Ignition. The installed
            # disk is written by flatcar-install with a different config, so its getty is untouched.

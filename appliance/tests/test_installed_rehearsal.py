@@ -34,6 +34,11 @@ def script(with_slices=True):
     return R.guest_script(NONCE, DSER, MSER, SEED_SHA, INSTALLER_TEXT, with_slices=with_slices)
 
 
+def live(trust):
+    from hossfab import payload as _p
+    return _p.live_ignition(trust)
+
+
 def fn_text(s, name):
     # the opening line may carry an inline comment (e.g. `rh_trust_gate() {   # TRUST_FILE`)
     m = re.search(r"^%s\(\) \{[^\n]*\n.*?\n\}\n" % re.escape(name), s, re.S | re.M)
@@ -456,7 +461,7 @@ class Evidence(unittest.TestCase):
 class Ignition(unittest.TestCase):
     def test_oem_carries_only_internal_trust_and_the_four_assets(self):
         trust = R.make_trust(SHAS)
-        ign = json.loads(R.build_ignition(script(), trust, SEED))
+        ign = json.loads(R.build_ignition(script(), trust, SEED, live(trust)))
         by = {f["path"]: f for f in ign["storage"]["files"]}
         self.assertEqual({os.path.basename(p) for p in by if p.startswith("/opt/hoss/jumpbox/")},
                          {"hoss-topology", "topology.yaml", "backend.yaml.tmpl", "audit-policy.yaml"})
@@ -467,6 +472,83 @@ class Ignition(unittest.TestCase):
         t = json.loads(trust)
         self.assertEqual(t["params"]["jumpbox_layout"], "per-identity/v1")
         self.assertNotIn("jumpbox", t["params"])
+
+    def test_four_entries_are_carried_verbatim_from_the_live_ignition(self):
+        trust = R.make_trust(SHAS)
+        lv = live(trust)
+        src = {f["path"]: f for f in json.loads(lv)["storage"]["files"]}
+        ign = json.loads(R.build_ignition(script(), trust, SEED, lv))
+        by = {f["path"]: f for f in ign["storage"]["files"]}
+        for _n, dest, _m in R.payload.PER_IDENTITY_ASSETS:
+            self.assertEqual(by[dest], src[dest])
+        self.assertEqual(len(ign["storage"]["files"]), 7)
+
+    def mutated(self, fn):
+        trust = R.make_trust(SHAS)
+        ign = json.loads(live(trust))
+        fn(ign["storage"]["files"], ign)
+        return trust, (json.dumps(ign, indent=1, sort_keys=True) + "\n").encode()
+
+    def refused(self, fn, trust=None):
+        t, lv = self.mutated(fn)
+        with self.assertRaises(R.DriftError):
+            R.build_ignition(script(), trust or t, SEED, lv)
+
+    def test_drifted_live_ignition_is_refused(self):
+        asset = "/opt/hoss/jumpbox/topology.yaml"
+        ent = lambda fs, p: next(f for f in fs if f["path"] == p)
+        self.refused(lambda fs, i: fs.remove(ent(fs, asset)))                                            # missing
+        self.refused(lambda fs, i: fs.append(dict(ent(fs, asset))))                                      # duplicate
+        self.refused(lambda fs, i: fs.append(dict(ent(fs, asset), path="/opt/hoss/jumpbox/extra")))      # extra
+        self.refused(lambda fs, i: fs.append(dict(ent(fs, asset), path="/opt/hoss/jumpbox/hoss-jumpbox")))   # legacy
+        self.refused(lambda fs, i: fs.append(dict(ent(fs, asset), path="/opt/hoss/jumpbox/manifests.yaml")))
+        self.refused(lambda fs, i: ent(fs, asset).update(mode=0o755))                                    # mode
+        self.refused(lambda fs, i: ent(fs, asset).update(overwrite=False))
+        self.refused(lambda fs, i: ent(fs, asset).update(contents={"source": "https://x/y"}))            # non-inline source
+        self.refused(lambda fs, i: ent(fs, asset).update(contents={"source": "data:,x", "verification": {}}))
+        self.refused(lambda fs, i: ent(fs, asset).update(extra=1))
+        self.refused(lambda fs, i: ent(fs, "/opt/hoss/trust.json").update(contents={"source": "data:,%7B%7D"}))   # trust differs
+        self.refused(lambda fs, i: i["systemd"]["units"].append({"name": "x.service"}))                  # extra unit
+        self.refused(lambda fs, i: i["storage"].update(directories=[]))
+        with self.assertRaises(R.DriftError):
+            R.build_ignition(script(), R.make_trust(SHAS), SEED, b"not json")
+
+    def test_runner_binds_builder_oem_to_its_live_ignition(self):
+        doc, _raw = RUN.config.load(RUN.EXAMPLE)
+        res = {n: {"path": "/c/" + n, "sha256": s} for n, s in SHAS.items() if n != "jumpbox-image"}
+        trust, oem, lv = RUN.internal_payload(doc, res, SHAS["jumpbox-image"])
+        self.assertEqual(oem, RUN.S.oem_cpio_gz(lv))
+        self.assertEqual(lv, live(trust))
+        orig = RUN._build.assemble_payload
+
+        def drifted(*a, **k):
+            art, params, tr, o = orig(*a, **k)
+            return art, params, tr, o[:-1] + bytes([o[-1] ^ 1])
+        RUN._build.assemble_payload = drifted
+        try:
+            with self.assertRaises(RUN.Refused):
+                RUN.internal_payload(doc, res, SHAS["jumpbox-image"])
+        finally:
+            RUN._build.assemble_payload = orig
+
+    def test_runner_refuses_changed_asset_content_before_launch(self):
+        doc, _raw = RUN.config.load(RUN.EXAMPLE)
+        res = {n: {"path": "/c/" + n, "sha256": s} for n, s in SHAS.items() if n != "jumpbox-image"}
+        orig = RUN._build.assemble_payload
+
+        def changed(*a, **k):      # the builder packaged an asset whose content differs from what live_ignition yields
+            art, params, tr, _o = orig(*a, **k)
+            ign = json.loads(live(tr))
+            for f in ign["storage"]["files"]:
+                if f["path"] == "/opt/hoss/jumpbox/topology.yaml":
+                    f["contents"]["source"] += "%0A%23drift"
+            return art, params, tr, RUN.S.oem_cpio_gz((json.dumps(ign, indent=1, sort_keys=True) + "\n").encode())
+        RUN._build.assemble_payload = changed
+        try:
+            with self.assertRaises(RUN.Refused):
+                RUN.internal_payload(doc, res, SHAS["jumpbox-image"])
+        finally:
+            RUN._build.assemble_payload = orig
 
     def test_make_trust_requires_exactly_the_four_artifacts(self):
         with self.assertRaises(ValueError):
@@ -1149,7 +1231,7 @@ class ExitPathAndSerialOwnership(unittest.TestCase):
         self.assertEqual(R.serial_summary("", NONCE)["last_marker"], "none")
 
     def test_live_ignition_masks_serial_getty_and_installer_text_does_not(self):
-        ign = json.loads(R.build_ignition(script(), R.make_trust(SHAS), SEED))
+        ign = json.loads(R.build_ignition(script(), R.make_trust(SHAS), SEED, live(R.make_trust(SHAS))))
         units = {u["name"]: u for u in ign["systemd"]["units"]}
         self.assertIs(units["serial-getty@ttyS0.service"]["mask"], True)
         self.assertTrue(units["hoss-installed-rehearsal.service"]["enabled"])
