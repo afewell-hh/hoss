@@ -1310,6 +1310,87 @@ class HistoryAndDeadlineTests(Base):
             gate.wait_ready = orig
 
 
+class NodeConvergenceTests(Base):
+    """verify_node: ONE monotonic budget for Ready + hoss-k3s active (Type=notify `activating` rc3 is the only tolerated transient)."""
+
+    READY_OUT = (0, "hoss-1   Ready   control-plane   2m")
+    NOT_READY = (0, "hoss-1   NotReady   control-plane   2m")
+
+    class VM:
+        def __init__(self, nodes, active, clock):
+            self.nodes, self.active, self.clock, self.calls = list(nodes), list(active), clock, []
+
+        def run(self, cmd, timeout=60):
+            self.calls.append((cmd, timeout))
+            self.clock[0] += 1.0                      # every command costs time against the same budget
+            seq = self.nodes if "get nodes" in cmd else self.active
+            return seq.pop(0) if len(seq) > 1 else seq[0]
+
+    def drive(self, nodes, active, timeout=600):
+        clock = [0.0]
+        vm = self.VM(nodes, active, clock)
+        sleeps = []
+        def sleep(s):
+            sleeps.append(s); clock[0] += s
+        try:
+            return gate.wait_node_converged(vm, timeout, clock=lambda: clock[0], sleep=sleep), vm, sleeps
+        except TimeoutError as e:
+            return e, vm, sleeps
+
+    def test_transient_activating_then_active_converges_with_ready_rechecked(self):
+        r, vm, sleeps = self.drive([self.READY_OUT], [(3, "activating"), (0, "active")])
+        self.assertEqual(r[0], "ok"); self.assertEqual(len(sleeps), 1)
+        cmds = [c for c, _t in vm.calls]
+        self.assertEqual(cmds[-3:], [gate.NODES_CMD, gate.ACTIVE_CMD, gate.NODES_CMD])   # Ready re-checked after the transition
+
+    def test_stale_ready_is_not_enough(self):
+        r, vm, _ = self.drive([self.READY_OUT, self.NOT_READY, self.READY_OUT, self.READY_OUT], [(0, "active")])
+        self.assertEqual(r[0], "ok")
+        self.assertGreaterEqual(sum(1 for c, _ in vm.calls if c == gate.NODES_CMD), 4)       # Ready lost after active: retried, not accepted
+
+    def test_non_transient_states_fail_promptly_without_retry(self):
+        for ans in ((3, "failed"), (3, "inactive"), (0, "activating"), (3, "active"), (0, ""), (3, ""), (1, "activating"), (0, "garbage!!"),
+                    (4, "unknown"), (3, "deactivating")):
+            with self.subTest(ans=ans):
+                r, vm, sleeps = self.drive([self.READY_OUT], [ans])
+                self.assertEqual(r[0], "bad"); self.assertEqual(sleeps, [])
+                self.assertEqual(sum(1 for c, _ in vm.calls if c == gate.ACTIVE_CMD), 1)
+
+    def test_deadline_is_one_budget_including_commands_and_sleeps(self):
+        r, vm, sleeps = self.drive([self.READY_OUT], [(3, "activating")], timeout=60)
+        self.assertIsInstance(r, TimeoutError)
+        self.assertLessEqual(sum(sleeps) + len(vm.calls), 61)
+        for _c, t in vm.calls:
+            self.assertLessEqual(t, 60)
+
+    def test_never_ready_times_out_and_late_success_is_refused(self):
+        r, _vm, _s = self.drive([self.NOT_READY], [(0, "active")], timeout=30)
+        self.assertIsInstance(r, TimeoutError)
+        clock = [0.0]
+        class Slow(self.VM):
+            def run(s, cmd, timeout=60):
+                res = super().run(cmd, timeout)
+                if cmd == gate.NODES_CMD and len([c for c in s.calls if c[0] == gate.NODES_CMD]) == 2:
+                    clock[0] += 1000                  # the final Ready recheck itself overruns the budget
+                return res
+        vm = Slow([self.READY_OUT], [(0, "active")], clock)
+        vm.clock = clock
+        with self.assertRaises(TimeoutError):
+            gate.wait_node_converged(vm, 100, clock=lambda: clock[0], sleep=lambda s: None)
+
+    def test_malformed_ready_output_is_not_ready(self):
+        r, _vm, _s = self.drive([(0, "garbage"), (1, "Ready"), (0, "x Ready y")][:2], [(0, "active")], timeout=20)
+        self.assertIsInstance(r, TimeoutError)
+
+    def test_verify_node_uses_convergence_and_keeps_step_names(self):
+        import inspect
+        src = inspect.getsource(gate.verify_node)
+        self.assertIn("wait_node_converged(vm)", src)
+        self.assertIn("node Ready", src); self.assertIn("hoss-k3s active", src)
+        self.assertEqual(inspect.signature(gate.wait_node_converged).parameters["timeout"].default, 600)
+        self.assertIn("time.monotonic", inspect.getsource(gate.wait_node_converged))
+
+
 class JumpboxModeWiringTests(Base):
     """#83 opt-in jumpbox mode: wiring, evidence and cleanup boundaries. Fixture-level only; NOT QEMU/Flatcar evidence."""
 

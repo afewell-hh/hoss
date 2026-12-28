@@ -36,6 +36,7 @@ import signal
 import subprocess
 import sys
 import time
+from urllib.parse import unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APPLIANCE = os.path.dirname(HERE)
@@ -559,6 +560,96 @@ def no_activation(lab, vm, tag):
     lab.step(f"{tag}: no jumpbox listener ports (2200/2222)", not ports & {"2200", "2222"}, ports=sorted(ports))
 
 
+# Fixed, trusted installed destinations/modes of the four per-identity assets (mirrors installer SJB_NAMES/SJB_DESTS/SJB_MODES; a test
+# pins the equality). The host asset files are never reread: expected bytes come from the verified in-memory live Ignition only.
+SJB_INSTALLED = {"hoss-topology": ("/opt/bin/hoss-topology", 0o755),
+                 "topology.yaml": ("/etc/hoss/jumpbox/topology.yaml", 0o444),
+                 "backend.yaml.tmpl": ("/etc/hoss/jumpbox/backend.yaml.tmpl", 0o444),
+                 "audit-policy.yaml": ("/etc/hoss/jumpbox/audit-policy.yaml", 0o444)}
+ABSENT_STATE = ("/var/lib/hoss/topology", "/var/lib/hoss/jumpbox")
+PAYLOAD_DONE = "PAYLOAD-DONE"
+
+
+def expected_installed_assets(live_ign, trust):
+    """{installed dest: (mode, sha256)} from the verified in-memory builder Ignition (R.carried_assets). Raises Refused on any drift."""
+    entries = R.carried_assets(live_ign, trust)
+    names = [n for n, _d, _m in payload.PER_IDENTITY_ASSETS]
+    if names != list(SJB_INSTALLED) or len(entries) != len(names):
+        raise Refused("per-identity asset set differs from the trusted installed destination mapping")
+    out = {}
+    for name, e in zip(names, entries):
+        raw = unquote(e["contents"]["source"][len("data:,"):]).encode()
+        if not raw:
+            raise Refused("per-identity asset is empty")
+        dest, mode = SJB_INSTALLED[name]
+        out[dest] = (mode, hashlib.sha256(raw).hexdigest())
+    return out
+
+
+def payload_cmd():
+    absent = " ".join(ABSENT_STATE)
+    dests = " ".join(d for d, _m in SJB_INSTALLED.values())
+    return (f'for p in {absent}; do if [ -e "$p" ] || [ -L "$p" ]; then echo "PRESENT $p"; else echo "ABSENT $p"; fi; done; '
+            f'for p in {dests}; do if [ -f "$p" ] && [ ! -L "$p" ]; then echo "F $p $(stat -c \'%u %g %a\' -- "$p") $(sha256sum -- "$p" | cut -d\' \' -f1)"; '
+            f'else echo "N $p $(if [ -L "$p" ]; then echo symlink; elif [ -e "$p" ]; then echo other; else echo missing; fi)"; fi; done; echo {PAYLOAD_DONE}')
+
+
+_PL_RX = (re.compile(r"(ABSENT|PRESENT) (/[A-Za-z0-9_./-]+)"), re.compile(r"F (/[A-Za-z0-9_./-]+) (\d+) (\d+) ([0-7]{3,4}) ([0-9a-f]{64})"),
+          re.compile(r"N (/[A-Za-z0-9_./-]+) (symlink|other|missing)"))
+
+
+def evaluate_payload(rc, out, expected):
+    """(absent_problems, asset_problems): fixed reason codes only, never guest data. Malformed/incomplete output is an InstrumentationError."""
+    if rc != 0:
+        raise O.InstrumentationError(f"payload probe failed (exit {rc})")
+    lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
+    if not lines or lines[-1] != PAYLOAD_DONE:
+        raise O.InstrumentationError("payload probe did not complete")
+    absent, files = {}, {}
+    for l in lines[:-1]:
+        m = _PL_RX[0].fullmatch(l)
+        if m:
+            if m.group(2) in absent:
+                raise O.InstrumentationError("payload probe repeated a path")
+            absent[m.group(2)] = m.group(1)
+            continue
+        m = _PL_RX[1].fullmatch(l)
+        if m:
+            files[m.group(1)] = ("F",) + m.groups()[1:]
+            continue
+        m = _PL_RX[2].fullmatch(l)
+        if m:
+            files[m.group(1)] = ("N", m.group(2))
+            continue
+        raise O.InstrumentationError("payload probe returned a malformed line")
+    if set(absent) != set(ABSENT_STATE) or set(files) != set(expected):
+        raise O.InstrumentationError("payload probe paths are not exactly the expected set")
+    ap = [f"present:{p}" for p in ABSENT_STATE if absent[p] != "ABSENT"]
+    fp = []
+    for dest, (mode, sha) in expected.items():
+        got = files[dest]
+        if got[0] == "N":
+            fp.append(f"{dest}:{'not-regular' if got[1] != 'missing' else 'missing'}")
+            continue
+        _k, uid, gid, gmode, gsha = got
+        if (uid, gid) != ("0", "0"):
+            fp.append(f"{dest}:owner")
+        if gmode.lstrip("0") != format(mode, "o"):
+            fp.append(f"{dest}:mode")
+        if gsha != sha:
+            fp.append(f"{dest}:digest")
+    return ap, fp
+
+
+def check_installed_payload(lab, vm, tag, expected):
+    rc, out = vm.run(payload_cmd(), 60)
+    ap, fp = evaluate_payload(rc, out, expected)
+    lab.ev.setdefault("installed_payload", {})[tag] = {"absent_problems": ap, "asset_problems": fp,
+                                                       "expected": {d: {"mode": format(m, "o"), "sha256": s} for d, (m, s) in expected.items()}}
+    lab.step(f"{tag}: no default topology state and no legacy jumpbox state (dangling symlinks included)", not ap, problems=ap)
+    lab.step(f"{tag}: installed per-identity assets are exact regular root-owned files, trusted modes and digests", not fp, problems=fp)
+
+
 def jumpbox_archive_imported(lab, vm, tag, archive_sha):
     rc, out = vm.run(O.CRICTL_CMD, 120)
     O.check_images(rc, out)
@@ -612,6 +703,7 @@ def execute(lab, a):
         ign = R.build_ignition(script, trust, seed["bytes"], live_ign)
     except R.DriftError as e:
         raise Refused(f"live Ignition contract differs: {e}")
+    expected_assets = expected_installed_assets(live_ign, trust)
     initrd = os.path.join(scratch, "initrd.img")
     with open(initrd, "wb") as f:
         f.write(open(cpio, "rb").read() + S.oem_cpio_gz(ign))
@@ -656,6 +748,7 @@ def execute(lab, a):
         jumpbox_archive_imported(lab, vm, tag, a.sha256)
         facts.append(installed_facts(lab, vm, tag, dser))
         no_activation(lab, vm, tag)
+        check_installed_payload(lab, vm, tag, expected_assets)
         if i == 0:
             rc, _ = vm.run("echo marker-$RANDOM > /var/lib/hoss/marker; cat /var/lib/hoss/marker > /var/lib/hoss/marker.ref; "
                            "/var/lib/hoss/bin/k3s kubectl create configmap hoss-marker --from-literal=a=b && sync", 120)

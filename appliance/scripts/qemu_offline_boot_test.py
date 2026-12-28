@@ -758,12 +758,59 @@ def wait_system_pods(lab, vm, tag, timeout=300, interval=10):
     lab.step(f"{tag}: system pods Running/Completed", True, pods=total, not_ready=bad)
 
 
+NODES_CMD = "/var/lib/hoss/bin/k3s kubectl get nodes --no-headers 2>&1"
+ACTIVE_CMD = "systemctl is-active hoss-k3s"
+NODE_READY_RE = re.compile(r"\sReady\s")
+
+
+def wait_node_converged(vm, timeout=600, interval=10, clock=None, sleep=None):
+    """ONE monotonic budget (commands and sleeps included; no fresh budget, no late success) for: node Ready, then hoss-k3s exactly
+    `active` (rc 0), then node Ready again in the SAME iteration. Type=notify makes `activating` (exact rc 3) a legitimate transient
+    right after Ready; it alone is retried. Returns ("ok", seconds, nodes_output) or ("bad", state) for any other unit state
+    (failed, inactive, malformed, rc/state mismatch, empty): never retried. Raises TimeoutError when the budget is exhausted."""
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    t0 = clock()
+
+    def left():
+        return timeout - (clock() - t0)
+
+    def nap():
+        r = left()
+        if r <= 0:
+            raise TimeoutError("node did not converge (Ready + hoss-k3s active) within the readiness budget")
+        sleep(min(interval, r))
+
+    while True:
+        if left() <= 0:
+            raise TimeoutError("node did not converge (Ready + hoss-k3s active) within the readiness budget")
+        rc, out = vm.run(NODES_CMD, max(1, min(60, left())))
+        if not (rc == 0 and NODE_READY_RE.search(out)):
+            nap()
+            continue
+        rc, active = vm.run(ACTIVE_CMD, max(1, min(60, left())))
+        words = active.split()
+        state = words[-1] if words else ""
+        if rc == 3 and state == "activating":
+            nap()
+            continue
+        if not (rc == 0 and state == "active"):
+            return ("bad", state if re.fullmatch(r"[a-z-]{1,20}", state) else "unrecognised")
+        rc, out = vm.run(NODES_CMD, max(1, min(60, left())))   # Ready must still hold after the transition
+        if left() < 0:
+            raise TimeoutError("node converged only after the readiness budget")
+        if rc == 0 and NODE_READY_RE.search(out):
+            return ("ok", clock() - t0, out)
+        nap()
+
+
 def verify_node(lab, vm, tag):
-    t, out = wait_ready(vm)
+    res = wait_node_converged(vm)
+    if res[0] == "bad":
+        lab.step(f"{tag}: hoss-k3s active", False, state=res[1])
+    t, out = res[1], res[2]
     lab.step(f"{tag}: node Ready", True, seconds=round(t, 1))
-    rc, active = vm.run("systemctl is-active hoss-k3s")
-    words = active.split()
-    lab.step(f"{tag}: hoss-k3s active", rc == 0 and bool(words) and words[-1] == "active")
+    lab.step(f"{tag}: hoss-k3s active", True)
     wait_system_pods(lab, vm, tag)
     rc, _ = vm.run("command -v curl >/dev/null")
     lab.step(f"{tag}: curl present (egress probe is valid)", rc == 0)

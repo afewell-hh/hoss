@@ -1559,5 +1559,96 @@ class HomeFailureDiagnosis(unittest.TestCase):
         self.assertLess(j, RUN_TEXT.index("O.verify_node(lab, vm, tag)", i))
 
 
+class InstalledPayloadEvidence(unittest.TestCase):
+    """Installed per-identity payload evidence on both boots. Fixture-level (fake guest output); not guest evidence."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.trust = R.make_trust(SHAS)
+        cls.live = live(cls.trust)
+        cls.exp = RUN.expected_installed_assets(cls.live, cls.trust)
+
+    def out(self, absent=("ABSENT", "ABSENT"), over=None):
+        lines = [f"{a} {p}" for a, p in zip(absent, RUN.ABSENT_STATE)]
+        for d, (m, s) in self.exp.items():
+            lines.append((over or {}).get(d, f"F {d} 0 0 {format(m, 'o')} {s}"))
+        return "\n".join(lines + [RUN.PAYLOAD_DONE]) + "\n"
+
+    def test_expected_comes_from_verified_ignition_and_fixed_mapping(self):
+        self.assertEqual(sorted(self.exp), sorted(d for d, _m in RUN.SJB_INSTALLED.values()))
+        for name, dest, _m in RUN.payload.PER_IDENTITY_ASSETS:
+            want = hashlib.sha256(open(os.path.join(RUN.payload.JUMPBOX_HOST, name), "rb").read()).hexdigest()
+            self.assertEqual(self.exp[RUN.SJB_INSTALLED[name][0]][1], want)
+        self.assertEqual({d: m for d, (m, _s) in self.exp.items()}, {RUN.SJB_INSTALLED[n][0]: RUN.SJB_INSTALLED[n][1] for n in RUN.SJB_INSTALLED})
+
+    def test_mapping_matches_installer_constants(self):
+        names = re.search(r"^SJB_NAMES=\((.*?)\)", INSTALLER_TEXT, re.M).group(1).split()
+        dests = re.search(r"^SJB_DESTS=\((.*?)\)", INSTALLER_TEXT, re.M).group(1).split()
+        modes = [int(x) for x in re.search(r"^SJB_MODES=\((.*?)\)", INSTALLER_TEXT, re.M).group(1).split()]
+        self.assertEqual({n: (d, m) for n, d, m in zip(names, dests, modes)}, RUN.SJB_INSTALLED)
+
+    def test_drifted_ignition_is_refused(self):
+        with self.assertRaises(R.DriftError):
+            RUN.expected_installed_assets(self.live, R.make_trust({**SHAS, "jumpbox-image": "55" * 32}))
+
+    def test_good_output_passes(self):
+        self.assertEqual(RUN.evaluate_payload(0, self.out(), self.exp), ([], []))
+
+    def test_unexpected_topology_or_legacy_state_is_reported(self):
+        for absent in (("PRESENT", "ABSENT"), ("ABSENT", "PRESENT")):
+            ap, fp = RUN.evaluate_payload(0, self.out(absent), self.exp)
+            self.assertEqual(len(ap), 1); self.assertEqual(fp, [])
+
+    def test_asset_drift_is_reported_per_kind(self):
+        d = next(iter(self.exp)); m, s = self.exp[d]
+        cases = {"digest": f"F {d} 0 0 {format(m, 'o')} {'9' * 64}", "mode": f"F {d} 0 0 666 {s}",
+                 "owner": f"F {d} 1000 0 {format(m, 'o')} {s}", "group": f"F {d} 0 5 {format(m, 'o')} {s}",
+                 "not-regular": f"N {d} symlink", "missing": f"N {d} missing", "other": f"N {d} other"}
+        for label, line in cases.items():
+            with self.subTest(label):
+                ap, fp = RUN.evaluate_payload(0, self.out(over={d: line}), self.exp)
+                self.assertEqual(ap, []); self.assertTrue(fp and all(x.startswith(d + ":") for x in fp), fp)
+
+    def test_malformed_incomplete_or_failed_probe_is_an_instrumentation_error(self):
+        d = next(iter(self.exp))
+        good = self.out()
+        for rc, text in ((1, good), (0, ""), (0, good.replace(RUN.PAYLOAD_DONE + "\n", "")), (0, good + "extra\n" + RUN.PAYLOAD_DONE + "\n"),
+                         (0, self.out(over={d: "F junk"})), (0, good.replace(f"ABSENT {RUN.ABSENT_STATE[0]}\n", "")),
+                         (0, good.replace(f"ABSENT {RUN.ABSENT_STATE[0]}\n", f"ABSENT {RUN.ABSENT_STATE[1]}\n"))):
+            with self.assertRaises(RUN.O.InstrumentationError, msg=repr(text)[:60]):
+                RUN.evaluate_payload(rc, text, self.exp)
+
+    def test_guest_command_catches_dangling_symlinks_and_never_follows_or_executes(self):
+        c = RUN.payload_cmd()
+        for p in RUN.ABSENT_STATE:
+            self.assertIn(p, c)
+        self.assertIn('[ -e "$p" ] || [ -L "$p" ]', c)
+        self.assertIn('[ -f "$p" ] && [ ! -L "$p" ]', c)
+        for _n, (d, _m) in RUN.SJB_INSTALLED.items():
+            self.assertIn(d, c)
+        self.assertNotIn("cat ", c)
+
+    def test_step_evidence_has_no_raw_content_and_failing_step_raises(self):
+        class VM:
+            def __init__(s, o): s.o = o
+            def run(s, cmd, timeout=60): return (0, s.o)
+        lab = RUN.O.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        try:
+            RUN.check_installed_payload(lab, VM(self.out()), "boot1", self.exp)
+            self.assertEqual(lab.ev["installed_payload"]["boot1"]["asset_problems"], [])
+            with self.assertRaises(AssertionError):
+                RUN.check_installed_payload(lab, VM(self.out(("PRESENT", "ABSENT"))), "boot2", self.exp)
+        finally:
+            lab.finish()
+
+    def test_wired_on_both_boots_after_activation_check_with_verified_expected_bytes(self):
+        i = RUN_TEXT.index("no_activation(lab, vm, tag)\n        check_installed_payload(lab, vm, tag, expected_assets)")
+        self.assertLess(RUN_TEXT.index("for i, name in enumerate((\"rehearsal-boot1\""), i)   # inside the per-boot loop (both boots)
+        self.assertLess(RUN_TEXT.index("expected_assets = expected_installed_assets(live_ign, trust)"), i)
+        body = RUN_TEXT[RUN_TEXT.index("def check_installed_payload("):RUN_TEXT.index("def jumpbox_archive_imported(")]
+        for bad in ("open(", "subprocess", "payload.JUMPBOX_HOST"):
+            self.assertNotIn(bad, body)
+
+
 if __name__ == "__main__":
     unittest.main()
