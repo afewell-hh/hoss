@@ -311,7 +311,8 @@ class MountedState(unittest.TestCase):
             'rc=0; pps_cleanup || rc=$?; echo "cleanup=$rc"\n'
             f'find "{self.mnt}" -mindepth 1 -maxdepth 3 ! -path "{self.mnt}/k3s*" | LC_ALL=C sort > "{self.t}/after"\n')
 
-    def assert_terminal_and_unchanged(self, r):
+    def assert_terminal_and_unchanged(self, r, images=()):
+        """`images` = the exact expected listing of the retained images directory (empty for every caller except replacement_case)."""
         out = r.stdout
         self.assertEqual(self.lineval(out, "first"), "75", out + r.stderr)
         self.assertIn("ROLLBACK INCOMPLETE", r.stderr)
@@ -321,7 +322,7 @@ class MountedState(unittest.TestCase):
         self.assertEqual(self.lineval(out, "second"), "75")
         self.assertEqual(self.lineval(out, "cleanup"), "75")
         self.assertEqual(open(os.path.join(self.t, "before")).read(), open(os.path.join(self.t, "after")).read())   # no later mutation
-        self.assertEqual(os.listdir(os.path.join(self.mnt, "k3s/agent/images")), [])    # archive removed via the descriptor, nothing else
+        self.assertEqual(sorted(os.listdir(os.path.join(self.mnt, "k3s/agent/images"))), sorted(images))   # exact listing
 
     def test_unexpected_children_of_audit_and_home_are_preserved_and_refuse(self):
         a, h = os.path.join(self.mnt, "audit"), os.path.join(self.mnt, "jumpbox-home")
@@ -385,11 +386,14 @@ class MountedState(unittest.TestCase):
         flag = os.path.join(self.t, "finalswap")
         real_sync = shutil.which("sync")
         self.shim("sync", f'#!/bin/bash\nif [ -e "{h}/size-bytes" ] && [ ! -e "{flag}" ]; then : > "{flag}"\n{snippet}\nfi\nexec {real_sync} "$@"\n')
+        tp = self.tarpath()
         tail = ('find "%s" -mindepth 1 -maxdepth 3 ! -path "%s/k3s*" | LC_ALL=C sort > "%s/before"\n'
+                'stat -c "%%d:%%i:%%s:%%h" "%s" > "%s/tar_before" 2>/dev/null; cat "%s" > "%s/tar_before_bytes" 2>/dev/null\n'
                 'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "second=$rc"\n'
                 'rc=0; pps_cleanup || rc=$?; echo "cleanup=$rc"\n'
                 'find "%s" -mindepth 1 -maxdepth 3 ! -path "%s/k3s*" | LC_ALL=C sort > "%s/after"\n'
-                % (self.mnt, self.mnt, self.t, self.mnt, self.mnt, self.t)) if twice else ""
+                'stat -c "%%d:%%i:%%s:%%h" "%s" > "%s/tar_after" 2>/dev/null\n'
+                % (self.mnt, self.mnt, self.t, tp, self.t, tp, self.t, self.mnt, self.mnt, self.t, tp, self.t)) if twice else ""
         r = self.run_script(
             'n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
             'n2=$(ls /proc/$$/fd | wc -l)\necho "first=$rc"; echo "fds=$n1/$n2"; echo "afd=[$PPS_AFD] hfd=[$PPS_HFD] ifd=[$PPS_IFD]"\n'
@@ -491,9 +495,14 @@ class MountedState(unittest.TestCase):
     def replacement_case(self, content):
         tar = self.tarpath()
         r = self.final_sync_mutation(f'rm -f "{tar}" && cat "{self.arc}" > "{tar}"' if content == "same" else f'rm -f "{tar}" && echo other > "{tar}"')
-        self.assert_terminal_and_unchanged(r)
+        self.assert_terminal_and_unchanged(r, images=["hoss-jumpbox-image.tar"])   # exactly the foreign replacement survives
         self.assertIn("installed archive missing, replaced, corrupted or multiply linked", r.stderr)
         self.assertTrue(os.path.exists(tar))                                      # the replacement is kept, never removed by name
+        # identity (dev:inode:size:nlink) and bytes of the injected replacement are the same before and after the later calls
+        ident = open(os.path.join(self.t, "tar_before")).read()
+        self.assertEqual(ident, open(os.path.join(self.t, "tar_after")).read())
+        self.assertTrue(ident.strip().endswith(":1"), ident)
+        self.assertEqual(open(os.path.join(self.t, "tar_before_bytes"), "rb").read(), open(tar, "rb").read())
         self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
         self.assertFalse(os.path.exists(os.path.join(self.mnt, "jumpbox-home")))
         return open(tar, "rb").read()
