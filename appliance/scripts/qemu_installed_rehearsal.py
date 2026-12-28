@@ -184,6 +184,15 @@ rh_mnt_state() {
   [ "$rc" -eq 32 ] && return 1
   return 2
 }
+# Positive proof of "unmounted" for the mainline sequence (distinct from rh_mnt_state, which tolerates absence/uncertainty for cleanup):
+# PATH must be an existing plain directory (not a symlink) AND util-linux mountpoint(1) must report exactly 32 (= not a mountpoint).
+# Mounted (0), inspection error (1), any other status, or a missing/non-directory path all return non-zero.
+rh_confirm_unmounted() {
+  local rc=0
+  { [ -d "$1" ] && [ ! -L "$1" ]; } || return 1
+  mountpoint -q "$1" 2>/dev/null || rc=$?
+  [ "$rc" -eq 32 ]
+}
 # Every failure is recorded in CLEAN_BAD and in the return status; each step stays independent so the remaining cleanup still runs.
 rh_cleanup() {
   local rc=0 st
@@ -377,7 +386,7 @@ prepare_mounted_state_for_rehearsal "$WORK/state" "$ARC" "$JB_DIGEST" "$STATE_GU
 ok STATE_PREPARED
 
 sync; umount "$WORK/state" || fail "cannot unmount the state"
-! mountpoint -q "$WORK/state" || fail "state still mounted after umount"
+rh_confirm_unmounted "$WORK/state" || fail "state not confirmed unmounted after umount"
 ok UNMOUNTED
 mount -o nosuid,nodev "$PART" "$WORK/state" || fail "cannot remount the state"
 [ "$(findmnt -n -o SOURCE --mountpoint "$WORK/state")" = "$PART" ] || fail "remount source mismatch"
@@ -395,7 +404,7 @@ read -r blocks bsz < <(stat -c '%b %B' "$H/home.img")
 echo "$K3S_SHA  $M/bin/k3s" | sha256sum --check --status || fail "persisted k3s differs"
 ok STATE_VERIFIED
 sync; umount "$WORK/state" || fail "cannot unmount at the end"
-! mountpoint -q "$WORK/state" || fail "still mounted at the end"
+rh_confirm_unmounted "$WORK/state" || fail "state not confirmed unmounted at the end"
 ok FINAL_UNMOUNT
 emit 'HOSS-RH[%s]: RESULT PASS\n' "$N"
 exit 0

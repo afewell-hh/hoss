@@ -1642,6 +1642,114 @@ class OwnedCleanupEligibility(unittest.TestCase):
             self.assertIn("poweroff -f", ops)
 
 
+@unittest.skipUnless(HAVE_BASH, "bash required")
+class MainlineUnmountProof(unittest.TestCase):
+    """The two mainline unmount checks (UNMOUNTED, FINAL_UNMOUNT) must require an existing plain state directory AND util-linux status 32.
+    The REAL generated fragments run with harmless shims; mounted/error/unexpected/missing must fail BEFORE the marker and before advancing,
+    even if a later EXIT-style cleanup would succeed."""
+
+    FRAGS = (("UNMOUNTED", r'^sync; umount "\$WORK/state" \|\| fail "cannot unmount the state"\n.*\nok UNMOUNTED$'),
+             ("FINAL_UNMOUNT", r'^sync; umount "\$WORK/state" \|\| fail "cannot unmount at the end"\n.*\nok FINAL_UNMOUNT$'))
+
+    def run_frag(self, t, marker, rx, mp_body, make_dir=True, symlink=False):
+        s = script(with_slices=False)
+        pick = lambda r: re.search(r, s, re.M).group(0)
+        frag = re.search(rx, s, re.M).group(0)
+        state = os.path.join(t, "state")
+        if symlink:
+            os.mkdir(os.path.join(t, "real")); os.symlink(os.path.join(t, "real"), state)
+        elif make_dir:
+            os.mkdir(state)
+        pre = ("set -uo pipefail\nN=%s\nCLEAN_BAD=0\n%s\n%s\n%s\n%s\n%s\n%s\n" % (
+            NONCE, pick(r"^RH_STEPS=.*$"), pick(r"^RH_DONE=0; RH_LAST=none$"), pick(r"^emit\(\).*$"), pick(r"^say\(\).*$"),
+            pick(r"^ok\(\).*$"), pick(r"^fail\(\).*$")) + fn_text(s, "rh_confirm_unmounted")
+            + "WORK=%s\nsync() { :; }\numount() { return 0; }\nmountpoint() { %s; }\n" % (t, mp_body))
+        r = bash(pre + frag + "\necho ADVANCED\nexit 0\n", timeout=30)
+        return r
+
+    def test_only_status_32_on_an_existing_plain_dir_passes(self):
+        for marker, rx in self.FRAGS:
+            with self.subTest(marker), tempfile.TemporaryDirectory() as t:
+                r = self.run_frag(t, marker, rx, "return 32")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("STEP %s OK" % marker, r.stdout)
+                self.assertIn("ADVANCED", r.stdout)
+
+    def test_mounted_error_and_unexpected_statuses_fail_before_marker_and_advance(self):
+        for marker, rx in self.FRAGS:
+            for rc in (0, 1, 2, 31, 33, 64, 126, 127, 255):
+                with self.subTest(marker=marker, rc=rc), tempfile.TemporaryDirectory() as t:
+                    r = self.run_frag(t, marker, rx, "return %d" % rc)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn("FAIL", r.stdout)
+                    self.assertNotIn("STEP %s OK" % marker, r.stdout)
+                    self.assertNotIn("ADVANCED", r.stdout)
+
+    def test_missing_or_non_directory_or_symlink_path_fails_even_when_mountpoint_says_32(self):
+        for marker, rx in self.FRAGS:
+            for label, kw in (("missing", dict(make_dir=False)), ("symlink", dict(symlink=True))):
+                with self.subTest(marker=marker, case=label), tempfile.TemporaryDirectory() as t:
+                    r = self.run_frag(t, marker, rx, "return 32", **kw)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertNotIn("STEP %s OK" % marker, r.stdout)
+                    self.assertNotIn("ADVANCED", r.stdout)
+            with self.subTest(marker=marker, case="regular file"), tempfile.TemporaryDirectory() as t:
+                Path(t, "state").write_text("x")
+                r = self.run_frag(t, marker, rx, "return 32", make_dir=False)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertNotIn("ADVANCED", r.stdout)
+
+    def test_transient_failure_then_control_32(self):
+        # one inspection error fails closed; the very next control run with 32 passes (no retry inside the fragment)
+        for marker, rx in self.FRAGS:
+            with self.subTest(marker), tempfile.TemporaryDirectory() as t:
+                flag = os.path.join(t, "once")
+                body = 'if [ ! -e "%s" ]; then : > "%s"; return 1; fi; return 32' % (flag, flag)
+                first = self.run_frag(t, marker, rx, body)
+                self.assertEqual(first.returncode, 1, first.stdout)
+                self.assertNotIn("ADVANCED", first.stdout)
+                shutil.rmtree(os.path.join(t, "state"))
+                second = self.run_frag(t, marker, rx, body)
+                self.assertEqual(second.returncode, 0, second.stdout)
+                self.assertIn("STEP %s OK" % marker, second.stdout)
+
+    def test_final_check_error_is_not_rescued_by_exit_cleanup_returning_32(self):
+        # the lead's reproduction: final check returns 1, then the EXIT-time inspection returns 32. Must NOT print PASS.
+        s = script(with_slices=False)
+        with tempfile.TemporaryDirectory() as t:
+            os.mkdir(os.path.join(t, "state"))
+            rx = dict(self.FRAGS)["FINAL_UNMOUNT"]
+            frag = re.search(rx, s, re.M).group(0)
+            pick = lambda r: re.search(r, s, re.M).group(0)
+            pre = ("set -uo pipefail\nN=%s\nCLEAN_BAD=0\nOWN_WORK=0; OWN_MEDIA=0\nWORK=%s\n%s\n%s\n%s\n%s\n%s\n%s\n" % (
+                NONCE, t, pick(r"^RH_STEPS=.*$"), pick(r"^RH_DONE=0; RH_LAST=none$"), pick(r"^emit\(\).*$"), pick(r"^say\(\).*$"),
+                pick(r"^ok\(\).*$"), pick(r"^fail\(\).*$")) + fn_text(s, "rh_confirm_unmounted")
+                + "sync() { :; }\numount() { return 0; }\npoweroff() { :; }\n"
+                + "n=0; mountpoint() { n=$((n+1)); [ $n -eq 1 ] && return 1; return 32; }\n"
+                + "trap 'rc=$?; emit \"HOSS-RH[%s]: END rc=$rc\\n\"' EXIT\n" % NONCE)
+            r = bash(pre + "".join("ok %s\n" % x for x in R.STEPS[:-1]) + frag + '\nemit "HOSS-RH[%s]: RESULT PASS\\n"\nexit 0\n' % NONCE, timeout=30)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertNotIn("RESULT PASS", r.stdout)
+            self.assertNotIn("STEP FINAL_UNMOUNT OK", r.stdout)
+
+    def test_generated_mainline_uses_the_helper_and_no_negated_mountpoint(self):
+        s = script(with_slices=False)
+        self.assertEqual(s.count('rh_confirm_unmounted "$WORK/state" ||'), 2)
+        self.assertNotIn('! mountpoint -q "$WORK/state"', s)
+        h = fn_text(s, "rh_confirm_unmounted")
+        self.assertIn("-eq 32", h)
+
+    @unittest.skipUnless(shutil.which("mountpoint"), "util-linux mountpoint required")
+    def test_real_mountpoint_on_plain_dir_confirms_and_on_root_refuses(self):
+        s = script(with_slices=False)
+        with tempfile.TemporaryDirectory() as t:
+            def st(p):
+                return bash(fn_text(s, "rh_confirm_unmounted") + '\nrh_confirm_unmounted "%s"; echo "rc=$?"\n' % p, timeout=30).stdout.strip().splitlines()[-1]
+            self.assertEqual(st(t), "rc=0")
+            self.assertEqual(st("/"), "rc=1")
+            self.assertEqual(st(os.path.join(t, "absent")), "rc=1")
+
+
 class RunnerLiveEvidence(unittest.TestCase):
     def test_evidence_from_partial_serial_and_unreadable_log(self):
         with tempfile.TemporaryDirectory() as t:
