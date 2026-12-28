@@ -4332,8 +4332,10 @@ class LifetimeSetRecovery(unittest.TestCase):
         cls = [n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "LifetimeSet"]
         self.assertEqual(len(cls), 1)
         seg = ast.get_source_segment(src, cls[0])
-        for forbidden in ("AF_INET", "socket.socket(", "os.fork", "os.kill", "killpg", "Popen", "os.environ"):
+        for forbidden in ("AF_INET", "socket.socket(", "os.fork", "os.kill", "killpg", "os.environ"):
             self.assertNotIn(forbidden, seg, forbidden)
+        # Popen ownership is forbidden as an actual name/attribute; prose in docstrings/comments is irrelevant (AST only, never executed)
+        self.assertEqual(self.popen_refs(seg), [])
         # wait/collection surface: precise AST audit (docstrings and comments are irrelevant), source is parsed only, never executed
         self.assertEqual(self.wait_audit(src), [])
         self.assertNotIn("LifetimeSet(", src)                        # nothing in the module constructs it
@@ -4343,6 +4345,20 @@ class LifetimeSetRecovery(unittest.TestCase):
         self.assertEqual((E.PILOT_OUTER, E.PILOT_INNER, E.PILOT_PORT, E.PILOT_MAX_RENEWALS, E.PILOT_RENEW_WINDOW), (1, 1, 2200, 16, 60.0))
         mf = src[src.index("def main_front("):src.index("def main(argv=None)")]
         self.assertNotIn("LifetimeSet", mf)
+
+    @staticmethod
+    def popen_refs(code):
+        """Lines of every ast.Name id 'Popen' or ast.Attribute attr 'Popen' in `code` (parsed only, never executed)."""
+        import ast
+        import textwrap
+        return [n.lineno for n in ast.walk(ast.parse(textwrap.dedent(code)))
+                if (isinstance(n, ast.Name) and n.id == "Popen") or (isinstance(n, ast.Attribute) and n.attr == "Popen")]
+
+    def test_popen_audit_rejects_names_and_ignores_prose(self):
+        self.assertEqual(len(self.popen_refs("def f():\n    return Popen(['x'])\n")), 1)
+        self.assertEqual(len(self.popen_refs("def f():\n    return subprocess.Popen(['x'])\n")), 1)
+        self.assertEqual(len(self.popen_refs("def f():\n    return a.b.Popen\n")), 1)
+        self.assertEqual(self.popen_refs('class C:\n    """never uses Popen"""\n    # Popen in a comment\n    x = "Popen"\n'), [])
 
     @staticmethod
     def wait_audit(src):
