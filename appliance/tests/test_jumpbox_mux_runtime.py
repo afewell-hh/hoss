@@ -339,6 +339,102 @@ def parse_unused_timeout(text):
     return v
 
 
+# ---- measured idle expiry (D8). OpenSSH 10.6p2 serverloop.c: after UnusedConnectionTimeout seconds with no open channel the server
+# logs `logit("terminating inactive connection from %s", ...)` and exits. Evidence = survival through 55 s, expiry by 80 s measured on a
+# monotonic clock, master gone WITHOUT any client-requested shutdown, control path absent, and exactly ONE new matching server log line.
+IDLE_MARKER = b"terminating inactive connection from "
+IDLE_SURVIVE_MIN = 55
+IDLE_EXPIRE_MAX = 80
+IDLE_POLL = 2.0
+IDLE_LOG_POLLS = 5
+MAX_LOG = 8 * 1024 * 1024
+IDLE_CTL_RE = re.compile(r"^/tmp/hossmuxi-[a-z0-9][a-z0-9-]{7,31}/c$")
+
+
+def idle_ctl_path(run_id):
+    p = "/tmp/hossmuxi-%s/c" % run_id
+    if not IDLE_CTL_RE.fullmatch(p) or len(p) > 80:
+        raise MuxError("bad_idle_control_path")
+    return p
+
+
+def count_inactive(blob):
+    """Number of server log lines carrying the exact inactive-termination marker. Oversized/non-bytes input fails closed."""
+    if not isinstance(blob, (bytes, bytearray)):
+        raise MuxError("log_evidence_invalid")
+    if len(blob) > MAX_LOG:
+        raise MuxError("log_evidence_too_large")
+    return sum(1 for l in _lines(blob) if IDLE_MARKER in l)
+
+
+def measure_idle_expiry(ctl, start, check, log_count, now=time.monotonic, sleep=time.sleep, poll=IDLE_POLL, log_polls=IDLE_LOG_POLLS):
+    """start() launches the idle master; check() -> (rc, out, err) is `ssh -O check`; log_count() -> int server-side matches so far.
+    The client NEVER requests shutdown here. Fixed reason codes only; every ambiguity fails closed."""
+    base = log_count()
+    t_pre = now()
+    start()
+    rc, out, err = check()
+    if rc != 0:
+        raise MuxError("idle_master_not_authenticated")
+    parse_master_pid(out + err)                       # positive master evidence (authenticated startup)
+    t_post = last_ok = now()
+    gone_at = None
+    while gone_at is None:
+        sleep(poll)
+        rc, out, err = check()
+        t = now()
+        if rc == 0:
+            parse_master_pid(out + err)
+            last_ok = t
+            if t - t_pre > IDLE_EXPIRE_MAX:
+                raise MuxError("idle_not_expired_by_80s")
+        elif rc == 255 and socket_missing(ctl, err):      # ssh's own diagnostic naming THIS run's exact control socket
+            gone_at = t
+        else:
+            raise MuxError("idle_check_ambiguous")
+    if last_ok - t_post < IDLE_SURVIVE_MIN:
+        raise MuxError("idle_expired_early")
+    if gone_at - t_pre > IDLE_EXPIRE_MAX:
+        raise MuxError("idle_expired_late")
+    c = base
+    for i in range(log_polls):
+        c = log_count()
+        if c > base + 1:
+            raise MuxError("inactive_termination_ambiguous")
+        if c < base:
+            raise MuxError("log_evidence_inconsistent")
+        if c == base + 1:
+            break
+        if i + 1 < log_polls:
+            sleep(1.0)
+    if c != base + 1:
+        raise MuxError("inactive_termination_not_logged")
+    return {"ok": True, "authenticated_startup": True, "survived_min_seconds": IDLE_SURVIVE_MIN, "expired_max_seconds": IDLE_EXPIRE_MAX,
+            "survived_seconds": round(last_ok - t_post, 1), "expired_after_seconds": round(gone_at - t_pre, 1),
+            "client_requested_shutdown": False, "master_gone": True, "control_path_absent": True,
+            "inactive_termination_lines": 1, "configured_seconds": EXPECTED_UNUSED_TIMEOUT}
+
+
+def idle_cleanup(run, ctl, sleep=time.sleep, polls=TEARDOWN_POLLS):
+    """Cleanup-only (not part of the measurement): if the idle master is somehow still up ask it to exit, then require it verified gone
+    (this run's exact socket path) and the owned directory removed (rc 0 + exactly GONE)."""
+    rc, _, err = run("check")
+    if rc == 0:
+        run("exit")
+        for i in range(polls):
+            rc, _, err = run("check")
+            if rc == 255 and socket_missing(ctl, err):
+                break
+            if i + 1 < polls:
+                sleep(0.5)
+    if not (rc == 255 and socket_missing(ctl, err)):
+        raise MuxError("idle_cleanup_master_not_gone")
+    drc, dout, _ = run("rmdir")
+    if drc != 0 or dout != b"GONE\n":
+        raise MuxError("idle_cleanup_path_not_gone")
+    return {"master_gone": True, "path_gone": True}
+
+
 @unittest.skipUnless(ON, "set HOSS_MUX_RUNTIME=1 (needs docker, ssh-keygen)")
 class MuxRuntime(L.LimitsRuntime):
     __unittest_skip__ = False            # parents' opt-in flags must not leak into this separately opted-in class
@@ -455,15 +551,78 @@ class MuxRuntime(L.LimitsRuntime):
         cls.ev["effective_idle_policy"] = {"unusedconnectiontimeout_seconds": v, "config_path": FRONT_SSHD_CONFIG_PATH,
                                            "source": "sshd -T (configured value; expiration not measured)"}
 
+    # -- measured idle expiry (separate ordinary client + private control dir; the master is never asked to exit by the measurement)
+    def _idle_start(self):
+        cls, ctl = type(self), self.idle_ctl
+        user, front = self._dest()
+        r = self._sh(["docker", "exec", cls.cl, "sh", "-c", "umask 077 && mkdir -- '%s'" % os.path.dirname(ctl)])
+        if r.returncode != 0:
+            raise MuxError("idle_control_dir_not_created")
+        self.idle_made = True
+        try:
+            r = self._sh(master_argv(cls.cl, ctl, front, user, "/keys/c20001"), timeout=OPEN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise MuxError("idle_master_start_timeout")
+        if r.returncode != 0:
+            raise MuxError("idle_master_start_failed")
+
+    def _idle_run(self, kind):
+        cls = type(self)
+        user, front = self._dest()
+        if kind == "rmdir":
+            argv = ["docker", "exec", cls.cl, *remove_control_dir_argv(os.path.dirname(self.idle_ctl))]
+        else:
+            argv = control_argv(cls.cl, self.idle_ctl, front, user, kind)
+        r = self._sh(argv)
+        return r.returncode, r.stdout, r.stderr
+
+    def _idle_check(self):
+        try:
+            return self._idle_run("check")
+        except subprocess.TimeoutExpired:
+            raise MuxError("idle_check_timeout")
+
+    def _front_inactive_count(self):
+        """Bounded server-side evidence from THIS run's owned front container (never printed)."""
+        try:
+            r = self._sh(["docker", "logs", type(self).front], timeout=60)
+        except subprocess.TimeoutExpired:
+            raise MuxError("front_log_timeout")
+        if r.returncode != 0:
+            raise MuxError("front_log_failed")
+        return count_inactive(r.stdout + r.stderr)
+
+    def _idle_cleanup(self):
+        if not getattr(self, "idle_made", False):
+            return
+        try:
+            res = idle_cleanup(self._idle_run, self.idle_ctl)
+        except (MuxError, subprocess.SubprocessError, OSError) as e:
+            type(self).ev["idle_cleanup"] = {"ok": False, "reason": str(e) if isinstance(e, MuxError) else "idle_cleanup_command_failed"}
+            self.fail("ambiguous idle master/control-path cleanup")
+        type(self).ev["idle_cleanup"] = dict(res, ok=True)
+
     def test_mux_four_channels_one_master_then_replace(self):
         cls = type(self)
         self.ctl = ctl_path(cls.run_id)
         self.ctl_made = False
+        self.idle_ctl = idle_ctl_path(cls.run_id)
+        self.idle_made = False
         self.mux_procs = []
         self.addCleanup(self._teardown)
+        self.addCleanup(self._idle_cleanup)
         state = {}
         try:
             self._check_effective_idle_policy()
+        except MuxError as e:
+            cls.ev["mux"] = {"ok": False, "reason": str(e), "channels_opened": 0, "replacement_attempts": 0}
+            self.fail("mux diagnostic failed: %s" % e)
+        try:
+            cls.ev["idle_expiry"] = measure_idle_expiry(self.idle_ctl, self._idle_start, self._idle_check, self._front_inactive_count)
+        except MuxError as e:
+            cls.ev["idle_expiry"] = {"ok": False, "reason": str(e)}
+            self.fail("idle expiry measurement failed: %s" % e)
+        try:
             cls.ev["mux"] = orchestrate(self, state)
         except MuxError as e:                                    # the ORIGINAL failure is what is recorded and reported
             cls.ev["mux"] = {"ok": False, "reason": str(e), "channels_opened": len(state.get("chans", [])),
@@ -879,6 +1038,142 @@ class MuxLogic(unittest.TestCase):
             os.close(r)
             if w is not None:
                 os.close(w)
+
+    # ---- measured idle expiry: fake clock, no real sleeps
+    IDLE_CTL = "/tmp/hossmuxi-unit-run-1/c"
+
+    def idle_run(self, expire_at, logs=(0, 1), startup_rc=0, ambiguous_at=None, pre_gone=False, startup=3.0):
+        """expire_at: seconds after the fake t=0 at which the master disappears (None = never). logs: successive log_count() values."""
+        clk = {"t": 0.0}
+        seq = list(logs)
+        calls = {"exit": 0, "started": 0}
+        missing = b"Control socket connect(%s): No such file or directory\r\n" % self.IDLE_CTL.encode()
+
+        def start():
+            calls["started"] += 1
+            clk["t"] += startup
+
+        def check():
+            t = clk["t"]
+            if calls["started"] and calls["started"] == 1 and startup_rc and t < startup + 1:
+                return startup_rc, b"", b""
+            if ambiguous_at is not None and t >= ambiguous_at:
+                return 255, b"", b"Control socket connect(x): Connection refused\r\n"
+            if expire_at is not None and t >= expire_at:
+                return 255, b"", missing
+            return 0, b"", b"Master running (pid=4242)\r\n"
+
+        def log_count():
+            return seq.pop(0) if len(seq) > 1 else seq[0]
+
+        def sleep(s):
+            clk["t"] += s
+        r = measure_idle_expiry(self.IDLE_CTL, start, check, log_count, now=lambda: clk["t"], sleep=sleep)
+        return r, calls
+
+    def test_idle_expiry_success_summary_is_finite_and_sanitized(self):
+        r, calls = self.idle_run(60.0)
+        self.assertTrue(r["ok"])
+        self.assertTrue(55 <= r["survived_seconds"] < 60 and 58 <= r["expired_after_seconds"] <= 80)
+        self.assertEqual((r["inactive_termination_lines"], r["client_requested_shutdown"], r["control_path_absent"]), (1, False, True))
+        self.assertEqual(calls["exit"], 0)
+        self.assertEqual(set(r) & {"out", "err", "log", "key"}, set())
+        json.dumps(r)
+
+    def refused_idle(self, code, *a, **kw):
+        with self.assertRaises(MuxError) as cm:
+            self.idle_run(*a, **kw)
+        self.assertEqual(str(cm.exception), code)
+
+    def test_idle_expiry_early_late_never(self):
+        self.refused_idle("idle_expired_early", 40.0)
+        self.refused_idle("idle_expired_early", 56.0)           # last successful check is < 55 s after authenticated startup
+        self.refused_idle("idle_not_expired_by_80s", None)
+        self.refused_idle("idle_not_expired_by_80s", 200.0)
+
+    def test_idle_expiry_late_by_measured_clock(self):
+        # first missing observation at 80.5 s, counted from BEFORE the start command (startup time counts against the bound)
+        self.refused_idle("idle_expired_late", 79.0, startup=2.5)
+
+    def test_idle_expiry_log_evidence_missing_stale_or_ambiguous(self):
+        self.refused_idle("inactive_termination_not_logged", 60.0, logs=(3, 3))      # nothing new (stale line from earlier does not count)
+        self.refused_idle("inactive_termination_ambiguous", 60.0, logs=(0, 2))       # more than one new
+        self.refused_idle("log_evidence_inconsistent", 60.0, logs=(2, 1))
+        r, _ = self.idle_run(60.0, logs=(5, 5, 6))                                    # late-arriving line within the bounded poll
+        self.assertTrue(r["ok"])
+
+    def test_idle_expiry_failed_startup_or_ambiguous_check_refused(self):
+        self.refused_idle("idle_master_not_authenticated", 60.0, startup_rc=1)
+        self.refused_idle("idle_check_ambiguous", 60.0, ambiguous_at=30.0)
+
+    def test_idle_expiry_requires_exact_missing_socket_path(self):
+        clk = {"t": 0.0}
+        other = b"Control socket connect(/tmp/other/c): No such file or directory\r\n"
+
+        def check():
+            if clk["t"] >= 60:
+                return 255, b"", other
+            return 0, b"", b"Master running (pid=9)\r\n"
+        with self.assertRaises(MuxError) as cm:
+            measure_idle_expiry(self.IDLE_CTL, lambda: None, check, lambda: 0, now=lambda: clk["t"], sleep=lambda s: clk.__setitem__("t", clk["t"] + s))
+        self.assertEqual(str(cm.exception), "idle_check_ambiguous")
+
+    def test_count_inactive_is_exact_and_bounded(self):
+        line = b"sshd-session[9]: Connection from x\nsshd-session[9]: terminating inactive connection from user p1 10.0.0.2 port 5\r\n"
+        self.assertEqual(count_inactive(line), 1)
+        self.assertEqual(count_inactive(line + line), 2)
+        self.assertEqual(count_inactive(b"terminating inactive connection\n"), 0)
+        self.assertEqual(count_inactive(b""), 0)
+        for bad in ("text", None):
+            with self.assertRaises(MuxError):
+                count_inactive(bad)
+        with self.assertRaises(MuxError) as cm:
+            count_inactive(b"x" * (MAX_LOG + 1))
+        self.assertEqual(str(cm.exception), "log_evidence_too_large")
+
+    def test_idle_control_path_is_private_unique_and_bounded(self):
+        self.assertEqual(idle_ctl_path("mux-12-34"), "/tmp/hossmuxi-mux-12-34/c")
+        for bad in ("", "short", "UPPERCASE1", "../../etc-xx", "a" * 33, "bad/slash1"):
+            with self.assertRaises(MuxError):
+                idle_ctl_path(bad)
+        self.assertNotEqual(idle_ctl_path("mux-12-34"), ctl_path("mux-12-34"))
+
+    def test_idle_cleanup_paths(self):
+        ctl = self.IDLE_CTL
+        missing = b"Control socket connect(%s): No such file or directory\r\n" % ctl.encode()
+
+        def mk(states, rmdir=(0, b"GONE\n", b"")):
+            seq, log = list(states), []
+
+            def run(kind):
+                log.append(kind)
+                if kind == "rmdir":
+                    return rmdir
+                if kind == "exit":
+                    return 0, b"", b"Exit request sent.\r\n"
+                return seq.pop(0) if len(seq) > 1 else seq[0]
+            return run, log
+        run, log = mk([(255, b"", missing)])                                  # already expired: no exit request ever sent
+        self.assertEqual(idle_cleanup(run, ctl, sleep=lambda s: None), {"master_gone": True, "path_gone": True})
+        self.assertNotIn("exit", log)
+        run, log = mk([(0, b"", b"Master running (pid=1)\r\n"), (255, b"", missing)])   # still up (failure path): exit, verify gone
+        idle_cleanup(run, ctl, sleep=lambda s: None)
+        self.assertIn("exit", log)
+        run, _ = mk([(0, b"", b"Master running (pid=1)\r\n")])
+        with self.assertRaises(MuxError) as cm:
+            idle_cleanup(run, ctl, sleep=lambda s: None, polls=3)
+        self.assertEqual(str(cm.exception), "idle_cleanup_master_not_gone")
+        run, _ = mk([(255, b"", missing)], rmdir=(1, b"", b""))
+        with self.assertRaises(MuxError) as cm:
+            idle_cleanup(run, ctl, sleep=lambda s: None)
+        self.assertEqual(str(cm.exception), "idle_cleanup_path_not_gone")
+
+    def test_idle_probe_runs_after_policy_check_before_normal_mux_with_no_sleeps_in_unit_tests(self):
+        import inspect
+        body = inspect.getsource(MuxRuntime.test_mux_four_channels_one_master_then_replace)
+        self.assertLess(body.index("_check_effective_idle_policy"), body.index("measure_idle_expiry"))
+        self.assertLess(body.index("measure_idle_expiry"), body.index("orchestrate(self, state)"))
+        self.assertIn("_idle_cleanup", body)
 
     def test_fixture_is_separately_opted_in_stock_and_has_no_inherited_cases(self):
         own = [n for n in dir(MuxRuntime) if n.startswith("test_") and callable(getattr(MuxRuntime, n))]
