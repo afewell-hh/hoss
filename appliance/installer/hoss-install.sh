@@ -592,6 +592,20 @@ pps_file_ok() {   # DIRFD NAME FD : absent is fine; present must be the regular 
   { [ -n "$3" ] && [ -f "$f" ] && [ ! -L "$f" ]; } || return 1
   a=$(stat -L -c '%d:%i' -- "/proc/$$/fd/$3") && b=$(pps_id "$f") && [ -n "$a" ] && [ "$a" = "$b" ] && [ "$(stat -c %h -- "$f")" = 1 ]
 }
+pps_file_present() {   # DIRFD NAME FD : STRICT (success path only): must exist as the regular single-link inode the open descriptor holds
+  local f=/proc/$$/fd/$1/$2 a b
+  { [ -n "$1" ] && [ -n "$3" ] && [ -e "$f" ] && [ -f "$f" ] && [ ! -L "$f" ]; } || return 1
+  a=$(stat -L -c '%d:%i' -- "/proc/$$/fd/$3") && b=$(pps_id "$f") && [ -n "$a" ] && [ "$a" = "$b" ] && [ "$(stat -c %h -- "$f")" = 1 ]
+}
+# Success gate, after the last home sync and before the handles are dropped: BOTH owned directories must be present and still be the
+# retained live directories, and BOTH home files present with matching live identity. Absence is a refusal here (unlike rollback, where
+# absence is tolerated). A refusal returns non-zero; the caller's rollback then removes only what still matches (replacements stay).
+pps_final_owned() {
+  pps_own_dir "$PPS_AUDIT" "$PPS_AFD" "$PPS_AID" || { pps_msg "audit directory missing or replaced before completion"; return 1; }
+  pps_own_dir "$PPS_HOME" "$PPS_HFD" "$PPS_HID" || { pps_msg "home directory missing or replaced before completion"; return 1; }
+  pps_file_present "$PPS_HFD" home.img "$PPS_HIMG" || { pps_msg "home filesystem file missing or replaced before completion"; return 1; }
+  pps_file_present "$PPS_HFD" size-bytes "$PPS_HSZ" || { pps_msg "home size record missing or replaced before completion"; return 1; }
+}
 pps_rm_file() {   # DIRFD NAME : already verified by pps_file_ok
   local f=/proc/$$/fd/$1/$2
   { [ -e "$f" ] || [ -L "$f" ]; } || return 0
@@ -762,6 +776,7 @@ pps_run() {
   # final handoff observation (after the last home sync, before ownership is discarded): the retained directory must still be the one
   # at its expected location. Observation only: it does not bind ancestors or exclude concurrent changes.
   pps_dirsame "$images" || return 1
+  pps_final_owned || return 1
   return 0
 }
 # Returns 0 on success; on any refusal removes exactly this call's owned entries and returns non-zero (never exits, never calls the

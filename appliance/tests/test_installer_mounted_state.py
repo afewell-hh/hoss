@@ -377,6 +377,104 @@ class MountedState(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(h, "home.img")))              # uncertain identity of one file: neither is removed
         self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
 
+    # --- strict success gate: a SUCCESSFUL final sync must still not report success for an incomplete/detached home or audit --------------
+    def final_sync_mutation(self, snippet, twice=True):
+        """The LAST sync (right after size-bytes is recorded) SUCCEEDS but first runs `snippet` against the owned entries. Fixture only:
+        one injection point, no concurrency claim."""
+        h = os.path.join(self.mnt, "jumpbox-home")
+        flag = os.path.join(self.t, "finalswap")
+        real_sync = shutil.which("sync")
+        self.shim("sync", f'#!/bin/bash\nif [ -e "{h}/size-bytes" ] && [ ! -e "{flag}" ]; then : > "{flag}"\n{snippet}\nfi\nexec {real_sync} "$@"\n')
+        tail = ('find "%s" -mindepth 1 -maxdepth 3 ! -path "%s/k3s*" | LC_ALL=C sort > "%s/before"\n'
+                'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "second=$rc"\n'
+                'rc=0; pps_cleanup || rc=$?; echo "cleanup=$rc"\n'
+                'find "%s" -mindepth 1 -maxdepth 3 ! -path "%s/k3s*" | LC_ALL=C sort > "%s/after"\n'
+                % (self.mnt, self.mnt, self.t, self.mnt, self.mnt, self.t)) if twice else ""
+        r = self.run_script(
+            'n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
+            'n2=$(ls /proc/$$/fd | wc -l)\necho "first=$rc"; echo "fds=$n1/$n2"; echo "afd=[$PPS_AFD] hfd=[$PPS_HFD] ifd=[$PPS_IFD]"\n'
+            'echo "pending=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n' + tail)
+        self.assertTrue(os.path.exists(flag), "final-sync injection point was not reached: " + r.stdout + r.stderr)
+        return r
+
+    def assert_clean_refusal(self, r, msg):
+        """Everything removable was removed: ordinary refusal (1), never success (0), never terminal (75)."""
+        self.assertEqual(self.lineval(r.stdout, "first"), "1", r.stdout + r.stderr)
+        self.assertIn(msg, r.stderr)
+        self.assertNotIn("ROLLBACK INCOMPLETE", r.stderr)
+        n1, n2 = self.lineval(r.stdout, "fds").split("/")
+        self.assertEqual(n1, n2, "descriptor leaked")
+        self.assertEqual(self.lineval(r.stdout, "afd").replace(" ", ""), "[]hfd=[]ifd=[]")
+        self.assertEqual(self.lineval(r.stdout, "pending"), "[|||]")
+        self.assertEqual(os.listdir(os.path.join(self.mnt, "k3s/agent/images")), [])
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "jumpbox-home")))
+
+    def test_final_sync_success_with_missing_home_image_is_refused_not_success(self):
+        r = self.final_sync_mutation(f'rm -f "{self.mnt}/jumpbox-home/home.img"', twice=False)
+        self.assert_clean_refusal(r, "home filesystem file missing or replaced before completion")
+
+    def test_final_sync_success_with_missing_size_record_is_refused_not_success(self):
+        r = self.final_sync_mutation(f'rm -f "{self.mnt}/jumpbox-home/size-bytes"', twice=False)
+        self.assert_clean_refusal(r, "home size record missing or replaced before completion")
+
+    def test_final_sync_success_with_missing_audit_directory_is_refused_and_terminal(self):
+        a, h = os.path.join(self.mnt, "audit"), os.path.join(self.mnt, "jumpbox-home")
+        r = self.final_sync_mutation(f'rmdir "{a}"')
+        self.assert_terminal_and_unchanged(r)
+        self.assertIn("audit directory missing or replaced before completion", r.stderr)
+        self.assertFalse(os.path.exists(a))
+        self.assertFalse(os.path.exists(h))                                  # the independent, intact home was rolled back
+
+    def test_final_sync_success_with_missing_home_directory_is_refused_and_terminal(self):
+        a, h = os.path.join(self.mnt, "audit"), os.path.join(self.mnt, "jumpbox-home")
+        r = self.final_sync_mutation(f'rm -f "{h}/home.img" "{h}/size-bytes" && rmdir "{h}"')
+        self.assert_terminal_and_unchanged(r)
+        self.assertIn("home directory missing or replaced before completion", r.stderr)
+        self.assertFalse(os.path.exists(h))
+        self.assertFalse(os.path.exists(a))
+
+    def test_final_sync_success_with_replaced_audit_directory_keeps_the_replacement(self):
+        a, h = os.path.join(self.mnt, "audit"), os.path.join(self.mnt, "jumpbox-home")
+        r = self.final_sync_mutation(f'mv "{a}" "{a}.orig" && mkdir "{a}" && echo sentinel > "{a}/sentinel"')
+        self.assert_terminal_and_unchanged(r)
+        self.assertIn("audit directory missing or replaced before completion", r.stderr)
+        self.assertEqual(os.listdir(a), ["sentinel"])
+        self.assertTrue(os.path.isdir(a + ".orig"))
+        self.assertFalse(os.path.exists(h))
+
+    def test_final_sync_success_with_replaced_home_directory_keeps_replacement_and_original(self):
+        a, h = os.path.join(self.mnt, "audit"), os.path.join(self.mnt, "jumpbox-home")
+        r = self.final_sync_mutation(f'mv "{h}" "{h}.orig" && mkdir "{h}" && echo sentinel > "{h}/sentinel"')
+        self.assert_terminal_and_unchanged(r)
+        self.assertIn("home directory missing or replaced before completion", r.stderr)
+        self.assertEqual(os.listdir(h), ["sentinel"])
+        self.assertTrue(os.path.exists(os.path.join(h + ".orig", "home.img")))
+        self.assertFalse(os.path.exists(a))
+
+    def test_final_sync_success_with_replaced_home_image_keeps_the_replacement(self):
+        a, h = os.path.join(self.mnt, "audit"), os.path.join(self.mnt, "jumpbox-home")
+        r = self.final_sync_mutation(f'rm -f "{h}/home.img" && echo replacement > "{h}/home.img"')
+        self.assert_terminal_and_unchanged(r)
+        self.assertIn("home filesystem file missing or replaced before completion", r.stderr)
+        self.assertEqual(open(os.path.join(h, "home.img")).read(), "replacement\n")
+        self.assertFalse(os.path.exists(a))
+
+    def test_final_sync_success_with_replaced_size_record_keeps_replacement_and_image(self):
+        a, h = os.path.join(self.mnt, "audit"), os.path.join(self.mnt, "jumpbox-home")
+        r = self.final_sync_mutation(f'rm -f "{h}/size-bytes" && echo replacement > "{h}/size-bytes"')
+        self.assert_terminal_and_unchanged(r)
+        self.assertIn("home size record missing or replaced before completion", r.stderr)
+        self.assertEqual(open(os.path.join(h, "size-bytes")).read(), "replacement\n")
+        self.assertTrue(os.path.exists(os.path.join(h, "home.img")))
+        self.assertFalse(os.path.exists(a))
+
+    def test_final_gate_runs_after_the_last_sync_and_before_success(self):
+        body = open(INSTALLER).read()
+        body = body[body.index("pps_run() {"):body.index("prepare_mounted_state_for_rehearsal() {")]
+        self.assertLess(body.index('cannot record the home filesystem size'), body.index("pps_final_owned || return 1"))
+        self.assertLess(body.index("pps_final_owned || return 1"), body.index("return 0\n}"))
+
     def test_symlinked_home_file_is_not_followed_or_removed(self):
         h = os.path.join(self.mnt, "jumpbox-home")
         victim = os.path.join(self.t, "victim")
