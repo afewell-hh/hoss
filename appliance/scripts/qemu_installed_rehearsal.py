@@ -162,6 +162,9 @@ RUN=/run; LOG=$RUN/hoss-rh-install.log; WORK=$RUN/hoss-rh; MEDIA=$RUN/hoss-rh-me
 TRUST=/opt/hoss/trust.json; JBASSETS=/opt/hoss/jumpbox; SEED_SRC=/opt/hoss/rehearsal-seed.yaml; SEED_MAX=@SEED_MAX@
 JUMPBOX=true   # input of the sliced payload loop only (it then expects the 4th artifact); reset to false before the seed parser
 DISK=""; MEDIADEV=""; CLEAN_BAD=0
+# Cleanup eligibility is OWNERSHIP, not a fixed path. Each flag is raised only by this run's own EXCLUSIVE creation (mkdir without -p, which
+# fails if the path already exists), so a refusal before acquisition, or a pre-existing WORK/MEDIA, leaves every such path untouched.
+OWN_WORK=0; OWN_MEDIA=0
 RH_STEPS=(@STEPLIST@)
 RH_DONE=0; RH_LAST=none
 # Serial output that can never abort the caller: the inherited stdout first, then a fresh open of the console; a failure of both is ignored.
@@ -172,10 +175,17 @@ ok() { emit 'HOSS-RH[%s]: STEP %s OK\n' "$N" "$1"; RH_LAST=$1; RH_DONE=$((RH_DON
 # NEVER removes $WORK recursively: the state filesystem is mounted below it.
 fail() { emit 'HOSS-RH[%s]: FAIL %s\n' "$N" "$*"; exit 1; }
 rh_cleanup() {
-  if mountpoint -q "$WORK/state" 2>/dev/null; then sync; umount "$WORK/state" || { CLEAN_BAD=1; say "state unmount failed"; }; fi
-  if mountpoint -q "$MEDIA" 2>/dev/null; then umount "$MEDIA" || CLEAN_BAD=1; fi
-  rm -rf -- "$STAGE" "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/config.ign.new" "$WORK/state-mount.sh" "$WORK/scrub.sh" \
-    "$WORK/pi-layout" "$WORK/pi-fragment.json" "$WORK/pi-home.sh"
+  # WORK was created by this run (exclusive mkdir), so anything mounted below it, and the files named here, are this run's own.
+  if [ "$OWN_WORK" = 1 ]; then
+    if mountpoint -q "$WORK/state" 2>/dev/null; then sync; umount "$WORK/state" || { CLEAN_BAD=1; say "state unmount failed"; }; fi
+    rm -rf -- "$STAGE" "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/config.ign.new" "$WORK/state-mount.sh" "$WORK/scrub.sh" \
+      "$WORK/pi-layout" "$WORK/pi-fragment.json" "$WORK/pi-home.sh"
+  fi
+  # MEDIA is released only if this run created the directory itself; a still-mounted media is never left behind or removed unowned.
+  if [ "$OWN_MEDIA" = 1 ]; then
+    if mountpoint -q "$MEDIA" 2>/dev/null; then umount "$MEDIA" || CLEAN_BAD=1; fi
+    mountpoint -q "$MEDIA" 2>/dev/null || rmdir -- "$MEDIA" 2>/dev/null || :
+  fi
 }
 # EXIT handler: a function (not an inline trap string) so the status variable is a plain local; `$?` is read first, before anything else runs.
 rh_exit() {
@@ -278,13 +288,15 @@ rh_target_gate() {
   DISK=$d; MEDIADEV=$m
 }
 mkdir -m 0700 "$WORK" || fail "private work directory already exists"
+OWN_WORK=1
 : >"$LOG"
 rh_target_gate # gate-1
 ok TARGET_OWNED
 
 # ---- media + payload verification (exact installer text) ----
 mkdir -m 0700 "$STAGE"
-mkdir -p "$MEDIA"
+mkdir -m 0700 "$MEDIA" || fail "media mount directory already exists (not owned by this run)"
+OWN_MEDIA=1
 [ "$(blkid -s LABEL -o value "$MEDIADEV" 2>/dev/null)" = HOSS-ISO ] || fail "media disk does not carry the HOSS-ISO label"
 mount -o ro "$MEDIADEV" "$MEDIA" || fail "cannot mount the media"
 @@PAYLOAD@@

@@ -1414,6 +1414,117 @@ class ExitPathAndSerialOwnership(unittest.TestCase):
         self.assertNotIn("serial-getty", RUN_TEXT.split("def disk_only_argv")[1].split("def assert_disk_only")[0])
 
 
+@unittest.skipUnless(HAVE_BASH, "bash required")
+class OwnedCleanupEligibility(unittest.TestCase):
+    """The ACTUAL generated rh_exit/rh_cleanup run with harmless recorders for every destructive operation. Cleanup may act only on
+    resources this run acquired exclusively; namespace/trust refusals and pre-existing paths must cause no removal or unmount."""
+
+    def harness(self, t, mounted=(), body=""):
+        s = script(with_slices=False)
+        pick = lambda rx: re.search(rx, s, re.M).group(0)
+        ops = os.path.join(t, "ops")
+        work, media = os.path.join(t, "work"), os.path.join(t, "media")
+        pre = ("set -euo pipefail\nN=%s\nCLEAN_BAD=0\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n" % (
+            NONCE, pick(r"^RH_STEPS=.*$"), pick(r"^RH_DONE=0; RH_LAST=none$"), pick(r"^OWN_WORK=0; OWN_MEDIA=0$"),
+            pick(r"^emit\(\).*$"), pick(r"^say\(\).*$"), pick(r"^ok\(\).*$"), pick(r"^fail\(\).*$"))
+            + "WORK=%s; MEDIA=%s; STAGE=$WORK/stage\n" % (work, media) + fn_text(s, "rh_cleanup") + fn_text(s, "rh_exit")
+            + "MOUNTED=' %s '\n" % " ".join(m.replace("@W", work).replace("@M", media) for m in mounted)
+            + 'mountpoint() { case "$MOUNTED" in *" $2 "*) return 0;; esac; return 1; }\n'
+            + 'umount() { echo "umount $*" >>%s; MOUNTED=${MOUNTED/ $1 / }; return 0; }\n' % ops
+            + 'rm() { echo "rm $*" >>%s; }\nrmdir() { echo "rmdir $*" >>%s; }\n' % (ops, ops)
+            + 'sync() { echo sync >>%s; }\npoweroff() { echo "poweroff $*" >>%s; }\n' % (ops, ops)
+            + "trap rh_exit EXIT\n")
+        pre = pre.replace("/dev/ttyS0", t + "/missing/console")
+        r = bash(pre + body.replace("@W", work).replace("@M", media), timeout=30)
+        return r, (Path(ops).read_text().splitlines() if Path(ops).exists() else [])
+
+    def test_glue_declares_ownership_flags_and_exclusive_acquisition(self):
+        s = script(with_slices=False)
+        self.assertIn("OWN_WORK=0; OWN_MEDIA=0", s)
+        self.assertIn('mkdir -m 0700 "$WORK" || fail "private work directory already exists"\nOWN_WORK=1\n', s)
+        self.assertIn('mkdir -m 0700 "$MEDIA" || fail', s)
+        self.assertNotIn('mkdir -p "$MEDIA"', s)
+        self.assertLess(s.index("rh_ns_guard   # gate-ns"), s.index("OWN_WORK=1"))
+        self.assertLess(s.index("rh_trust_gate \"$TRUST\"   # gate-trust"), s.index("OWN_WORK=1"))
+        self.assertLess(s.index("OWN_MEDIA=1"), s.index('mount -o ro "$MEDIADEV" "$MEDIA"'))
+
+    def test_refusal_before_acquisition_touches_nothing_even_if_paths_preexist(self):
+        # namespace / trust refusal: no ownership flag raised, pre-existing mounted work-state and media must be left alone
+        r, ops = self.harness(tempfile.mkdtemp(), mounted=("@W/state", "@M"), body='fail "namespace refused"\n')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FAIL namespace refused", r.stdout)
+        self.assertIn("END rc=1", r.stdout)                      # failure status and marker preserved
+        self.assertEqual([o for o in ops if o.split()[0] in ("rm", "rmdir", "umount")], [])
+        self.assertIn("poweroff -f", ops)                        # shutdown still attempted
+        self.assertIn("sync", ops)
+
+    def test_preexisting_work_refused_exclusively_leaves_it_alone(self):
+        with tempfile.TemporaryDirectory() as t:
+            os.mkdir(os.path.join(t, "work"))
+            body = ('mkdir -m 0700 "$WORK" || fail "private work directory already exists"\nOWN_WORK=1\n')
+            r, ops = self.harness(t, mounted=("@W/state",), body=body)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("END rc=1", r.stdout)
+            self.assertEqual([o for o in ops if o.split()[0] in ("rm", "rmdir", "umount")], [])
+            self.assertTrue(os.path.isdir(os.path.join(t, "work")))
+
+    def test_preexisting_media_refused_leaves_it_alone_but_owned_work_is_cleaned(self):
+        with tempfile.TemporaryDirectory() as t:
+            os.mkdir(os.path.join(t, "media"))
+            body = ('mkdir -m 0700 "$WORK"\nOWN_WORK=1\nmkdir -m 0700 "$MEDIA" || fail "media mount directory already exists (not owned by this run)"\nOWN_MEDIA=1\n')
+            r, ops = self.harness(t, mounted=("@M",), body=body)
+            self.assertEqual(r.returncode, 1)
+            self.assertFalse([o for o in ops if o.startswith("umount") and "media" in o])
+            self.assertFalse([o for o in ops if o.startswith("rmdir")])
+            self.assertTrue([o for o in ops if o.startswith("rm -rf")])        # the fresh, owned work tree is cleaned
+            self.assertTrue(os.path.isdir(os.path.join(t, "media")))
+            self.assertIn("END rc=1", r.stdout)
+
+    def test_partial_acquisition_work_only_never_touches_media(self):
+        with tempfile.TemporaryDirectory() as t:
+            body = 'mkdir -m 0700 "$WORK"\nOWN_WORK=1\nfail "after work acquired"\n'
+            r, ops = self.harness(t, mounted=("@M",), body=body)       # a foreign media mount exists: not ours
+            self.assertEqual(r.returncode, 1)
+            self.assertFalse([o for o in ops if "media" in o])
+            self.assertTrue([o for o in ops if o.startswith("rm -rf")])
+            self.assertTrue(any(o.startswith("rm -rf --") and "/work/" in o for o in ops))
+            self.assertFalse([o for o in ops if o.startswith("rm") and o.rstrip().endswith(" " + os.path.join(t, "work"))])  # never WORK itself
+
+    def test_owned_state_and_media_are_released_and_never_recursively_remove_work(self):
+        with tempfile.TemporaryDirectory() as t:
+            body = ('mkdir -m 0700 "$WORK"\nOWN_WORK=1\nmkdir -m 0700 "$MEDIA"\nOWN_MEDIA=1\n'
+                    'MOUNTED="$MOUNTED @W/state @M "\nfail "late failure"\n')
+            r, ops = self.harness(t, body=body)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("umount %s" % os.path.join(t, "work", "state"), ops)
+            self.assertIn("umount %s" % os.path.join(t, "media"), ops)
+            self.assertIn("rmdir -- %s" % os.path.join(t, "media"), ops)
+            for o in ops:
+                if o.startswith("rm "):
+                    self.assertNotRegex(o, r"(^| )%s$" % re.escape(os.path.join(t, "work")))
+            self.assertLess(ops.index("umount %s" % os.path.join(t, "work", "state")), [i for i, o in enumerate(ops) if o.startswith("rm -rf")][0])
+            self.assertIn("END rc=1", r.stdout)
+            self.assertIn("poweroff -f", ops)
+
+    def test_owned_unmount_failure_is_reported_and_success_not_claimed(self):
+        with tempfile.TemporaryDirectory() as t:
+            body = ('mkdir -m 0700 "$WORK"\nOWN_WORK=1\nMOUNTED="$MOUNTED @W/state "\numount() { return 1; }\n'
+                    + "".join("ok %s\n" % s for s in R.STEPS) + "exit 0\n")
+            r, ops = self.harness(t, body=body)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("clean_bad=1", r.stdout)
+            self.assertIn("poweroff -f", ops)
+
+    def test_owned_cleanup_on_success_path_keeps_status_zero(self):
+        with tempfile.TemporaryDirectory() as t:
+            body = ('mkdir -m 0700 "$WORK"\nOWN_WORK=1\nmkdir -m 0700 "$MEDIA"\nOWN_MEDIA=1\n'
+                    + "".join("ok %s\n" % s for s in R.STEPS) + "exit 0\n")
+            r, ops = self.harness(t, body=body)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("END rc=0", r.stdout)
+            self.assertIn("poweroff -f", ops)
+
+
 class RunnerLiveEvidence(unittest.TestCase):
     def test_evidence_from_partial_serial_and_unreadable_log(self):
         with tempfile.TemporaryDirectory() as t:
