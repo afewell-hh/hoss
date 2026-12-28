@@ -29,9 +29,9 @@ OVMF_CODE = next((p for p in ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVM
 OVMF_VARS = next((p for p in ("/usr/share/OVMF/OVMF_VARS_4M.fd", "/usr/share/OVMF/OVMF_VARS.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd") if os.path.exists(p)), None)
 # Terminal control syntax: CSI, charset selects, OSC (terminated by BEL or ESC-backslash; Flatcar's systemd emits
 # OSC 3008 shell-integration tags between an echoed command and its output) and CR. Plain text is never touched.
-ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r")
+ANSI = re.compile(rb"\x1b\[[0-9;:?]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r")
 # A control sequence cut off at the end of a read; held back until the rest arrives (never longer than PENDING_MAX).
-ANSI_PARTIAL = re.compile(rb"\x1b(?:\][^\x07\x1b]*\x1b?|\[[0-9;?]*|[()]?)$")
+ANSI_PARTIAL = re.compile(rb"\x1b(?:\][^\x07\x1b]*\x1b?|\[[0-9;:?]*|[()]?)$")
 PENDING_MAX = 4096
 
 

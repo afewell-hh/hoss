@@ -1180,5 +1180,70 @@ class RunnerLiveEvidence(unittest.TestCase):
         self.assertNotIn("str(e)", ex[ex.index('"phase": "started"'):ex.index("final_verdict(serial")])
 
 
+class ColonSgrNormalization(unittest.TestCase):
+    """systemd colours inactive units with ESC[0;38:5:245m (colon subparameters); ingest must strip it whole, even when split."""
+    COLOR = b"\x1b[0;38:5:245m"
+    RESET = b"\x1b[0m"
+
+    def vm(self):
+        return RUN.O.VM("t", "/tmp", "d", vars_fd="v", kvm=False)
+
+    def ingest(self, chunks):
+        vm = self.vm()
+        for c in chunks:
+            vm.ingest(c)
+        return vm
+
+    def listing(self, names):
+        return b"".join(self.COLOR + n + self.RESET + b" loaded inactive dead x\r\n" for n in names)
+
+    def test_every_split_yields_plain_text(self):
+        raw = self.listing([b"hoss-scrub.service"])
+        want = b"hoss-scrub.service loaded inactive dead x\n"
+        self.assertEqual(self.ingest([raw]).buf, want)
+        for cut in range(len(raw) + 1):
+            vm = self.ingest([raw[:cut], raw[cut:]])
+            self.assertEqual(vm.buf, want, cut)
+            self.assertEqual(vm._pending, b"", cut)
+
+    def test_plain_names_unchanged(self):
+        raw = b"hoss-state.service loaded active running x\nhoss-k3s.service a b c d\n"
+        self.assertEqual(self.ingest([raw]).buf, raw)
+
+    def test_colon_sequence_pending_is_bounded(self):
+        vm = self.ingest([b"\x1b[0;38:" + b"5" * (RUN.O.PENDING_MAX + 10), b"visible\n"])
+        self.assertIn(b"visible", vm.buf)
+
+    def units(self, names):
+        return RUN.units_in(self.ingest([self.listing(names)]).buf.decode())
+
+    def test_required_recognised_missing_and_forbidden_still_fail(self):
+        req = [u.encode() for u in RUN.REQUIRED_UNITS]
+        self.assertTrue(set(RUN.REQUIRED_UNITS) <= self.units(req))
+        for bad in RUN.FORBIDDEN_UNITS:
+            self.assertTrue(self.units(req + [bad.encode()]) & set(RUN.FORBIDDEN_UNITS), bad)
+        self.assertFalse(set(RUN.REQUIRED_UNITS) <= self.units(req[:-1]))
+
+    def test_no_activation_rejects_coloured_forbidden_units(self):
+        req = [u.encode() for u in RUN.REQUIRED_UNITS]
+        for bad in RUN.FORBIDDEN_UNITS:
+            listing = self.ingest([self.listing(req + [bad.encode()])]).buf.decode()
+            steps = []
+
+            class Lab:
+                def step(s, name, ok, **kw):
+                    steps.append((name, ok))
+
+            class VM:
+                def run(s, cmd, timeout=60):
+                    if "list-units" in cmd:
+                        return 0, listing
+                    if "get ns" in cmd:
+                        return 0, "kube-system\n"
+                    return 0, ""
+            RUN.no_activation(Lab(), VM(), "t")
+            self.assertFalse(steps[0][1], bad)
+
+
 if __name__ == "__main__":
     unittest.main()
