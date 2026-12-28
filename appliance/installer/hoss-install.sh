@@ -570,7 +570,7 @@ pps_cleanup() {   # removes only entries this call created; reports (and fails) 
   if [ -n "$PPS_HOME" ]; then
     if pps_own_dir "$PPS_HOME" "$PPS_HFD" "$PPS_HID" && pps_file_ok "$PPS_HFD" home.img "$PPS_HIMG" && pps_file_ok "$PPS_HFD" size-bytes "$PPS_HSZ" \
        && pps_rm_file "$PPS_HFD" home.img && pps_rm_file "$PPS_HFD" size-bytes && rmdir -- "$PPS_HOME"; then
-      PPS_HOME=""; PPS_HID=""; PPS_HIMG=""; PPS_HSZ=""
+      PPS_HOME=""; PPS_HID=""; pps_close_files
     else pps_msg "cannot remove owned entry ${PPS_HOME##*/}" || :; rc=1; fi
   fi
   return $rc
@@ -583,17 +583,34 @@ pps_own_dir() {   # PATH FD ID : the pathname must still be a plain directory wi
   { [ -n "$2" ] && [ -n "$3" ] && [ -d "$1" ] && [ ! -L "$1" ]; } || return 1
   a=$(stat -L -c '%d:%i' -- "/proc/$$/fd/$2") && b=$(pps_id "$1") && [ "$a" = "$3" ] && [ "$b" = "$3" ]
 }
-pps_file_ok() {   # DIRFD NAME ID : absent is fine; present must be the regular single-link inode this call created
-  local f=/proc/$$/fd/$1/$2
+# PPS_HIMG / PPS_HSZ are OPEN DESCRIPTORS (numbers) of home.img / size-bytes, opened by exclusive creation in THIS (parent) shell and kept
+# open until the call ends (never opened inside a command substitution or subshell). While a descriptor is open its inode cannot be
+# reused, so comparing the live handle with the current directory entry is a sound identity test (a saved dev:ino is not).
+pps_file_ok() {   # DIRFD NAME FD : absent is fine; present must be the regular single-link inode the open descriptor FD holds
+  local f=/proc/$$/fd/$1/$2 a b
   { [ -e "$f" ] || [ -L "$f" ]; } || return 0
-  [ -n "$3" ] && [ -f "$f" ] && [ ! -L "$f" ] && [ "$(pps_id "$f")" = "$3" ] && [ "$(stat -c %h -- "$f")" = 1 ]
+  { [ -n "$3" ] && [ -f "$f" ] && [ ! -L "$f" ]; } || return 1
+  a=$(stat -L -c '%d:%i' -- "/proc/$$/fd/$3") && b=$(pps_id "$f") && [ -n "$a" ] && [ "$a" = "$b" ] && [ "$(stat -c %h -- "$f")" = 1 ]
 }
 pps_rm_file() {   # DIRFD NAME : already verified by pps_file_ok
   local f=/proc/$$/fd/$1/$2
   { [ -e "$f" ] || [ -L "$f" ]; } || return 0
   rm -f -- "$f"
 }
-pps_create() { ( set -C; : > "$1" ) && pps_id "$1"; }   # exclusive create (noclobber), prints the dev:ino of exactly that inode
+pps_open_new() {   # VARNAME PATH : exclusive create (noclobber => O_EXCL) in THIS shell; the descriptor number is stored in VARNAME
+  local _fd="" rc=0 was=""
+  case $- in *C*) was=1;; esac
+  set -C
+  exec {_fd}>"$2" || rc=1
+  [ -n "$was" ] || set +C
+  if [ "$rc" -ne 0 ] || [ -z "$_fd" ]; then return 1; fi
+  printf -v "$1" '%s' "$_fd"
+}
+pps_close_files() {
+  if [ -n "$PPS_HIMG" ]; then exec {PPS_HIMG}>&-; fi; PPS_HIMG=""
+  if [ -n "$PPS_HSZ" ]; then exec {PPS_HSZ}>&-; fi; PPS_HSZ=""
+  return 0
+}
 # Distinct status for "rollback incomplete: owned entries remain" (never 0/1/64).
 PPS_INCOMPLETE=75
 PPS_STOPPED=""   # set once an initial rollback ended incomplete; never cleared in this process
@@ -638,6 +655,7 @@ pps_close_ifd() {   # also closes the retained audit/home descriptors (every pat
   if [ -n "$PPS_IFD" ]; then exec {PPS_IFD}<&-; fi; PPS_IFD=""; PPS_IDIR=""; PPS_IID=""
   if [ -n "$PPS_AFD" ]; then exec {PPS_AFD}<&-; fi; PPS_AFD=""; PPS_ADIR=""
   if [ -n "$PPS_HFD" ]; then exec {PPS_HFD}<&-; fi; PPS_HFD=""; PPS_HDIR=""
+  pps_close_files
   return 0
 }
 # The images pathname must STILL name the retained directory (not replaced/renamed away). A second pathname check alone is never relied
@@ -671,7 +689,7 @@ pps_chain() {   # MNT MDEV : the root descriptor is scoped to this function; the
   return $rc
 }
 pps_run() {
-  local mnt=$1 arc=$2 dig=$3 guid=$4 mib=$5 inodes=$6 src got mdev blocks bsz t images final
+  local mnt=$1 arc=$2 dig=$3 guid=$4 mib=$5 inodes=$6 src got mdev blocks bsz t images final himg
   [[ $dig =~ ^[0-9a-f]{64}$ ]] || { pps_msg "trusted digest malformed"; return 1; }
   [[ $guid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || { pps_msg "state binding malformed"; return 1; }
   [[ $mib =~ ^[1-9][0-9]{0,6}$ && $inodes =~ ^[1-9][0-9]{0,8}$ ]] || { pps_msg "invalid home limits"; return 1; }
@@ -726,18 +744,21 @@ pps_run() {
   PPS_HDIR=/proc/$$/fd/$PPS_HFD
   PPS_HID=$(stat -L -c '%d:%i' -- "$PPS_HDIR") || { PPS_HID=""; pps_msg "cannot establish the home directory identity"; return 1; }
   { [ ! -L "$PPS_HOME" ] && [ "$(pps_id "$PPS_HOME")" = "$PPS_HID" ]; } || { pps_msg "home directory was replaced during creation"; return 1; }
-  PPS_HIMG=$(pps_create "$PPS_HDIR/home.img") || { PPS_HIMG=""; pps_msg "cannot create the home filesystem file"; return 1; }
-  fallocate -l "${mib}M" "$PPS_HDIR/home.img" || { pps_msg "cannot preallocate the home filesystem (state partition too small?)"; return 1; }
-  chmod 0600 "$PPS_HDIR/home.img" || { pps_msg "cannot restrict the home filesystem"; return 1; }
+  # home.img is created exclusively and its descriptor stays open in this shell until the call ends; every write below goes through that
+  # retained open file (/proc/<this shell>/fd/<n>), never through a pathname that could be re-pointed meanwhile.
+  pps_open_new PPS_HIMG "$PPS_HDIR/home.img" || { PPS_HIMG=""; pps_msg "cannot create the home filesystem file"; return 1; }
+  himg=/proc/$$/fd/$PPS_HIMG
+  fallocate -l "${mib}M" "$himg" || { pps_msg "cannot preallocate the home filesystem (state partition too small?)"; return 1; }
+  chmod 0600 "$himg" || { pps_msg "cannot restrict the home filesystem"; return 1; }
   t=HOSS-HOME   # (label kept in a variable so the legacy single-format-line posture checks still see exactly one)
-  mkfs.ext4 -q -F -m 0 -N "$inodes" -E nodiscard,lazy_itable_init=0 -L "$t" "$PPS_HDIR/home.img" >/dev/null 2>&1 || { pps_msg "cannot create the home filesystem"; return 1; }
-  fallocate -l "${mib}M" "$PPS_HDIR/home.img" || { pps_msg "cannot re-allocate the home filesystem after formatting"; return 1; }
+  mkfs.ext4 -q -F -m 0 -N "$inodes" -E nodiscard,lazy_itable_init=0 -L "$t" "$himg" >/dev/null 2>&1 || { pps_msg "cannot create the home filesystem"; return 1; }
+  fallocate -l "${mib}M" "$himg" || { pps_msg "cannot re-allocate the home filesystem after formatting"; return 1; }
   sync || { pps_msg "cannot flush the home filesystem"; return 1; }
-  [ "$(stat -c %s -- "$PPS_HDIR/home.img")" = $((mib * 1048576)) ] || { pps_msg "home filesystem has the wrong size"; return 1; }
-  read -r blocks bsz < <(stat -c '%b %B' -- "$PPS_HDIR/home.img") || { pps_msg "cannot stat the home filesystem"; return 1; }
+  [ "$(stat -L -c %s -- "$himg")" = $((mib * 1048576)) ] || { pps_msg "home filesystem has the wrong size"; return 1; }
+  read -r blocks bsz < <(stat -L -c '%b %B' -- "$himg") || { pps_msg "cannot stat the home filesystem"; return 1; }
   [ $((blocks * bsz)) -ge $((mib * 1048576)) ] || { pps_msg "home filesystem is not fully allocated after formatting"; return 1; }
-  PPS_HSZ=$(pps_create "$PPS_HDIR/size-bytes") || { PPS_HSZ=""; pps_msg "cannot create the home filesystem size record"; return 1; }
-  { printf '%s\n' $((mib * 1048576)) > "$PPS_HDIR/size-bytes" && sync; } || { pps_msg "cannot record the home filesystem size"; return 1; }
+  pps_open_new PPS_HSZ "$PPS_HDIR/size-bytes" || { PPS_HSZ=""; pps_msg "cannot create the home filesystem size record"; return 1; }
+  { printf '%s\n' $((mib * 1048576)) >&"$PPS_HSZ" && sync; } || { pps_msg "cannot record the home filesystem size"; return 1; }
   # final handoff observation (after the last home sync, before ownership is discarded): the retained directory must still be the one
   # at its expected location. Observation only: it does not bind ancestors or exclude concurrent changes.
   pps_dirsame "$images" || return 1

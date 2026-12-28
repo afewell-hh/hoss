@@ -357,6 +357,26 @@ class MountedState(unittest.TestCase):
         self.assertEqual(open(os.path.join(h, "home.img")).read(), "replacement\n")
         self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
 
+    def test_size_record_replaced_before_rollback_is_not_removed(self):
+        """size-bytes exists only after mkfs/allocation, so the replacement is injected from the last `sync` (which runs right after the
+        size record is written); then a later step fails. Both the replacement and the original home.img must survive untouched."""
+        h = os.path.join(self.mnt, "jumpbox-home")
+        real_rm, real_sync = shutil.which("rm"), shutil.which("sync")
+        flag = os.path.join(self.t, "szswap")
+        self.shim("sync", f'#!/bin/bash\nif [ -e "{h}/size-bytes" ] && [ ! -e "{flag}" ]; then : > "{flag}"\n'
+                          f'{real_rm} -f "{h}/size-bytes" && echo replacement > "{h}/size-bytes"; exit 1; fi\nexec {real_sync} "$@"\n')
+        r = self.run_script(
+            'n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
+            'n2=$(ls /proc/$$/fd | wc -l)\necho "first=$rc"; echo "fds=$n1/$n2"; echo "afd=[$PPS_AFD] hfd=[$PPS_HFD] ifd=[$PPS_IFD]"\n'
+            f'find "{self.mnt}" -mindepth 1 -maxdepth 3 ! -path "{self.mnt}/k3s*" | LC_ALL=C sort > "{self.t}/before"\n'
+            'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "second=$rc"\n'
+            'rc=0; pps_cleanup || rc=$?; echo "cleanup=$rc"\n'
+            f'find "{self.mnt}" -mindepth 1 -maxdepth 3 ! -path "{self.mnt}/k3s*" | LC_ALL=C sort > "{self.t}/after"\n')
+        self.assert_terminal_and_unchanged(r)
+        self.assertEqual(open(os.path.join(h, "size-bytes")).read(), "replacement\n")
+        self.assertTrue(os.path.exists(os.path.join(h, "home.img")))              # uncertain identity of one file: neither is removed
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
+
     def test_symlinked_home_file_is_not_followed_or_removed(self):
         h = os.path.join(self.mnt, "jumpbox-home")
         victim = os.path.join(self.t, "victim")
@@ -431,8 +451,13 @@ class MountedState(unittest.TestCase):
         for a, b in (("-E nodiscard,lazy_itable_init=0", "cannot re-allocate the home filesystem after formatting"),
                      ("cannot re-allocate", "home filesystem has the wrong size"),
                      ("home filesystem has the wrong size", "not fully allocated after formatting"),
-                     ("not fully allocated after formatting", "size-bytes")):
+                     ("not fully allocated after formatting", "pps_open_new PPS_HSZ")):   # the actual size-record creation, not a cleanup mention
             self.assertLess(body.index(a), body.index(b), (a, b))
+        self.assertLess(body.index("pps_open_new PPS_HSZ"), body.index('printf \'%s\\n\' $((mib * 1048576)) >&"$PPS_HSZ"'))
+        # both files are created exclusively in the parent shell (never inside a command substitution) and written through the retained handle
+        self.assertIn('pps_open_new PPS_HIMG "$PPS_HDIR/home.img"', body)
+        self.assertNotRegex(body, r"PPS_H(IMG|SZ)=\$\(")
+        self.assertNotIn("pps_create", body)
         # the legacy (public) formats are untouched
         legacy = [l for l in text.splitlines() if "mkfs.ext4" in l and "HOSS-HOME" in l and "-E nodiscard" in l]
         self.assertEqual(len(legacy), 1)
