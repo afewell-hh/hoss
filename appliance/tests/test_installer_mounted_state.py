@@ -3,6 +3,7 @@ blkid shims (real fallocate/mkfs.ext4/sha256sum where present). Fixture-level; N
 the agent job): CI is its first execution."""
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -99,8 +100,16 @@ class MountedState(unittest.TestCase):
                 # audit / jumpbox-home are removed by a NON-recursive rmdir of the directory itself; archive/temp/known files by rm -f.
                 # Both removal commands are logged to the same file so the "no further removal" counts cover every removal command.
                 self.shim("rm", f'#!/bin/bash\necho "rm $*" >> "{rmlog}"\nexec {real} "$@"\n')
-                self.shim("rmdir", f'#!/bin/bash\necho "rmdir $*" >> "{rmlog}"\nfor a; do case "$a" in */{target}) [ -e "{flag % target}" ] && exit 1;; esac; done\n'
+                # While the retained root descriptor is live, the shim independently records the EXACT target argument it was asked to
+                # remove and the device:inode of that argument's parent (stat -L follows the descriptor path). Never dereferenced later.
+                att = os.path.join(self.t, "attempt")
+                attp = os.path.join(self.t, "attempt_parent")
+                self.shim("rmdir", f'#!/bin/bash\necho "rmdir $*" >> "{rmlog}"\nfor a; do case "$a" in */{target}) '
+                                   f'echo "$a" >> "{att}"; stat -L -c "%d:%i" -- "$(dirname -- "$a")" >> "{attp}"; '
+                                   f'[ -e "{flag % target}" ] && exit 1;; esac; done\n'
                                    f'exec {shutil.which("rmdir")} "$@"\n')
+                root_st = os.stat(self.mnt)
+                root_id = f"{root_st.st_dev}:{root_st.st_ino}"
                 self.shim("mkfs.ext4", "#!/bin/bash\nexit 1\n")          # preparation fails after every output was created
                 other = "jumpbox-home" if target == "audit" else "audit"
                 tar = f"{self.mnt}/k3s/agent/images/hoss-jumpbox-image.tar"
@@ -136,7 +145,15 @@ class MountedState(unittest.TestCase):
                 self.assertIn("ROLLBACK INCOMPLETE", r.stderr)
                 self.assertIn(f"cannot remove owned entry {target}", r.stderr)
                 # only the entry whose removal failed stays recorded; successfully removed ones were cleared individually, once
-                expect = f"[|||{self.mnt}/jumpbox-home]" if target == "jumpbox-home" else f"[||{self.mnt}/audit|]"
+                # the pending record is the retained-descriptor path of the attempted target, captured independently by the shim
+                attempts = open(att).read().splitlines()
+                parents = open(attp).read().splitlines()
+                self.assertEqual(len(attempts), 1, attempts)                    # one failed attempt, no retry
+                self.assertEqual(parents, [root_id], parents)                   # parent is the original root by device/inode
+                arg = attempts[0]
+                self.assertRegex(arg, r"^/proc/[0-9]+/fd/[0-9]+/" + re.escape(target) + r"$")
+                self.assertEqual(os.path.basename(arg), target)                 # leaf is the intended target
+                expect = f"[|||{arg}]" if target == "jumpbox-home" else f"[||{arg}|]"   # exactly one slot, no other pending entry
                 self.assertIn("pending1=" + expect, out)
                 self.assertIn("kept_present1=yes", out)
                 self.assertIn("other_present1=no", out)      # the cleared entry really was removed during the failed call
@@ -294,14 +311,16 @@ class MountedState(unittest.TestCase):
         self.assertEqual(open(os.path.join(m, "jumpbox-home", "foreign")).read(), "foreign-h\n")
         self.assertEqual(open(os.path.join(m, "unrelated")).read(), "unrelated\n")
 
-    def root_redirect_case(self, shim_name, shim_body, expect_created):
+    def root_redirect_case(self, shim_name, shim_body, expect_created, expect_msg):
+        """expect_msg: the one specific diagnostic this case must produce (format refusal for mkfs; redirect diagnostic for the sync cases)."""
         self.shim(shim_name, shim_body)
         r = self.run_script('n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
                             'n2=$(ls /proc/$$/fd | wc -l)\necho "rc=$rc"; echo "fds=$n1/$n2"; echo "rfd=[$PPS_RFD] ifd=[$PPS_IFD]"\n'
                             'echo "pending=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n')
         self.assertTrue(os.path.exists(os.path.join(self.t, "swapped")), "redirect point was not reached: " + r.stdout + r.stderr)
         self.assertEqual(self.lineval(r.stdout, "rc"), "1", r.stdout + r.stderr)          # refusal: not success, not 75
-        self.assertIn("mount root was replaced or redirected", r.stderr)
+        self.assertIn(expect_msg, r.stderr)
+        self.assertTrue(os.path.isdir(self.mnt + ".orig"))                                  # the swap completed
         n1, n2 = self.lineval(r.stdout, "fds").split("/")
         self.assertEqual(n1, n2)                                                           # no leaked descriptor (root included)
         self.assertEqual(self.lineval(r.stdout, "rfd"), "[] ifd=[]")
@@ -316,18 +335,21 @@ class MountedState(unittest.TestCase):
         flag = os.path.join(self.t, "swapped")
         realsync = shutil.which("sync")
         # first sync = the archive copy (after the existing-output checks, before audit/home creation)
-        self.root_redirect_case("sync", f'#!/bin/bash\nif [ ! -e "{flag}" ]; then : > "{flag}"\n{self.swap_root()}fi\nexec {realsync} "$@"\n', False)
+        self.root_redirect_case("sync", f'#!/bin/bash\nif [ ! -e "{flag}" ]; then : > "{flag}"\n{self.swap_root()}fi\nexec {realsync} "$@"\n', False,
+                               "mount root was replaced or redirected")
 
     def test_root_redirected_before_forced_rollback_cleans_the_original_not_the_replacement(self):
         flag = os.path.join(self.t, "swapped")
         # audit and home already exist in the original; the failing mkfs swaps the root, then the initial rollback runs
-        self.root_redirect_case("mkfs.ext4", f'#!/bin/bash\n: > "{flag}"\n{self.swap_root()}exit 1\n', True)
+        self.root_redirect_case("mkfs.ext4", f'#!/bin/bash\n: > "{flag}"\n{self.swap_root()}exit 1\n', True,
+                               "cannot create the home filesystem")   # installer returns at the failed format, before any handoff observation
 
     def test_root_redirected_during_last_home_sync_is_refused_at_handoff(self):
         flag = os.path.join(self.t, "swapped")
         realsync = shutil.which("sync")
         self.root_redirect_case("sync", f'#!/bin/bash\nif [ -e "{self.mnt}/jumpbox-home/size-bytes" ] && [ ! -e "{flag}" ]; then : > "{flag}"\n'
-                                        f'{self.swap_root()}fi\nexec {realsync} "$@"\n', True)
+                                        f'{self.swap_root()}fi\nexec {realsync} "$@"\n', True,
+                                "mount root was replaced or redirected")
 
     def test_success_is_unchanged_and_leaks_no_descriptor(self):
         r = self.run_script('n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
