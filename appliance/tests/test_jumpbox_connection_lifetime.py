@@ -5016,8 +5016,39 @@ class SharedAdmissionThroughHandoff(LibrarySupervisorHandoff):
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(here, "jumpbox", "image", "hoss_broker.py")) as f:
             src = f.read()
-        self.assertNotIn("SharedAdmission(", src)
-        self.assertNotIn("SharedAdmission", src[src.index("def main_front"):])
+        # structural (AST) check, not source spelling: the ONLY construction of SharedAdmission is the exact one inside the disabled
+        # LifetimeSet.__init__; LifetimeSet is never constructed; no entrypoint or module-level code references either component.
+        import ast
+        tree = ast.parse(src)
+        guarded = {"SharedAdmission", "LifetimeSet"}
+
+        def callee(n):
+            f = n.func
+            return f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else None)
+        parents = {}
+        for node in ast.walk(tree):
+            for ch in ast.iter_child_nodes(node):
+                parents[ch] = node
+
+        def owner(n):
+            names = []
+            while n in parents:
+                n = parents[n]
+                if isinstance(n, (ast.FunctionDef, ast.ClassDef)):
+                    names.append(n.name)
+            return tuple(reversed(names))
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and callee(n) in guarded]
+        self.assertEqual([(callee(c), owner(c)) for c in calls], [("SharedAdmission", ("LifetimeSet", "__init__"))])
+        arg = calls[0].args
+        self.assertEqual(len(arg), 1)
+        self.assertEqual(ast.dump(arg[0]), ast.dump(ast.parse("len(brokers)", mode="eval").body))
+        self.assertEqual(calls[0].keywords, [])
+        for node in tree.body:           # module-level statements and every main* entrypoint
+            if isinstance(node, ast.ClassDef) or (isinstance(node, ast.FunctionDef) and not node.name.startswith("main")):
+                continue
+            for sub in ast.walk(node):
+                self.assertFalse(isinstance(sub, ast.Name) and sub.id in guarded, (getattr(node, "name", "module level"), sub.id))
+                self.assertFalse(isinstance(sub, ast.Attribute) and sub.attr in guarded, (getattr(node, "name", "module level"), sub.attr))
         self.assertNotIn("TaskLifetimeTracker", src)
         adm = self.B.SharedAdmission(2)
         self.assertEqual(set(vars(adm)), {"capacity", "_tasks", "_busy"})

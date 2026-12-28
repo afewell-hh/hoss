@@ -1103,14 +1103,18 @@ class SharedAdmission:
         return (res.poisoned is not None and res.outcome == "worker_failed" and res.cleanup == "clean"
                 and table.failed_worker_cleanup_observed(res))
 
-    def collect(self):
-        """Return the slots of every started task whose collection is complete NOW (see class doc). Returns the number returned."""
+    def collect(self, skip=()):
+        """Return the slots of every started task whose collection is complete NOW (see class doc). Returns the number returned.
+        `skip`: brokers (compared by identity) whose tasks are left untouched this call (ambiguous ownership); default none."""
         if self._busy:
             return 0
         self._busy = True
+        skip = list(skip)
         try:
             n = 0
             for t in list(self._tasks):
+                if any(t.broker is b for b in skip):
+                    continue
                 if t.state == "active" and t in self._tasks and self._complete(t):
                     del self._tasks[t]
                     t.state = "released"
@@ -1201,6 +1205,8 @@ class LifetimeSet:
                 raise ValueError("every lifetime must start with a fresh, empty one-slot table")
             if b.reap_orphans or b.aux is not None or b._stream is not None or b._stop or getattr(b, "_shut", False):
                 raise ValueError("lifetime broker must be idle: no orphan reaping, no auxiliary, no stream intake, not stopped")
+            if b.children or b.pending or getattr(b, "_pst", None) or b._rmap() or col.pids():
+                raise ValueError("lifetime broker must be idle: no relay child, pending request, report channel or wait entry")
             ids = (id(b), id(col), id(col.table))
             if seen.intersection(ids):
                 raise ValueError("lifetimes must be distinct (broker, collector and table are never shared)")
@@ -1324,17 +1330,31 @@ class LifetimeSet:
             return False
         return bool(res.outcome == "worker_failed" and res.cleanup == "clean" and table.failed_worker_cleanup_observed(res))
 
+    @staticmethod
+    def _claims(lt):
+        """Every pid this lifetime currently claims for a wait or a signal: its relay children AND its supervisor wait entries."""
+        return set(lt.broker.children) | set(lt.collector.pids())
+
     def _overlap(self):
+        """Mark every lifetime sharing a claimed pid with another lifetime as suspect (permanent: never admitted to, never renewed) and
+        return the lifetimes in conflict RIGHT NOW. Pure observation: callers must not wait on, signal, release or credit anything of
+        a returned lifetime."""
         owners = {}
         for lt in self._lts:
-            for pid in lt.collector.pids():
+            for pid in self._claims(lt):
                 owners.setdefault(pid, []).append(lt)
+        blocked = []
         for lts in owners.values():
             if len(lts) > 1:
                 for lt in lts:
                     lt.suspect = True        # one pid claimed by several lifetimes: nobody may judge or renew it
+                    if lt not in blocked:
+                        blocked.append(lt)
+        return blocked
 
     def _renew(self, lt):
+        if self._stop or self._shut or self._detached:
+            return                       # nothing is renewed once stopping
         if not self._drained_failed(lt):
             lt.noted = False
             return
@@ -1351,7 +1371,11 @@ class LifetimeSet:
         self.renewals += 1
 
     def poll(self, timeout=0.1):
-        """One step: at most one accept, one real poll() of every lifetime broker, one outer collection, then per-lifetime recovery."""
+        """One step: at most one accept, one real poll() of every lifetime broker, one outer collection, then per-lifetime recovery.
+        Ownership is checked BEFORE any wait, signal, release, admission or renewal and again wherever claims may have changed (after
+        accept, before each lifetime's poll, before collection). A lifetime in conflict is skipped for that step (its pids are neither
+        waited on nor signalled, its outer tasks are not released); unrelated lifetimes proceed."""
+        self._overlap()
         if (self._stop or self._shut) and not self._detached:
             self._detach()
         if self._detached:
@@ -1360,19 +1384,26 @@ class LifetimeSet:
             for _ in self._sel.select(timeout):
                 self._accept()
         for lt in self._lts:
+            if lt in self._overlap():
+                continue
             lt.broker.poll(0)
-        self.outer.collect()
-        self._overlap()
+        self.outer.collect(skip=[lt.broker for lt in self._overlap()])
+        blocked = self._overlap()
         for lt in self._lts:
-            self._renew(lt)
+            if lt not in blocked:
+                self._renew(lt)
 
     def shutdown(self, deadline=None):
         self._shut = True
         self._detach()
         end = time.monotonic() + (deadline if deadline is not None else GRACE + 5)
         for lt in self._lts:
+            if lt in self._overlap():
+                # ambiguous ownership: neither signalled nor waited on; only new starts are stopped
+                lt.broker._shut = True
+                continue
             lt.broker.shutdown(deadline=max(0.0, end - time.monotonic()))
-        self.outer.collect()
+        self.outer.collect(skip=[lt.broker for lt in self._overlap()])
         try:
             self._sel.close()
         except OSError:

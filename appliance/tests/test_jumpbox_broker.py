@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -4340,6 +4341,150 @@ class LifetimeSetRecovery(unittest.TestCase):
         self.assertEqual((E.PILOT_OUTER, E.PILOT_INNER, E.PILOT_PORT, E.PILOT_MAX_RENEWALS, E.PILOT_RENEW_WINDOW), (1, 1, 2200, 16, 60.0))
         mf = src[src.index("def main_front("):src.index("def main(argv=None)")]
         self.assertNotIn("LifetimeSet", mf)
+
+    # ---- non-idle construction and no renewal after stop ----------------------------------------------------------------------------
+    def test_construction_refuses_non_idle_brokers(self):
+        lsn, _ = self.mk_listener()
+        for label, mutate in (("relay child", lambda b: b.children.__setitem__(7, object())),
+                              ("pending request", lambda b: b.pending.__setitem__(object(), 1.0)),
+                              ("report channel", lambda b: b._rmap().__setitem__(object(), object())),
+                              ("wait entry", lambda b: b.collector._wait.__setitem__(7, (object(), object())))):
+            with self.subTest(label):
+                b = self.mk_broker()
+                mutate(b)
+                with self.assertRaises(ValueError):
+                    B.LifetimeSet([b], self.spawn, lsn)
+        self.assertIsNone(lsn.gettimeout())
+
+    def test_no_renewal_after_stop(self):
+        def scenario():
+            self.connect(), self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            lt0, _ = self.ls.lifetimes()
+            self.ls.stop()
+            self.cmd(0, b"R", SUP_FAILED_CMD)
+            yield from self.until(lambda: self.ls._drained_failed(lt0))     # verified drain, yet stopping
+            yield from self.idle(40)
+            self.assertEqual((lt0.generation, self.ls.snapshot()["renewals"], lt0.table.held()), (0, 0, 1))
+        self.drive(scenario)
+
+
+class LifetimeSetOwnershipOrdering(LifetimeSetRecovery):
+    """Ambiguous ownership across lifetimes is detected BEFORE any affected wait, signal, release, admission or renewal, through the
+    public poll()/shutdown(). Fixture-only instrumentation records every wait/signal the library makes; only fixture-owned pids are used."""
+    N = 3
+
+    def instrument(self):
+        import contextlib
+        self.calls = []
+        real = {"waitpid": os.waitpid, "waitid": os.waitid, "kill": os.kill, "killpg": os.killpg}
+
+        def wrap(name):
+            def f(*a, **kw):
+                pid = a[1] if name == "waitid" else a[0]
+                self.calls.append((name, pid))
+                return real[name](*a, **kw)
+            return f
+        stack = contextlib.ExitStack()
+        for n in real:
+            stack.enter_context(mock.patch.object(os, n, wrap(n)))
+        return stack
+
+    def touched(self, pid):
+        return [c for c in self.calls if c[1] == pid]
+
+    def three_running(self):
+        for _ in range(3):
+            self.connect()
+        return self.until(lambda: len(self.spawned) == 3)
+
+    def test_cross_broker_claim_blocks_wait_signal_release_while_unrelated_owner_proceeds(self):
+        def scenario():
+            c = [self.connect() for _ in range(3)]
+            yield from self.until(lambda: len(self.spawned) == 3)
+            lt0, lt1, lt2 = self.ls.lifetimes()
+            pid0, pid1, pid2 = lt0.collector.pids()[0], lt1.collector.pids()[0], lt2.collector.pids()[0]
+            lt1.broker.children[pid0] = types.SimpleNamespace(pid=pid0)      # a RELAY claim on lifetime 0's supervisor pid
+            try:
+                used = self.ls.outer.used()
+                self.cmd(0, b"R", b"c")                                     # lifetime 0's supervisor exits: its status is waitable
+                self.cmd(2, b"R", b"c")
+                with self.instrument():
+                    yield from self.until(lambda: lt2.table.held() == 0 and self.ls.outer.outstanding_for(lt2.broker) == 0, 600)
+                    yield from self.idle(30)
+                self.assertEqual((self.touched(pid0), self.touched(pid1)), ([], []))   # no wait/signal on ANY affected pid
+                self.assertTrue(self.touched(pid2))                                      # the unrelated healthy owner proceeded
+                self.assertTrue(lt0.suspect and lt1.suspect and not lt2.suspect)
+                self.assertEqual(lt0.collector.pids(), [pid0])                           # the exit status was not consumed
+                self.assertEqual((lt0.table.held(), self.ls.outer.outstanding_for(lt0.broker)), (1, 1))   # nothing released/credited
+                self.assertEqual((self.ls.outer.used(), self.ls.snapshot()["renewals"]), (used - 1, 0))
+                c4 = self.connect()                                         # new admission goes only to the healthy lifetime
+                yield from self.until(lambda: len(self.spawned) == 4)
+                self.assertEqual(self.spawned[-1], 2)
+                yield from self.finish(2)
+            finally:
+                lt1.broker.children.pop(pid0, None)
+        self.drive(scenario)
+
+    def test_claim_created_by_the_starter_is_seen_before_the_same_poll_waits(self):
+        self.make()
+        lt0, lt1, lt2 = self.ls.lifetimes()
+        inner = self.ls._starter
+        made = []
+
+        def claiming(res, conn, report):
+            pid = self.spawn(res, conn, report)
+            if len(self.spawned) == 2:                                       # the second start also claims lifetime 0's relay map
+                lt0.broker.children[pid] = types.SimpleNamespace(pid=pid)
+                made.append(pid)
+            return pid
+        self.ls._starter = claiming
+        try:
+            with self.instrument():
+                self.connect()
+                for _ in range(300):
+                    self.ls.poll(0.01)
+                    if self.spawned:
+                        break
+                first = lt0.collector.pids()[0]
+                self.connect()
+                for _ in range(60):
+                    self.ls.poll(0.01)
+            self.assertEqual(len(made), 1)
+            self.assertEqual(self.touched(made[0]), [])                      # never waited on, from the very poll that created the claim
+            self.assertTrue(lt0.suspect and lt1.suspect)
+        finally:
+            lt0.broker.children.pop(made[0], None) if made else None
+            self.ls.shutdown(deadline=3.0)
+
+    def test_shutdown_does_not_signal_or_wait_on_ambiguous_owners(self):
+        def scenario():
+            [self.connect() for _ in range(3)]
+            yield from self.until(lambda: len(self.spawned) == 3)
+            lt0, lt1, lt2 = self.ls.lifetimes()
+            pid0, pid1, pid2 = lt0.collector.pids()[0], lt1.collector.pids()[0], lt2.collector.pids()[0]
+            lt1.broker.children[pid0] = types.SimpleNamespace(pid=pid0)
+            self.cmd(0, b"R", b"c")                                         # waitable, ambiguous
+            self.cmd(2, b"R", b"c")
+            yield from self.idle(5)
+            try:
+                with self.instrument():
+                    t0 = time.monotonic()
+                    self.ls.shutdown(deadline=1.0)
+                    self.assertLess(time.monotonic() - t0, 5.0)              # bounded
+                self.assertEqual((self.touched(pid0), self.touched(pid1)), ([], []))
+                self.assertEqual((lt0.table.held(), self.ls.outer.outstanding_for(lt0.broker)), (1, 1))
+                self.assertEqual(lt0.collector.pids(), [pid0])
+                self.assertTrue(lt0.broker._shut and lt1.broker._shut)       # new starts are stopped for the quarantined ones too
+                self.assertEqual(self.ls.snapshot()["renewals"], 0)
+            finally:
+                lt1.broker.children.pop(pid0, None)
+        self.drive(scenario, shutdown_deadline=None)
+
+
+for _n in dir(LifetimeSetRecovery):
+    if _n.startswith("test"):
+        setattr(LifetimeSetOwnershipOrdering, _n, None)       # inherit the fixtures only; the recovery tests run once in their own class
 
 
 if __name__ == "__main__":
