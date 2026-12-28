@@ -325,12 +325,15 @@ EXPECTED_UNUSED_TIMEOUT = 60
 
 def parse_unused_timeout(text):
     """Effective `sshd -T` output -> the single UnusedConnectionTimeout value. Missing, repeated, non-integer or != 60 fails closed."""
-    vals = [l.split() for l in text.splitlines() if l.split()[:1] == ["unusedconnectiontimeout"]]
+    # sshd -T prints the keyword in its own spelling (e.g. UnusedConnectionTimeout on 10.6): match the COMPLETE ASCII name case-insensitively,
+    # before the uniqueness check, so mixed-case duplicates are counted too. Lookalikes (prefix/suffix/non-ASCII) never match.
+    vals = [t for t in (l.split() for l in text.splitlines()) if t and t[0].isascii() and t[0].lower() == "unusedconnectiontimeout"]
     if len(vals) != 1 or len(vals[0]) != 2:
         raise MuxError("unused_timeout_missing_or_ambiguous")
-    if not vals[0][1].isdigit():
+    raw = vals[0][1]
+    if not (raw.isascii() and raw.isdigit()):
         raise MuxError("unused_timeout_not_finite")
-    v = int(vals[0][1])
+    v = int(raw)
     if v != EXPECTED_UNUSED_TIMEOUT:
         raise MuxError("unused_timeout_unexpected")
     return v
@@ -481,6 +484,21 @@ class MuxLogic(unittest.TestCase):
         for bad in ("", "unusedconnectiontimeout 0\n", "unusedconnectiontimeout 61\n", "unusedconnectiontimeout none\n",
                     "unusedconnectiontimeout 60\nunusedconnectiontimeout 60\n", "unusedconnectiontimeout\n"):
             with self.assertRaises(MuxError):
+                parse_unused_timeout(bad)
+
+    def test_unused_timeout_directive_name_case_and_lookalikes(self):
+        for good in ("UnusedConnectionTimeout 60\n", "unusedconnectiontimeout 60\n", "UNUSEDCONNECTIONTIMEOUT 60\n",
+                     "port 2200\nUnusedConnectionTimeout 60\nloglevel INFO\n"):
+            self.assertEqual(parse_unused_timeout(good), 60, good)
+        for bad in ("UnusedConnectionTimeout 60\nunusedconnectiontimeout 30\n",        # mixed-case duplicate, differing
+                    "UnusedConnectionTimeout 60\nunusedconnectiontimeout 60\n",        # mixed-case duplicate, identical
+                    "UnusedConnectionTimeout 60 30\n", "UnusedConnectionTimeout 60 x\n", "UnusedConnectionTimeout\n",
+                    "UnusedConnectionTimeout 30\n", "UnusedConnectionTimeout 061\n", "UnusedConnectionTimeout 600\n",
+                    "UnusedConnectionTimeout -60\n", "UnusedConnectionTimeout none\n", "UnusedConnectionTimeout inf\n",
+                    "UnusedConnectionTimeout ٦٠\n",                         # non-ASCII digits
+                    "UnusedConnectionTimeoutX 60\n", "XUnusedConnectionTimeout 60\n", "Unused_ConnectionTimeout 60\n",
+                    "UnusedConnectionTimeou 60\n", "ınusedconnectiontimeout 60\n", "ClientAliveInterval 60\n", ""):
+            with self.assertRaises(MuxError, msg=repr(bad)):
                 parse_unused_timeout(bad)
 
     GOOD_DBG = b"debug1: auto-mux: Trying existing master at '/x'\ndebug1: mux_client_request_session: master session id: 2\n"
