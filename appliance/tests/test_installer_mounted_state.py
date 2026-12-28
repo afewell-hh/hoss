@@ -276,6 +276,59 @@ class MountedState(unittest.TestCase):
         self.assertEqual(os.listdir(im + ".orig"), [])                           # temp removed from the original, nothing published
         self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
 
+    # --- retained mount-root descriptor: audit/home anchored to the verified root, not the caller's pathname (SECURITY 5066858909) -------
+    def swap_root(self):
+        """Shell snippet: move the validated state root aside and put a REPLACEMENT root at the caller's path. The replacement's k3s is a
+        symlink to the original k3s so the images-directory observation still passes: only the root check can catch the redirect. It also
+        holds foreign audit/ and jumpbox-home/ directories (with files) that must never be created in, entered or removed."""
+        m = self.mnt
+        return (f'mv "{m}" "{m}.orig" && mkdir "{m}" && ln -s "{m}.orig/k3s" "{m}/k3s" && mkdir "{m}/audit" "{m}/jumpbox-home" '
+                f'&& echo foreign-a > "{m}/audit/foreign" && echo foreign-h > "{m}/jumpbox-home/foreign" && echo unrelated > "{m}/unrelated"\n')
+
+    def assert_replacement_untouched(self):
+        m = self.mnt
+        self.assertEqual(sorted(os.listdir(m)), ["audit", "jumpbox-home", "k3s", "unrelated"])
+        self.assertEqual(os.listdir(os.path.join(m, "audit")), ["foreign"])
+        self.assertEqual(os.listdir(os.path.join(m, "jumpbox-home")), ["foreign"])
+        self.assertEqual(open(os.path.join(m, "audit", "foreign")).read(), "foreign-a\n")
+        self.assertEqual(open(os.path.join(m, "jumpbox-home", "foreign")).read(), "foreign-h\n")
+        self.assertEqual(open(os.path.join(m, "unrelated")).read(), "unrelated\n")
+
+    def root_redirect_case(self, shim_name, shim_body, expect_created):
+        self.shim(shim_name, shim_body)
+        r = self.run_script('n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
+                            'n2=$(ls /proc/$$/fd | wc -l)\necho "rc=$rc"; echo "fds=$n1/$n2"; echo "rfd=[$PPS_RFD] ifd=[$PPS_IFD]"\n'
+                            'echo "pending=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n')
+        self.assertTrue(os.path.exists(os.path.join(self.t, "swapped")), "redirect point was not reached: " + r.stdout + r.stderr)
+        self.assertEqual(self.lineval(r.stdout, "rc"), "1", r.stdout + r.stderr)          # refusal: not success, not 75
+        self.assertIn("mount root was replaced or redirected", r.stderr)
+        n1, n2 = self.lineval(r.stdout, "fds").split("/")
+        self.assertEqual(n1, n2)                                                           # no leaked descriptor (root included)
+        self.assertEqual(self.lineval(r.stdout, "rfd"), "[] ifd=[]")
+        self.assertEqual(self.lineval(r.stdout, "pending"), "[|||]")
+        self.assert_replacement_untouched()                                                # nothing created, entered or removed there
+        orig = self.mnt + ".orig"
+        self.assertEqual(os.listdir(os.path.join(orig, "k3s/agent/images")), [])            # archive/temp cleaned from the ORIGINAL
+        self.assertEqual(sorted(e for e in os.listdir(orig) if e != "k3s"), [])             # audit/home cleaned from the ORIGINAL
+        return r
+
+    def test_root_redirected_before_audit_creation_is_refused_and_nothing_is_created_there(self):
+        flag = os.path.join(self.t, "swapped")
+        realsync = shutil.which("sync")
+        # first sync = the archive copy (after the existing-output checks, before audit/home creation)
+        self.root_redirect_case("sync", f'#!/bin/bash\nif [ ! -e "{flag}" ]; then : > "{flag}"\n{self.swap_root()}fi\nexec {realsync} "$@"\n', False)
+
+    def test_root_redirected_before_forced_rollback_cleans_the_original_not_the_replacement(self):
+        flag = os.path.join(self.t, "swapped")
+        # audit and home already exist in the original; the failing mkfs swaps the root, then the initial rollback runs
+        self.root_redirect_case("mkfs.ext4", f'#!/bin/bash\n: > "{flag}"\n{self.swap_root()}exit 1\n', True)
+
+    def test_root_redirected_during_last_home_sync_is_refused_at_handoff(self):
+        flag = os.path.join(self.t, "swapped")
+        realsync = shutil.which("sync")
+        self.root_redirect_case("sync", f'#!/bin/bash\nif [ -e "{self.mnt}/jumpbox-home/size-bytes" ] && [ ! -e "{flag}" ]; then : > "{flag}"\n'
+                                        f'{self.swap_root()}fi\nexec {realsync} "$@"\n', True)
+
     def test_success_is_unchanged_and_leaks_no_descriptor(self):
         r = self.run_script('n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
                             'n2=$(ls /proc/$$/fd | wc -l)\necho "rc=$rc"; echo "fds=$n1/$n2"; echo "ifd=[$PPS_IFD]"\n')

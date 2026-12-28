@@ -681,7 +681,17 @@ pps_child() {   # MNT DIR ROOT_MNT_ID MDEV [keep]
 # of them go through PPS_IDIR=/proc/<this shell>/fd/<n> (the open directory itself, not a pathname that could be re-pointed).
 # PPS_IID is its dev:ino. Identity not establishable => refuse. Caller (pps_run / the public wrapper) closes it with pps_close_ifd.
 PPS_IFD=""; PPS_IDIR=""; PPS_IID=""
-pps_close_ifd() {   # also closes the retained audit/home descriptors (every path ends here)
+# The verified mount ROOT is likewise retained as an open descriptor (PPS_RFD) for the whole call: audit/home destination checks,
+# creation, open and rollback removal all go through PPS_RDIR=/proc/<this shell>/fd/<n>, never through the caller's mount pathname.
+# PPS_RID is its dev:ino and PPS_MNT the caller's pathname (used ONLY to observe that it still names the retained root).
+PPS_RFD=""; PPS_RDIR=""; PPS_RID=""; PPS_MNT=""
+pps_rootsame() {   # the caller's named root must still be the retained verified root (observation only; not a concurrency proof)
+  local a b
+  a=$(stat -L -c '%d:%i' -- "$PPS_RDIR") && b=$(stat -c '%d:%i' -- "$PPS_MNT") && [ -n "$a" ] && [ "$a" = "$PPS_RID" ] && [ "$a" = "$b" ] \
+    && [ ! -L "$PPS_MNT" ] || { pps_msg "mount root was replaced or redirected after validation"; return 1; }
+}
+pps_close_ifd() {   # also closes the retained audit/home/root descriptors (every path ends here)
+  if [ -n "$PPS_RFD" ]; then exec {PPS_RFD}<&-; fi; PPS_RFD=""; PPS_RDIR=""; PPS_RID=""; PPS_MNT=""
   if [ -n "$PPS_TFD" ]; then exec {PPS_TFD}>&-; fi; PPS_TFD=""
   if [ -n "$PPS_IFD" ]; then exec {PPS_IFD}<&-; fi; PPS_IFD=""; PPS_IDIR=""; PPS_IID=""
   if [ -n "$PPS_AFD" ]; then exec {PPS_AFD}<&-; fi; PPS_AFD=""; PPS_ADIR=""
@@ -708,7 +718,14 @@ pps_chain() {   # MNT MDEV : the root descriptor is scoped to this function; the
   else
     pps_msg "mount identity of the root unavailable or ambiguous"; rc=1
   fi
-  exec {rfd}<&-
+  if [ "$rc" -eq 0 ]; then
+    PPS_RFD=$rfd; PPS_RDIR=/proc/$$/fd/$rfd; PPS_MNT=$mnt
+    PPS_RID=$(stat -L -c '%d:%i' -- "$PPS_RDIR") || { pps_close_ifd; pps_msg "cannot establish the mount root identity"; return 1; }
+    if [ "${PPS_RID%%:*}" != "$mdev" ]; then pps_close_ifd; pps_msg "mount root descriptor is on a different filesystem"; return 1; fi
+    pps_rootsame || { pps_close_ifd; return 1; }
+  else
+    exec {rfd}<&-
+  fi
   if [ "$rc" -eq 0 ]; then
     PPS_IDIR=/proc/$$/fd/$PPS_IFD
     PPS_IID=$(stat -L -c '%d:%i' -- "$PPS_IDIR") || { pps_close_ifd; pps_msg "cannot establish the images directory identity"; return 1; }
@@ -744,8 +761,9 @@ pps_run() {
   # 3. the source archive and nothing pre-existing at any output
   { [ -f "$arc" ] && [ ! -L "$arc" ] && [ -s "$arc" ]; } || { pps_msg "composed archive missing or not a regular file"; return 1; }
   [ "$(sha256sum -- "$arc" | cut -d' ' -f1)" = "$dig" ] || { pps_msg "archive does not match the trusted digest"; return 1; }
-  for t in "$final" "$mnt/audit" "$mnt/jumpbox-home"; do
-    { [ ! -e "$t" ] && [ ! -L "$t" ]; } || { pps_msg "output already exists: ${t#"$mnt"/}"; return 1; }
+  pps_rootsame || return 1
+  for t in "$final" "$PPS_RDIR/audit" "$PPS_RDIR/jumpbox-home"; do
+    { [ ! -e "$t" ] && [ ! -L "$t" ]; } || { pps_msg "output already exists: ${t##*/}"; return 1; }
   done
   # 4. image archive: private temp beside the target, verified, then published with an exact-target no-clobber hard link.
   #    GNU ln -T treats the destination as the file name itself, never as a directory to link into.
@@ -770,15 +788,17 @@ pps_run() {
   pps_tar_present "$final" || { pps_msg "installed archive does not match the trusted digest or identity"; return 1; }
   pps_dirsame "$images" || return 1   # success is not reported for a directory replaced meanwhile (rollback goes through the descriptor)
   # 5. private audit directory (mkdir fails if anything exists; created by this call, so owned)
-  mkdir -m 0700 -- "$mnt/audit" || { pps_msg "cannot create the audit directory"; return 1; }
-  PPS_AUDIT=$mnt/audit
+  pps_rootsame || return 1   # refuse before creating anything if the named root was redirected since validation
+  mkdir -m 0700 -- "$PPS_RDIR/audit" || { pps_msg "cannot create the audit directory"; return 1; }
+  PPS_AUDIT=$PPS_RDIR/audit
   exec {PPS_AFD}<"$PPS_AUDIT" || { PPS_AFD=""; pps_msg "cannot open the audit directory"; return 1; }
   PPS_ADIR=/proc/$$/fd/$PPS_AFD
   PPS_AID=$(stat -L -c '%d:%i' -- "$PPS_ADIR") || { PPS_AID=""; pps_msg "cannot establish the audit directory identity"; return 1; }
   { [ ! -L "$PPS_AUDIT" ] && [ "$(pps_id "$PPS_AUDIT")" = "$PPS_AID" ]; } || { pps_msg "audit directory was replaced during creation"; return 1; }
   # 6. fully allocated bounded home filesystem (same sequence as the legacy path: nodiscard, re-allocate, verify, then the size record)
-  mkdir -m 0700 -- "$mnt/jumpbox-home" || { pps_msg "cannot create the home directory"; return 1; }
-  PPS_HOME=$mnt/jumpbox-home
+  pps_rootsame || return 1
+  mkdir -m 0700 -- "$PPS_RDIR/jumpbox-home" || { pps_msg "cannot create the home directory"; return 1; }
+  PPS_HOME=$PPS_RDIR/jumpbox-home
   exec {PPS_HFD}<"$PPS_HOME" || { PPS_HFD=""; pps_msg "cannot open the home directory"; return 1; }
   PPS_HDIR=/proc/$$/fd/$PPS_HFD
   PPS_HID=$(stat -L -c '%d:%i' -- "$PPS_HDIR") || { PPS_HID=""; pps_msg "cannot establish the home directory identity"; return 1; }
@@ -801,6 +821,7 @@ pps_run() {
   # final handoff observation (after the last home sync, before ownership is discarded): the retained directory must still be the one
   # at its expected location. Observation only: it does not bind ancestors or exclude concurrent changes.
   pps_dirsame "$images" || return 1
+  pps_rootsame || return 1
   pps_final_owned || return 1
   return 0
 }
