@@ -5047,8 +5047,8 @@ class SharedAdmissionThroughHandoff(LibrarySupervisorHandoff):
             if isinstance(node, ast.ClassDef) or (isinstance(node, ast.FunctionDef) and not node.name.startswith("main")):
                 continue
             for sub in ast.walk(node):
-                self.assertFalse(isinstance(sub, ast.Name) and sub.id in guarded, (getattr(node, "name", "module level"), sub.id))
-                self.assertFalse(isinstance(sub, ast.Attribute) and sub.attr in guarded, (getattr(node, "name", "module level"), sub.attr))
+                self.assertFalse(isinstance(sub, ast.Name) and sub.id in guarded, (getattr(node, "name", "module level"), getattr(sub, "id", None)))
+                self.assertFalse(isinstance(sub, ast.Attribute) and sub.attr in guarded, (getattr(node, "name", "module level"), getattr(sub, "attr", None)))
         self.assertNotIn("TaskLifetimeTracker", src)
         adm = self.B.SharedAdmission(2)
         self.assertEqual(set(vars(adm)), {"capacity", "_tasks", "_busy"})
