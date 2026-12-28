@@ -554,11 +554,13 @@ pps_cleanup() {   # removes only entries this call created; reports (and fails) 
   # not ours (we hold no identity of the entry, only its path). No automatic or manual retry by saved pathname.
   local rc=0
   [ -z "$PPS_STOPPED" ] || { pps_msg "rollback already ended incomplete; later cleanup refused, no filesystem change" || :; return "$PPS_INCOMPLETE"; }
+  # temp and archive are two names of ONE inode held open in PPS_TFD: each is removed only while it still names that live inode
+  # (absent is fine; a replacement, even with identical bytes, is kept and the rollback ends incomplete).
   if [ -n "$PPS_TMP" ]; then
-    if rm -f -- "$PPS_TMP"; then PPS_TMP=""; else pps_msg "cannot remove owned entry ${PPS_TMP##*/}" || :; rc=1; fi
+    if pps_tar_ok "$PPS_TMP" 2 && rm -f -- "$PPS_TMP"; then PPS_TMP=""; else pps_msg "cannot remove owned entry ${PPS_TMP##*/}" || :; rc=1; fi
   fi
   if [ -n "$PPS_TAR" ]; then
-    if rm -f -- "$PPS_TAR"; then PPS_TAR=""; else pps_msg "cannot remove owned entry ${PPS_TAR##*/}" || :; rc=1; fi
+    if pps_tar_ok "$PPS_TAR" 2 && rm -f -- "$PPS_TAR"; then PPS_TAR=""; else pps_msg "cannot remove owned entry ${PPS_TAR##*/}" || :; rc=1; fi
   fi
   # audit / home: NON-RECURSIVE and limited to this call's known outputs. A directory is removed only while its pathname still names the
   # directory this call created (dev:ino retained from an open descriptor) and only after the known files inside it (home.img, size-bytes),
@@ -592,6 +594,19 @@ pps_file_ok() {   # DIRFD NAME FD : absent is fine; present must be the regular 
   { [ -n "$3" ] && [ -f "$f" ] && [ ! -L "$f" ]; } || return 1
   a=$(stat -L -c '%d:%i' -- "/proc/$$/fd/$3") && b=$(pps_id "$f") && [ -n "$a" ] && [ "$a" = "$b" ] && [ "$(stat -c %h -- "$f")" = 1 ]
 }
+# PPS_TFD is an OPEN descriptor of the archive inode (exclusively created as the temporary file, later also named by the published
+# archive). The live handle is compared with the directory entry; a saved pathname is never trusted by itself.
+PPS_TFD=""; PPS_DIG=""
+pps_tar_ok() {   # PATH MAXLINKS : absent is fine; present must be the regular non-symlink inode PPS_TFD holds with 1..MAXLINKS links
+  local a b h
+  { [ -e "$1" ] || [ -L "$1" ]; } || return 0
+  { [ -n "$PPS_TFD" ] && [ -f "$1" ] && [ ! -L "$1" ]; } || return 1
+  a=$(stat -L -c '%d:%i' -- "/proc/$$/fd/$PPS_TFD") && b=$(pps_id "$1") && h=$(stat -c %h -- "$1") && [ -n "$a" ] && [ "$a" = "$b" ] \
+    && [ "$h" -ge 1 ] && [ "$h" -le "$2" ]
+}
+pps_tar_present() {   # PATH : STRICT (success path): present, same live inode, exactly one link, trusted digest
+  [ -e "$1" ] && pps_tar_ok "$1" 1 && [ "$(sha256sum -- "$1" | cut -d' ' -f1)" = "$PPS_DIG" ]
+}
 pps_file_present() {   # DIRFD NAME FD : STRICT (success path only): must exist as the regular single-link inode the open descriptor holds
   local f=/proc/$$/fd/$1/$2 a b
   { [ -n "$1" ] && [ -n "$3" ] && [ -e "$f" ] && [ -f "$f" ] && [ ! -L "$f" ]; } || return 1
@@ -601,6 +616,7 @@ pps_file_present() {   # DIRFD NAME FD : STRICT (success path only): must exist 
 # retained live directories, and BOTH home files present with matching live identity. Absence is a refusal here (unlike rollback, where
 # absence is tolerated). A refusal returns non-zero; the caller's rollback then removes only what still matches (replacements stay).
 pps_final_owned() {
+  pps_tar_present "$PPS_TAR" || { pps_msg "installed archive missing, replaced, corrupted or multiply linked before completion"; return 1; }
   pps_own_dir "$PPS_AUDIT" "$PPS_AFD" "$PPS_AID" || { pps_msg "audit directory missing or replaced before completion"; return 1; }
   pps_own_dir "$PPS_HOME" "$PPS_HFD" "$PPS_HID" || { pps_msg "home directory missing or replaced before completion"; return 1; }
   pps_file_present "$PPS_HFD" home.img "$PPS_HIMG" || { pps_msg "home filesystem file missing or replaced before completion"; return 1; }
@@ -666,6 +682,7 @@ pps_child() {   # MNT DIR ROOT_MNT_ID MDEV [keep]
 # PPS_IID is its dev:ino. Identity not establishable => refuse. Caller (pps_run / the public wrapper) closes it with pps_close_ifd.
 PPS_IFD=""; PPS_IDIR=""; PPS_IID=""
 pps_close_ifd() {   # also closes the retained audit/home descriptors (every path ends here)
+  if [ -n "$PPS_TFD" ]; then exec {PPS_TFD}>&-; fi; PPS_TFD=""
   if [ -n "$PPS_IFD" ]; then exec {PPS_IFD}<&-; fi; PPS_IFD=""; PPS_IDIR=""; PPS_IID=""
   if [ -n "$PPS_AFD" ]; then exec {PPS_AFD}<&-; fi; PPS_AFD=""; PPS_ADIR=""
   if [ -n "$PPS_HFD" ]; then exec {PPS_HFD}<&-; fi; PPS_HFD=""; PPS_HDIR=""
@@ -733,16 +750,24 @@ pps_run() {
   # 4. image archive: private temp beside the target, verified, then published with an exact-target no-clobber hard link.
   #    GNU ln -T treats the destination as the file name itself, never as a directory to link into.
   pps_dirsame "$images" || return 1
-  PPS_TMP=$(mktemp "$PPS_IDIR/.hoss-jbimg.XXXXXX") || { PPS_TMP=""; pps_msg "cannot create a private temporary archive"; return 1; }
-  { cp -- "$arc" "$PPS_TMP" && chmod 0600 "$PPS_TMP" && sync; } || { pps_msg "cannot copy the archive"; return 1; }
+  # The temporary file is created exclusively in THIS shell (noclobber/O_EXCL) and its descriptor PPS_TFD is retained to the end of the
+  # call: it is the live identity of the archive inode through publication, the final gate and rollback (mktemp is not used: it would
+  # give a name, not a handle on the inode this call created).
+  PPS_DIG=$dig
+  t=$PPS_IDIR/.hoss-jbimg.$$.$RANDOM$RANDOM
+  pps_open_new PPS_TFD "$t" || { PPS_TFD=""; pps_msg "cannot create a private temporary archive"; return 1; }
+  PPS_TMP=$t
+  { cp -- "$arc" "/proc/$$/fd/$PPS_TFD" && chmod 0600 "/proc/$$/fd/$PPS_TFD" && sync; } || { pps_msg "cannot copy the archive"; return 1; }
+  pps_tar_ok "$PPS_TMP" 1 && [ -e "$PPS_TMP" ] || { pps_msg "temporary archive was replaced or removed"; return 1; }
   { cmp -s -- "$arc" "$PPS_TMP" && [ "$(sha256sum -- "$PPS_TMP" | cut -d' ' -f1)" = "$dig" ]; } \
     || { pps_msg "copied archive does not match the trusted digest"; return 1; }
   pps_dirsame "$images" || return 1   # never publish into a directory that is no longer the validated one
   ln -T -- "$PPS_TMP" "$final" || { pps_msg "cannot publish the archive (output appeared)"; return 1; }
   PPS_TAR=$final
-  rm -f -- "$PPS_TMP" || { pps_msg "cannot remove the temporary archive"; return 1; }
+  pps_tar_ok "$final" 2 && [ -e "$final" ] || { pps_msg "published archive is not the inode this call created"; return 1; }
+  pps_tar_ok "$PPS_TMP" 2 && rm -f -- "$PPS_TMP" || { pps_msg "cannot remove the temporary archive"; return 1; }
   PPS_TMP=""
-  [ "$(sha256sum -- "$final" | cut -d' ' -f1)" = "$dig" ] || { pps_msg "installed archive does not match the trusted digest"; return 1; }
+  pps_tar_present "$final" || { pps_msg "installed archive does not match the trusted digest or identity"; return 1; }
   pps_dirsame "$images" || return 1   # success is not reported for a directory replaced meanwhile (rollback goes through the descriptor)
   # 5. private audit directory (mkdir fails if anything exists; created by this call, so owned)
   mkdir -m 0700 -- "$mnt/audit" || { pps_msg "cannot create the audit directory"; return 1; }

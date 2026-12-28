@@ -469,6 +469,52 @@ class MountedState(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(h, "home.img")))
         self.assertFalse(os.path.exists(a))
 
+    # --- installed archive ownership: retained live identity through publication, final gate and rollback ----------------------------
+    def tarpath(self):
+        return os.path.join(self.mnt, "k3s/agent/images/hoss-jumpbox-image.tar")
+
+    def test_final_sync_success_with_missing_archive_is_refused_cleanly(self):
+        r = self.final_sync_mutation(f'rm -f "{self.tarpath()}"', twice=False)
+        self.assert_clean_refusal(r, "installed archive missing, replaced, corrupted or multiply linked before completion")
+
+    def test_final_sync_success_with_in_place_corrupted_archive_is_refused_and_our_inode_removed(self):
+        r = self.final_sync_mutation(f'echo corrupt >> "{self.tarpath()}"', twice=False)
+        self.assert_clean_refusal(r, "installed archive missing, replaced, corrupted or multiply linked before completion")
+
+    def test_final_sync_success_with_extra_hard_link_is_refused(self):
+        extra = os.path.join(self.mnt, "k3s/agent/images/foreign-link")
+        r = self.final_sync_mutation(f'ln "{self.tarpath()}" "{extra}"', twice=False)
+        self.assertEqual(self.lineval(r.stdout, "first"), "1", r.stdout + r.stderr)
+        self.assertIn("installed archive missing, replaced, corrupted or multiply linked", r.stderr)
+        self.assertTrue(os.path.exists(extra))                                   # the foreign name is never removed
+
+    def replacement_case(self, content):
+        tar = self.tarpath()
+        r = self.final_sync_mutation(f'rm -f "{tar}" && cat "{self.arc}" > "{tar}"' if content == "same" else f'rm -f "{tar}" && echo other > "{tar}"')
+        self.assert_terminal_and_unchanged(r)
+        self.assertIn("installed archive missing, replaced, corrupted or multiply linked", r.stderr)
+        self.assertTrue(os.path.exists(tar))                                      # the replacement is kept, never removed by name
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "jumpbox-home")))
+        return open(tar, "rb").read()
+
+    def test_final_sync_success_with_replaced_archive_different_bytes_keeps_the_replacement(self):
+        self.assertEqual(self.replacement_case("other"), b"other\n")
+
+    def test_final_sync_success_with_replaced_archive_same_bytes_keeps_the_replacement(self):
+        self.assertEqual(self.replacement_case("same"), open(self.arc, "rb").read())
+
+    def test_archive_replaced_during_forced_failure_is_kept_and_rollback_is_terminal(self):
+        tar = self.tarpath()
+        self.shim("mkfs.ext4", f'#!/bin/bash\nrm -f "{tar}" && cat "{self.arc}" > "{tar}"; exit 1\n')   # after publication, before rollback
+        r = self.run_script('n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
+                            'n2=$(ls /proc/$$/fd | wc -l)\necho "rc=$rc"; echo "fds=$n1/$n2"\n')
+        self.assertEqual(self.lineval(r.stdout, "rc"), "75", r.stdout + r.stderr)
+        n1, n2 = self.lineval(r.stdout, "fds").split("/")
+        self.assertEqual(n1, n2)                                                  # descriptors closed, including the archive handle
+        self.assertEqual(open(tar, "rb").read(), open(self.arc, "rb").read())     # replacement untouched although its bytes are trusted
+        self.assertEqual(os.listdir(os.path.join(self.mnt, "k3s/agent/images")), ["hoss-jumpbox-image.tar"])
+
     def test_final_gate_runs_after_the_last_sync_and_before_success(self):
         body = open(INSTALLER).read()
         body = body[body.index("pps_run() {"):body.index("prepare_mounted_state_for_rehearsal() {")]
