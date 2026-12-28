@@ -4332,8 +4332,10 @@ class LifetimeSetRecovery(unittest.TestCase):
         cls = [n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "LifetimeSet"]
         self.assertEqual(len(cls), 1)
         seg = ast.get_source_segment(src, cls[0])
-        for forbidden in ("AF_INET", "socket.socket(", "os.fork", "waitpid", "waitid", "os.kill", "killpg", "Popen", "os.environ"):
+        for forbidden in ("AF_INET", "socket.socket(", "os.fork", "os.kill", "killpg", "Popen", "os.environ"):
             self.assertNotIn(forbidden, seg, forbidden)
+        # wait/collection surface: precise AST audit (docstrings and comments are irrelevant), source is parsed only, never executed
+        self.assertEqual(self.wait_audit(src), [])
         self.assertNotIn("LifetimeSet(", src)                        # nothing in the module constructs it
         for rel in ("hoss_front_entry.py", "Containerfile.front", "entrypoint.sh", "hoss_front_stage.py", "sshd_config.front"):
             with open(os.path.join(JB, "image", rel)) as fh:
@@ -4341,6 +4343,93 @@ class LifetimeSetRecovery(unittest.TestCase):
         self.assertEqual((E.PILOT_OUTER, E.PILOT_INNER, E.PILOT_PORT, E.PILOT_MAX_RENEWALS, E.PILOT_RENEW_WINDOW), (1, 1, 2200, 16, 60.0))
         mf = src[src.index("def main_front("):src.index("def main(argv=None)")]
         self.assertNotIn("LifetimeSet", mf)
+
+    @staticmethod
+    def wait_audit(src):
+        """Findings (empty = compliant) for the wait surface of LifetimeSet, from the AST of `src` only."""
+        import ast
+        tree = ast.parse(src)
+        cls = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LifetimeSet"]
+        if len(cls) != 1:
+            return ["LifetimeSet class not found exactly once"]
+        out = []
+        dump = lambda s: ast.dump(ast.parse(s, mode="eval").body)
+        peek_args = [dump("os.P_ALL"), dump("0"), dump("os.WEXITED | os.WNOHANG | os.WNOWAIT")]
+        is_os_wait = lambda n: (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "os"
+                                and n.attr.startswith("wait"))
+        counts = {"_waitid": 0, "_waitpid": 0}
+        for fn in [n for n in cls[0].body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+            for n in ast.walk(fn):
+                if is_os_wait(n):
+                    # only the reviewed injected bindings in __init__ may even mention an os wait function
+                    if fn.name != "__init__":
+                        out.append(f"{fn.name}: os.{n.attr} referenced outside __init__")
+                if isinstance(n, ast.Call):
+                    if is_os_wait(n.func):
+                        out.append(f"{fn.name}: direct os.{n.func.attr} call")
+                    f = n.func
+                    if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "self" and f.attr in counts:
+                        counts[f.attr] += 1
+                        if fn.name != "_collect_orphans":
+                            out.append(f"{fn.name}: self.{f.attr} called outside _collect_orphans")
+                        elif f.attr == "_waitid":
+                            if n.keywords or [ast.dump(a) for a in n.args] != peek_args:
+                                out.append("_collect_orphans: waitid is not the non-consuming nonblocking peek")
+                        else:
+                            ok = (not n.keywords and len(n.args) == 2 and isinstance(n.args[0], ast.Name) and n.args[0].id == "pid"
+                                  and ast.dump(n.args[1]) == dump("os.WNOHANG"))
+                            if not ok:
+                                out.append("_collect_orphans: waitpid is not exact peeked pid with WNOHANG")
+        if counts != {"_waitid": 1, "_waitpid": 1}:
+            out.append(f"expected exactly one peek and one consume, found {counts}")
+        init = [n for n in cls[0].body if isinstance(n, ast.FunctionDef) and n.name == "__init__"]
+        if len(init) != 1:
+            return out + ["__init__ not found exactly once"]
+        mentions = [n for n in ast.walk(init[0]) if is_os_wait(n)]
+        want = [dump("os.waitid"), dump("os.waitpid")]
+        if sorted(ast.dump(n) for n in mentions) != sorted(want):
+            out.append("__init__ os wait references differ from the reviewed injected bindings")
+        binds = [n for n in ast.walk(init[0]) if isinstance(n, ast.Assign) and any(is_os_wait(m) for m in ast.walk(n.value))]
+        exp = ast.dump(ast.parse("self._waitid, self._waitpid, self._reaper = os.waitid, os.waitpid, _is_child_reaper").body[0].value)
+        if len(binds) != 1 or ast.dump(binds[0].value) != exp:
+            out.append("__init__ binding of the injected wait functions changed")
+        a = init[0].args
+        names = [x.arg for x in a.args]
+        if "collect_orphans" not in names or ast.dump(a.defaults[names.index("collect_orphans") - (len(names) - len(a.defaults))]) != dump("False"):
+            out.append("collect_orphans is not off by default")
+        return out
+
+    def test_wait_audit_rejects_mutations_without_executing_them(self):
+        with open(SRC) as fh:
+            src = fh.read()
+        peek = "self._waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)"
+        cons = "self._waitpid(pid, os.WNOHANG)"
+        self.assertIn(peek, src)
+        self.assertIn(cons, src)
+        self.assertEqual(self.wait_audit(src), [])
+        mutations = {
+            "wildcard consume": src.replace(cons, "self._waitpid(-1, os.WNOHANG)", 1),
+            "wildcard consume via non-pid name": src.replace(cons, "self._waitpid(rpid, os.WNOHANG)", 1),
+            "blocking consume": src.replace(cons, "self._waitpid(pid, 0)", 1),
+            "consuming peek": src.replace(peek, "self._waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG)", 1),
+            "blocking peek": src.replace(peek, "self._waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)", 1),
+            "keyword consume": src.replace(cons, "self._waitpid(pid, options=os.WNOHANG)", 1),
+            "direct os wait in collector": src.replace(cons, "os.waitpid(pid, os.WNOHANG)", 1),
+            "collection on by default": src.replace("collect_orphans=False):", "collect_orphans=True):", 1),
+            "extra injected binding": src.replace("os.waitid, os.waitpid, _is_child_reaper", "os.waitid, os.wait, _is_child_reaper", 1),
+        }
+        for label, mutated in mutations.items():
+            with self.subTest(label):
+                self.assertNotEqual(mutated, src)
+                self.assertTrue(self.wait_audit(mutated), label)
+        # a wait introduced in another LifetimeSet method (inserted before shutdown's collector call) is flagged
+        anchor = "            self._collect_orphans(end=end)"
+        self.assertIn(anchor, src)
+        for label, extra in (("os wait elsewhere", "os.waitpid(-1, 0)"), ("peek elsewhere", "self._waitid(os.P_ALL, 0, os.WEXITED)"),
+                             ("consume elsewhere", "self._waitpid(-1, 0)")):
+            with self.subTest(label):
+                m = src.replace(anchor, "            " + extra + "\n" + anchor, 1)
+                self.assertTrue(self.wait_audit(m), label)
 
     # ---- non-idle construction and no renewal after stop ----------------------------------------------------------------------------
     def test_construction_refuses_non_idle_brokers(self):

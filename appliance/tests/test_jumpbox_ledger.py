@@ -2911,7 +2911,7 @@ class DeliveredGate(unittest.TestCase):
     def setUp(self):
         Rotation.setUp(self)
 
-    # Ordinary (unslowed) setup, publication and recovery invocations get a wider validation budget than the 2 s Producer default, which
+    # Ordinary (unslowed) setup, publication and recovery invocations get a wider validation budget than the 5 s Producer default, which
     # reduces timing sensitivity under runner load (it is not a guarantee). Production timeouts are untouched. Any explicit
     # HOSS_TOPO_VALIDATE_WAIT is passed through verbatim by setdefault: this includes the invalid "0" (a single attempt), the one-second
     # probes and W=8.
