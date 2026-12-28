@@ -174,14 +174,14 @@ say() { emit 'HOSS-RH[%s]: NOTE %s\n' "$N" "$*"; }
 ok() { emit 'HOSS-RH[%s]: STEP %s OK\n' "$N" "$1"; RH_LAST=$1; RH_DONE=$((RH_DONE+1)); }
 # NEVER removes $WORK recursively: the state filesystem is mounted below it.
 fail() { emit 'HOSS-RH[%s]: FAIL %s\n' "$N" "$*"; exit 1; }
-# Mount state of PATH: 0 = mounted, 1 = not mounted (including absent), 2 = uncertain (inspection itself failed). An uncertain
-# mount is never acted on.
+# Mount state of PATH: 0 = mounted, 1 = not mounted (confirmed unmounted or absent), 2 = uncertain (inspection itself failed). An
+# uncertain mount is never acted on. util-linux mountpoint(1): 0 = is a mountpoint, 32 = is not a mountpoint, 1 = inspection failure.
 rh_mnt_state() {
   local rc=0
   mountpoint -q "$1" 2>/dev/null || rc=$?
   [ "$rc" -ne 0 ] || return 0
   if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 1; fi
-  [ "$rc" -eq 1 ] && return 1
+  [ "$rc" -eq 32 ] && return 1
   return 2
 }
 # Every failure is recorded in CLEAN_BAD and in the return status; each step stays independent so the remaining cleanup still runs.

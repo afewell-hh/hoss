@@ -1469,9 +1469,9 @@ class OwnedCleanupEligibility(unittest.TestCase):
         pre = ("set -euo pipefail\nN=%s\nCLEAN_BAD=0\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n" % (
             NONCE, pick(r"^RH_STEPS=.*$"), pick(r"^RH_DONE=0; RH_LAST=none$"), pick(r"^OWN_WORK=0; OWN_MEDIA=0$"),
             pick(r"^emit\(\).*$"), pick(r"^say\(\).*$"), pick(r"^ok\(\).*$"), pick(r"^fail\(\).*$"))
-            + "WORK=%s; MEDIA=%s; STAGE=$WORK/stage\n" % (work, media) + fn_text(s, "rh_cleanup") + fn_text(s, "rh_exit")
+            + "WORK=%s; MEDIA=%s; STAGE=$WORK/stage\n" % (work, media) + fn_text(s, "rh_mnt_state") + fn_text(s, "rh_cleanup") + fn_text(s, "rh_exit")
             + "MOUNTED=' %s '\n" % " ".join(m.replace("@W", work).replace("@M", media) for m in mounted)
-            + 'mountpoint() { case "$MOUNTED" in *" $2 "*) return 0;; esac; return 1; }\n'
+            + 'mountpoint() { case "$MOUNTED" in *" $2 "*) return 0;; esac; return 32; }\n'
             + 'umount() { echo "umount $*" >>%s; MOUNTED=${MOUNTED/ $1 / }; return 0; }\n' % ops
             + 'rm() { echo "rm $*" >>%s; }\nrmdir() { echo "rmdir $*" >>%s; }\n' % (ops, ops)
             + 'sync() { echo sync >>%s; }\npoweroff() { echo "poweroff $*" >>%s; }\n' % (ops, ops)
@@ -1587,7 +1587,7 @@ class OwnedCleanupEligibility(unittest.TestCase):
         for label, target in (("state", "@W/state"), ("media", "@M")):
             with self.subTest(label), tempfile.TemporaryDirectory() as t:
                 path = target.replace("@W", os.path.join(t, "work")).replace("@M", os.path.join(t, "media"))
-                shim = ('mountpoint() { [ "$2" = "%s" ] && return 32; case "$MOUNTED" in *" $2 "*) return 0;; esac; return 1; }\n'
+                shim = ('mountpoint() { [ "$2" = "%s" ] && return 1; case "$MOUNTED" in *" $2 "*) return 0;; esac; return 32; }\n'
                         'mkdir -p "%s"' % (path, path))
                 r, ops = self.failing(t, shim)
                 self.assertEqual(r.returncode, 1, r.stdout)
@@ -1597,6 +1597,21 @@ class OwnedCleanupEligibility(unittest.TestCase):
                 self.assertFalse([o for o in ops if o.startswith("umount") and path in o])      # uncertain mount untouched
                 self.assertFalse([o for o in ops if o.startswith("rmdir") and path in o])
                 self.assertIn("poweroff -f", ops)
+
+    @unittest.skipUnless(shutil.which("mountpoint"), "util-linux mountpoint required")
+    def test_real_mountpoint_status_codes_on_existing_unmounted_and_mounted_root(self):
+        # read-only: the real util-linux mountpoint on an ordinary existing directory (32 = not a mountpoint) and on "/" (mounted)
+        s = script(with_slices=False)
+        with tempfile.TemporaryDirectory() as t:
+            def state(p):
+                r = bash(fn_text(s, "rh_mnt_state") + '\nst=0; rh_mnt_state "%s" || st=$?\necho "st=$st"\n' % p, timeout=30)
+                return r.stdout.strip().splitlines()[-1]
+            self.assertEqual(state(t), "st=1")                          # existing, confirmed unmounted
+            self.assertEqual(state(os.path.join(t, "absent")), "st=1")  # absent is safe
+            self.assertEqual(state("/"), "st=0")                        # mounted
+            # an inspection failure (rc 1) on an existing path is uncertain, never unmounted
+            r = bash('mountpoint() { return 1; }\n' + fn_text(s, "rh_mnt_state") + '\nst=0; rh_mnt_state "%s" || st=$?\necho "st=$st"\n' % t, timeout=30)
+            self.assertEqual(r.stdout.strip().splitlines()[-1], "st=2")
 
     def test_unmount_failure_leaves_mount_and_directory_alone_and_original_failure_status_survives(self):
         with tempfile.TemporaryDirectory() as t:
