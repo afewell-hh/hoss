@@ -197,10 +197,39 @@ rh_exit() {
 trap rh_exit EXIT
 
 for t in jq tar find stat mktemp mv cp sgdisk mkfs.ext4 blkid lsblk blockdev wipefs flock udevadm mount umount partprobe fallocate sha256sum cmp \
-         sync mountpoint findmnt df du awk basename dirname head tail cut tr sort readlink wc flatcar-install; do
+         sync mountpoint findmnt df du awk basename dirname head tail cut tr sort readlink wc unshare flatcar-install; do
   command -v "$t" >/dev/null 2>&1 || fail "required tool missing: $t"
 done
 ok TOOLS
+
+# ---- mount-namespace guard: runs BEFORE the trust gate, any media mount or any disk write. The unit starts this script under
+# `unshare --mount --propagation unchanged`, so propagation is still whatever was inherited until THIS guard proves separation and then
+# makes propagation private in this namespace only. Missing, ambiguous, same-namespace or shared evidence refuses; nothing is written.
+RH_PROC=/proc
+rh_mountinfo_private() {   # MOUNTINFO_FILE: 0 = nonempty, has the root mount, and no mount carries propagation fields
+  local f=$1
+  { [ -f "$f" ] && [ -r "$f" ] && [ -s "$f" ]; } || return 2
+  awk 'BEGIN{root=0; bad=0}
+       { dash=0; for (i=7;i<=NF;i++) if ($i=="-") { dash=i; break }
+         if (dash==0 || NF<10) { bad=1; next }
+         if ($5=="/") root=1
+         if (dash>7) bad=1 }
+       END{ if (!root) exit 2; if (bad) exit 1; exit 0 }' "$f"
+}
+rh_ns_guard() {
+  local self pid1 rc
+  self=$(readlink "$RH_PROC/self/ns/mnt" 2>/dev/null) || fail "mount namespace of this process is not readable"
+  pid1=$(readlink "$RH_PROC/1/ns/mnt" 2>/dev/null) || fail "mount namespace of PID 1 is not readable"
+  [[ $self =~ ^mnt:\[[0-9]+\]$ ]] || fail "mount namespace evidence for this process is malformed"
+  [[ $pid1 =~ ^mnt:\[[0-9]+\]$ ]] || fail "mount namespace evidence for PID 1 is malformed"
+  [ "$self" != "$pid1" ] || fail "running in the mount namespace of PID 1 (live isolation missing); refusing before any change"
+  mount --make-rprivate / || fail "cannot make mount propagation private in the isolated namespace"
+  rc=0; rh_mountinfo_private "$RH_PROC/self/mountinfo" || rc=$?
+  [ "$rc" -ne 2 ] || fail "mount propagation evidence unavailable or has no root mount"
+  [ "$rc" -eq 0 ] || fail "mount propagation is not private after isolation"
+}
+rh_ns_guard   # gate-ns
+say "mount namespace isolated from PID 1 and propagation private"
 
 # ---- trust gate: ONLY the internal per-identity/v1 OEM trust; the legacy boolean, mixed or unknown layouts and any other shape refuse ----
 rh_trust_gate() {   # TRUST_FILE
@@ -369,7 +398,7 @@ Wants=systemd-udev-settle.service
 
 [Service]
 Type=oneshot
-ExecStart=/opt/hoss/rehearsal-guest.sh
+ExecStart=/usr/bin/unshare --mount --propagation unchanged -- /opt/hoss/rehearsal-guest.sh
 TimeoutStartSec=0
 
 [Install]

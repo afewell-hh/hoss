@@ -375,6 +375,140 @@ sgdisk() {{ echo sgdisk >>"$LOGW"; }}; mkfs.ext4() {{ echo mkfs >>"$LOGW"; }}; f
         self.assertNotIn("GATE_OK", r.stdout)
 
 
+class MountNamespaceGuard(unittest.TestCase):
+    """The REAL generated rh_ns_guard/rh_mountinfo_private against a fake /proc; `mount` is a recording shim. Not live proof."""
+    ROOT_PRIVATE = "26 1 8:1 / / rw,relatime - ext4 /dev/vda1 rw\n27 26 0:5 / /run rw - tmpfs tmpfs rw\n"
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossrh-ns-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        s = script()
+        self.s = s
+        self.fnt = fn_text(s, "rh_mountinfo_private") + fn_text(s, "rh_ns_guard")
+
+    def proc(self, self_ns="mnt:[4026531841]", pid1_ns="mnt:[4026531840]", mountinfo=ROOT_PRIVATE):
+        p = os.path.join(self.t, "proc")
+        shutil.rmtree(p, ignore_errors=True)
+        for d in ("self/ns", "1/ns"):
+            os.makedirs(os.path.join(p, d))
+        for d, v in (("self", self_ns), ("1", pid1_ns)):
+            if v is not None:
+                os.symlink(v, os.path.join(p, d, "ns", "mnt"))
+        if mountinfo is not None:
+            open(os.path.join(p, "self", "mountinfo"), "w").write(mountinfo)
+        return p
+
+    def run_guard(self, p, mount_rc=0, after_mount=None):
+        log = os.path.join(self.t, "calls")
+        if os.path.exists(log):
+            os.unlink(log)
+        hook = f'cat >"$RH_PROC/self/mountinfo" <<"EOF"\n{after_mount}EOF\n' if after_mount is not None else ":"
+        pre = f'''set -euo pipefail
+RH_PROC={p}; LOG={log}
+fail() {{ echo "FAIL $*"; echo fail >>"$LOG"; exit 1; }}
+mount() {{ echo "mount $*" >>"$LOG"; {hook}; return {mount_rc}; }}
+'''
+        r = bash(pre + self.fnt + 'rh_ns_guard\necho "GUARD_OK"\n')
+        calls = open(log).read().split("\n") if os.path.exists(log) else []
+        return r, [c for c in calls if c]
+
+    def test_valid_isolation_passes_after_one_private_remount(self):
+        r, calls = self.run_guard(self.proc())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("GUARD_OK", r.stdout)
+        self.assertEqual(calls, ["mount --make-rprivate /"])
+
+    def test_same_namespace_refused_before_any_propagation_change(self):
+        r, calls = self.run_guard(self.proc(self_ns="mnt:[4026531840]"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("mount namespace of PID 1", r.stdout)
+        self.assertNotIn("GUARD_OK", r.stdout)
+        self.assertEqual(calls, ["fail"])           # mount was never invoked
+
+    def test_missing_or_ambiguous_namespace_evidence_refused_without_mount(self):
+        for label, kw in (("self missing", dict(self_ns=None)), ("pid1 missing", dict(pid1_ns=None)), ("self malformed", dict(self_ns="garbage")),
+                          ("pid1 malformed", dict(pid1_ns="mnt:[]")), ("self empty id", dict(self_ns="mnt:[x1]")),
+                          ("net namespace form", dict(pid1_ns="net:[4026531840]"))):
+            with self.subTest(label):
+                r, calls = self.run_guard(self.proc(**kw))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertNotIn("GUARD_OK", r.stdout)
+                self.assertEqual(calls, ["fail"])
+
+    def test_unavailable_mountinfo_refused_after_remount_attempt_only(self):
+        for label, mi in (("absent", None), ("empty", ""), ("no root mount", "27 26 0:5 / /run rw - tmpfs tmpfs rw\n"),
+                          ("garbled", "garbage\n")):
+            with self.subTest(label):
+                r, calls = self.run_guard(self.proc(mountinfo=mi))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertNotIn("GUARD_OK", r.stdout)
+                self.assertEqual(calls[-1], "fail")
+
+    def test_shared_or_master_propagation_refused(self):
+        for label, mi in (("shared root", "26 1 8:1 / / rw shared:1 - ext4 /dev/vda1 rw\n"),
+                          ("shared child", self.ROOT_PRIVATE + "28 26 0:6 / /sys rw shared:7 - sysfs sysfs rw\n"),
+                          ("slave", "26 1 8:1 / / rw master:3 - ext4 /dev/vda1 rw\n"),
+                          ("unbindable", "26 1 8:1 / / rw unbindable - ext4 /dev/vda1 rw\n")):
+            with self.subTest(label):
+                r, calls = self.run_guard(self.proc(mountinfo=mi))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn("not private", r.stdout)
+                self.assertNotIn("GUARD_OK", r.stdout)
+
+    def test_private_verified_after_the_remount_not_before(self):
+        # initially shared evidence; the remount shim makes it private: only the POST-remount evidence counts
+        r, calls = self.run_guard(self.proc(mountinfo="26 1 8:1 / / rw shared:1 - ext4 /dev/vda1 rw\n"), after_mount=self.ROOT_PRIVATE)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # and a remount that leaves it shared still refuses
+        r, _ = self.run_guard(self.proc(mountinfo="26 1 8:1 / / rw shared:1 - ext4 /dev/vda1 rw\n"))
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_failed_remount_refused(self):
+        r, calls = self.run_guard(self.proc(), mount_rc=1)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot make mount propagation private", r.stdout)
+        self.assertNotIn("GUARD_OK", r.stdout)
+
+    def test_guard_precedes_every_gate_mount_and_write_in_the_generated_script(self):
+        s = self.s
+        call = s.index("\nrh_ns_guard   # gate-ns\n")
+        for later in ("\nrh_trust_gate \"$TRUST\"", "\nrh_target_gate # gate-1", "mount -o ro \"$MEDIADEV\"", "\nmkdir -m 0700 \"$WORK\"",
+                      "\nrh_target_gate # gate-2"):
+            self.assertLess(call, s.index(later), later)
+        self.assertGreater(call, s.index("\nok TOOLS\n"))
+        self.assertIn("unshare", s[:s.index("ok TOOLS")])
+        s_nosl = script(with_slices=False)
+        self.assertLess(s_nosl.index("\nrh_ns_guard   # gate-ns\n"), s_nosl.index("mount -o ro"))
+
+    def test_guard_adds_no_step_marker_so_success_stays_tied_to_existing_evidence(self):
+        self.assertEqual(R.STEPS.count("MOUNT_NS"), 0)
+        self.assertNotIn("STEP MOUNT", self.s.split("rh_ns_guard   # gate-ns")[1].split("# ---- trust gate")[0])
+        ok_text = "".join(f"HOSS-RH[{NONCE}]: {x}\n" for x in R.EXPECTED)
+        self.assertTrue(R.evaluate_serial(ok_text, NONCE)[0])
+        # the guard's NOTE line is ignored by the evaluator, so it can neither create nor replace success evidence
+        note = f"HOSS-RH[{NONCE}]: NOTE mount namespace isolated from PID 1 and propagation private\n"
+        self.assertTrue(R.evaluate_serial(note + ok_text, NONCE)[0])
+        self.assertFalse(R.evaluate_serial(note, NONCE)[0])
+
+    def test_generated_unit_isolates_the_whole_oneshot(self):
+        u = R.UNIT
+        lines = [l for l in u.splitlines() if l.startswith("ExecStart=")]
+        self.assertEqual(lines, ["ExecStart=/usr/bin/unshare --mount --propagation unchanged -- /opt/hoss/rehearsal-guest.sh"])
+        self.assertIn("Type=oneshot", u)
+        self.assertNotIn("--propagation private", u)     # propagation is changed only by the verified guard, never blindly by the wrapper
+        self.assertNotIn("PrivateMounts", u)
+        ign = json.loads(R.build_ignition(script(), b"{}", b"seed", live(R.make_trust({n: "0" * 64 for n, _ in R.ARTIFACTS}))))
+        unit = [x for x in ign["systemd"]["units"] if x["name"] == "hoss-installed-rehearsal.service"][0]["contents"]
+        self.assertEqual(unit, u)
+
+    def test_generated_script_still_passes_bash_syntax(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".sh") as f:
+            f.write(self.s)
+            f.flush()
+            r = subprocess.run(["bash", "-n", f.name], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
 class Platform(unittest.TestCase):
     def test_gnu_stat_available_on_linux(self):
         # the production composition uses GNU `stat -c` unchanged; on Linux the real composition tests below must RUN, never skip
