@@ -174,18 +174,51 @@ say() { emit 'HOSS-RH[%s]: NOTE %s\n' "$N" "$*"; }
 ok() { emit 'HOSS-RH[%s]: STEP %s OK\n' "$N" "$1"; RH_LAST=$1; RH_DONE=$((RH_DONE+1)); }
 # NEVER removes $WORK recursively: the state filesystem is mounted below it.
 fail() { emit 'HOSS-RH[%s]: FAIL %s\n' "$N" "$*"; exit 1; }
+# Mount state of PATH: 0 = mounted, 1 = not mounted (including absent), 2 = uncertain (inspection itself failed). An uncertain
+# mount is never acted on.
+rh_mnt_state() {
+  local rc=0
+  mountpoint -q "$1" 2>/dev/null || rc=$?
+  [ "$rc" -ne 0 ] || return 0
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 1; fi
+  [ "$rc" -eq 1 ] && return 1
+  return 2
+}
+# Every failure is recorded in CLEAN_BAD and in the return status; each step stays independent so the remaining cleanup still runs.
 rh_cleanup() {
+  local rc=0 st
   # WORK was created by this run (exclusive mkdir), so anything mounted below it, and the files named here, are this run's own.
   if [ "$OWN_WORK" = 1 ]; then
-    if mountpoint -q "$WORK/state" 2>/dev/null; then sync; umount "$WORK/state" || { CLEAN_BAD=1; say "state unmount failed"; }; fi
+    st=0; rh_mnt_state "$WORK/state" || st=$?
+    case $st in
+      0) sync || { rc=1; say "state sync failed"; }
+         if umount "$WORK/state"; then
+           st=0; rh_mnt_state "$WORK/state" || st=$?
+           [ "$st" -eq 1 ] || { rc=1; say "state still mounted or uncertain after unmount"; }
+         else rc=1; say "state unmount failed"; fi ;;
+      1) ;;
+      *) rc=1; say "state mount status uncertain; left untouched" ;;
+    esac
     rm -rf -- "$STAGE" "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/config.ign.new" "$WORK/state-mount.sh" "$WORK/scrub.sh" \
-      "$WORK/pi-layout" "$WORK/pi-fragment.json" "$WORK/pi-home.sh"
+      "$WORK/pi-layout" "$WORK/pi-fragment.json" "$WORK/pi-home.sh" || { rc=1; say "work file removal failed"; }
   fi
   # MEDIA is released only if this run created the directory itself; a still-mounted media is never left behind or removed unowned.
   if [ "$OWN_MEDIA" = 1 ]; then
-    if mountpoint -q "$MEDIA" 2>/dev/null; then umount "$MEDIA" || CLEAN_BAD=1; fi
-    mountpoint -q "$MEDIA" 2>/dev/null || rmdir -- "$MEDIA" 2>/dev/null || :
+    st=0; rh_mnt_state "$MEDIA" || st=$?
+    case $st in
+      0) if umount "$MEDIA"; then
+           st=0; rh_mnt_state "$MEDIA" || st=$?
+           [ "$st" -eq 1 ] || { rc=1; say "media still mounted or uncertain after unmount"; }
+         else rc=1; st=2; say "media unmount failed"; fi ;;
+      1) ;;
+      *) rc=1; say "media mount status uncertain; left untouched" ;;
+    esac
+    if [ "$st" -eq 1 ] && { [ -e "$MEDIA" ] || [ -L "$MEDIA" ]; }; then
+      rmdir -- "$MEDIA" || { rc=1; say "media directory removal failed"; }
+    fi
   fi
+  [ "$rc" -eq 0 ] || CLEAN_BAD=1
+  return "$rc"
 }
 # EXIT handler: a function (not an inline trap string) so the status variable is a plain local; `$?` is read first, before anything else runs.
 rh_exit() {
@@ -216,15 +249,18 @@ ok TOOLS
 # `unshare --mount --propagation unchanged`, so propagation is still whatever was inherited until THIS guard proves separation and then
 # makes propagation private in this namespace only. Missing, ambiguous, same-namespace or shared evidence refuses; nothing is written.
 RH_PROC=/proc
-rh_mountinfo_private() {   # MOUNTINFO_FILE: 0 = nonempty, has the root mount, and no mount carries propagation fields
-  local f=$1
-  { [ -f "$f" ] && [ -r "$f" ] && [ -s "$f" ]; } || return 2
-  awk 'BEGIN{root=0; bad=0}
+rh_mountinfo_private() {   # MOUNTINFO_FILE: 0 = records read, root mount present, no mount carries propagation fields; 1 = shared/malformed; 2 = unavailable
+  local f=$1 c
+  # /proc files report size 0, so the CONTENT is read and judged, never the reported size; any read failure is unavailable evidence.
+  { [ -f "$f" ] && [ -r "$f" ]; } || return 2
+  c=$(<"$f") 2>/dev/null || return 2
+  [ -n "$c" ] || return 2
+  printf '%s\n' "$c" | awk 'BEGIN{root=0; bad=0}
        { dash=0; for (i=7;i<=NF;i++) if ($i=="-") { dash=i; break }
          if (dash==0 || NF<10) { bad=1; next }
          if ($5=="/") root=1
          if (dash>7) bad=1 }
-       END{ if (!root) exit 2; if (bad) exit 1; exit 0 }' "$f"
+       END{ if (bad) exit 1; if (!root) exit 2; exit 0 }'
 }
 rh_ns_guard() {
   local self pid1 rc

@@ -402,11 +402,19 @@ class MountNamespaceGuard(unittest.TestCase):
         log = os.path.join(self.t, "calls")
         if os.path.exists(log):
             os.unlink(log)
-        hook = f'cat >"$RH_PROC/self/mountinfo" <<"EOF"\n{after_mount}EOF\n' if after_mount is not None else ":"
+        # the replacement mountinfo is written by a Python-side file copy, so no heredoc is embedded in the shim
+        repl = os.path.join(self.t, "mountinfo.after")
+        if after_mount is not None:
+            open(repl, "w").write(after_mount)
+        hook = 'cat "%s" >"$RH_PROC/self/mountinfo"' % repl if after_mount is not None else ":"
         pre = f'''set -euo pipefail
 RH_PROC={p}; LOG={log}
 fail() {{ echo "FAIL $*"; echo fail >>"$LOG"; exit 1; }}
-mount() {{ echo "mount $*" >>"$LOG"; {hook}; return {mount_rc}; }}
+mount() {{
+  echo "mount $*" >>"$LOG"
+  {hook}
+  return {mount_rc}
+}}
 '''
         r = bash(pre + self.fnt + 'rh_ns_guard\necho "GUARD_OK"\n')
         calls = open(log).read().split("\n") if os.path.exists(log) else []
@@ -443,6 +451,39 @@ mount() {{ echo "mount $*" >>"$LOG"; {hook}; return {mount_rc}; }}
                 self.assertNotEqual(r.returncode, 0, r.stdout)
                 self.assertNotIn("GUARD_OK", r.stdout)
                 self.assertEqual(calls[-1], "fail")
+
+    def test_directory_or_unreadable_mountinfo_is_unavailable(self):
+        p = self.proc()
+        mi = os.path.join(p, "self", "mountinfo")
+        os.unlink(mi)
+        os.mkdir(mi)                                  # not a regular file: read evidence unavailable
+        r, calls = self.run_guard(p)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unavailable", r.stdout)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.path.exists("/proc/self/mountinfo"), "Linux /proc required")
+    def test_actual_parser_on_real_proc_mountinfo_read_only(self):
+        # /proc reports size 0: the parser must judge CONTENT. Expected status is derived independently, never assumed private.
+        lines = [l for l in Path("/proc/self/mountinfo").read_text().splitlines() if l.strip()]
+        self.assertTrue(lines)
+        def parts(l):
+            f = l.split()
+            return f.index("-") if "-" in f else -1
+        has_root = any(len(l.split()) > 4 and l.split()[4] == "/" for l in lines)
+        propagating = any(parts(l) > 6 for l in lines)
+        malformed = any(parts(l) < 0 or len(l.split()) < 10 for l in lines)
+        want = 1 if (malformed or propagating) else (0 if has_root else 2)
+        r = bash(fn_text(self.s, "rh_mountinfo_private") + 'rc=0; rh_mountinfo_private /proc/self/mountinfo || rc=$?; echo "RC=$rc"\n')
+        self.assertIn("RC=%d" % want, r.stdout, r.stdout + r.stderr)
+        self.assertNotIn("RC=2", r.stdout if want != 2 else "")     # a populated /proc must never be called unavailable
+
+    def test_size_zero_looking_content_is_still_read(self):
+        # content is judged even when stat would report no size: a FIFO-fed/process-substitution path is not a regular file (unavailable),
+        # while a regular file with content passes; an empty regular file is unavailable
+        p = self.proc(mountinfo="")
+        r, _ = self.run_guard(p)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unavailable", r.stdout)
 
     def test_shared_or_master_propagation_refused(self):
         for label, mi in (("shared root", "26 1 8:1 / / rw shared:1 - ext4 /dev/vda1 rw\n"),
@@ -497,7 +538,8 @@ mount() {{ echo "mount $*" >>"$LOG"; {hook}; return {mount_rc}; }}
         self.assertIn("Type=oneshot", u)
         self.assertNotIn("--propagation private", u)     # propagation is changed only by the verified guard, never blindly by the wrapper
         self.assertNotIn("PrivateMounts", u)
-        ign = json.loads(R.build_ignition(script(), b"{}", b"seed", live(R.make_trust({n: "0" * 64 for n, _ in R.ARTIFACTS}))))
+        trust = R.make_trust({n: "0" * 64 for n, _ in R.ARTIFACTS})      # identical verified bytes in the OEM build and the live Ignition
+        ign = json.loads(R.build_ignition(script(), trust, b"seed", live(trust)))
         unit = [x for x in ign["systemd"]["units"] if x["name"] == "hoss-installed-rehearsal.service"][0]["contents"]
         self.assertEqual(unit, u)
 
@@ -1514,6 +1556,66 @@ class OwnedCleanupEligibility(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("clean_bad=1", r.stdout)
             self.assertIn("poweroff -f", ops)
+
+    FULL = "".join("ok %s\n" % s for s in R.STEPS)
+
+    def failing(self, t, shim, extra_mounted=(), media=True):
+        body = ('mkdir -m 0700 "$WORK"\nOWN_WORK=1\n' + ('mkdir -m 0700 "$MEDIA"\nOWN_MEDIA=1\n' if media else "") + shim + "\n" + self.FULL + "exit 0\n")
+        return self.harness(t, mounted=extra_mounted, body=body)
+
+    def test_every_independent_cleanup_error_refuses_success_but_keeps_other_cleanup_and_poweroff(self):
+        cases = {
+            "rm": ('rm() { echo "rm $*" >>%s; return 1; }', "work file removal failed"),
+            "rmdir": ('rmdir() { echo "rmdir $*" >>%s; return 1; }', "media directory removal failed"),
+        }
+        for label, (shim, msg) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as t:
+                r, ops = self.failing(t, shim % os.path.join(t, "ops"))
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(msg, r.stdout)
+                self.assertIn("clean_bad=1", r.stdout)
+                self.assertNotIn("END rc=0", r.stdout)
+                self.assertIn("END rc=1", r.stdout)
+                self.assertIn("poweroff -f", ops)
+                self.assertIn("sync", ops)
+                if label == "rm":
+                    self.assertTrue([o for o in ops if o.startswith("rmdir")])      # independent media cleanup still ran
+                else:
+                    self.assertTrue([o for o in ops if o.startswith("rm -rf")])
+
+    def test_uncertain_mount_inspection_is_an_error_and_never_acted_on(self):
+        for label, target in (("state", "@W/state"), ("media", "@M")):
+            with self.subTest(label), tempfile.TemporaryDirectory() as t:
+                path = target.replace("@W", os.path.join(t, "work")).replace("@M", os.path.join(t, "media"))
+                shim = ('mountpoint() { [ "$2" = "%s" ] && return 32; case "$MOUNTED" in *" $2 "*) return 0;; esac; return 1; }\n'
+                        'mkdir -p "%s"' % (path, path))
+                r, ops = self.failing(t, shim)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("uncertain", r.stdout)
+                self.assertIn("clean_bad=1", r.stdout)
+                self.assertIn("END rc=1", r.stdout)
+                self.assertFalse([o for o in ops if o.startswith("umount") and path in o])      # uncertain mount untouched
+                self.assertFalse([o for o in ops if o.startswith("rmdir") and path in o])
+                self.assertIn("poweroff -f", ops)
+
+    def test_unmount_failure_leaves_mount_and_directory_alone_and_original_failure_status_survives(self):
+        with tempfile.TemporaryDirectory() as t:
+            body = ('mkdir -m 0700 "$WORK"\nOWN_WORK=1\nmkdir -m 0700 "$MEDIA"\nOWN_MEDIA=1\n'
+                    'MOUNTED="$MOUNTED @M "\numount() { return 1; }\nfail "original failure"\n')
+            r, ops = self.harness(t, body=body)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("FAIL original failure", r.stdout)
+            self.assertIn("media unmount failed", r.stdout)
+            self.assertFalse([o for o in ops if o.startswith("rmdir")])      # still mounted: never removed
+            self.assertIn("poweroff -f", ops)
+
+    def test_absent_or_unmounted_is_not_an_error(self):
+        with tempfile.TemporaryDirectory() as t:
+            body = 'mkdir -m 0700 "$WORK"\nOWN_WORK=1\n' + self.FULL + "exit 0\n"     # state never mounted, media never owned
+            r, ops = self.harness(t, body=body)
+            self.assertEqual(r.returncode, 0, r.stdout)
+            self.assertIn("clean_bad=0", r.stdout)
+            self.assertIn("END rc=0", r.stdout)
 
     def test_owned_cleanup_on_success_path_keeps_status_zero(self):
         with tempfile.TemporaryDirectory() as t:
