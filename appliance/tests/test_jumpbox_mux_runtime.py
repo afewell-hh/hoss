@@ -367,6 +367,25 @@ def count_inactive(blob):
     return sum(1 for l in _lines(blob) if IDLE_MARKER in l)
 
 
+def master_pid_from(out, err):
+    """PID from raw ssh -O check bytes (decoded exactly as _check_master does). socket_missing keeps the raw bytes."""
+    if not isinstance(out, (bytes, bytearray)) or not isinstance(err, (bytes, bytearray)):
+        raise MuxError("master_check_unparsable")
+    return parse_master_pid((bytes(out) + bytes(err)).decode("utf-8", "replace"))
+
+
+LOG_TAIL = 20000          # finite line cap passed to `docker logs --tail`
+
+
+def bounded_log_count(blob, tail=LOG_TAIL):
+    """Count inactive-termination lines from a tail-limited log. Reaching the tail cap means older lines may be cut off: fail closed.
+    The byte cap in count_inactive still applies."""
+    n = count_inactive(blob)
+    if len(_lines(blob)) - (1 if blob.endswith(b"\n") else 0) >= tail:
+        raise MuxError("log_evidence_truncated")
+    return n
+
+
 def measure_idle_expiry(ctl, start, check, log_count, now=time.monotonic, sleep=time.sleep, poll=IDLE_POLL, log_polls=IDLE_LOG_POLLS):
     """start() launches the idle master; check() -> (rc, out, err) is `ssh -O check`; log_count() -> int server-side matches so far.
     The client NEVER requests shutdown here. Fixed reason codes only; every ambiguity fails closed."""
@@ -376,16 +395,18 @@ def measure_idle_expiry(ctl, start, check, log_count, now=time.monotonic, sleep=
     rc, out, err = check()
     if rc != 0:
         raise MuxError("idle_master_not_authenticated")
-    parse_master_pid(out + err)                       # positive master evidence (authenticated startup)
+    pid0 = master_pid_from(out, err)                  # positive master evidence (authenticated startup)
     t_post = last_ok = now()
     gone_at = None
     while gone_at is None:
         sleep(poll)
+        t_issue = now()                               # survival is only credited up to the moment the check was ISSUED
         rc, out, err = check()
-        t = now()
+        t = now()                                     # expiry/upper bounds use completion, never extra time
         if rc == 0:
-            parse_master_pid(out + err)
-            last_ok = t
+            if master_pid_from(out, err) != pid0:
+                raise MuxError("idle_master_replaced")
+            last_ok = t_issue
             if t - t_pre > IDLE_EXPIRE_MAX:
                 raise MuxError("idle_not_expired_by_80s")
         elif rc == 255 and socket_missing(ctl, err):      # ssh's own diagnostic naming THIS run's exact control socket
@@ -585,12 +606,12 @@ class MuxRuntime(L.LimitsRuntime):
     def _front_inactive_count(self):
         """Bounded server-side evidence from THIS run's owned front container (never printed)."""
         try:
-            r = self._sh(["docker", "logs", type(self).front], timeout=60)
+            r = self._sh(["docker", "logs", "--tail", str(LOG_TAIL), type(self).front], timeout=60)
         except subprocess.TimeoutExpired:
             raise MuxError("front_log_timeout")
         if r.returncode != 0:
             raise MuxError("front_log_failed")
-        return count_inactive(r.stdout + r.stderr)
+        return bounded_log_count(r.stdout + r.stderr)
 
     def _idle_cleanup(self):
         if not getattr(self, "idle_made", False):
@@ -1117,6 +1138,61 @@ class MuxLogic(unittest.TestCase):
         with self.assertRaises(MuxError) as cm:
             measure_idle_expiry(self.IDLE_CTL, lambda: None, check, lambda: 0, now=lambda: clk["t"], sleep=lambda s: clk.__setitem__("t", clk["t"] + s))
         self.assertEqual(str(cm.exception), "idle_check_ambiguous")
+
+    def _fake_clock_run(self, check_fn, start=lambda: None):
+        clk = {"t": 0.0}
+        r = measure_idle_expiry(self.IDLE_CTL, start, lambda: check_fn(clk), lambda: 0 if clk.get("g") is None else 1,
+                                now=lambda: clk["t"], sleep=lambda s: clk.__setitem__("t", clk["t"] + s))
+        return r
+
+    def test_idle_expiry_refuses_master_pid_change(self):
+        missing = b"Control socket connect(%s): No such file or directory\r\n" % self.IDLE_CTL.encode()
+
+        def check(clk):
+            if clk["t"] >= 60:
+                return 255, b"", missing
+            pid = 4242 if clk["t"] < 30 else 4343          # a replacement master appears mid-way
+            return 0, b"", b"Master running (pid=%d)\r\n" % pid
+        with self.assertRaises(MuxError) as cm:
+            self._fake_clock_run(check)
+        self.assertEqual(str(cm.exception), "idle_master_replaced")
+
+    def test_idle_expiry_survival_credited_before_slow_check_not_after(self):
+        missing = b"Control socket connect(%s): No such file or directory\r\n" % self.IDLE_CTL.encode()
+        state = {"n": 0}
+
+        def check(clk):
+            state["n"] += 1
+            t_call = clk["t"]
+            if state["n"] > 1:
+                clk["t"] += 10.0                              # slow response: completes 10 s after it was issued
+            if t_call >= 61:
+                return 255, b"", missing
+            return 0, b"", b"Master running (pid=4242)\r\n"
+        # last live check was issued at t=50 (answered at 60): only 50 s of survival is proven, never 60
+        with self.assertRaises(MuxError) as cm:
+            self._fake_clock_run(check)
+        self.assertEqual(str(cm.exception), "idle_expired_early")
+
+    def test_idle_expiry_bytes_inputs_decode_and_socket_missing_stays_raw(self):
+        self.assertEqual(master_pid_from(b"", b"Master running (pid=77)\r\n"), 77)
+        for bad in ("Master running (pid=1)", None):
+            with self.assertRaises(MuxError):
+                master_pid_from(b"", bad)
+        with self.assertRaises(MuxError):
+            master_pid_from(b"", b"nothing")
+
+    def test_bounded_log_count_fails_closed_on_tail_cap(self):
+        line = b"x\nterminating inactive connection from user p1\n"
+        self.assertEqual(bounded_log_count(line, tail=10), 1)
+        full = b"a\n" * 10
+        with self.assertRaises(MuxError) as cm:
+            bounded_log_count(full, tail=10)
+        self.assertEqual(str(cm.exception), "log_evidence_truncated")
+        self.assertEqual(bounded_log_count(b"a\n" * 9, tail=10), 0)
+        with self.assertRaises(MuxError):
+            bounded_log_count(b"x" * (MAX_LOG + 1))
+        self.assertIn('"--tail", str(LOG_TAIL)', open(os.path.abspath(__file__)).read())
 
     def test_count_inactive_is_exact_and_bounded(self):
         line = b"sshd-session[9]: Connection from x\nsshd-session[9]: terminating inactive connection from user p1 10.0.0.2 port 5\r\n"
