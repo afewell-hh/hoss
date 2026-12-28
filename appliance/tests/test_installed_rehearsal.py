@@ -1245,5 +1245,99 @@ class ColonSgrNormalization(unittest.TestCase):
             self.assertFalse(steps[0][1], bad)
 
 
+class HomeFailureDiagnosis(unittest.TestCase):
+    """diagnose_home: read-only, bounded, finite output. Fixture-level (fake VM), not guest evidence."""
+
+    class Lab:
+        def __init__(self):
+            self.ev, self.steps = {}, []
+
+        def step(self, n, ok, **k):
+            self.steps.append((n, ok, k))
+            if not ok:
+                raise AssertionError(n)
+
+    class VM:
+        def __init__(self, show, diag=(0, ""), diag_exc=None):
+            self.show, self.diag, self.diag_exc, self.cmds = show, diag, diag_exc, []
+
+        def run(self, cmd, timeout=60):
+            self.cmds.append(cmd)
+            if cmd.startswith("systemctl show"):
+                if isinstance(self.show, Exception):
+                    raise self.show
+                return self.show
+            if self.diag_exc:
+                raise self.diag_exc
+            return self.diag
+
+    FAILED = (0, "ActiveState=failed\nResult=exit-code\nExecMainStatus=1\n")
+
+    @staticmethod
+    def line(hit=(), alloc="sparse", size="match", jr="ok", img="present"):
+        c = ",".join("1" if code in hit else "0" for code, _ in RUN.HOME_REASONS)
+        return f"DIAG jr={jr} c={c} img={img} size={size} alloc={alloc}"
+
+    def run_diag(self, vm):
+        lab = self.Lab()
+        with self.assertRaises(AssertionError):
+            RUN.diagnose_home(lab, vm, "boot2")
+        self.assertFalse(lab.steps[-1][1])
+        return lab.ev["home_failure_diagnosis"]["boot2"]
+
+    def test_allocation_failure_supports_sparse_explanation(self):
+        d = self.run_diag(self.VM(self.FAILED, (0, self.line({"not_fully_allocated"}, alloc="sparse") + "\n")))
+        self.assertEqual((d["reason"], d["alloc"], d["sparse_explanation"], d["service_result"], d["exit_status"]),
+                         ("not_fully_allocated", "sparse", "supported", "exit-code", 1))
+
+    def test_mount_error_with_full_allocation_disproves_sparse(self):
+        d = self.run_diag(self.VM(self.FAILED, (0, self.line({"loop_mount_failed"}, alloc="full") + "\n")))
+        self.assertEqual((d["reason"], d["sparse_explanation"]), ("loop_mount_failed", "disproved"))
+
+    def test_unknown_ambiguous_hostile_unavailable_fail_the_run_and_stay_unknown(self):
+        cases = {"no-known-line": self.line(), "journal-unavailable": self.line({"size_changed"}, jr="unavailable"),
+                 "hostile": "DIAG jr=ok c=1 img=present size=match alloc=full; rm -rf /\n\x1b]0;x\x07 /etc/shadow secret",
+                 "garbage": "random text", "empty": "", "two-lines": self.line() + "\n" + self.line(),
+                 "bad-count": self.line().replace("c=0", "c=x", 1)}
+        for label, out in cases.items():
+            with self.subTest(label):
+                d = self.run_diag(self.VM(self.FAILED, (0, out)))
+                self.assertEqual((d["reason"], d["sparse_explanation"]), ("unknown", "unknown"))
+                self.assertNotIn("secret", json.dumps(d))
+        d = self.run_diag(self.VM(self.FAILED, (0, self.line({"not_fully_allocated", "loop_mount_failed"}, alloc="full"))))
+        self.assertEqual((d["reason"], d["sparse_explanation"]), ("ambiguous", "unknown"))
+        for vm in (self.VM(self.FAILED, (1, "")), self.VM(self.FAILED, diag_exc=RUN.O.InstrumentationError("x"))):
+            self.assertEqual(self.run_diag(vm)["reason"], "unknown")
+
+    def test_hostile_show_fields_become_unknown(self):
+        d = self.run_diag(self.VM((0, "ActiveState=failed\nResult=$(id) /etc/x\nExecMainStatus=99999\n")))
+        self.assertEqual((d["service_result"], d["exit_status"]), ("unknown", "unknown"))
+        self.assertNotIn("/etc", json.dumps(d))
+
+    def test_healthy_starting_and_unavailable_query_do_not_diagnose(self):
+        for show in ((0, "ActiveState=active\nResult=success\nExecMainStatus=0\n"), (0, "ActiveState=activating\nResult=success\n"),
+                     (0, "ActiveState=inactive\nResult=success\n"), (1, ""), (0, "garbage"), RUN.O.InstrumentationError("x")):
+            with self.subTest(show=str(show)):
+                vm, lab = self.VM(show), self.Lab()
+                self.assertIsNone(RUN.diagnose_home(lab, vm, "boot1"))
+                self.assertEqual((len(vm.cmds), lab.steps, lab.ev), (1, [], {}))
+
+    def test_guest_command_is_read_only_and_emits_one_finite_line(self):
+        c = RUN.home_diag_cmd()
+        for bad in ("rm ", "mv ", "chmod", "chown", "fallocate", "mkfs", " mount ", "systemctl restart", "systemctl start", "tee ", ">>"):
+            self.assertNotIn(bad, c)
+        self.assertEqual(c.count("echo "), 1)
+        self.assertIn("-o cat", c)
+        inst = open(os.path.join(ROOT, "installer", "hoss-install.sh")).read()
+        for code, m in RUN.HOME_REASONS:
+            if not m.startswith("required tool missing"):
+                self.assertIn(f'fail "{m}"', inst, code)
+
+    def test_wired_between_state_mount_and_verify_node(self):
+        i = RUN_TEXT.index("O.check_state_mount(lab, vm, tag)")
+        j = RUN_TEXT.index("diagnose_home(lab, vm, tag)", i)
+        self.assertLess(j, RUN_TEXT.index("O.verify_node(lab, vm, tag)", i))
+
+
 if __name__ == "__main__":
     unittest.main()

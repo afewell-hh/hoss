@@ -364,6 +364,92 @@ def slots_cmd(base):
             "echo " + SLOTS_OK + " )")
 
 
+# ---- read-only diagnosis of a FAILED hoss-jumpbox-home.service (runs after check_state_mount, before verify_node, on every boot).
+# Exactly the messages emitted by the installed /opt/bin/hoss-jumpbox-home.sh (shared-home path) via fail(); matched as WHOLE journal
+# lines of this boot/unit entirely inside the guest. Only counts leave the guest: never journal text, paths or user text.
+HOME_UNIT = "hoss-jumpbox-home.service"
+HOME_REASONS = (   # (finite code, exact emitted message)
+    ("tool_missing", "required tool missing: mount"), ("tool_missing", "required tool missing: stat"),
+    ("tool_missing", "required tool missing: mountpoint"),
+    ("state_not_mounted", "state is not mounted"), ("backing_missing", "home backing file missing"),
+    ("size_record_missing", "size record missing"), ("size_record_corrupt", "size record corrupt"),
+    ("size_changed", "home backing file size changed"), ("not_fully_allocated", "home backing file is not fully allocated"),
+    ("loop_mount_failed", "cannot loop-mount the home filesystem"), ("not_mounted_after_mount", "home filesystem is not mounted"),
+    ("shares_state_fs", "home shares a filesystem with the control state"))
+HOME_CODES = tuple(dict.fromkeys(c for c, _ in HOME_REASONS))
+ALLOC_REASONS = {"not_fully_allocated", "size_changed"}
+MOUNT_REASONS = {"loop_mount_failed", "not_mounted_after_mount", "shares_state_fs"}
+SHOW_CMD = f"systemctl show {HOME_UNIT} -p ActiveState -p Result -p ExecMainStatus --no-pager"
+SHOW_RX = {"ActiveState": re.compile(r"(active|inactive|activating|deactivating|failed|reloading|maintenance|refreshing)"),
+           "Result": re.compile(r"[a-z-]{1,24}"), "ExecMainStatus": re.compile(r"[0-9]{1,3}")}
+
+
+def home_diag_cmd():
+    msgs = " ".join(shlex.quote(m) for _, m in HOME_REASONS)
+    return ("( export LC_ALL=C; B=/var/lib/hoss/jumpbox-home; I=$B/home.img; "
+            f"j=$(journalctl -b -u {HOME_UNIT} -o cat --no-pager -n 300 2>/dev/null) && jr=ok || jr=unavailable; "
+            'c=""; for m in ' + msgs + '; do n=$(printf "%s\\n" "$j" | grep -cxF -- "hoss-jumpbox-home: $m" || true); '
+            'case "$n" in ""|*[!0-9]*) n=x;; esac; c="$c,$n"; done; c=${c#,}; '
+            'img=missing; size=unknown; alloc=unknown; '
+            'if [ -f "$I" ] && [ ! -L "$I" ]; then img=present; '
+            'sz=$(stat -c %s "$I" 2>/dev/null); bl=$(stat -c "%b %B" "$I" 2>/dev/null); want=$(head -c 24 "$B/size-bytes" 2>/dev/null); '
+            'case "$sz$want" in ""|*[!0-9]*) ;; *) if [ "$sz" = "$want" ]; then size=match; else size=mismatch; fi;; esac; '
+            'set -- $bl; case "$1$2$want" in ""|*[!0-9]*) ;; *) if [ $(( $1 * $2 )) -ge "$want" ]; then alloc=full; else alloc=sparse; fi;; esac; '
+            'elif [ -e "$I" ] || [ -L "$I" ]; then img=unknown; fi; '
+            'echo "DIAG jr=$jr c=$c img=$img size=$size alloc=$alloc" )')
+
+
+DIAG_RX = re.compile(r"DIAG jr=(ok|unavailable) c=((?:[0-9]{1,6}|x)(?:,(?:[0-9]{1,6}|x))*) img=(present|missing|unknown) "
+                     r"size=(match|mismatch|unknown) alloc=(full|sparse|unknown)")
+
+
+def parse_home_diag(text):
+    """Finite, validated summary; anything unparseable, hostile or ambiguous stays 'unknown'. Never echoes input text."""
+    d = {"reason": "unknown", "image": "unknown", "size": "unknown", "alloc": "unknown", "sparse_explanation": "unknown"}
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    ms = [m for m in (DIAG_RX.fullmatch(l) for l in lines) if m]
+    if len(ms) != 1:
+        return d
+    jr, counts, img, size, alloc = ms[0].groups()
+    d.update(image=img, size=size, alloc=alloc)
+    cs = counts.split(",")
+    if jr == "ok" and len(cs) == len(HOME_REASONS) and "x" not in cs:
+        hit = {c for (c, _), n in zip(HOME_REASONS, cs) if int(n) > 0}
+        d["reason"] = next(iter(hit)) if len(hit) == 1 else ("ambiguous" if hit else "unknown")
+    r = d["reason"]
+    if r in ALLOC_REASONS and alloc == "sparse":
+        d["sparse_explanation"] = "supported"
+    elif (r in MOUNT_REASONS or r == "not_fully_allocated") and alloc == "full" and size == "match":
+        d["sparse_explanation"] = "disproved"
+    return d
+
+
+def diagnose_home(lab, vm, tag):
+    """Read-only. Not failed (active/activating/unknown/unavailable query) -> no-op. ActiveState=failed confirmed -> bounded diagnosis,
+    evidence, and the run FAILS whether or not the diagnosis succeeded. No retry/repair/reallocation."""
+    try:
+        rc, out = vm.run(SHOW_CMD, 30)
+    except O.InstrumentationError:
+        return None
+    if rc != 0:
+        return None
+    props = parse_show(out)
+    if SHOW_RX["ActiveState"].fullmatch(props.get("ActiveState", "")) is None or props["ActiveState"] != "failed":
+        return None
+    res = props.get("Result", "")
+    ex = props.get("ExecMainStatus", "")
+    info = {"service_result": res if SHOW_RX["Result"].fullmatch(res) else "unknown",
+            "exit_status": int(ex) if SHOW_RX["ExecMainStatus"].fullmatch(ex) else "unknown"}
+    try:
+        drc, dout = vm.run(home_diag_cmd(), 60)
+        info.update(parse_home_diag(dout) if drc == 0 else parse_home_diag(""))
+    except O.InstrumentationError:
+        info.update(parse_home_diag(""))
+    lab.ev.setdefault("home_failure_diagnosis", {})[tag] = info
+    lab.step(f"{tag}: {HOME_UNIT} did not fail (diagnosis recorded in evidence)", False, **info)
+    return info
+
+
 def count_probe(vm, field, cmd):
     return probe(vm, field, f"n=$({cmd} || true); echo \"$n\"", re.compile(r"[0-9]+"))
 
@@ -521,6 +607,7 @@ def execute(lab, a):
         tag = f"boot{i + 1}"
         lab.step(f"{tag}: disk-only UEFI boot, root console login", True, seconds_to_login=round(t_login, 1))
         O.check_state_mount(lab, vm, tag)
+        diagnose_home(lab, vm, tag)
         O.verify_node(lab, vm, tag)
         jumpbox_archive_imported(lab, vm, tag, a.sha256)
         facts.append(installed_facts(lab, vm, tag, dser))
