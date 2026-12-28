@@ -4692,12 +4692,23 @@ for _n in dir(LifetimeSetRecovery):
         setattr(LifetimeSetOrphans, _n, None)                 # inherit the fixtures only; the recovery tests run once in their own class
 
 
-_ORPHAN_FIXTURE = r'''
+def fixture_teardown(pids, waitpid=os.waitpid, kill=os.kill, clock=time.monotonic, sleep=time.sleep, deadline=2.0, grace=3.0):
+    """Teardown for the isolated orphan fixture: ONLY the explicitly handed-off child pids, via the bounded drain_owned_children
+    (exact-pid WNOHANG; collected/ECHILD pids are retired and never signalled; uncertain status never signalled)."""
+    return drain_owned_children(sorted(set(pids)), waitpid, kill, clock, sleep, deadline, grace)
+
+
+def _orphan_prelude():
+    import inspect
+    return "import os, signal, time\n" + inspect.getsource(drain_owned_children) + "\n\n" + inspect.getsource(fixture_teardown) + "\n"
+
+
+_ORPHAN_FIXTURE = _orphan_prelude() + r'''
 import ctypes, json, os, signal, socket, sys
 sys.path.insert(0, sys.argv[1])
 import hoss_broker as B
 signal.alarm(25)
-out, kids = {}, []
+out, kids, adopted = {}, [], []
 libc = ctypes.CDLL(None, use_errno=True)
 assert libc.prctl(36, 1, 0, 0, 0) == 0                      # PR_SET_CHILD_SUBREAPER: orphans are adopted by THIS isolated process
 out["reaper"] = bool(B._is_child_reaper())
@@ -4758,20 +4769,25 @@ try:
     kids.append(spid)
     # this process's OWN adopted child: M forks G and exits; G is re-parented to us (subreaper) and is not in any claim
     gr, gw = os.pipe()
+    pr, pw = os.pipe()
     m = os.fork()
     if m == 0:
         g = os.fork()
         if g == 0:
             os.close(gw)
+            os.close(pr)
+            os.close(pw)
             os.read(gr, 1)
             os._exit(7)
+        os.write(pw, b"%d" % g)                                # explicit pid handoff: no /proc scan
         os._exit(0)
+    os.close(pw)
+    kids.append(m)
     os.waitpid(m, 0)                                           # the intermediate is the script's own exact child
-    # G's pid, learned from /proc (children of this process that are not ours by fork: only G qualifies)
-    gpid = [int(p) for p in os.listdir("/proc") if p.isdigit() and state(int(p)) and int(open("/proc/%s/stat" % p).read().rsplit(")", 1)[1].split()[1]) == os.getpid()
-            and int(p) not in kids]
-    assert len(gpid) == 1
-    gpid = gpid[0]
+    kids.remove(m)
+    gpid = int(os.read(pr, 32))
+    os.close(pr)
+    adopted.append(gpid)                                       # adopted by us (subreaper); teardown retires it on ECHILD
     out["g_before"] = state(gpid)
     for _ in range(5):
         ls.poll(0.01)
@@ -4803,13 +4819,12 @@ try:
         out["leak"] = True
     except ChildProcessError:
         out["leak"] = False
+        kids.clear()                                           # ECHILD proved every child collected: nothing left to signal
+        adopted.clear()
 finally:
-    for p in kids:
-        try:
-            os.kill(p, signal.SIGKILL)
-            os.waitpid(p, 0)
-        except OSError:
-            pass
+    left = fixture_teardown(kids + adopted)                    # bounded, exact-pid, no wildcard wait, never signals a retired/uncertain pid
+    if left:
+        sys.stderr.write("fixture teardown could not reap: %r\n" % (left,))
 print(json.dumps(out))
 '''
 
@@ -4836,6 +4851,55 @@ class OrphanSubprocessFixture(unittest.TestCase):
         self.assertEqual(o["sup_gone"], [True, True])
         self.assertEqual((o["svc"], o["svc_state"]), ("echo:hi", "S"))   # unrelated service untouched and still serving
         self.assertEqual((o["renewals"], o["after_shutdown"], o["leak"]), (0, 1, False))
+
+
+class OrphanFixtureTeardownDoubles(unittest.TestCase):
+    """Doubles only (no real process, no real signal): the orphan fixture's teardown never signals a retired or uncertain pid."""
+
+    def run_td(self, pids, script):
+        t, waits, kills = [0.0], [], []
+
+        def waitpid(pid, flags):
+            self.assertEqual(flags, os.WNOHANG)
+            waits.append(pid)
+            seq = script[pid]
+            o = seq.pop(0) if len(seq) > 1 else seq[0]
+            if isinstance(o, BaseException):
+                raise o
+            return o
+
+        def sleep(s):
+            t[0] += max(s, 1.0)
+
+        left = fixture_teardown(pids, waitpid, lambda p, s: kills.append((p, s)), lambda: t[0], sleep)
+        return left, waits, kills
+
+    def test_already_reaped_supervisors_and_adopted_child_get_zero_signals(self):
+        # the lead's scenario: stale 101 and 102 (collectors reaped them) plus the adopted child: all ECHILD
+        left, waits, kills = self.run_td([101, 102, 103, 101], {101: [ChildProcessError()], 102: [ChildProcessError()], 103: [ChildProcessError()]})
+        self.assertEqual((left, kills), ([], []))
+        self.assertEqual(sorted(waits), [101, 102, 103])           # duplicates collapsed; each waited once and retired
+
+    def test_collected_in_this_pass_gets_zero_signals(self):
+        left, _, kills = self.run_td([101, 102], {101: [(101, 0)], 102: [(102, 9)]})
+        self.assertEqual((left, kills), ([], []))
+
+    def test_uncertain_status_gets_zero_signals(self):
+        left, _, kills = self.run_td([101, 102], {101: [OSError(5, "x")], 102: [(999, 0)]})
+        self.assertEqual((left, kills), ([101], []))
+
+    def test_only_a_positively_running_child_is_killed_once_and_bounded(self):
+        left, waits, kills = self.run_td([101, 102], {101: [ChildProcessError()], 102: [(0, 0)] * 8 + [(102, 9)]})
+        self.assertEqual((left, kills), ([], [(102, signal.SIGKILL)]))
+        self.assertLess(len(waits), 50)
+
+    def test_fixture_embeds_the_bounded_teardown_and_never_signals_directly(self):
+        self.assertIn("def drain_owned_children", _ORPHAN_FIXTURE)
+        self.assertIn("fixture_teardown(kids + adopted)", _ORPHAN_FIXTURE)
+        body = _ORPHAN_FIXTURE.split("finally:", 1)[1]
+        self.assertNotIn("os.kill(", body)
+        self.assertNotIn("waitpid(-1", body)
+        self.assertNotIn('os.listdir("/proc")', _ORPHAN_FIXTURE)   # explicit pid handoff, no /proc scan
 
 
 if __name__ == "__main__":
