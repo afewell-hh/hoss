@@ -53,6 +53,16 @@ PENDING_TIMEOUT = 5.0
 GRACE = 3.0
 MIN_UID = 20001
 MAX_PID = 2**31 - 1   # pid_t is a signed 32-bit value
+ORPHAN_BATCH = 8      # LifetimeSet opt-in orphan collection: at most this many consumptions per poll / shutdown
+
+
+def _is_child_reaper():
+    """True iff orphans can be re-parented to this process: PID 1 of its namespace or a PR_SET_CHILD_SUBREAPER process."""
+    if os.getpid() == 1:
+        return True
+    flag = ctypes.c_int(0)
+    libc = ctypes.CDLL(None, use_errno=True)
+    return libc.prctl(37, ctypes.byref(flag), 0, 0, 0) == 0 and flag.value == 1     # PR_GET_CHILD_SUBREAPER
 
 # fixed production constants (main() uses ONLY these)
 BOUNDARY = "/run/hoss"   # fixed trust boundary: every ancestor of the control paths up to here must be root-owned, not group/other-writable
@@ -1186,9 +1196,22 @@ class LifetimeSet:
     * Lifetime brokers must not reap orphans: a wildcard wait of one lifetime could consume another lifetime's supervisor status.
     * shutdown(): stop accepting, shut every lifetime under ONE monotonic budget, collect once more. The listener is caller-owned and is
       never closed here. Single-threaded, like the Broker event loop.
+    * OPT-IN orphan collection (`collect_orphans=True`, default False, no caller): lifetimes still never reap orphans. Instead the SET alone,
+      once per poll (after every lifetime poll and the outer collection) and once in shutdown (inside the shared deadline), peeks the
+      kernel with waitid(P_ALL, WNOHANG|WNOWAIT) (consumes nothing) and consumes ONLY the exact peeked pid with a nonblocking
+      waitpid(pid, WNOHANG) when ALL hold: this process is the creator, no other set owns orphans here, the process is a child reaper
+      (PID 1 or PR_SET_CHILD_SUBREAPER), claims are completely visible (no lifetime suspect or in conflict, no auxiliary/stream/orphan-reaping
+      broker, every live reservation bound to a supervisor handle so no possibly-live child is unaccounted), and the pid is neither claimed by
+      any lifetime (relay child or supervisor wait entry) nor lost in this pass. Any doubt consumes nothing and yields. Never signals,
+      never releases or credits admission, never renews. At most ORPHAN_BATCH consumptions per poll. RESIDUAL (a caller attestation, not
+      provable here): no OTHER code in this process owns children, e.g. its own Popen objects.
     Residual (NOT proven here): production wiring, per-UID NPROC, sizing and activation are separate decisions."""
 
-    def __init__(self, brokers, starter, listener, renew_limit=16, renew_window=60.0, now=time.monotonic):
+    _orphan_owner = None     # weakref to the ONE set allowed to collect orphans in this process
+
+    def __init__(self, brokers, starter, listener, renew_limit=16, renew_window=60.0, now=time.monotonic, collect_orphans=False):
+        if collect_orphans is not True and collect_orphans is not False:
+            raise TypeError("collect_orphans must be exactly True or False")
         if not callable(starter):
             raise TypeError("starter must be callable: starter(res, conn, report)")
         brokers = list(brokers)
@@ -1217,6 +1240,15 @@ class LifetimeSet:
         for b in brokers:
             if listener is b.listener or listener.fileno() == b.listener.fileno():
                 raise ValueError("listener must be distinct from every relay listener")
+        self._collect, self._owner_pid = False, os.getpid()
+        self.orphans_collected = self.orphans_blocked = 0
+        self._waitid, self._waitpid, self._reaper = os.waitid, os.waitpid, _is_child_reaper   # injectable for isolated tests only
+        if collect_orphans:
+            if any(b.pid != self._owner_pid for b in brokers):
+                raise ValueError("orphan collection needs a single-owner process: every lifetime broker must belong to this process")
+            cur = type(self)._orphan_owner() if type(self)._orphan_owner is not None else None
+            if cur is not None and cur._collect and not cur._shut and cur._owner_pid == self._owner_pid:
+                raise ValueError("another lifetime set already collects orphans in this process")
         self.outer = SharedAdmission(len(brokers))
         self._lts = [SlotLifetime(i, b) for i, b in enumerate(brokers)]
         self._starter = starter
@@ -1235,8 +1267,11 @@ class LifetimeSet:
                 pass
             self._sel.close()
             raise
+        if collect_orphans:
+            self._collect = True
+            type(self)._orphan_owner = weakref.ref(self)
 
-    # -- observation --------------------------------------------------------------------------------------------------------------
+    # -- observation--------------------------------------------------------------------------------------------------------------
     def lifetimes(self):
         return list(self._lts)
 
@@ -1370,6 +1405,67 @@ class LifetimeSet:
         lt.noted = False
         self.renewals += 1
 
+    # -- opt-in orphan collection -------------------------------------------------------------------------------------------------
+    def _orphan_scan(self):
+        """(claims, lost) when claim visibility is COMPLETE, else None (nothing may be consumed). Pure observation."""
+        if not self._collect or os.getpid() != self._owner_pid or self._overlap():
+            return None
+        try:
+            if not self._reaper():
+                return None
+        except Exception:
+            return None
+        claims, lost = set(), set()
+        for lt in self._lts:
+            b, col = lt.broker, lt.collector
+            if (lt.suspect or b.pid != self._owner_pid or b.reap_orphans or b.aux is not None
+                    or b._stream is not None or b.collector is not col or col.table is not lt.table):
+                return None
+            for res in list(lt.table._live):
+                if type(res) is not ConnectionReservation or type(res.supervisor) is not SupervisorHandle:
+                    return None      # ambiguous start: a possibly live child that nobody indexed
+            claims.update(b.children)
+            claims.update(col.pids())
+            lost.update(col._lost)
+            lost.update(getattr(b, "_lost_pass", ()))
+        return claims, lost
+
+    def _collect_orphans(self, end=None):
+        """Peek, then consume exactly one confirmed-unclaimed child per step, nonblocking. Finite: <= ORPHAN_BATCH steps, no sleep."""
+        done = 0
+        for _ in range(ORPHAN_BATCH):
+            if not self._collect or (end is not None and time.monotonic() >= end):
+                break
+            scan = self._orphan_scan()
+            if scan is None:
+                self.orphans_blocked += 1
+                break
+            claims, lost = scan
+            try:
+                r = self._waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except (ChildProcessError, InterruptedError, OSError):
+                break
+            if r is None or not r.si_pid:
+                break
+            pid = r.si_pid
+            if pid in claims or pid in lost:
+                break                # owned, ambiguous or recently lost: consume nothing, yield (owners collect it in their own polls)
+            try:
+                rpid, _ = self._waitpid(pid, os.WNOHANG)
+            except (ChildProcessError, InterruptedError, OSError):
+                break
+            if rpid != pid:
+                break
+            done += 1
+            self.orphans_collected += 1
+        return done
+
+    def _orphans_release(self):
+        self._collect = False
+        cur = type(self)._orphan_owner() if type(self)._orphan_owner is not None else None
+        if cur is self:
+            type(self)._orphan_owner = None
+
     def poll(self, timeout=0.1):
         """One step: at most one accept, one real poll() of every lifetime broker, one outer collection, then per-lifetime recovery.
         Ownership is checked BEFORE any wait, signal, release, admission or renewal and again wherever claims may have changed (after
@@ -1388,6 +1484,8 @@ class LifetimeSet:
                 continue
             lt.broker.poll(0)
         self.outer.collect(skip=[lt.broker for lt in self._overlap()])
+        if self._collect:
+            self._collect_orphans()
         blocked = self._overlap()
         for lt in self._lts:
             if lt not in blocked:
@@ -1404,6 +1502,9 @@ class LifetimeSet:
                 continue
             lt.broker.shutdown(deadline=max(0.0, end - time.monotonic()))
         self.outer.collect(skip=[lt.broker for lt in self._overlap()])
+        if self._collect:
+            self._collect_orphans(end=end)       # same shared deadline; stops being a collector afterwards
+            self._orphans_release()
         try:
             self._sel.close()
         except OSError:

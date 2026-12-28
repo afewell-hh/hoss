@@ -4487,5 +4487,356 @@ for _n in dir(LifetimeSetRecovery):
         setattr(LifetimeSetOwnershipOrdering, _n, None)       # inherit the fixtures only; the recovery tests run once in their own class
 
 
+class FakeKernel:
+    """In-memory stand-in for the two kernel calls the set-level orphan path makes (peek and exact nonblocking consume). The REAL
+    waitid/waitpid are never reachable from these tests: the runner's own children can never be consumed."""
+
+    def __init__(self, zombies=()):
+        self.z, self.calls, self.no_progress = list(zombies), [], False
+        self.real = set()      # pids that are REAL fixture children: waitable only while the real process is a zombie
+
+    @staticmethod
+    def _zombie(pid):
+        try:
+            return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z"
+        except OSError:
+            return False
+
+    def waitid(self, idtype, ident, opts):
+        self.calls.append(("waitid", idtype, ident, opts))
+        for pid in self.z:
+            if pid not in self.real or self._zombie(pid):
+                return types.SimpleNamespace(si_pid=pid)
+        return None
+
+    def waitpid(self, pid, opts):
+        self.calls.append(("waitpid", pid, opts))
+        if self.no_progress:
+            return 0, 0
+        if pid in self.z:
+            self.z.remove(pid)
+            return pid, 0
+        raise ChildProcessError
+
+    def waited(self):
+        return [c[1] for c in self.calls if c[0] == "waitpid"]
+
+
+class LifetimeSetOrphans(LifetimeSetRecovery):
+    """Opt-in set-level orphan collection through the public LifetimeSet lifecycle. Kernel calls are faked (FakeKernel), claims and
+    owner collection are the real ones. The real-kernel proof is OrphanSubprocessFixture below (separate, isolated process)."""
+
+    def make(self, **kw):
+        kw.setdefault("collect_orphans", True)
+        super().make(**kw)
+        self.k = FakeKernel()
+        self.arm(self.ls)
+
+    def arm(self, ls, reaper=True):
+        ls._waitid, ls._waitpid, ls._reaper = self.k.waitid, self.k.waitpid, (lambda: reaper)
+
+    def start_one(self):
+        c = self.connect()
+        yield from self.until(lambda: len(self.spawned) == 1)
+        self.assertEqual(self.exchange(0, c, b"ab"), b"pong:ab")
+        return self.ls.lifetimes()[0].collector.pids()[0]
+
+    def test_default_is_off_and_never_peeks(self):
+        def scenario():
+            self.k.z = [90001]
+            yield from self.idle(10)
+            self.assertEqual(self.k.calls, [])
+            self.assertEqual((self.ls.orphans_collected, self.ls.orphans_blocked), (0, 0))
+        self.drive(scenario, collect_orphans=False)
+        self.assertEqual(self.k.calls, [])               # not even in shutdown
+
+    def test_exact_unclaimed_orphan_consumed_nonblocking_without_signal_or_credit(self):
+        def scenario():
+            before = self.ls.snapshot()
+            self.k.z = [90001]
+            with mock.patch.object(os, "kill") as kill, mock.patch.object(os, "killpg") as killpg:
+                yield from self.until(lambda: self.ls.orphans_collected == 1)
+                yield from self.idle(3)
+            self.assertEqual((kill.call_count, killpg.call_count), (0, 0))
+            self.assertEqual(self.k.waited(), [90001])
+            wi = [c for c in self.k.calls if c[0] == "waitid"][0]
+            self.assertEqual(wi[1:], (os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT))      # peek only
+            self.assertEqual([c for c in self.k.calls if c[0] == "waitpid"][0][2], os.WNOHANG)
+            self.assertEqual(self.ls.snapshot(), before)                       # no admission credit, no renewal, no release
+        self.drive(scenario)
+
+    def test_owned_supervisor_status_is_never_consumed_and_head_of_line_yields_until_the_owner_collected_it(self):
+        def scenario():
+            pid = yield from self.start_one()
+            col = self.ls.lifetimes()[0].collector
+            self.k.z, self.k.real = [pid, 90002], {pid}   # the owned supervisor is a REAL zombie at the head; an unclaimed orphan waits behind
+            with mock.patch.object(col, "poll", return_value=0):      # the owner is late: its exit stays uncollected for a while
+                self.cmd(0, b"R", b"c")
+                yield from self.until(lambda: FakeKernel._zombie(pid))
+                yield from self.idle(6)
+                self.assertEqual((self.k.waited(), self.ls.orphans_collected), ([], 0))   # claimed head: nothing consumed, bounded yield
+                self.assertTrue(FakeKernel._zombie(pid))               # and its status is still there for its owner
+            yield from self.until(lambda: self.ls.orphans_collected == 1)   # the REAL collector collected it, then the orphan is consumed
+            self.assertFalse(os.path.exists(f"/proc/{pid}"))
+            self.assertEqual(self.k.waited(), [90002])
+            self.assertNotIn(pid, self.k.waited())
+        self.drive(scenario)
+
+    def test_status_lost_in_this_pass_is_not_consumed_but_a_later_fresh_peek_is(self):
+        def scenario():
+            pid = yield from self.start_one()
+            lt = self.ls.lifetimes()[0]
+            with mock.patch.object(lt.collector, "poll", return_value=0):
+                self.cmd(0, b"R", b"c")
+                yield from self.until(lambda: FakeKernel._zombie(pid))
+                os.waitpid(pid, 0)                     # the fixture's own child is collected behind the collector's back: status lost
+                self.pids.remove(pid)
+            self.k.z = [pid]                           # (not marked real: the fake kernel shows a waitable child with that number)
+            yield                                      # exactly the poll in which the collector observes the loss
+            self.assertEqual((self.k.waited(), self.ls.orphans_collected), ([], 0))
+            self.assertTrue(lt.table.held() == 1 and list(lt.table._live)[0].poisoned == "supervisor status lost")
+            yield from self.until(lambda: self.ls.orphans_collected == 1)   # a later pass is new evidence of a waitable child
+        self.drive(scenario)
+
+    def test_incomplete_visibility_consumes_nothing(self):
+        def scenario():
+            lt0, lt1 = self.ls.lifetimes()
+            self.k.z = [90003]
+            amb = B.ConnectionReservation(99)          # an ambiguous start: a possibly live child that nobody indexed
+            lt0.table._live[amb] = amb
+            yield from self.idle(5)
+            self.assertEqual((self.k.calls, self.ls.orphans_collected), ([], 0))
+            self.assertGreater(self.ls.orphans_blocked, 0)
+            del lt0.table._live[amb]
+            yield from self.until(lambda: self.ls.orphans_collected == 1)
+            lt1.suspect = True                         # provenance lost for good: collection stays blocked
+            self.k.z = [90004]
+            before = len(self.k.calls)
+            yield from self.idle(5)
+            self.assertEqual((len(self.k.calls), self.ls.orphans_collected), (before, 1))
+            self.k.z = []
+        self.drive(scenario)
+
+    def test_not_a_child_reaper_consumes_nothing(self):
+        def scenario():
+            self.arm(self.ls, reaper=False)
+            self.k.z = [90005]
+            yield from self.idle(8)
+            self.assertEqual((self.k.calls, self.ls.orphans_collected), ([], 0))
+        self.drive(scenario)
+
+    def test_no_progress_wait_consumes_nothing_and_stays_bounded(self):
+        def scenario():
+            self.k.z, self.k.no_progress = [90006], True
+            yield from self.idle(10)
+            self.assertEqual(self.ls.orphans_collected, 0)
+            self.assertTrue(1 <= len(self.k.waited()) <= 11)       # at most one wait attempt per poll, never a spin
+            self.assertEqual(self.k.z, [90006])
+        self.drive(scenario)
+
+    def test_work_per_poll_is_bounded(self):
+        def scenario():
+            self.k.z = list(range(91000, 91020))
+            yield
+            self.assertEqual(self.ls.orphans_collected, B.ORPHAN_BATCH)
+            yield
+            self.assertEqual(self.ls.orphans_collected, 2 * B.ORPHAN_BATCH)
+            yield
+            self.assertEqual((self.ls.orphans_collected, self.k.z), (20, []))
+        self.drive(scenario)
+
+    def test_shutdown_collects_within_the_shared_deadline_then_releases_ownership_and_never_renews(self):
+        self.make()
+        self.k.z = [92001, 92002]
+        self.ls.shutdown(deadline=3.0)
+        self.assertEqual((self.ls.orphans_collected, self.k.z, self.ls.snapshot()["renewals"]), (2, [], 0))
+        self.k.z = [92003]
+        self.assertEqual(self.ls._collect_orphans(), 0)    # stopped as a collector: nothing more is consumed
+        self.assertEqual(self.k.z, [92003])
+        lsn2, _ = self.mk_listener()
+        ls2 = B.LifetimeSet([self.mk_broker()], self.spawn, lsn2, collect_orphans=True)   # ownership is free again
+        ls2._waitid, ls2._waitpid, ls2._reaper = self.k.waitid, self.k.waitpid, lambda: True
+        ls2.shutdown(deadline=3.0)
+        self.assertEqual(self.k.z, [])
+
+    def test_expired_shutdown_deadline_consumes_nothing(self):
+        self.make()
+        self.k.z = [92004]
+        self.ls.shutdown(deadline=0.0)
+        self.assertEqual((self.k.waited(), self.ls.orphans_collected), ([], 0))
+
+    def test_constructor_guards(self):
+        with self.assertRaises(TypeError):
+            self.make(collect_orphans=1)
+        self.make()
+        lsn2, _ = self.mk_listener()
+        with self.assertRaises(ValueError):                 # a second collector in one process
+            B.LifetimeSet([self.mk_broker()], self.spawn, lsn2, collect_orphans=True)
+        lsn3, _ = self.mk_listener()
+        B.LifetimeSet([self.mk_broker()], self.spawn, lsn3)   # a non-collecting set is unaffected
+        self.ls.shutdown(deadline=1.0)
+        b = self.mk_broker()
+        b.pid += 1                                           # not this process's broker: no single-owner context
+        lsn4, _ = self.mk_listener()
+        with self.assertRaises(ValueError):
+            B.LifetimeSet([b], self.spawn, lsn4, collect_orphans=True)
+        b2 = self.mk_broker()
+        b2.reap_orphans = True                               # the per-lifetime wildcard ban is unchanged
+        lsn5, _ = self.mk_listener()
+        with self.assertRaises(ValueError):
+            B.LifetimeSet([b2], self.spawn, lsn5, collect_orphans=True)
+
+
+for _n in dir(LifetimeSetRecovery):
+    if _n.startswith("test") and _n not in LifetimeSetOrphans.__dict__:
+        setattr(LifetimeSetOrphans, _n, None)                 # inherit the fixtures only; the recovery tests run once in their own class
+
+
+_ORPHAN_FIXTURE = r'''
+import ctypes, json, os, signal, socket, sys
+sys.path.insert(0, sys.argv[1])
+import hoss_broker as B
+signal.alarm(25)
+out, kids = {}, []
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.prctl(36, 1, 0, 0, 0) == 0                      # PR_SET_CHILD_SUBREAPER: orphans are adopted by THIS isolated process
+out["reaper"] = bool(B._is_child_reaper())
+
+
+def state(pid):
+    try:
+        return open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return None
+
+
+def child(code):
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(w)
+        os.read(r, 1)
+        os._exit(code)
+    os.close(r)
+    kids.append(pid)
+    return pid, w
+
+
+def listener(i):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(os.path.join(sys.argv[2], "s%d.sock" % i))
+    s.listen(1)
+    return s
+
+
+try:
+    # fixture-owned supervisors, one per lifetime, indexed by the REAL collectors
+    brokers = [B.Broker("unused", None, None, listener=listener(i),
+                        collector=B.SupervisorCollector(B.ConnectionReservations(1))) for i in range(2)]
+    ls = B.LifetimeSet(brokers, lambda *a: None, listener(9), collect_orphans=True)
+    sup, wr, res = [], [], []
+    for lt, code in zip(ls.lifetimes(), (0, 3)):
+        box = []
+        def spawn(r, code=code, box=box):
+            pid, w = child(code)
+            box.append(w)
+            return pid
+        r, why = lt.collector.reserve(spawn)
+        assert why is None
+        res.append(r), wr.append(box[0]), sup.append(lt.collector.pids()[0])
+    # a fixture-owned unrelated data service: it must keep serving and must never be consumed
+    svc_sock, svc_peer = socket.socketpair()
+    spid = os.fork()
+    if spid == 0:
+        svc_sock.close()
+        while True:
+            d = svc_peer.recv(64)
+            if not d:
+                os._exit(0)
+            svc_peer.sendall(b"echo:" + d)
+    svc_peer.close()
+    kids.append(spid)
+    # this process's OWN adopted child: M forks G and exits; G is re-parented to us (subreaper) and is not in any claim
+    gr, gw = os.pipe()
+    m = os.fork()
+    if m == 0:
+        g = os.fork()
+        if g == 0:
+            os.close(gw)
+            os.read(gr, 1)
+            os._exit(7)
+        os._exit(0)
+    os.waitpid(m, 0)                                           # the intermediate is the script's own exact child
+    # G's pid, learned from /proc (children of this process that are not ours by fork: only G qualifies)
+    gpid = [int(p) for p in os.listdir("/proc") if p.isdigit() and state(int(p)) and int(open("/proc/%s/stat" % p).read().rsplit(")", 1)[1].split()[1]) == os.getpid()
+            and int(p) not in kids]
+    assert len(gpid) == 1
+    gpid = gpid[0]
+    out["g_before"] = state(gpid)
+    for _ in range(5):
+        ls.poll(0.01)
+    out["idle_collected"] = ls.orphans_collected
+    # simultaneous exits: both supervisors and the orphan become waitable together
+    for w in wr:
+        os.write(w, b"x")
+    os.write(gw, b"x")
+    for _ in range(600):
+        ls.poll(0.01)
+        if ls.orphans_collected >= 1 and not ls.lifetimes()[0].collector.pids() and not ls.lifetimes()[1].collector.pids():
+            break
+    out["collected"] = ls.orphans_collected
+    out["g_gone"] = not os.path.exists("/proc/%d" % gpid)
+    out["owner_status"] = [r.exit_ok for r in res]
+    out["owner_poison"] = [r.poisoned for r in res]
+    out["sup_gone"] = [not os.path.exists("/proc/%d" % p) for p in sup]
+    svc_sock.sendall(b"hi")
+    out["svc"] = svc_sock.recv(64).decode()
+    out["svc_state"] = state(spid)
+    out["renewals"] = ls.snapshot()["renewals"]
+    ls.shutdown(deadline=3.0)
+    out["after_shutdown"] = ls.orphans_collected
+    svc_sock.close()
+    os.waitpid(spid, 0)
+    kids.remove(spid)
+    try:
+        os.waitpid(-1, os.WNOHANG)
+        out["leak"] = True
+    except ChildProcessError:
+        out["leak"] = False
+finally:
+    for p in kids:
+        try:
+            os.kill(p, signal.SIGKILL)
+            os.waitpid(p, 0)
+        except OSError:
+            pass
+print(json.dumps(out))
+'''
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and os.path.isdir("/proc"), "needs Linux /proc and PR_SET_CHILD_SUBREAPER")
+class OrphanSubprocessFixture(unittest.TestCase):
+    """REAL kernel semantics in an ISOLATED python process that makes itself a child subreaper: it owns an adopted orphan, two supervisors
+    indexed by real collectors, and an unrelated data service. The wait calls happen only inside that process, never in the test runner."""
+
+    def test_only_the_unclaimed_orphan_is_consumed_by_the_set(self):
+        d = tempfile.mkdtemp(prefix="hossjb-orph-")
+        self.addCleanup(shutil.rmtree, d, True)
+        r = subprocess.run([sys.executable, "-I", "-c", _ORPHAN_FIXTURE, os.path.dirname(SRC), d], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-800:])
+        o = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertTrue(o["reaper"])
+        self.assertEqual(o["g_before"], "S")                       # the adopted child was still running while nothing was waitable
+        self.assertEqual(o["idle_collected"], 0)
+        self.assertEqual(o["collected"], 1)                        # exactly the orphan, nothing else
+        self.assertTrue(o["g_gone"])
+        self.assertEqual(o["owner_status"], [True, None])          # owners collected their own exact statuses (0 and 3)
+        self.assertEqual(o["owner_poison"][0], None)
+        self.assertEqual(o["owner_poison"][1], "abnormal or unproven supervisor exit")
+        self.assertEqual(o["sup_gone"], [True, True])
+        self.assertEqual((o["svc"], o["svc_state"]), ("echo:hi", "S"))   # unrelated service untouched and still serving
+        self.assertEqual((o["renewals"], o["after_shutdown"], o["leak"]), (0, 1, False))
+
+
 if __name__ == "__main__":
     unittest.main()
