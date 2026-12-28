@@ -319,7 +319,6 @@ def read_capped(path):
 
 
 # ------------------------------------------------------------------------------------------------- real fixture (opt-in)
-@unittest.skipUnless(ON, "set HOSS_MUX_RUNTIME=1 (needs docker, ssh-keygen)")
 FRONT_SSHD_CONFIG_PATH = "/etc/hoss/sshd_config.front"
 EXPECTED_UNUSED_TIMEOUT = 60
 
@@ -337,6 +336,7 @@ def parse_unused_timeout(text):
     return v
 
 
+@unittest.skipUnless(ON, "set HOSS_MUX_RUNTIME=1 (needs docker, ssh-keygen)")
 class MuxRuntime(L.LimitsRuntime):
     __unittest_skip__ = False            # parents' opt-in flags must not leak into this separately opted-in class
     RUN_PREFIX = "mux-"
