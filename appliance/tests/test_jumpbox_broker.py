@@ -3694,6 +3694,76 @@ class GuardedPilotEntry(unittest.TestCase):
         out = self.drive(scenario)
         self.assertNotIn(E.PILOT_RENEW_MARKER, out)
 
+    def test_pilot_counters_positively_evidence_refusal_before_any_start_and_the_release(self):
+        def scenario():
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == 1)
+            self.assertIs(type(self.outer()), B.SharedAdmission)       # the instrumented budget is still exactly the real class
+            c2 = self.connect()
+            yield from self.until(lambda: self.refused(c2))
+            self.assertEqual(self.spawned, ["spawn"])
+            os.write(self.writers[0], b"R")
+            os.write(self.writers[0], b"c")
+            yield from self.until(lambda: self.outer().used() == 0)
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            yield from self.finish_children()
+        out = self.drive(scenario)
+        lines = out.splitlines()
+        adm = [l for l in lines if "admission admitted" in l]
+        self.assertEqual(adm, [E.PILOT_ADMITTED % (1, 1), E.PILOT_ADMITTED % (2, 2)])
+        self.assertEqual([l for l in lines if "refused capacity" in l], [E.PILOT_REFUSED % (1, 1)])    # at full budget, no start
+        self.assertNotIn("refusal started a worker", out)
+        rel = [i for i, l in enumerate(lines) if l == E.PILOT_RELEASED % 1]
+        self.assertEqual(len(rel), 1)
+        self.assertLess(lines.index(E.PILOT_REFUSED % (1, 1)), rel[0])
+        self.assertLess(rel[0], lines.index(E.PILOT_ADMITTED % (2, 2)))        # the release precedes the next admission
+        for l in lines:                                                         # counts and fixed words only
+            if "pilot admission" in l or "budget released" in l:
+                self.assertRegex(l, r"^hoss-broker: guarded inet pilot [a-z ]+(\(\d+\))?[a-z _=0-9()]*$")
+
+    def test_pilot_counter_helpers_do_not_alter_results_or_leak(self):
+        c = E._Counters()
+        calls = []
+
+        def starter(res, conn, report):
+            calls.append((res, conn, report))
+            return 42
+        self.assertEqual(E._count_starts(starter, c)("r", "c", "p"), 42)
+        self.assertEqual((c.starts, calls), (1, [("r", "c", "p")]))
+
+        def boom(res, conn, report):
+            raise OSError("x")
+        with self.assertRaises(OSError):
+            E._count_starts(boom, c)("r", "c", "p")
+        self.assertEqual(c.starts, 2)                                           # counted, exception untouched
+
+        class Adm:
+            def __init__(self, r):
+                self.r = r
+
+            def admit(self, broker, conn, spawn):
+                return self.r
+
+            def used(self):
+                return 1
+        a = Adm((None, "capacity"))
+        E._observe_admission(a, c)
+        self.assertEqual(a.admit(None, None, None), (None, "capacity"))
+        self.assertEqual((c.refused, c.admitted), (1, 0))
+        a2 = Adm(("res", None))
+        E._observe_admission(a2, c)
+        self.assertEqual(a2.admit(None, None, None), ("res", None))
+        self.assertEqual(c.admitted, 0)                                         # no starter entered during this call: not an admission
+
+    def test_pilot_event_logging_is_capped_but_counters_continue(self):
+        import io
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err):
+            for n in range(1, E.PILOT_EVENT_CAP + 5):
+                E._emit(E.PILOT_RELEASED, n)
+        self.assertEqual(len(err.getvalue().splitlines()), E.PILOT_EVENT_CAP)
+
     def test_verified_failed_drain_renews_the_inner_lifetime_and_never_frees_the_poisoned_slot(self):
         def scenario():
             self.connect()

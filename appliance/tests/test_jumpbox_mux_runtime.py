@@ -436,6 +436,91 @@ def count_renewals(log_blob):
     return len(GUARDED_RENEW_RE.findall(log_blob))
 
 
+ADM_RE = re.compile(rb"hoss-broker: guarded inet pilot admission admitted \(([0-9]{1,3})\) starts=([0-9]{1,3})")
+REF_RE = re.compile(rb"hoss-broker: guarded inet pilot admission refused capacity \(([0-9]{1,3})\) starts_unchanged used=([0-9]{1,3})")
+REFS_RE = re.compile(rb"hoss-broker: guarded inet pilot admission refusal started a worker \(([0-9]{1,3})\)")
+REL_RE = re.compile(rb"hoss-broker: guarded inet pilot outer budget released \(([0-9]{1,3})\)")
+EVENT_CAP = 32            # must equal hoss_front_entry.PILOT_EVENT_CAP
+SAT_PROBE_TIMEOUT = 12    # whole second transport, finite
+SAT_DRAIN_POLLS = 20      # x1s: wait for the pilot's own "released" evidence, never a sleep-and-hope
+SAT_IDLE_BUDGET = 40      # the incumbent master must not reach its unused-connection timeout during the phase (55s survived measured)
+
+
+def admission_counts(blob):
+    """Exact cumulative admission evidence from the bounded pilot log. Each kind's lines must be exactly 1..n in order with no gap or
+    repeat (and n <= EVENT_CAP): anything else (a lost line, a duplicate, a capped log) fails closed. A line saying a refusal started a
+    worker is returned as a count so judges can refuse it."""
+    if not isinstance(blob, (bytes, bytearray)):
+        raise MuxError("admission_evidence_invalid")
+    if len(blob) > MAX_LOG:
+        raise MuxError("admission_evidence_too_large")
+    seq = {"admitted": [], "refused": [], "released": [], "refusal_started": []}
+    starts, used = [], []
+    for l in _lines(blob):
+        m = ADM_RE.fullmatch(l)
+        if m:
+            seq["admitted"].append(int(m.group(1)))
+            starts.append(int(m.group(2)))
+            continue
+        m = REF_RE.fullmatch(l)
+        if m:
+            seq["refused"].append(int(m.group(1)))
+            used.append(int(m.group(2)))
+            continue
+        m = REFS_RE.fullmatch(l)
+        if m:
+            seq["refusal_started"].append(int(m.group(1)))
+            continue
+        m = REL_RE.fullmatch(l)
+        if m:
+            seq["released"].append(int(m.group(1)))
+    for k in ("admitted", "refused", "released"):
+        if seq[k] != list(range(1, len(seq[k]) + 1)) or len(seq[k]) >= EVENT_CAP:
+            raise MuxError("admission_evidence_gap_or_capped")
+    if starts != sorted(starts) or len(set(starts)) != len(starts):
+        raise MuxError("admission_evidence_inconsistent")
+    return {"admitted": len(seq["admitted"]), "refused": len(seq["refused"]), "released": len(seq["released"]),
+            "refusal_started_worker": len(seq["refusal_started"]), "last_refused_used": used[-1] if used else None,
+            "last_start_count": starts[-1] if starts else 0}
+
+
+def second_transport_argv(client, front, user, key):
+    """ONE plain, bounded, non-mux connection attempt on the same listener: no ControlPath, no master, no persist, no command."""
+    return ["docker", "exec", client, "timeout", "-k", "2", str(SAT_PROBE_TIMEOUT), "ssh", "-i", key, "-o", "IdentitiesOnly=yes",
+            "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "StrictHostKeyChecking=yes",
+            "-o", "UserKnownHostsFile=/keys/known_hosts", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=8",
+            "-o", "LogLevel=ERROR", "-p", "2200", "-T", "--", "%s@%s" % (user, front), "true"]
+
+
+def judge_saturation(c0, c1, c2, c3, probe_rc, pid_before, pid_after, incumbent_ok, fresh_ok):
+    """c0 counts after the existing mux sequence with the first master still up; c1 after the second transport; c2 after the verified
+    drain of the incumbent; c3 after the fresh authenticated connection. A client failure, timeout or sampled PID count is NOT
+    evidence: only the pilot's own positive counters decide. Every deviation raises a fixed code."""
+    if probe_rc == 0:
+        raise MuxError("second_transport_unexpectedly_succeeded")
+    if c1["refusal_started_worker"] or c2["refusal_started_worker"] or c3["refusal_started_worker"]:
+        raise MuxError("refusal_started_a_worker")
+    if c1["refused"] != c0["refused"] + 1 or c1["last_refused_used"] != 1:
+        raise MuxError("refusal_not_positively_evidenced")
+    if c1["admitted"] != c0["admitted"] or c1["last_start_count"] != c0["last_start_count"]:
+        raise MuxError("unexpected_worker_start_during_refusal")
+    if c1["released"] != c0["released"]:
+        raise MuxError("incumbent_budget_released_during_refusal")
+    if pid_before != pid_after or incumbent_ok is not True:
+        raise MuxError("incumbent_lost_or_changed")
+    if c2["released"] < c1["released"] + 1 or c2["admitted"] != c1["admitted"] or c2["refused"] != c1["refused"]:
+        raise MuxError("drain_not_positively_evidenced")
+    if fresh_ok is not True:
+        raise MuxError("fresh_connection_failed_after_drain")
+    if c3["admitted"] != c2["admitted"] + 1 or c3["last_start_count"] != c2["last_start_count"] + 1 or c3["refused"] != c2["refused"]:
+        raise MuxError("fresh_connection_not_positively_admitted")
+    return {"ok": True, "outer_budget": 1, "second_transport_refused_at_outer_budget": True, "refusals_observed": 1,
+            "workers_started_by_refusal": 0, "starts_unchanged_across_refusal": True, "incumbent_master_unchanged": True,
+            "incumbent_functional_across_refusal": True, "drain_released_observed": c2["released"] - c1["released"],
+            "fresh_authenticated_after_drain": True, "fresh_admitted_once": True,
+            "scope": "one-slot pilot; no activation, no capacity increase, no 8x4 claim"}
+
+
 def measure_idle_expiry(ctl, start, check, log_count, now=time.monotonic, sleep=time.sleep, poll=IDLE_POLL, log_polls=IDLE_LOG_POLLS):
     """start() launches the idle master; check() -> (rc, out, err) is `ssh -O check`; log_count() -> int server-side matches so far.
     The client NEVER requests shutdown here. Fixed reason codes only; every ambiguity fails closed."""
@@ -652,6 +737,53 @@ class MuxRuntime(L.LimitsRuntime):
             self.fail("ambiguous master/control-path cleanup")
         cls.ev["mux_teardown"] = dict(res, ok=True)
 
+    def _admission_counts(self):
+        return admission_counts(self._guarded_logs())
+
+    def _settled_counts(self, ready, polls=5):
+        """Bounded re-read of the pilot's own counters until `ready(counts)`; the last reading is returned either way and judged by the caller."""
+        c = self._admission_counts()
+        for _ in range(polls):
+            if ready(c):
+                break
+            time.sleep(1.0)
+            c = self._admission_counts()
+        return c
+
+    def _saturation_phase(self):
+        """Runs after the unchanged mux sequence, with its first authenticated master still up (outer budget = 1, held by it). All steps are
+        bounded; any failure raises a fixed code and cleanup (inherited teardown) still verifies the master and control path gone."""
+        cls = type(self)
+        user, front = self._dest()
+        t0 = time.monotonic()
+        c0 = self._admission_counts()
+        pid_before = self._check_master()
+        try:
+            probe_rc = self._sh(second_transport_argv(cls.cl, front, user, "/keys/c20001"), timeout=SAT_PROBE_TIMEOUT + 15).returncode
+        except subprocess.TimeoutExpired:
+            probe_rc = 124                     # a timeout is never evidence of refusal: only the pilot's counters are
+        c1 = self._settled_counts(lambda c: c["refused"] >= c0["refused"] + 1)
+        ch = self.open_channel("f", OPEN_TIMEOUT)          # same master, same channel sequence: the incumbent still works
+        self.finish_channel(ch)
+        require_exact(ch)
+        pid_after = self._check_master()
+        if time.monotonic() - t0 > SAT_IDLE_BUDGET:
+            raise MuxError("saturation_phase_exceeded_idle_budget")
+        self._teardown()                                   # verified drain of the incumbent (master exited, control path removed)
+        self.ctl_made = False
+        c2 = self._settled_counts(lambda c: c["released"] >= c1["released"] + 1, SAT_DRAIN_POLLS)
+        fresh_ok = False
+        self._start_master()                               # fresh authentication on the SAME isolated listener
+        self._check_master()
+        ch = self.open_channel("g", OPEN_TIMEOUT)
+        self.finish_channel(ch)
+        require_exact(ch)
+        fresh_ok = True
+        c3 = self._settled_counts(lambda c: c["admitted"] >= c2["admitted"] + 1)
+        res = judge_saturation(c0, c1, c2, c3, probe_rc, pid_before, pid_after, True, fresh_ok)
+        res["counts"] = {"before": c0, "after_refusal": c1, "after_drain": c2, "after_fresh": c3}
+        return res
+
     def _check_effective_idle_policy(self):
         """Packaged sshd -T on the staged front, exact config path, bounded. Configured value only, NOT measured expiration."""
         cls = type(self)
@@ -748,6 +880,11 @@ class MuxRuntime(L.LimitsRuntime):
             cls.ev["mux"] = {"ok": False, "reason": str(e), "channels_opened": len(state.get("chans", [])),
                              "replacement_attempts": state.get("attempts", 0)}
             self.fail("mux diagnostic failed: %s" % e)
+        try:                                                      # separate structured evidence; prior evidence above is never altered
+            cls.ev["saturation"] = self._saturation_phase()
+        except MuxError as e:
+            cls.ev["saturation"] = {"ok": False, "reason": str(e)}
+            self.fail("saturation/recovery check failed: %s" % e)
         g = cls.ev.get("guarded")                                # a completed run must carry the positive guarded evidence
         self.assertTrue(isinstance(g, dict) and g.get("ok") is True and g.get("mode") == "guarded_inet_pilot", "guarded evidence missing")
 
@@ -1420,6 +1557,124 @@ class MuxLogic(unittest.TestCase):
         self.assertIn('cls.ev["pilot"]', cls_src)                                               # override reported separately
         self.assertIn("guarded_log_truncated", cls_src)
         self.assertIn('"--tail", str(tail)', cls_src)
+
+    # ---- saturation / recovery (pure judgement; the runtime phase only collects these inputs) ----
+    @staticmethod
+    def adm(n, starts):
+        return b"hoss-broker: guarded inet pilot admission admitted (%d) starts=%d\n" % (n, starts)
+
+    @staticmethod
+    def ref(n, used=1):
+        return b"hoss-broker: guarded inet pilot admission refused capacity (%d) starts_unchanged used=%d\n" % (n, used)
+
+    @staticmethod
+    def rel(n):
+        return b"hoss-broker: guarded inet pilot outer budget released (%d)\n" % n
+
+    def counts(self, a=2, r=0, rl=1, started=0, used=1):
+        blob = b"".join(self.adm(i, i) for i in range(1, a + 1)) + b"".join(self.ref(i, used) for i in range(1, r + 1))
+        blob += b"".join(self.rel(i) for i in range(1, rl + 1))
+        blob += b"".join(b"hoss-broker: guarded inet pilot admission refusal started a worker (%d)\n" % i for i in range(1, started + 1))
+        return admission_counts(blob)
+
+    def good_sat(self, **over):
+        c0, c1 = self.counts(2, 0, 1), self.counts(2, 1, 1)
+        c2, c3 = self.counts(2, 1, 2), self.counts(3, 1, 2)
+        a = dict(c0=c0, c1=c1, c2=c2, c3=c3, probe_rc=255, pid_before=7, pid_after=7, incumbent_ok=True, fresh_ok=True)
+        a.update(over)
+        return a
+
+    def test_saturation_good_run_is_positive_and_sanitized(self):
+        r = judge_saturation(**self.good_sat())
+        self.assertEqual((r["ok"], r["workers_started_by_refusal"], r["refusals_observed"], r["outer_budget"]), (True, 0, 1, 1))
+        self.assertIn("no 8x4", r["scope"])
+        self.assertNotIn("pid", json.dumps(r).lower())
+
+    def test_saturation_refuses_missing_or_unproven_refusal_even_when_the_client_failed(self):
+        # client failure/timeout alone (no pilot counter) is not evidence
+        for rc in (255, 124, 1):
+            with self.assertRaises(MuxError) as cm:
+                judge_saturation(**self.good_sat(c1=self.counts(2, 0, 1), probe_rc=rc))
+            self.assertEqual(str(cm.exception), "refusal_not_positively_evidenced")
+        with self.assertRaises(MuxError) as cm:                  # refused, but not at a full outer budget
+            judge_saturation(**self.good_sat(c1=self.counts(2, 1, 1, used=0)))
+        self.assertEqual(str(cm.exception), "refusal_not_positively_evidenced")
+        with self.assertRaises(MuxError) as cm:                  # refusal counted twice / an extra refusal
+            judge_saturation(**self.good_sat(c1=self.counts(2, 2, 1)))
+        self.assertEqual(str(cm.exception), "refusal_not_positively_evidenced")
+        with self.assertRaises(MuxError) as cm:
+            judge_saturation(**self.good_sat(probe_rc=0))
+        self.assertEqual(str(cm.exception), "second_transport_unexpectedly_succeeded")
+
+    def test_saturation_refuses_unexpected_starts_and_lost_or_changed_incumbent(self):
+        with self.assertRaises(MuxError) as cm:
+            judge_saturation(**self.good_sat(c1=self.counts(2, 1, 1, started=1)))
+        self.assertEqual(str(cm.exception), "refusal_started_a_worker")
+        with self.assertRaises(MuxError) as cm:
+            judge_saturation(**self.good_sat(c1=self.counts(3, 1, 1)))
+        self.assertEqual(str(cm.exception), "unexpected_worker_start_during_refusal")
+        with self.assertRaises(MuxError) as cm:
+            judge_saturation(**self.good_sat(c1=self.counts(2, 1, 2)))
+        self.assertEqual(str(cm.exception), "incumbent_budget_released_during_refusal")
+        for over in (dict(pid_after=8), dict(incumbent_ok=False), dict(incumbent_ok=None)):
+            with self.assertRaises(MuxError) as cm:
+                judge_saturation(**self.good_sat(**over))
+            self.assertEqual(str(cm.exception), "incumbent_lost_or_changed")
+
+    def test_saturation_refuses_unproven_drain_and_unproven_fresh_admission(self):
+        with self.assertRaises(MuxError) as cm:
+            judge_saturation(**self.good_sat(c2=self.counts(2, 1, 1)))              # no release observed
+        self.assertEqual(str(cm.exception), "drain_not_positively_evidenced")
+        with self.assertRaises(MuxError) as cm:
+            judge_saturation(**self.good_sat(fresh_ok=False))
+        self.assertEqual(str(cm.exception), "fresh_connection_failed_after_drain")
+        with self.assertRaises(MuxError) as cm:                                      # fresh succeeded at the client but no admission counted
+            judge_saturation(**self.good_sat(c3=self.counts(2, 1, 2)))
+        self.assertEqual(str(cm.exception), "fresh_connection_not_positively_admitted")
+        with self.assertRaises(MuxError) as cm:                                      # fresh attempt was itself refused
+            judge_saturation(**self.good_sat(c3=self.counts(3, 2, 2)))
+        self.assertEqual(str(cm.exception), "fresh_connection_not_positively_admitted")
+
+    def test_admission_counts_fail_closed_on_gaps_duplicates_cap_and_garbage(self):
+        self.assertEqual(admission_counts(b"")["admitted"], 0)
+        for bad in (self.adm(2, 2),                                # gap (starts at 2)
+                    self.adm(1, 1) + self.adm(1, 2),               # duplicate number
+                    self.adm(1, 2) + self.adm(2, 1),               # starts going backwards
+                    b"".join(self.adm(i, i) for i in range(1, EVENT_CAP + 1)),   # capped log: evidence may be cut off
+                    self.rel(2)):
+            with self.assertRaises(MuxError):
+                admission_counts(bad)
+        with self.assertRaises(MuxError):
+            admission_counts("not bytes")
+        with self.assertRaises(MuxError):
+            admission_counts(b"x" * (MAX_LOG + 1))
+        # embedded or lookalike lines are not evidence
+        blob = b"x" + self.adm(1, 1) + b"hoss-broker: guarded inet pilot admission admitted (1) starts=1 extra\n"
+        self.assertEqual(admission_counts(blob)["admitted"], 0)
+
+    def test_second_transport_is_one_bounded_plain_connection_without_command_or_mux(self):
+        a = second_transport_argv("CL", "front", "p1", "/keys/k")
+        self.assertEqual(a[:4], ["docker", "exec", "CL", "timeout"])
+        self.assertIn("ControlPath=none", a)
+        self.assertIn("ControlMaster=no", a)
+        self.assertNotIn("-M", a)
+        self.assertNotIn("-S", a)
+        self.assertNotIn("-f", a)
+        self.assertEqual(a[-3:], ["--", "p1@front", "true"])
+        self.assertIn(str(SAT_PROBE_TIMEOUT), a)
+        self.assertLess(SAT_PROBE_TIMEOUT + 8, SAT_IDLE_BUDGET)
+
+    def test_saturation_phase_follows_the_unchanged_mux_sequence_and_reuses_the_master(self):
+        import inspect
+        t = inspect.getsource(MuxRuntime.test_mux_four_channels_one_master_then_replace)
+        self.assertLess(t.index("orchestrate(self, state)"), t.index("_saturation_phase"))
+        self.assertLess(t.index("measure_idle_expiry"), t.index("orchestrate(self, state)"))   # idle measurement stays unperturbed
+        self.assertLess(t.index("_saturation_phase"), t.index('cls.ev.get("guarded")'))
+        self.assertIn('cls.ev["saturation"]', t)
+        p = inspect.getsource(MuxRuntime._saturation_phase)
+        order = [p.index(x) for x in ("c0 = self._admission_counts()", "second_transport_argv", 'open_channel("f"', "self._teardown()",
+                                      "self._start_master()", 'open_channel("g"', "judge_saturation(")]
+        self.assertEqual(order, sorted(order))
 
     def test_fixture_is_separately_opted_in_stock_and_has_no_inherited_cases(self):
         own = [n for n in dir(MuxRuntime) if n.startswith("test_") and callable(getattr(MuxRuntime, n))]

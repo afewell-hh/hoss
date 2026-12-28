@@ -18,6 +18,13 @@ PILOT_PORT = 2200
 PILOT_MAX_RENEWALS = 16         # hard bound on inner lifetimes after the first; no history is kept beyond this counter
 PILOT_MARKER = "hoss-broker: guarded inet pilot active (single listener 2200; outer=1 inner=1; no authentication sshd)"
 PILOT_RENEW_MARKER = "hoss-broker: guarded inet pilot inner lifetime renewed after verified drain"
+# Pilot-only admission evidence (counts and fixed words only; never addresses, keys, commands or output). Each kind is logged at most
+# PILOT_EVENT_CAP times; the cumulative number in every line is exact, so a missing line is detectable as a gap.
+PILOT_EVENT_CAP = 32
+PILOT_ADMITTED = "hoss-broker: guarded inet pilot admission admitted (%d) starts=%d"
+PILOT_REFUSED = "hoss-broker: guarded inet pilot admission refused capacity (%d) starts_unchanged used=%d"
+PILOT_REFUSED_STARTED = "hoss-broker: guarded inet pilot admission refusal started a worker (%d)"
+PILOT_RELEASED = "hoss-broker: guarded inet pilot outer budget released (%d)"
 
 
 def _drained_failed_inner(b, outer):
@@ -60,6 +67,50 @@ def _renew_inner(b, outer):
     return True
 
 
+class _Counters:
+    """Pilot-only observation. Pure counting: it never changes an admission decision, a starter result or any broker state."""
+    __slots__ = ("admitted", "refused", "starts", "released")
+
+    def __init__(self):
+        self.admitted = self.refused = self.starts = self.released = 0
+
+
+def _emit(fmt, n, *rest):
+    if n <= PILOT_EVENT_CAP:
+        sys.stderr.write((fmt % ((n,) + rest)) + "\n")
+        sys.stderr.flush()
+
+
+def _count_starts(starter, c):
+    """Wraps the trusted starter: counts entries, then calls it with exactly the same arguments and returns/raises exactly as it does."""
+    def counted(res, conn, report):
+        c.starts += 1
+        return starter(res, conn, report)
+    return counted
+
+
+def _observe_admission(outer, c):
+    """Instance-level wrapper of outer.admit (the type stays exactly SharedAdmission). The real admit runs first and unchanged; its
+    result is returned untouched. A refusal at capacity is positively recorded together with proof that no starter was entered."""
+    real = outer.admit
+
+    def observed(broker, conn, spawn):
+        before = c.starts
+        r = real(broker, conn, spawn)
+        why = r[1] if isinstance(r, tuple) and len(r) == 2 else None
+        if why == "capacity":
+            c.refused += 1
+            if c.starts == before:
+                _emit(PILOT_REFUSED, c.refused, outer.used())
+            else:
+                _emit(PILOT_REFUSED_STARTED, c.refused)
+        elif c.starts > before:
+            c.admitted += 1
+            _emit(PILOT_ADMITTED, c.admitted, c.starts)
+        return r
+    outer.admit = observed
+
+
 def _pilot_run(b):
     """The pilot body, handed to main_front after staging, validation, routes, confinement, transport limits and signal handlers have run
     exactly as in the default path. Takes over INSTEAD of the authentication sshd and never starts or falls back to it."""
@@ -72,13 +123,22 @@ def _pilot_run(b):
         lsn.listen(1)
         outer = hoss_broker.SharedAdmission(PILOT_OUTER)
         starter = hoss_broker._candidate_inetd_starter()
+        counters = _Counters()
+        starter = _count_starts(starter, counters)
+        _observe_admission(outer, counters)
         b.collector = hoss_broker.SupervisorCollector(hoss_broker.ConnectionReservations(PILOT_INNER))
         b._candidate_stream_attach_inet(lsn, starter, outer)       # SharedAdmission decides BEFORE any worker is started
         sys.stderr.write(PILOT_MARKER + "\n")
         sys.stderr.flush()
         renewals = 0
+        last_used = 0
         while not b._stop:
             b.poll()
+            used = outer.used()
+            if used == 0 and last_used > 0:
+                counters.released += 1
+                _emit(PILOT_RELEASED, counters.released)
+            last_used = used
             if renewals < PILOT_MAX_RENEWALS and not b._stop and _renew_inner(b, outer):
                 renewals += 1
                 sys.stderr.write("%s (%d)\n" % (PILOT_RENEW_MARKER, renewals))
