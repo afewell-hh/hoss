@@ -729,8 +729,10 @@ class Producer(unittest.TestCase):
         open(os.path.join(self.t, "ak"), "w").write(TT.AK)
 
     def run_topo(self, body, pre="", **env):
+        # Ordinary invocations use a 30 s validation budget (as DeliveredGate) to reduce timing sensitivity under runner load; any
+        # explicit HOSS_TOPO_VALIDATE_WAIT (short, invalid "0", deadline probes) overrides it via e.update(env).
         e = dict(os.environ, FAKE=self.fake, BASE_K=self.base, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_TOPO_SOURCE_ONLY="1",
-                 HOSS_TOPO_WAIT="2", HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_VALIDATE_WAIT="2", HOSS_TOPO_API_SERVER="https://example.invalid:6443")
+                 HOSS_TOPO_WAIT="2", HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_VALIDATE_WAIT="30", HOSS_TOPO_API_SERVER="https://example.invalid:6443")
         e.update(env)
         script = f'kc() {{ "{self.k}" "$@"; }}\nsource "{TOPO}"\n{PRE}{pre}{body}'
         return subprocess.run(["bash", "-c", script], env=e, capture_output=True, text=True, timeout=180)

@@ -4604,8 +4604,9 @@ class LifetimeSetOrphans(LifetimeSetRecovery):
             self.k.z = [90003]
             amb = B.ConnectionReservation(99)          # an ambiguous start: a possibly live child that nobody indexed
             lt0.table._live[amb] = amb
+            base = len(self.k.calls)       # drive polls before the scenario starts: baseline only AFTER the precondition is installed
             yield from self.idle(5)
-            self.assertEqual((self.k.calls, self.ls.orphans_collected), ([], 0))
+            self.assertEqual((self.k.calls[base:], self.ls.orphans_collected), ([], 0))
             self.assertGreater(self.ls.orphans_blocked, 0)
             del lt0.table._live[amb]
             yield from self.until(lambda: self.ls.orphans_collected == 1)
@@ -4621,8 +4622,9 @@ class LifetimeSetOrphans(LifetimeSetRecovery):
         def scenario():
             self.arm(self.ls, reaper=False)
             self.k.z = [90005]
+            base = len(self.k.calls)       # pre-scenario poll may already have peeked while armed as a reaper: baseline after arming
             yield from self.idle(8)
-            self.assertEqual((self.k.calls, self.ls.orphans_collected), ([], 0))
+            self.assertEqual((self.k.calls[base:], self.ls.orphans_collected), ([], 0))
         self.drive(scenario)
 
     def test_no_progress_wait_consumes_nothing_and_stays_bounded(self):
