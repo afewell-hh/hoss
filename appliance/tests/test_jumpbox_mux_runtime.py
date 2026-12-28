@@ -29,7 +29,7 @@ import test_jumpbox_limits_runtime as L
 
 ON = os.environ.get("HOSS_MUX_RUNTIME") == "1"
 RUN_ID_ENV = "HOSS_MUX_RUN_ID"
-SCOPE = ("stock front image bytes, GUARDED internal PID1 pilot entry via explicit entrypoint override (ONE-slot pilot: outer=1 inner=1, "
+SCOPE = ("stock front image bytes, guarded internal PID1 pilot entry via explicit entrypoint override (ONE-slot pilot: outer=1 inner=1, "
          "NOT a production sizing decision); channel-vs-connection accounting only; no 8x4 capacity, no UID bound, no operator acceptance, "
          "no production credit; not installed")
 # The guarded pilot is reached ONLY by this explicit override of the stock image's entrypoint (no environment/CLI/config switch, no
@@ -528,8 +528,10 @@ class MuxRuntime(L.LimitsRuntime):
 
     @classmethod
     def _patch_context(cls, ctx):
-        cls.ev["context"] = {"stock": True, "instrumented": False,      # the production build context, byte for byte
-                             "entry": "guarded_inet_pilot_via_explicit_entrypoint_override", "pilot_scope": "outer=1 inner=1"}
+        # exact two-key schema required by the workflow (.context == {"stock":true,"instrumented":false}); the pilot override is
+        # reported separately (never concealed) and positively evidenced under ev["guarded"].
+        cls.ev["context"] = {"stock": True, "instrumented": False}
+        cls.ev["pilot"] = {"entry": "guarded_inet_pilot_via_explicit_entrypoint_override", "pilot_scope": "outer=1 inner=1"}
 
     @classmethod
     def _front_run_argv(cls):
@@ -539,16 +541,20 @@ class MuxRuntime(L.LimitsRuntime):
     def _await_ready(self):
         F.FrontRuntime._await_ready(self)                              # the default positive readiness, unchanged
 
-    def _guarded_logs(self, tail=None):
+    def _guarded_logs(self, tail=LOG_TAIL):
+        """Always tail-bounded at the source; reaching the cap means older lines may be cut off: fail closed."""
         cls = type(self)
-        argv = ["docker", "logs"] + (["--tail", str(tail)] if tail else []) + [cls.front]
+        argv = ["docker", "logs", "--tail", str(tail), cls.front]
         try:
             r = self._sh(argv, timeout=60)
         except subprocess.TimeoutExpired:
             raise MuxError("guarded_log_timeout")
         if r.returncode != 0:
             raise MuxError("guarded_log_failed")
-        return r.stdout + r.stderr
+        blob = r.stdout + r.stderr
+        if len(_lines(blob)) - (1 if blob.endswith(b"\n") else 0) >= tail:
+            raise MuxError("guarded_log_truncated")
+        return blob
 
     def _check_guarded_entry(self):
         """Fail closed unless the owned front positively runs the guarded pilot (entrypoint override + runtime marker, no default fallback)."""
@@ -742,6 +748,8 @@ class MuxRuntime(L.LimitsRuntime):
             cls.ev["mux"] = {"ok": False, "reason": str(e), "channels_opened": len(state.get("chans", [])),
                              "replacement_attempts": state.get("attempts", 0)}
             self.fail("mux diagnostic failed: %s" % e)
+        g = cls.ev.get("guarded")                                # a completed run must carry the positive guarded evidence
+        self.assertTrue(isinstance(g, dict) and g.get("ok") is True and g.get("mode") == "guarded_inet_pilot", "guarded evidence missing")
 
 
 # Inherited cases are not part of this diagnostic: disable them in THIS class only (parents untouched).
@@ -1408,7 +1416,10 @@ class MuxLogic(unittest.TestCase):
         for claim in ("no 8x4 capacity", "no UID bound", "no operator acceptance"):
             self.assertIn(claim, SCOPE)
         cls_src = inspect.getsource(MuxRuntime)
-        self.assertIn('"instrumented": False', cls_src)
+        self.assertIn('cls.ev["context"] = {"stock": True, "instrumented": False}', cls_src)   # exact workflow schema, two keys only
+        self.assertIn('cls.ev["pilot"]', cls_src)                                               # override reported separately
+        self.assertIn("guarded_log_truncated", cls_src)
+        self.assertIn('"--tail", str(tail)', cls_src)
 
     def test_fixture_is_separately_opted_in_stock_and_has_no_inherited_cases(self):
         own = [n for n in dir(MuxRuntime) if n.startswith("test_") and callable(getattr(MuxRuntime, n))]

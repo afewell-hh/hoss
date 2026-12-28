@@ -3559,13 +3559,20 @@ class GuardedPilotEntry(unittest.TestCase):
 
     # ---- scenario driver: the real _pilot_run, stepped between real poll() calls ---------------------------------------------------
     def new_broker(self):
+        import shutil
+        import tempfile
+        # a REAL bound + listening relay socket in a private temp dir (an unbound AF_UNIX socket makes poll() spin on Linux)
+        d = tempfile.mkdtemp(prefix="hossjb-gp-")
+        self.addCleanup(shutil.rmtree, d, True)
         ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.socks.append(ls)
+        ls.bind(os.path.join(d, "r.sock"))
+        ls.listen(1)
         self.b = B.Broker("unused", None, None, listener=ls)
 
     def free_port(self):
         s = socket.socket()
-        s.bind(("127.0.0.1", 0))
+        s.bind(("0.0.0.0", 0))             # same bind scope as the pilot listener, so a free port here is free for it
         p = s.getsockname()[1]
         s.close()
         return p
@@ -3637,7 +3644,13 @@ class GuardedPilotEntry(unittest.TestCase):
                 mock.patch.object(sys, "stderr", err):
             rc = E._pilot_run(self.b)
         self.assertIsNone(self.err, repr(self.err))
-        self.assertTrue(self.done)
+        if not self.done:    # the ORIGINAL fixed failure category only: exit code and exception class name, never raw output
+            cat = ""
+            for ln in err.getvalue().splitlines():
+                if "guarded inet pilot failed" in ln:
+                    cat = ln.split("guarded inet pilot failed", 1)[1].strip(" :")[:40]
+                    break
+            self.fail("scenario did not complete: rc=%r pilot_failure_category=%r" % (rc, cat or None))
         self.assertEqual(rc, 70)
         self.assertNotIn("guarded inet pilot failed", err.getvalue())
         self.assertEqual(err.getvalue().count(E.PILOT_MARKER), 1)
