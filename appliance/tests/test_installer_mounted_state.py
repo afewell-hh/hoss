@@ -96,8 +96,11 @@ class MountedState(unittest.TestCase):
                 shutil.rmtree(os.path.join(self.mnt, "jumpbox-home"), True)
                 open(rmlog, "w").close()
                 open(flag % target, "w").close()
-                self.shim("rm", f'#!/bin/bash\necho "$*" >> "{rmlog}"\nfor a; do case "$a" in */{target}) [ -e "{flag % target}" ] && exit 1;; esac; done\n'
-                               f'exec {real} "$@"\n')
+                # audit / jumpbox-home are removed by a NON-recursive rmdir of the directory itself; archive/temp/known files by rm -f.
+                # Both removal commands are logged to the same file so the "no further removal" counts cover every removal command.
+                self.shim("rm", f'#!/bin/bash\necho "rm $*" >> "{rmlog}"\nexec {real} "$@"\n')
+                self.shim("rmdir", f'#!/bin/bash\necho "rmdir $*" >> "{rmlog}"\nfor a; do case "$a" in */{target}) [ -e "{flag % target}" ] && exit 1;; esac; done\n'
+                                   f'exec {shutil.which("rmdir")} "$@"\n')
                 self.shim("mkfs.ext4", "#!/bin/bash\nexit 1\n")          # preparation fails after every output was created
                 other = "jumpbox-home" if target == "audit" else "audit"
                 tar = f"{self.mnt}/k3s/agent/images/hoss-jumpbox-image.tar"
@@ -285,13 +288,103 @@ class MountedState(unittest.TestCase):
     def test_refusal_and_terminal_75_close_the_descriptor(self):
         real = shutil.which("rm")
         self.shim("mkfs.ext4", "#!/bin/bash\nexit 1\n")
-        self.shim("rm", f'#!/bin/bash\nfor a; do case "$a" in */audit) exit 1;; esac; done\nexec {real} "$@"\n')
+        self.shim("rmdir", f'#!/bin/bash\nfor a; do case "$a" in */audit) exit 1;; esac; done\nexec {shutil.which("rmdir")} "$@"\n')
         r = self.run_script('n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
                             'n2=$(ls /proc/$$/fd | wc -l)\necho "rc=$rc"; echo "fds=$n1/$n2"\n')
         self.assertEqual(self.lineval(r.stdout, "rc"), "75", r.stdout + r.stderr)
         n1, n2 = self.lineval(r.stdout, "fds").split("/")
         self.assertEqual(n1, n2)
         self.assertIn("audit='audit'", r.stderr)                                 # retained diagnostics by basename
+
+    # --- non-recursive audit/home rollback: retained directory + file identity (SECURITY 5066858909, audit/home part) ------------------
+    def failed_with(self, mkfs_body):
+        """Runs one preparation whose mkfs.ext4 shim runs `mkfs_body` and fails (after every output exists), then a second call in the same
+        shell after the unexpected state is cleared by the test. Returns (result, listing-before-second-call-marker)."""
+        self.shim("mkfs.ext4", f'#!/bin/bash\n{mkfs_body}\nexit 1\n')
+        return self.run_script(
+            'n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
+            'n2=$(ls /proc/$$/fd | wc -l)\necho "first=$rc"; echo "fds=$n1/$n2"; echo "afd=[$PPS_AFD] hfd=[$PPS_HFD] ifd=[$PPS_IFD]"\n'
+            'echo "pending=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n'
+            # the unexpected state is removed (fault lifted) and the helper is called again: still terminal, no filesystem change
+            f'find "{self.mnt}" -mindepth 1 -maxdepth 3 ! -path "{self.mnt}/k3s*" | LC_ALL=C sort > "{self.t}/before"\n'
+            'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "second=$rc"\n'
+            'rc=0; pps_cleanup || rc=$?; echo "cleanup=$rc"\n'
+            f'find "{self.mnt}" -mindepth 1 -maxdepth 3 ! -path "{self.mnt}/k3s*" | LC_ALL=C sort > "{self.t}/after"\n')
+
+    def assert_terminal_and_unchanged(self, r):
+        out = r.stdout
+        self.assertEqual(self.lineval(out, "first"), "75", out + r.stderr)
+        self.assertIn("ROLLBACK INCOMPLETE", r.stderr)
+        n1, n2 = self.lineval(out, "fds").split("/")
+        self.assertEqual(n1, n2, "descriptor leaked on the terminal path")
+        self.assertEqual(self.lineval(out, "afd").replace(" ", ""), "[]hfd=[]ifd=[]")
+        self.assertEqual(self.lineval(out, "second"), "75")
+        self.assertEqual(self.lineval(out, "cleanup"), "75")
+        self.assertEqual(open(os.path.join(self.t, "before")).read(), open(os.path.join(self.t, "after")).read())   # no later mutation
+        self.assertEqual(os.listdir(os.path.join(self.mnt, "k3s/agent/images")), [])    # archive removed via the descriptor, nothing else
+
+    def test_unexpected_children_of_audit_and_home_are_preserved_and_refuse(self):
+        a, h = os.path.join(self.mnt, "audit"), os.path.join(self.mnt, "jumpbox-home")
+        r = self.failed_with(f'echo keep-a > "{a}/unexpected"; mkdir "{h}/sub"; echo keep-h > "{h}/sub/unexpected"; echo keep-h2 > "{h}/unexpected2"')
+        self.assert_terminal_and_unchanged(r)
+        self.assertEqual(open(os.path.join(a, "unexpected")).read(), "keep-a\n")
+        self.assertEqual(open(os.path.join(h, "sub", "unexpected")).read(), "keep-h\n")
+        self.assertEqual(open(os.path.join(h, "unexpected2")).read(), "keep-h2\n")
+        self.assertFalse(os.path.exists(os.path.join(h, "home.img")))      # the known file this call created is gone; nothing else was removed
+
+    def test_audit_directory_replaced_before_rollback_is_not_removed(self):
+        a = os.path.join(self.mnt, "audit")
+        r = self.failed_with(f'mv "{a}" "{a}.orig" && mkdir "{a}" && echo sentinel > "{a}/sentinel"')
+        self.assert_terminal_and_unchanged(r)
+        self.assertEqual(open(os.path.join(a, "sentinel")).read(), "sentinel\n")
+        self.assertTrue(os.path.isdir(a + ".orig"))
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "jumpbox-home")))   # the independent, unreplaced home was rolled back
+
+    def test_home_directory_replaced_before_rollback_is_not_removed_or_entered(self):
+        h = os.path.join(self.mnt, "jumpbox-home")
+        r = self.failed_with(f'mv "{h}" "{h}.orig" && mkdir "{h}" && echo sentinel > "{h}/sentinel"')
+        self.assert_terminal_and_unchanged(r)
+        self.assertEqual(os.listdir(h), ["sentinel"])
+        self.assertEqual(open(os.path.join(h, "sentinel")).read(), "sentinel\n")
+        self.assertTrue(os.path.exists(os.path.join(h + ".orig", "home.img")))     # the original is not touched either: uncertain ownership
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
+
+    def test_home_file_replaced_before_rollback_is_not_removed(self):
+        h = os.path.join(self.mnt, "jumpbox-home")
+        real = shutil.which("rm")
+        r = self.failed_with(f'{real} -f "{h}/home.img" && echo replacement > "{h}/home.img"')
+        self.assert_terminal_and_unchanged(r)
+        self.assertEqual(open(os.path.join(h, "home.img")).read(), "replacement\n")
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
+
+    def test_symlinked_home_file_is_not_followed_or_removed(self):
+        h = os.path.join(self.mnt, "jumpbox-home")
+        victim = os.path.join(self.t, "victim")
+        open(victim, "w").write("victim\n")
+        real = shutil.which("rm")
+        r = self.failed_with(f'{real} -f "{h}/home.img" && ln -s "{victim}" "{h}/home.img"')
+        self.assert_terminal_and_unchanged(r)
+        self.assertEqual(open(victim).read(), "victim\n")
+        self.assertTrue(os.path.islink(os.path.join(h, "home.img")))
+
+    def test_ordinary_failure_and_success_still_clean_or_keep_exactly_our_outputs(self):
+        self.shim("mkfs.ext4", "#!/bin/bash\nexit 1\n")
+        r = self.run_fn()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.outputs(), [False, False, False])
+        self.assertEqual(self.leftovers(), [])
+        os.unlink(os.path.join(self.bin, "mkfs.ext4"))
+        r = self.run_fn()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(os.listdir(os.path.join(self.mnt, "audit")), [])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.mnt, "jumpbox-home"))), ["home.img", "size-bytes"])
+
+    def test_installer_has_no_recursive_removal_in_the_mounted_state_helper(self):
+        text = open(INSTALLER).read()
+        helper = text[text.index("PPS_TMP="):text.index("\n}\n", text.index("prepare_mounted_state_for_rehearsal() {")) + 3]
+        for line in helper.splitlines():
+            code = line.split("#", 1)[0]
+            self.assertNotRegex(code, r"\brm\s+(-\w*r|-\w*R|--recursive)", line)
 
     def test_ambiguous_mount_source_refused(self):
         self.shim("findmnt", "#!/bin/bash\nprintf '/dev/vda10\\n/dev/vdb1\\n'\n")
