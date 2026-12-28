@@ -661,12 +661,14 @@ pps_fdmnt() {
 }
 # Child chain check: plain dir, same st_dev, SAME mnt_id as the open verified root, and mountpoint(1) ALSO returns 32 (the measured
 # status for a non-mountpoint here). 0 = a mount (refused), 1 = ERROR (refused), anything else refused. No fallback.
-pps_child() {   # MNT DIR ROOT_MNT_ID MDEV [keep]
-  # keep=keep: on success the descriptor of DIR stays open in PPS_IFD (the caller owns closing it); on any failure it is closed here.
-  local mnt=$1 d=$2 rmid=$3 mdev=$4 keep=${5:-} cfd mprc rel=${2#"$1"/}
-  { [ -d "$d" ] && [ ! -L "$d" ]; } || { pps_msg "required directory missing or not plain: $rel"; return 1; }
-  [ "$(stat -c %d -- "$d")" = "$mdev" ] || { pps_msg "nested mount or redirect at $rel"; return 1; }
-  exec {cfd}<"$d" || { pps_msg "cannot open $rel"; return 1; }
+pps_child() {   # MNT DIR ROOT_MNT_ID MDEV PARENT_FD NAME OUTVAR
+  # DIR is the caller's full pathname (observation only). The component is OPENED relative to the retained, already verified parent
+  # descriptor (/proc/<this shell>/fd/<parent>/<name>). On success the new descriptor stays open in OUTVAR (the caller owns closing it, via
+  # pps_close_ifd); on any failure it is closed here. Its identity must equal both the parent-relative name and the caller's pathname.
+  local mnt=$1 d=$2 rmid=$3 mdev=$4 pfd=$5 nm=$6 out=$7 cfd mprc rel=${2#"$1"/} rp=/proc/$$/fd/$5/$6 a b c
+  { [ -d "$rp" ] && [ ! -L "$rp" ] && [ -d "$d" ] && [ ! -L "$d" ]; } || { pps_msg "required directory missing or not plain: $rel"; return 1; }
+  { [ "$(stat -c %d -- "$rp")" = "$mdev" ] && [ "$(stat -c %d -- "$d")" = "$mdev" ]; } || { pps_msg "nested mount or redirect at $rel"; return 1; }
+  exec {cfd}<"$rp" || { pps_msg "cannot open $rel"; return 1; }
   if ! pps_fdmnt "$cfd"; then exec {cfd}<&-; pps_msg "mount identity of $rel unavailable or ambiguous"; return 1; fi
   if [ "$PPS_MID" != "$rmid" ]; then exec {cfd}<&-; pps_msg "different mount at $rel"; return 1; fi
   mprc=0; mountpoint -q -- "$d" || mprc=$?
@@ -675,12 +677,17 @@ pps_child() {   # MNT DIR ROOT_MNT_ID MDEV [keep]
     0) exec {cfd}<&-; pps_msg "nested mount at $rel"; return 1;;
     *) exec {cfd}<&-; pps_msg "cannot determine mount status of $rel (status $mprc)"; return 1;;
   esac
-  if [ "$keep" = keep ]; then PPS_IFD=$cfd; else exec {cfd}<&-; fi
+  a=$(stat -L -c '%d:%i' -- "/proc/$$/fd/$cfd") && b=$(stat -c '%d:%i' -- "$rp") && c=$(stat -c '%d:%i' -- "$d") \
+    && [ -n "$a" ] && [ "$a" = "$b" ] && [ "$a" = "$c" ] && [ ! -L "$rp" ] && [ ! -L "$d" ] \
+    || { exec {cfd}<&-; pps_msg "directory $rel was replaced or redirected during acquisition"; return 1; }
+  printf -v "$out" '%s' "$cfd"
 }
 # The validated images directory is retained as an OPEN descriptor (PPS_IFD) for every archive operation and the initial rollback; all
 # of them go through PPS_IDIR=/proc/<this shell>/fd/<n> (the open directory itself, not a pathname that could be re-pointed).
 # PPS_IID is its dev:ino. Identity not establishable => refuse. Caller (pps_run / the public wrapper) closes it with pps_close_ifd.
 PPS_IFD=""; PPS_IDIR=""; PPS_IID=""
+# The intermediate k3s and agent directories are retained too (PPS_KFD/PPS_KID, PPS_AGFD/PPS_AGID); each was opened from its retained parent.
+PPS_KFD=""; PPS_KID=""; PPS_AGFD=""; PPS_AGID=""
 # The verified mount ROOT is likewise retained as an open descriptor (PPS_RFD) for the whole call: audit/home destination checks,
 # creation, open and rollback removal all go through PPS_RDIR=/proc/<this shell>/fd/<n>, never through the caller's mount pathname.
 # PPS_RID is its dev:ino and PPS_MNT the caller's pathname (used ONLY to observe that it still names the retained root).
@@ -694,6 +701,8 @@ pps_close_ifd() {   # also closes the retained audit/home/root descriptors (ever
   if [ -n "$PPS_RFD" ]; then exec {PPS_RFD}<&-; fi; PPS_RFD=""; PPS_RDIR=""; PPS_RID=""; PPS_MNT=""
   if [ -n "$PPS_TFD" ]; then exec {PPS_TFD}>&-; fi; PPS_TFD=""
   if [ -n "$PPS_IFD" ]; then exec {PPS_IFD}<&-; fi; PPS_IFD=""; PPS_IDIR=""; PPS_IID=""
+  if [ -n "$PPS_AGFD" ]; then exec {PPS_AGFD}<&-; fi; PPS_AGFD=""; PPS_AGID=""
+  if [ -n "$PPS_KFD" ]; then exec {PPS_KFD}<&-; fi; PPS_KFD=""; PPS_KID=""
   if [ -n "$PPS_AFD" ]; then exec {PPS_AFD}<&-; fi; PPS_AFD=""; PPS_ADIR=""
   if [ -n "$PPS_HFD" ]; then exec {PPS_HFD}<&-; fi; PPS_HFD=""; PPS_HDIR=""
   pps_close_files
@@ -701,40 +710,40 @@ pps_close_ifd() {   # also closes the retained audit/home/root descriptors (ever
 }
 # The images pathname must STILL name the retained directory (not replaced/renamed away). A second pathname check alone is never relied
 # on: operations already go through the descriptor; this only refuses to report success for a directory that is no longer in place.
-pps_dirsame() {   # IMAGES_PATH
-  local a b
-  a=$(stat -L -c '%d:%i' -- "$PPS_IDIR") && b=$(stat -c '%d:%i' -- "$1") && [ -n "$a" ] && [ "$a" = "$PPS_IID" ] && [ "$a" = "$b" ] \
-    && [ ! -L "$1" ] || { pps_msg "images directory was replaced or moved after validation"; return 1; }
+pps_dirsame() {   # IMAGES_PATH : the WHOLE retained chain (root -> k3s -> agent -> images) must still be linked as acquired
+  local a b c i nm cp pfd fd id msg
+  local -a names=(k3s agent images) pfds=("$PPS_RFD" "$PPS_KFD" "$PPS_AGFD") fds=("$PPS_KFD" "$PPS_AGFD" "$PPS_IFD")
+  local -a ids=("$PPS_KID" "$PPS_AGID" "$PPS_IID") cps=("$PPS_MNT/k3s" "$PPS_MNT/k3s/agent" "$1")
+  pps_rootsame || return 1   # the root link first: a redirected root is reported as such, before any component below it is judged
+  for i in 0 1 2; do
+    nm=${names[$i]}; pfd=${pfds[$i]}; fd=${fds[$i]}; id=${ids[$i]}; cp=${cps[$i]}
+    msg="$nm directory was replaced or redirected after validation"; [ "$nm" != images ] || msg="images directory was replaced or moved after validation"
+    { [ -n "$pfd" ] && [ -n "$fd" ] && [ -n "$id" ]; } || { pps_msg "$msg"; return 1; }
+    a=$(stat -L -c '%d:%i' -- "/proc/$$/fd/$fd") && b=$(stat -c '%d:%i' -- "/proc/$$/fd/$pfd/$nm") && c=$(stat -c '%d:%i' -- "$cp") \
+      && [ -n "$a" ] && [ "$a" = "$id" ] && [ "$a" = "$b" ] && [ "$a" = "$c" ] && [ ! -L "/proc/$$/fd/$pfd/$nm" ] && [ ! -L "$cp" ] \
+      || { pps_msg "$msg"; return 1; }
+  done
 }
-pps_chain() {   # MNT MDEV : the root descriptor is scoped to this function; the images descriptor is kept (PPS_IFD) only on success
-  local mnt=$1 mdev=$2 rfd rmid t d=$1 rc=0 keep
+pps_chain() {   # MNT MDEV : root, k3s, agent and images descriptors are retained (PPS_RFD/KFD/AGFD/IFD) only on success
+  local mnt=$1 mdev=$2 rfd rmid
   exec {rfd}<"$mnt" || { pps_msg "cannot open the mount root"; return 1; }
-  if pps_fdmnt "$rfd"; then
-    rmid=$PPS_MID
-    for t in k3s agent images; do
-      d=$d/$t; keep=""; [ "$t" != images ] || keep=keep
-      pps_child "$mnt" "$d" "$rmid" "$mdev" "$keep" || { rc=1; break; }
-    done
-  else
-    pps_msg "mount identity of the root unavailable or ambiguous"; rc=1
+  PPS_RFD=$rfd; PPS_RDIR=/proc/$$/fd/$rfd; PPS_MNT=$mnt   # owned from here: every failure below ends in pps_close_ifd
+  pps_fdmnt "$rfd" || { pps_close_ifd; pps_msg "mount identity of the root unavailable or ambiguous"; return 1; }
+  rmid=$PPS_MID
+  pps_child "$mnt" "$mnt/k3s" "$rmid" "$mdev" "$rfd" k3s PPS_KFD || { pps_close_ifd; return 1; }
+  pps_child "$mnt" "$mnt/k3s/agent" "$rmid" "$mdev" "$PPS_KFD" agent PPS_AGFD || { pps_close_ifd; return 1; }
+  pps_child "$mnt" "$mnt/k3s/agent/images" "$rmid" "$mdev" "$PPS_AGFD" images PPS_IFD || { pps_close_ifd; return 1; }
+  PPS_RID=$(stat -L -c '%d:%i' -- "$PPS_RDIR") || { pps_close_ifd; pps_msg "cannot establish the mount root identity"; return 1; }
+  if [ "${PPS_RID%%:*}" != "$mdev" ]; then pps_close_ifd; pps_msg "mount root descriptor is on a different filesystem"; return 1; fi
+  pps_rootsame || { pps_close_ifd; return 1; }
+  PPS_KID=$(stat -L -c '%d:%i' -- "/proc/$$/fd/$PPS_KFD") && PPS_AGID=$(stat -L -c '%d:%i' -- "/proc/$$/fd/$PPS_AGFD") \
+    || { pps_close_ifd; pps_msg "cannot establish the directory chain identity"; return 1; }
+  PPS_IDIR=/proc/$$/fd/$PPS_IFD
+  PPS_IID=$(stat -L -c '%d:%i' -- "$PPS_IDIR") || { pps_close_ifd; pps_msg "cannot establish the images directory identity"; return 1; }
+  if [ "${PPS_IID%%:*}" != "$mdev" ] || [ "${PPS_KID%%:*}" != "$mdev" ] || [ "${PPS_AGID%%:*}" != "$mdev" ]; then
+    pps_close_ifd; pps_msg "directory chain is on a different filesystem"; return 1
   fi
-  if [ "$rc" -eq 0 ]; then
-    PPS_RFD=$rfd; PPS_RDIR=/proc/$$/fd/$rfd; PPS_MNT=$mnt
-    PPS_RID=$(stat -L -c '%d:%i' -- "$PPS_RDIR") || { pps_close_ifd; pps_msg "cannot establish the mount root identity"; return 1; }
-    if [ "${PPS_RID%%:*}" != "$mdev" ]; then pps_close_ifd; pps_msg "mount root descriptor is on a different filesystem"; return 1; fi
-    pps_rootsame || { pps_close_ifd; return 1; }
-  else
-    exec {rfd}<&-
-  fi
-  if [ "$rc" -eq 0 ]; then
-    PPS_IDIR=/proc/$$/fd/$PPS_IFD
-    PPS_IID=$(stat -L -c '%d:%i' -- "$PPS_IDIR") || { pps_close_ifd; pps_msg "cannot establish the images directory identity"; return 1; }
-    if [ "${PPS_IID%%:*}" != "$mdev" ]; then pps_close_ifd; pps_msg "images directory is on a different filesystem"; return 1; fi
-    pps_dirsame "$d" || { pps_close_ifd; return 1; }
-  else
-    pps_close_ifd
-  fi
-  return $rc
+  pps_dirsame "$mnt/k3s/agent/images" || { pps_close_ifd; return 1; }
 }
 pps_run() {
   local mnt=$1 arc=$2 dig=$3 guid=$4 mib=$5 inodes=$6 src got mdev blocks bsz t images final himg

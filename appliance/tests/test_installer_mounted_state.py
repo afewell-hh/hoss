@@ -351,6 +351,118 @@ class MountedState(unittest.TestCase):
                                         f'{self.swap_root()}fi\nexec {realsync} "$@"\n', True,
                                 "mount root was replaced or redirected")
 
+    # --- intermediate k3s / agent directories are retained and bound, not re-opened by pathname (SECURITY 5066858909, chain slice) -------
+    def swap_dir(self, which):
+        """Shell snippet: move an INTERMEDIATE directory aside and put a replacement chain with an unrelated file in its place."""
+        m = self.mnt
+        if which == "k3s":
+            return (f'mv "{m}/k3s" "{m}/k3s.orig" && mkdir -p "{m}/k3s/agent/images" && echo unrelated > "{m}/k3s/agent/images/unrelated"\n')
+        return (f'mv "{m}/k3s/agent" "{m}/k3s/agent.orig" && mkdir -p "{m}/k3s/agent/images" && echo unrelated > "{m}/k3s/agent/images/unrelated"\n')
+
+    def orig_images(self, which):
+        return os.path.join(self.mnt, "k3s.orig/agent/images" if which == "k3s" else "k3s/agent.orig/images")
+
+    CHAIN_SCRIPT = ('n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
+                    'n2=$(ls /proc/$$/fd | wc -l)\necho "rc=$rc"; echo "fds=$n1/$n2"\n'
+                    'echo "held=[$PPS_RFD|$PPS_KFD|$PPS_AGFD|$PPS_IFD|$PPS_AFD|$PPS_HFD]"; echo "pending=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n')
+
+    def assert_chain_refusal(self, r, which, msg):
+        self.assertEqual(self.lineval(r.stdout, "rc"), "1", r.stdout + r.stderr)          # refusal: not success, not 75
+        self.assertIn(msg, r.stderr)
+        n1, n2 = self.lineval(r.stdout, "fds").split("/")
+        self.assertEqual(n1, n2)                                                           # every retained descriptor released
+        self.assertEqual(self.lineval(r.stdout, "held"), "[|||||]")
+        self.assertEqual(self.lineval(r.stdout, "pending"), "[|||]")
+        rep = os.path.join(self.mnt, "k3s/agent/images")
+        self.assertEqual(os.listdir(rep), ["unrelated"])                                  # nothing staged, published or removed in the replacement
+        self.assertEqual(open(os.path.join(rep, "unrelated")).read(), "unrelated\n")
+        self.assertEqual(os.listdir(self.orig_images(which)), [])                         # originals cleaned of anything this call created
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "jumpbox-home")))
+
+    def test_intermediate_directory_changed_during_acquisition_is_refused(self):
+        flag = os.path.join(self.t, "swapped")
+        base = os.path.join(self.bin, "mountpoint.base")
+        shutil.copy(os.path.join(self.bin, "mountpoint"), base)
+        for which, hook in (("k3s", f"{self.mnt}/k3s"), ("agent", f"{self.mnt}/k3s/agent"), ("agent", f"{self.mnt}/k3s/agent/images"),
+                            ("k3s", f"{self.mnt}/k3s/agent/images")):
+            with self.subTest(swap=which, at=hook[len(self.mnt):]):
+                self.tearDown_fixture()
+                self.shim("mountpoint", f'#!/bin/bash\nfor a; do :; done\nif [ "$a" = "{hook}" ] && [ ! -e "{flag}" ]; then : > "{flag}"\n'
+                                        f'{self.swap_dir(which)}fi\nexec {base} "$@"\n')
+                r = self.run_script(self.CHAIN_SCRIPT)
+                self.assertTrue(os.path.exists(flag), "acquisition swap point was not reached: " + r.stdout + r.stderr)
+                self.assertIn("replaced or redirected", r.stderr)
+                self.assertEqual(self.lineval(r.stdout, "rc"), "1", r.stdout + r.stderr)
+                n1, n2 = self.lineval(r.stdout, "fds").split("/")
+                self.assertEqual(n1, n2)                                                   # partial acquisition released every descriptor
+                self.assertEqual(self.lineval(r.stdout, "held"), "[|||||]")
+                self.assertEqual(os.listdir(os.path.join(self.mnt, "k3s/agent/images")), ["unrelated"])
+                self.assertEqual(os.listdir(self.orig_images(which)), [])                  # nothing was ever written into the original
+                self.assertEqual(self.outputs()[:2], [False, False])
+                os.unlink(flag)
+
+    def tearDown_fixture(self):
+        """Restore the pristine directory chain between subTests (the swap helpers move things aside)."""
+        m = self.mnt
+        if os.path.exists(os.path.join(self.t, "swapped")):
+            os.unlink(os.path.join(self.t, "swapped"))
+        shutil.rmtree(os.path.join(m, "k3s"), ignore_errors=True)
+        shutil.rmtree(m + "/k3s.orig", ignore_errors=True)
+        for e in ("audit", "jumpbox-home"):
+            shutil.rmtree(os.path.join(m, e), ignore_errors=True)
+        os.makedirs(os.path.join(m, "k3s", "agent", "images"))
+
+    def test_intermediate_directory_changed_before_publication_never_stages_into_it(self):
+        real = shutil.which("cp")
+        for which in ("k3s", "agent"):
+            with self.subTest(swap=which):
+                self.tearDown_fixture()
+                self.shim("cp", f'#!/bin/bash\n{real} "$@" || exit 1\n{self.swap_dir(which)}')   # after the staging copy, before publication
+                r = self.run_script(self.CHAIN_SCRIPT)
+                self.assert_chain_refusal(r, which, f"{which} directory was replaced or redirected")
+                self.assertEqual(os.listdir(os.path.join(self.mnt, "k3s/agent/images")), ["unrelated"])   # no archive appeared in the replacement
+
+    def test_intermediate_directory_changed_at_final_handoff_is_refused_and_rollback_uses_originals(self):
+        realsync = shutil.which("sync")
+        flag = os.path.join(self.t, "swapped")
+        for which in ("k3s", "agent"):
+            with self.subTest(swap=which):
+                self.tearDown_fixture()
+                if os.path.exists(flag):
+                    os.unlink(flag)
+                self.shim("sync", f'#!/bin/bash\nif [ -e "{self.mnt}/jumpbox-home/size-bytes" ] && [ ! -e "{flag}" ]; then : > "{flag}"\n'
+                                  f'{self.swap_dir(which)}fi\nexec {realsync} "$@"\n')
+                r = self.run_script(self.CHAIN_SCRIPT)
+                self.assertTrue(os.path.exists(flag), "late swap point was not reached: " + r.stdout + r.stderr)
+                self.assertNotIn("cannot", r.stderr)                                       # refused on linkage, not on a home-step failure
+                self.assert_chain_refusal(r, which, f"{which} directory was replaced or redirected")
+
+    def test_failed_acquisition_at_each_depth_leaks_no_descriptor(self):
+        for rel in ("k3s", "k3s/agent", "k3s/agent/images"):
+            with self.subTest(depth=rel):
+                open(os.path.join(self.t, "mpstatus"), "w").write(f"{self.mnt}/{rel} 1\n")
+                r = self.run_script(self.CHAIN_SCRIPT)
+                self.assertEqual(self.lineval(r.stdout, "rc"), "1", r.stdout + r.stderr)
+                n1, n2 = self.lineval(r.stdout, "fds").split("/")
+                self.assertEqual(n1, n2)
+                self.assertEqual(self.lineval(r.stdout, "held"), "[|||||]")
+        os.unlink(os.path.join(self.t, "mpstatus"))
+
+    def test_success_retains_the_whole_chain_during_the_call_and_releases_it(self):
+        r = self.run_script('n1=$(ls /proc/$$/fd | wc -l)\n'
+                            'sync() { echo "mid=[$PPS_RFD|$PPS_KFD|$PPS_AGFD|$PPS_IFD]" >> "$WORK/mid"; command sync "$@"; }\n'
+                            'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
+                            'n2=$(ls /proc/$$/fd | wc -l)\necho "rc=$rc"; echo "fds=$n1/$n2"; echo "held=[$PPS_RFD|$PPS_KFD|$PPS_AGFD|$PPS_IFD]"\n')
+        self.assertEqual(self.lineval(r.stdout, "rc"), "0", r.stdout + r.stderr)
+        n1, n2 = self.lineval(r.stdout, "fds").split("/")
+        self.assertEqual(n1, n2)
+        self.assertEqual(self.lineval(r.stdout, "held"), "[|||]")
+        mids = [l for l in open(os.path.join(self.t, "mid")).read().splitlines()]
+        self.assertTrue(mids)
+        for l in mids:                                                                      # all four descriptors live while the work ran
+            self.assertRegex(l, r"^mid=\[\d+\|\d+\|\d+\|\d+\]$")
+
     def test_success_is_unchanged_and_leaks_no_descriptor(self):
         r = self.run_script('n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
                             'n2=$(ls /proc/$$/fd | wc -l)\necho "rc=$rc"; echo "fds=$n1/$n2"; echo "ifd=[$PPS_IFD]"\n')
