@@ -1087,14 +1087,31 @@ jobs:
           test "$(id -u)" -ne 0
           test -c /dev/kvm
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends acl qemu-system-x86 xorriso python3-yaml gnupg ovmf openssh-client openssl
-          if ! test -r /dev/kvm || ! test -w /dev/kvm; then
-            acl=$(getfacl -p /dev/kvm)
-            trap 'printf "%s\n" "$acl" | sudo setfacl --restore=-' EXIT
-            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
-          fi
-          python3 - <<'PY'
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso python3-yaml gnupg ovmf openssh-client openssl
+          # Keep KVM access across separate QEMU opens without changing the device ACL
+          # or account membership. Drop privilege before loading any repository code.
+          uid=$(id -u)
+          gid=$(id -g)
+          kvm_gid=$(getent group kvm | cut -d: -f3)
+          test "$kvm_gid" -gt 0
+          test "$(stat -c %g /dev/kvm)" = "$kvm_gid"
+          sudo /usr/bin/setpriv --reuid="$uid" --regid="$gid" --groups="$kvm_gid" --no-new-privs \
+            /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin PYTHONPATH="$PYTHONPATH" \
+            RUNNER_TEMP="$RUNNER_TEMP" GITHUB_SHA="$GITHUB_SHA" \
+            /usr/bin/python3 - "$uid" "$gid" "$kvm_gid" <<'PY'
           import json, os, pathlib, subprocess, sys, tempfile
+          uid, gid, kvm_gid = map(int, sys.argv[1:])
+          if not uid or os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3 or os.getgroups() != [kvm_gid]:
+              raise SystemExit("unexpected installed test credentials")
+
+          def check_kvm(phase):
+              st = os.stat("/dev/kvm")
+              print(json.dumps({"phase": phase, "inode": st.st_ino, "mode": oct(st.st_mode),
+                                "device_gid": st.st_gid, "kvm_gid": kvm_gid}), flush=True)
+              os.close(os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC))
+              print(f"{phase}: KVM open succeeded", flush=True)
+
+          check_kvm("before install")
           from hossfab import artifacts, config
 
           root = pathlib.Path(os.environ["RUNNER_TEMP"])
@@ -1111,10 +1128,13 @@ jobs:
               evidence = out / "installed-evidence"
               print(json.dumps({"source": manifest["source_sha"], "archive": manifest["artifact_sha256"],
                                 "pins": {k: v["sha256"] for k, v in pins.items()}}), flush=True)
-              subprocess.run([sys.executable, "appliance/scripts/qemu_installed_runner.py",
-                              "--cache", str(cache), "--archive", str(archive),
-                              "--sha256", manifest["artifact_sha256"], "--out", str(evidence),
-                              "--max-seconds", "5400"], check=True, env=dict(os.environ, TMPDIR=tmp))
+              try:
+                  subprocess.run([sys.executable, "appliance/scripts/qemu_installed_runner.py",
+                                  "--cache", str(cache), "--archive", str(archive),
+                                  "--sha256", manifest["artifact_sha256"], "--out", str(evidence),
+                                  "--max-seconds", "5400"], check=True, env=dict(os.environ, TMPDIR=tmp))
+              finally:
+                  check_kvm("after runner")
               result = json.loads((evidence / "evidence.json").read_text())
               assert result["result"] == "PASS" and result["guests_surviving_cleanup"] == []
               assert result["guests_started"] == ["rehearsal-boot1", "rehearsal-boot2"]
