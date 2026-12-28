@@ -34,5 +34,8 @@ MaxAuthTries 3
 MaxStartups 4:30:8
 MaxSessions 4
 LoginGraceTime 10
+# D8 idle policy (global): an authenticated connection with no open channel is closed after 60 s; open sessions are unaffected.
+# This does NOT bound pre-worker capacity, per-UID tasks, cleanup or activation.
+UnusedConnectionTimeout 60
 ClientAliveInterval 60
 ClientAliveCountMax 3

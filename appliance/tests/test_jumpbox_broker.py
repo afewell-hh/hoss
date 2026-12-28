@@ -1587,6 +1587,14 @@ class FrontImagePlumbing(unittest.TestCase):
         self.assertNotIn("/data/", c)                     # no operator home/state paths
         self.assertNotIn("AuthorizedKeysCommand", c)
 
+    def test_front_sshd_config_unused_connection_timeout_is_exactly_60_once(self):
+        c = self.rd("sshd_config.front")
+        lines = [l.split("#")[0].split() for l in c.splitlines() if l.split("#")[0].strip()]
+        self.assertEqual([l for l in lines if l[0].lower() == "unusedconnectiontimeout"], [["UnusedConnectionTimeout", "60"]])
+        self.assertEqual([l for l in lines if l[0].lower() == "match"], [])        # global: no Match block can override it
+        for other in ("sshd_config", "sshd_config.backend"):
+            self.assertNotIn("UnusedConnectionTimeout", self.rd(other))              # front only
+
     def test_main_front_fixed_paths_validation_before_listener_and_sshd(self):
         s = open(SRC).read()
         mf = s[s.index("def main_front("):s.index("def main(")]

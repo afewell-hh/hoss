@@ -320,6 +320,23 @@ def read_capped(path):
 
 # ------------------------------------------------------------------------------------------------- real fixture (opt-in)
 @unittest.skipUnless(ON, "set HOSS_MUX_RUNTIME=1 (needs docker, ssh-keygen)")
+FRONT_SSHD_CONFIG_PATH = "/etc/hoss/sshd_config.front"
+EXPECTED_UNUSED_TIMEOUT = 60
+
+
+def parse_unused_timeout(text):
+    """Effective `sshd -T` output -> the single UnusedConnectionTimeout value. Missing, repeated, non-integer or != 60 fails closed."""
+    vals = [l.split() for l in text.splitlines() if l.split()[:1] == ["unusedconnectiontimeout"]]
+    if len(vals) != 1 or len(vals[0]) != 2:
+        raise MuxError("unused_timeout_missing_or_ambiguous")
+    if not vals[0][1].isdigit():
+        raise MuxError("unused_timeout_not_finite")
+    v = int(vals[0][1])
+    if v != EXPECTED_UNUSED_TIMEOUT:
+        raise MuxError("unused_timeout_unexpected")
+    return v
+
+
 class MuxRuntime(L.LimitsRuntime):
     __unittest_skip__ = False            # parents' opt-in flags must not leak into this separately opted-in class
     RUN_PREFIX = "mux-"
@@ -422,6 +439,19 @@ class MuxRuntime(L.LimitsRuntime):
             self.fail("ambiguous master/control-path cleanup")
         cls.ev["mux_teardown"] = dict(res, ok=True)
 
+    def _check_effective_idle_policy(self):
+        """Packaged sshd -T on the staged front, exact config path, bounded. Configured value only, NOT measured expiration."""
+        cls = type(self)
+        try:
+            r = self._sh(["docker", "exec", cls.front, "/usr/sbin/sshd", "-T", "-f", FRONT_SSHD_CONFIG_PATH], timeout=30)
+        except subprocess.TimeoutExpired:
+            raise MuxError("sshd_T_timeout")
+        if r.returncode != 0:
+            raise MuxError("sshd_T_failed")
+        v = parse_unused_timeout(r.stdout.decode("utf-8", "replace"))
+        cls.ev["effective_idle_policy"] = {"unusedconnectiontimeout_seconds": v, "config_path": FRONT_SSHD_CONFIG_PATH,
+                                           "source": "sshd -T (configured value; expiration not measured)"}
+
     def test_mux_four_channels_one_master_then_replace(self):
         cls = type(self)
         self.ctl = ctl_path(cls.run_id)
@@ -430,6 +460,7 @@ class MuxRuntime(L.LimitsRuntime):
         self.addCleanup(self._teardown)
         state = {}
         try:
+            self._check_effective_idle_policy()
             cls.ev["mux"] = orchestrate(self, state)
         except MuxError as e:                                    # the ORIGINAL failure is what is recorded and reported
             cls.ev["mux"] = {"ok": False, "reason": str(e), "channels_opened": len(state.get("chans", [])),
@@ -445,6 +476,13 @@ for _n in dir(L.LimitsRuntime):
 
 # ------------------------------------------------------------------------------------------------- always-on unit coverage
 class MuxLogic(unittest.TestCase):
+    def test_unused_timeout_parse_fails_closed(self):
+        self.assertEqual(parse_unused_timeout("port 2200\nunusedconnectiontimeout 60\n"), 60)
+        for bad in ("", "unusedconnectiontimeout 0\n", "unusedconnectiontimeout 61\n", "unusedconnectiontimeout none\n",
+                    "unusedconnectiontimeout 60\nunusedconnectiontimeout 60\n", "unusedconnectiontimeout\n"):
+            with self.assertRaises(MuxError):
+                parse_unused_timeout(bad)
+
     GOOD_DBG = b"debug1: auto-mux: Trying existing master at '/x'\ndebug1: mux_client_request_session: master session id: 2\n"
 
     def chan(self, tag, sid, ready, close, done, **kw):
