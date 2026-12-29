@@ -732,6 +732,65 @@ def check_controller_preflight(lab, vm, tag):
     lab.step(f"{tag}: installed controller host prerequisites (bash syntax, ssh-keygen, flock, timeout -k, kubectl --client, jq, date -u -d) pass read-only", True)
 
 
+# --- manager-timeout containment probe (synthetic; proves the mechanism only, no production watchdog) ---------------------------------
+MP_LINES = ("PROBE-STARTED", "PROBE-MEMBER", "PROBE-LOCK-HELD", "PROBE-TIMEOUT-OBSERVED", "PROBE-LOCK-REACQUIRED", "PROBE-CGROUP-EMPTY",
+            "PROBE-CLEANED", "PROBE-DONE")
+MP_HEX_RX = re.compile(r"[0-9a-f]{12}")
+MP_LIMIT = 18          # seconds from start by which the manager must have stopped everything (natural helper expiry is 40 s)
+_MP_TEMPLATE = (
+    "(set +e; U=hoss-probe-@HEX@; D=@RUN@/$U; L=$D/lock; G=@CGROOT@; T0=$SECONDS; "
+    "F=$(command -v flock); TO=$(command -v timeout); "
+    "q() { systemctl stop $U.service >/dev/null 2>&1; systemctl reset-failed $U.service >/dev/null 2>&1; rm -rf $D; }; "
+    "trap q EXIT; "
+    'w() { while ! eval "$1"; do [ $((SECONDS-T0)) -ge $2 ] && return 1; sleep 0.5; done; }; '
+    "sv() { systemctl show -p $1 --value $U.service 2>/dev/null; }; "
+    '[ -n "$F" ] && [ -n "$TO" ] && mkdir -m 0700 $D && : > $L && '
+    r"""printf '#!/bin/sh\nsh -c \047trap "" TERM; cat @SELFCG@ > %s/cg; exec sleep 40\047 &\nwait\n' "$D" > $D/h.sh || exit 1; """
+    "systemd-run --unit=$U --service-type=oneshot --no-block --quiet -p TimeoutStartSec=5 -p TimeoutStopSec=5 "
+    "-p KillMode=control-group -p Restart=no $F -x $L $TO -k 1 60 /bin/sh $D/h.sh >/dev/null 2>&1 || exit 1; T0=$SECONDS; "
+    "w '[ -s $D/cg ]' 3 || exit 1; "
+    'cg=$(sv ControlGroup); [ "$cg" = /system.slice/$U.service ] && [ "$(sv ActiveState)" = activating ] && echo PROBE-STARTED || exit 1; '
+    '[ "$(cat $D/cg)" = "0::$cg" ] && [ -s $G$cg/cgroup.procs ] && echo PROBE-MEMBER || exit 1; '
+    "$F -n $L /bin/true; [ $? = 1 ] && echo PROBE-LOCK-HELD || exit 1; "
+    "w '[ \"$(sv ActiveState)\" = failed ]' @OBS@ && [ \"$(sv Result)\" = timeout ] && echo PROBE-TIMEOUT-OBSERVED || exit 1; "
+    "w '$F -n $L /bin/true' @LIMIT@ && [ $((SECONDS-T0)) -le @LIMIT@ ] && echo PROBE-LOCK-REACQUIRED || exit 1; "
+    "w '[ ! -s $G$cg/cgroup.procs ]' @LIMIT2@ && echo PROBE-CGROUP-EMPTY || exit 1; "
+    "q; w '[ \"$(sv LoadState)\" = not-found ] && [ ! -e $D ]' @LIMIT3@ && echo PROBE-CLEANED || exit 1; "
+    "echo PROBE-DONE)")
+
+
+def manager_probe_cmd(hexid, run="/run", cgroot="/sys/fs/cgroup", selfcg="/proc/self/cgroup", limit=MP_LIMIT):
+    """One disposable transient oneshot unit (unique name, short Start/Stop timeouts, KillMode=control-group, no restart) running
+    `flock -x LOCK timeout -k 1 60 sh helper`; the helper's descendant ignores SIGTERM, reports its own cgroup, and sleeps 40 s.
+    Only the exact owned unit is ever addressed; nothing is signalled by PID. Scratch lives under RUN/<unit>, removed on every path."""
+    if not MP_HEX_RX.fullmatch(hexid):
+        raise ValueError("probe id must be 12 lowercase hex characters")
+    for v in (run, cgroot, selfcg):
+        if not re.fullmatch(r"/[A-Za-z0-9._/-]+", v):
+            raise ValueError("unsafe path")
+    c = _MP_TEMPLATE
+    for k, v in (("@HEX@", hexid), ("@RUN@", run), ("@CGROOT@", cgroot), ("@SELFCG@", selfcg), ("@OBS@", str(limit - 4)),
+                 ("@LIMIT@", str(limit)), ("@LIMIT2@", str(limit + 2)), ("@LIMIT3@", str(limit + 6))):
+        c = c.replace(k, v)
+    return c
+
+
+def evaluate_manager_probe(rc, out):
+    """Fail closed: exactly the fixed ordered markers and exit 0; messages name no guest data."""
+    if rc != 0:
+        raise O.InstrumentationError(f"manager-timeout probe failed (exit {rc})")
+    lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
+    if tuple(lines) != MP_LINES:
+        raise O.InstrumentationError("manager-timeout probe incomplete or malformed")
+
+
+def check_manager_timeout_probe(lab, vm, tag):
+    rc, out = vm.run(manager_probe_cmd(secrets.token_hex(6)), 120)
+    evaluate_manager_probe(rc, out)
+    lab.step(f"{tag}: synthetic transient unit with a timeout-wrapped helper and descendant is stopped by the service manager "
+             "(cgroup membership and lock observed, timeout observed, cgroup empty, lock reacquired early, scratch removed)", True)
+
+
 CRI_ID_RX = re.compile(r"sha256:[0-9a-f]{64}")
 
 
@@ -852,6 +911,7 @@ def execute(lab, a):
         no_activation(lab, vm, tag)
         check_installed_payload(lab, vm, tag, expected_assets)
         check_controller_preflight(lab, vm, tag)
+        check_manager_timeout_probe(lab, vm, tag)
         if i == 0:
             rc, _ = vm.run("echo marker-$RANDOM > /var/lib/hoss/marker; cat /var/lib/hoss/marker > /var/lib/hoss/marker.ref; "
                            "/var/lib/hoss/bin/k3s kubectl create configmap hoss-marker --from-literal=a=b && sync", 120)

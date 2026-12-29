@@ -2494,7 +2494,9 @@ class ControllerPreflight(unittest.TestCase):
         self.fails(env, k3s)
 
     def test_wired_on_both_boots_after_payload_check_before_marker_and_not_elsewhere(self):
-        i = RUN_TEXT.index("check_installed_payload(lab, vm, tag, expected_assets)\n        check_controller_preflight(lab, vm, tag)\n        if i == 0:")
+        # the unchanged read-only preflight still directly follows the payload check; the separate bounded probe follows it
+        i = RUN_TEXT.index("check_installed_payload(lab, vm, tag, expected_assets)\n        check_controller_preflight(lab, vm, tag)\n"
+                           "        check_manager_timeout_probe(lab, vm, tag)\n        if i == 0:")
         self.assertLess(RUN_TEXT.index('for i, name in enumerate(("rehearsal-boot1"'), i)           # inside the per-boot loop (both boots)
         import ast   # count actual calls, not text (the def line also contains the string)
         calls = [n for n in ast.walk(ast.parse(RUN_TEXT)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
@@ -2516,6 +2518,194 @@ class ControllerPreflight(unittest.TestCase):
             self.assertNotIn("SECRET-GUEST-TEXT", json.dumps(lab.ev, default=str))
         finally:
             lab.finish()
+
+
+class ManagerTimeoutProbe(unittest.TestCase):
+    """Synthetic probe that the service manager contains/stops a timeout-wrapped helper and descendant. Unrun by the implementer (no
+    interpreter permitted in the agent job). Tests use fake systemd-run/systemctl on PATH: no host systemd is ever called."""
+
+    HEX = "0123456789ab"
+    UNIT = "hoss-probe-0123456789ab"
+
+    def good(self):
+        return "\n".join(RUN.MP_LINES) + "\n"
+
+    def test_evaluate_requires_exact_ordered_markers_and_exit_zero(self):
+        RUN.evaluate_manager_probe(0, self.good())
+        RUN.evaluate_manager_probe(0, self.good().replace("\n", "\r\n"))
+        L = list(RUN.MP_LINES)
+        bad = [(1, self.good()), (0, ""), (0, "\n".join(L[:-1]) + "\n"), (0, "\n".join(L[1:]) + "\n"), (0, "\n".join(L[::-1]) + "\n"),
+               (0, self.good() + "extra\n"), (0, "junk\n" + self.good()), (0, "\n".join(L + L[:1]) + "\n"),
+               (0, self.good().replace("PROBE-TIMEOUT-OBSERVED", "PROBE-TIMEOUT-OBSERVED failed")),
+               (0, self.good().replace("PROBE-TIMEOUT-OBSERVED\n", ""))]
+        for rc, text in bad:
+            with self.assertRaises(RUN.O.InstrumentationError, msg=repr(text)[:50]):
+                RUN.evaluate_manager_probe(rc, text)
+
+    def test_command_is_fixed_owned_and_never_signals_or_walks_pids(self):
+        c = RUN.manager_probe_cmd(self.HEX)
+        for need in ("systemd-run --unit=$U", "--service-type=oneshot", "TimeoutStartSec=5", "TimeoutStopSec=5", "KillMode=control-group",
+                     "Restart=no", "$TO -k 1 60", "$F -x $L", "sleep 40", "U=hoss-probe-" + self.HEX, "rm -rf $D", "trap q EXIT",
+                     "reset-failed $U.service", "stop $U.service", "= timeout ]", "= activating ]", "/proc/self/cgroup"):
+            self.assertIn(need, c)
+        for bad in ("kill", "pkill", "killall", "pgrep", " ps ", "/proc/[", "pstree", "--collect", "--wait", "daemon-reload", "systemctl restart",
+                    "systemctl start", "systemctl disable", "systemctl enable", "/etc/", "/var/", "ssh", "curl", "iptables", "reboot", "poweroff"):
+            self.assertNotIn(bad, c)
+        # every systemctl invocation addresses only the exact owned unit
+        for m in re.findall(r"systemctl [^;}]*", c):
+            self.assertIn("$U.service", m)
+        self.assertEqual(c.count("systemctl "), 3)
+
+    def test_id_and_paths_are_validated(self):
+        for bad in ("", "xyz", "0123456789AB", "0123456789abc", "0123456789a;"):
+            with self.assertRaises(ValueError):
+                RUN.manager_probe_cmd(bad)
+        with self.assertRaises(ValueError):
+            RUN.manager_probe_cmd(self.HEX, run="/run; rm -rf /")
+
+    def test_deadline_is_well_before_natural_expiry(self):
+        self.assertLess(RUN.MP_LIMIT, 40)          # the helper's natural lifetime ("sleep 40") is far longer than the enforced deadline
+        self.assertIn("sleep 40", RUN.manager_probe_cmd(self.HEX))
+
+    def test_wired_on_both_boots_after_preflight_once(self):
+        import ast
+        calls = [n for n in ast.walk(ast.parse(RUN_TEXT)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                 and n.func.id == "check_manager_timeout_probe"]
+        self.assertEqual(len(calls), 1)
+        self.assertLess(RUN_TEXT.index('for i, name in enumerate(("rehearsal-boot1"'), RUN_TEXT.index("check_manager_timeout_probe(lab, vm, tag)\n"))
+        body = RUN_TEXT[RUN_TEXT.index("def check_manager_timeout_probe("):RUN_TEXT.index("CRI_ID_RX =")]
+        for bad in ("open(", "subprocess", "lab.ev"):
+            self.assertNotIn(bad, body)
+
+    def test_check_records_only_a_fixed_step_and_raises_on_failure(self):
+        seen = []
+        class VM:
+            def __init__(s, rc, o): s.rc, s.o = rc, o
+            def run(s, cmd, timeout=60): seen.append((cmd, timeout)); return (s.rc, s.o)
+        lab = RUN.O.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        try:
+            RUN.check_manager_timeout_probe(lab, VM(0, self.good()), "boot1")
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.check_manager_timeout_probe(lab, VM(0, "SECRET-GUEST-TEXT\n"), "boot2")
+            self.assertNotIn("SECRET-GUEST-TEXT", json.dumps(lab.ev, default=str))
+            self.assertTrue(all("hoss-probe-" in c and t <= 120 for c, t in seen))
+            self.assertNotEqual(re.search(r"hoss-probe-[0-9a-f]{12}", seen[0][0]), None)
+            self.assertNotEqual(seen[0][0], seen[1][0])                                  # a fresh unique unit per call
+        finally:
+            lab.finish()
+
+    # --- generated script against fake systemd-run/systemctl ---------------------------------------------------------------------------
+    SYSTEMD_RUN = r'''#!/bin/bash
+U=
+while [ $# -gt 0 ]; do case "$1" in --unit=*) U=${1#--unit=}; shift;; --service-type=*|--no-block|--quiet) shift;; -p) shift 2;; *) break;; esac; done
+echo "run $U" >> "$FAKE/calls"
+[ -e "$FAKE/mode_runfail" ] && exit 1
+echo activating > "$FAKE/state"; echo none > "$FAKE/result"; echo loaded > "$FAKE/load"
+mkdir -p "$FAKE_CG/system.slice/$U.service"; echo 1 > "$FAKE_CG/system.slice/$U.service/cgroup.procs"
+setsid "$@" >/dev/null 2>&1 &
+echo $! > "$FAKE/pgid"
+(
+  sleep 1
+  [ -e "$FAKE/mode_never" ] && exit 0
+  if [ ! -e "$FAKE/mode_nokill" ]; then kill -KILL -- -"$(cat "$FAKE/pgid")" 2>/dev/null; fi
+  [ -e "$FAKE/mode_linger" ] || : > "$FAKE_CG/system.slice/$U.service/cgroup.procs"
+  echo failed > "$FAKE/state"
+  if [ -e "$FAKE/mode_generic" ]; then echo exit-code > "$FAKE/result"; else echo timeout > "$FAKE/result"; fi
+) >/dev/null 2>&1 &
+exit 0
+'''
+    SYSTEMCTL = r'''#!/bin/bash
+echo "ctl $*" >> "$FAKE/calls"
+case "$1" in
+  show) p=$3; u=$5
+        case "$p" in ControlGroup) echo "/system.slice/${u}";; ActiveState) cat "$FAKE/state";; Result) cat "$FAKE/result";;
+                     LoadState) cat "$FAKE/load";; esac;;
+  stop) [ -s "$FAKE/pgid" ] && kill -KILL -- -"$(cat "$FAKE/pgid")" 2>/dev/null; exit 0;;
+  reset-failed) [ -e "$FAKE/mode_stuckload" ] || echo not-found > "$FAKE/load"; exit 0;;
+esac
+exit 0
+'''
+
+    def setup_fake(self, *modes, selfcg_text=None):
+        for t in ("flock", "timeout", "sleep", "bash", "setsid"):
+            if not shutil.which(t):
+                self.skipTest(t + " required")
+        d = tempfile.mkdtemp(prefix="hossjb-mp-")
+        self.addCleanup(self.reap, d)
+        self.addCleanup(shutil.rmtree, d, True)
+        self.d = d
+        self.fake, self.cg, self.run_dir = os.path.join(d, "fake"), os.path.join(d, "cg"), os.path.join(d, "run")
+        for p in (self.fake, self.cg, self.run_dir, os.path.join(d, "bin")):
+            os.makedirs(p)
+        for n, body in (("systemd-run", self.SYSTEMD_RUN), ("systemctl", self.SYSTEMCTL)):
+            p = os.path.join(d, "bin", n); open(p, "w").write(body); os.chmod(p, 0o755)
+        for m in modes:
+            open(os.path.join(self.fake, "mode_" + m), "w").close()
+        self.selfcg = os.path.join(d, "selfcg")
+        open(self.selfcg, "w").write(selfcg_text if selfcg_text is not None else f"0::/system.slice/{self.UNIT}.service\n")
+
+    def reap(self, d):
+        subprocess.run(["pkill", "-KILL", "-f", d], capture_output=True)   # test-owned fixture processes only (their argv carries the tmpdir)
+
+    def probe(self, limit=7):
+        cmd = RUN.manager_probe_cmd(self.HEX, run=self.run_dir, cgroot=self.cg, selfcg=self.selfcg, limit=limit)
+        env = dict(os.environ, PATH=os.path.join(self.d, "bin") + os.pathsep + os.environ["PATH"], FAKE=self.fake, FAKE_CG=self.cg)
+        r = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout
+
+    def assert_clean(self):
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, self.UNIT)))          # owned scratch removed on every path
+        calls = open(os.path.join(self.fake, "calls")).read().splitlines()
+        self.assertTrue(calls and all(self.UNIT in c for c in calls), calls)             # only the exact owned unit was ever addressed
+        self.assertTrue(any(c.startswith("ctl stop") for c in calls) and any(c.startswith("ctl reset-failed") for c in calls))
+
+    def accepts(self):
+        rc, out = self.probe()
+        RUN.evaluate_manager_probe(rc, out)
+
+    def refuses(self, *modes, **kw):
+        self.setup_fake(*modes, **kw)
+        rc, out = self.probe()
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.evaluate_manager_probe(rc, out)
+        self.assert_clean()
+        return rc, out
+
+    def test_acceptance_with_manager_timeout_and_everything_cleaned(self):
+        self.setup_fake()
+        self.accepts()
+        self.assert_clean()
+
+    def test_generic_failure_is_not_a_timeout(self):
+        rc, out = self.refuses("generic")
+        self.assertNotIn("PROBE-TIMEOUT-OBSERVED", out)
+
+    def test_manager_that_never_times_out_fails(self):
+        rc, out = self.refuses("never")
+        self.assertIn("PROBE-LOCK-HELD", out); self.assertNotIn("PROBE-TIMEOUT-OBSERVED", out)
+
+    def test_surviving_descendant_keeps_the_lock_and_fails(self):
+        rc, out = self.refuses("nokill")
+        self.assertIn("PROBE-TIMEOUT-OBSERVED", out); self.assertNotIn("PROBE-LOCK-REACQUIRED", out)
+
+    def test_lingering_cgroup_members_fail(self):
+        rc, out = self.refuses("linger")
+        self.assertIn("PROBE-LOCK-REACQUIRED", out); self.assertNotIn("PROBE-CGROUP-EMPTY", out)
+
+    def test_descendant_in_a_different_cgroup_fails_membership(self):
+        rc, out = self.refuses(selfcg_text="0::/user.slice/other.service\n")
+        self.assertIn("PROBE-STARTED", out); self.assertNotIn("PROBE-MEMBER", out)
+
+    def test_malformed_membership_evidence_fails(self):
+        self.refuses(selfcg_text="garbage\n")
+
+    def test_start_failure_fails_and_cleans(self):
+        rc, out = self.refuses("runfail")
+        self.assertEqual(out.strip(), "")
+
+    def test_unloadable_unit_leftover_is_not_reported_cleaned(self):
+        rc, out = self.refuses("stuckload")
+        self.assertNotIn("PROBE-CLEANED", out)
 
 
 if __name__ == "__main__":
