@@ -1209,9 +1209,27 @@ class LifetimeSet:
 
     _orphan_owner = None     # weakref to the ONE set allowed to collect orphans in this process
 
-    def __init__(self, brokers, starter, listener, renew_limit=16, renew_window=60.0, now=time.monotonic, collect_orphans=False):
+    def __init__(self, brokers, starter, listener, renew_limit=16, renew_window=60.0, now=time.monotonic, collect_orphans=False,
+                 relay=None):
+        """relay: OPTIONAL (default None: behaviour unchanged) ONE shared relay authority: a real Broker that owns the single private
+        relay socket, the real request/validation/admission code and every relay child. Lifetime brokers then become CONNECTION-ONLY:
+        their own relay listeners are unregistered (never accepted from), so no second relay authority, budget or per-UID table exists.
+        Caller identity stays SO_PEERCRED on the one relay socket (no lifetime or UID is ever supplied by a caller). The set polls the
+        relay owner, includes its children in every ownership/orphan claim and holds ALL lifetime renewals until the relay owner is
+        completely quiet (a relay child cannot be attributed to a worker lifetime, so it is never assumed gone). See `_relay_quiet`."""
         if collect_orphans is not True and collect_orphans is not False:
             raise TypeError("collect_orphans must be exactly True or False")
+        if relay is not None:
+            if type(relay) is not Broker:
+                raise TypeError("relay must be a Broker")
+            if relay.reap_orphans or relay.aux is not None or relay._stream is not None or relay._stop or getattr(relay, "_shut", False):
+                raise ValueError("relay owner must be idle: no orphan reaping, no auxiliary, no stream intake, not stopped")
+            if relay.children or relay.pending or getattr(relay, "_pst", None) or relay._rmap():
+                raise ValueError("relay owner must be idle: no relay child, pending request or report channel")
+            if relay.collector is not None and (relay.collector.pids() or relay.collector.pending()):
+                raise ValueError("relay owner must not own supervisors")
+            if relay.pid != os.getpid():
+                raise ValueError("relay owner must belong to this process")
         if not callable(starter):
             raise TypeError("starter must be callable: starter(res, conn, report)")
         brokers = list(brokers)
@@ -1240,6 +1258,22 @@ class LifetimeSet:
         for b in brokers:
             if listener is b.listener or listener.fileno() == b.listener.fileno():
                 raise ValueError("listener must be distinct from every relay listener")
+        if relay is not None:
+            if any(relay is b for b in brokers) or relay.collector in [b.collector for b in brokers] and relay.collector is not None:
+                raise ValueError("the relay owner must be distinct from every lifetime")
+            rl = relay.listener
+            if rl is listener or rl.fileno() == listener.fileno():
+                raise ValueError("the relay socket must be distinct from the connection intake")
+            for b in brokers:
+                if rl is b.listener or rl.fileno() == b.listener.fileno():
+                    raise ValueError("the shared relay socket must be distinct from every lifetime's own listener")
+            for b in brokers:
+                try:
+                    b.sel.unregister(b.listener)      # connection-only: a lifetime broker can never accept a relay request itself
+                except (KeyError, ValueError, OSError):
+                    pass
+        self._relay, self._relay_suspect, self._rnoted = relay, False, set()
+        self.relay_deferred = 0
         self._collect, self._owner_pid = False, os.getpid()
         self.orphans_collected = self.orphans_blocked = 0
         self._waitid, self._waitpid, self._reaper = os.waitid, os.waitpid, _is_child_reaper   # injectable for isolated tests only
@@ -1279,7 +1313,20 @@ class LifetimeSet:
         """Bounded counts only."""
         return {"lifetimes": len(self._lts), "used": self.outer.used(), "held": sum(l.table.held() for l in self._lts),
                 "suspect": sum(1 for l in self._lts if l.suspect), "refused": self.refused, "starts": self.starts,
-                "renewals": self.renewals, "deferred": self.deferred, "window": len(self._budget)}
+                "renewals": self.renewals, "deferred": self.deferred, "window": len(self._budget),
+                "relay_children": len(self._relay.children) if self._relay is not None else 0,
+                "relay_deferred": self.relay_deferred, "relay_suspect": self._relay_suspect}
+
+    def _relay_quiet(self):
+        """True when no shared relay authority exists, or it is healthy and holds NOTHING (no child, pending request or status loss).
+        A relay child is admitted by verified peer uid only; nothing attributes it to a worker lifetime, so a lifetime is never renewed
+        while any relay child may still be alive (a supervisor exit is not proof its relay clients are gone). Every doubt is False."""
+        r = self._relay
+        if r is None:
+            return True
+        if self._relay_suspect or r._stop or getattr(r, "_shut", False):
+            return False
+        return not (r.children or r.pending or getattr(r, "_pst", None) or getattr(r, "_lost_pass", None))
 
     def stop(self):
         self._stop = True
@@ -1379,6 +1426,16 @@ class LifetimeSet:
             for pid in self._claims(lt):
                 owners.setdefault(pid, []).append(lt)
         blocked = []
+        if self._relay is not None:
+            # the relay owner is one more owner: a pid it shares with ANY lifetime is ambiguous for both sides, permanently
+            rpids = set(self._relay.children)
+            for pid, lts in owners.items():
+                if pid in rpids:
+                    self._relay_suspect = True
+                    for lt in lts:
+                        lt.suspect = True
+                        if lt not in blocked:
+                            blocked.append(lt)
         for lts in owners.values():
             if len(lts) > 1:
                 for lt in lts:
@@ -1392,7 +1449,14 @@ class LifetimeSet:
             return                       # nothing is renewed once stopping
         if not self._drained_failed(lt):
             lt.noted = False
+            self._rnoted.discard(lt.index)
             return
+        if not self._relay_quiet():
+            if lt.index not in self._rnoted:      # held: one note per episode, no replacement, no budget spent
+                self._rnoted.add(lt.index)
+                self.relay_deferred += 1
+            return
+        self._rnoted.discard(lt.index)
         if not self._budget.eligible():
             if not lt.noted:
                 lt.noted = True
@@ -1416,6 +1480,14 @@ class LifetimeSet:
         except Exception:
             return None
         claims, lost = set(), set()
+        r = self._relay
+        if r is not None:
+            # every relay child must be visible to this single orphan owner, or nothing is consumed
+            if (self._relay_suspect or r.pid != self._owner_pid or r.reap_orphans or r.aux is not None or r._stream is not None
+                    or getattr(r, "_lost_pass", None)):
+                return None
+            claims.update(r.children)
+            lost.update(getattr(r, "_lost_pass", ()))
         for lt in self._lts:
             b, col = lt.broker, lt.collector
             if (lt.suspect or b.pid != self._owner_pid or b.reap_orphans or b.aux is not None
@@ -1466,6 +1538,17 @@ class LifetimeSet:
         if cur is self:
             type(self)._orphan_owner = None
 
+    def _poll_relay(self):
+        """One real poll() of the shared relay owner (accept, request, admission, spawn, reap, escalation). Skipped while the owner is
+        in ownership doubt. A lost relay status stops new intake (the owner already requested its own stop) and keeps recovery held."""
+        r = self._relay
+        if r is None or self._relay_suspect or getattr(r, "_shut", False):
+            return
+        r.poll(0)
+        if r._stop:
+            self._stop = True
+            self._relay_suspect = self._relay_suspect or bool(getattr(r, "_lost_pass", None))
+
     def poll(self, timeout=0.1):
         """One step: at most one accept, one real poll() of every lifetime broker, one outer collection, then per-lifetime recovery.
         Ownership is checked BEFORE any wait, signal, release, admission or renewal and again wherever claims may have changed (after
@@ -1483,6 +1566,7 @@ class LifetimeSet:
             if lt in self._overlap():
                 continue
             lt.broker.poll(0)
+        self._poll_relay()
         self.outer.collect(skip=[lt.broker for lt in self._overlap()])
         if self._collect:
             self._collect_orphans()
@@ -1495,6 +1579,13 @@ class LifetimeSet:
         self._shut = True
         self._detach()
         end = time.monotonic() + (deadline if deadline is not None else GRACE + 5)
+        r = self._relay
+        if r is not None:
+            self._overlap()
+            if self._relay_suspect:
+                r._shut = True          # ambiguous ownership: no signal, no wait; only new relay starts are stopped
+            else:
+                r.shutdown(deadline=max(0.0, end - time.monotonic()))     # stops new relays first, same shared budget
         for lt in self._lts:
             if lt in self._overlap():
                 # ambiguous ownership: neither signalled nor waited on; only new starts are stopped

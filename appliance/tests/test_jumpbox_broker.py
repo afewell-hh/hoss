@@ -5009,5 +5009,193 @@ class OrphanFixtureTeardownDoubles(unittest.TestCase):
         self.assertNotIn('os.listdir("/proc")', _ORPHAN_FIXTURE)   # explicit pid handoff, no /proc scan
 
 
+class LifetimeSetSharedRelay(LifetimeSetRecovery):
+    """ONE shared relay authority (a real Broker on ONE private AF_UNIX socket) beside N connection-only worker lifetimes, all polled by the
+    LifetimeSet through its real poll/handoff paths. Isolated fixture-owned children only (sleep + the handoff fixture child); one
+    private socket in a temp dir; no sizing, no real SSH, nothing installed. Peer uids are injected ONLY through the Broker's existing
+    `getpeer` dependency (the same-uid fixture cannot present two kernel identities); the caller never supplies a uid or a lifetime."""
+
+    def setUp(self):
+        super().setUp()
+        self.me = os.getuid()
+        self.peer_uid = self.me
+        self.rq, self.relay = [], None
+
+    def make(self, **kw):
+        self.lsn, self.path = self.mk_listener()
+        rl, self.relay_path = self.mk_listener(16)
+        self.relay = B.Broker("unused", lambda uid, cmd, tty: ["/bin/sleep", "60"], lambda u: u in (self.me, self.me + 1),
+                              getpeer=lambda conn: self.peer_uid, min_uid=0, grace=1.0, listener=rl)
+        self.ls = B.LifetimeSet([self.mk_broker() for _ in range(self.N)], self.spawn, self.lsn,
+                                now=lambda: self.clock[0], relay=self.relay, **kw)
+
+    def relay_open(self, uid=None):
+        """Start one relay request in a helper thread (the single-threaded poll loop must keep running); returns its result dict."""
+        self.peer_uid = self.me if uid is None else uid
+        pairs = [os.pipe(), os.pipe(), os.pipe()]
+        child = [pairs[0][0], pairs[1][1], pairs[2][1]]
+        for p in pairs:
+            self.addCleanup(lambda p=p: [self._close(fd) for fd in p])
+        out = {}
+
+        def run():
+            try:
+                out["s"], out["rep"] = B.request(self.relay_path, None, False, child)
+                self.clients.append(out["s"])
+            except BaseException as e:      # surfaced by the scenario
+                out["err"] = e
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        out["t"] = t
+        return out
+
+    @staticmethod
+    def _close(fd):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def opened(self, out):
+        yield from self.until(lambda: "rep" in out or "err" in out, 800)
+        out["t"].join(5)
+        self.assertNotIn("err", out)
+        self.pids.extend(p for p in self.relay.children if p not in self.pids)   # fixture cleanup also reaps relay children
+        return out["rep"]
+
+    # ---- one endpoint, one global per-UID limit, a different identity still served -----------------------------------------------
+    def test_one_relay_endpoint_global_four_relay_limit_across_workers(self):
+        def scenario():
+            c1, c2 = self.connect(), self.connect()                      # two independent worker lifetimes are live
+            yield from self.until(lambda: len(self.spawned) == 2)
+            lt0, lt1 = self.ls.lifetimes()
+            # connection-only: neither lifetime broker watches any relay socket; there is exactly one relay owner
+            for lt in (lt0, lt1):
+                self.assertNotIn(lt.broker.listener, [k.fileobj for k in lt.broker.sel.get_map().values()])
+            self.assertIs(self.ls._relay, self.relay)
+            outs = []
+            for _ in range(4):
+                o = self.relay_open()
+                self.assertEqual((yield from self.opened(o)), {"ok": True})
+                outs.append(o)
+            self.assertEqual((self.relay.adm.count(self.me), len(self.relay.children)), (4, 4))
+            five = self.relay_open()
+            self.assertEqual((yield from self.opened(five)), {"error": "busy"})      # one budget for BOTH workers' clients
+            self.assertEqual(len(self.relay.children), 4)
+            other = self.relay_open(uid=self.me + 1)                                  # a different identity is still served
+            self.assertEqual((yield from self.opened(other)), {"ok": True})
+            self.assertEqual((self.relay.adm.count(self.me), self.relay.adm.count(self.me + 1)), (4, 1))
+            # no early reuse: closing a client cancels its transport, but the slot returns only AFTER the owned child was reaped
+            victim = next(iter(self.relay.children))
+            outs[0]["s"].close()
+            for _ in range(600):
+                self.ls.poll(0.01)
+                n = self.relay.adm.count(self.me)
+                if n == 3:
+                    self.assertNotIn(victim, self.relay.children)
+                    self.assertFalse(alive(victim))
+                    break
+                self.assertEqual(n, 4)
+                yield
+            else:
+                self.fail("slot never returned")
+            again = self.relay_open()
+            self.assertEqual((yield from self.opened(again)), {"ok": True})
+            self.assertEqual(self.relay.adm.count(self.me), 4)
+            # the worker lifetimes were never credited or charged by relay traffic
+            s = self.ls.snapshot()
+            self.assertEqual((s["used"], s["held"], s["starts"], s["renewals"]), (2, 2, 2, 0))
+            self.assertEqual(self.exchange(0, c1, b"ab"), b"pong:ab")
+            self.assertEqual(self.exchange(1, c2, b"cd"), b"pong:cd")
+            yield from self.finish(0)
+            yield from self.finish(1)
+            self.assertEqual(self.relay.adm.count(self.me), 4)           # worker completion never credits the relay budget
+        self.drive(scenario)
+
+    # ---- recovery is held while a relay child may be alive, then bounded ----------------------------------------------------------
+    def test_failed_worker_recovery_waits_for_relay_quiet_then_renews(self):
+        def scenario():
+            c1, c2 = self.connect(), self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            lt0, lt1 = self.ls.lifetimes()
+            o = self.relay_open()
+            self.assertEqual((yield from self.opened(o)), {"ok": True})
+            col0 = lt0.collector
+            self.cmd(0, b"R", SUP_FAILED_CMD)
+            yield from self.until(lambda: self.ls.snapshot()["relay_deferred"] == 1)
+            for _ in range(60):                                           # a relay child cannot be attributed: never assumed gone
+                self.ls.poll(0.01)
+                yield
+            self.assertEqual((lt0.generation, lt0.collector is col0, self.ls.snapshot()["renewals"]), (0, True, 0))
+            self.assertEqual(self.ls.snapshot()["relay_deferred"], 1)     # one note per episode
+            self.assertEqual(self.exchange(1, c2, b"zz"), b"pong:zz")     # the other worker keeps serving meanwhile
+            o["s"].close()                                                # relay quiet: bounded recovery for THAT lifetime only
+            yield from self.until(lambda: lt0.generation == 1, 800)
+            self.assertEqual((lt1.generation, self.ls.snapshot()["renewals"], self.relay.children), (0, 1, {}))
+            yield from self.finish(1)
+        self.drive(scenario)
+
+    # ---- every relay child is visible to the single orphan owner ---------------------------------------------------------------------
+    def test_orphan_scan_claims_relay_children_and_refuses_on_shared_ownership(self):
+        def scenario():
+            o = self.relay_open()
+            self.assertEqual((yield from self.opened(o)), {"ok": True})
+            self.ls._reaper = lambda: True                                # stand-in for PID 1 / subreaper (injectable fixture hook)
+            self.ls._collect = True
+            claims, lost = self.ls._orphan_scan()
+            self.assertEqual(claims, set(self.relay.children))            # relay children are claims: never consumed as orphans
+            pid = next(iter(self.relay.children))
+            lt = self.ls.lifetimes()[0]
+            lt.broker.children[pid] = object()                            # same pid claimed by a lifetime AND the relay owner
+            self.ls.poll(0.01)
+            self.assertTrue(self.ls._relay_suspect and lt.suspect)
+            self.assertIsNone(self.ls._orphan_scan())                     # nothing consumed, nothing waited on or signalled
+            self.assertFalse(self.ls._relay_quiet())
+            del lt.broker.children[pid]
+            self.ls._collect = False
+        self.drive(scenario)
+
+    # ---- bounded shutdown, no cross-owner credit ------------------------------------------------------------------------------------
+    def test_shutdown_is_bounded_and_ends_all_relay_children(self):
+        def scenario():
+            outs = []
+            for u in (self.me, self.me, self.me + 1):
+                o = self.relay_open(uid=u)
+                self.assertEqual((yield from self.opened(o)), {"ok": True})
+                outs.append(o)
+        self.drive(scenario, shutdown_deadline=None)
+        kids = list(self.pids)
+        t0 = time.monotonic()
+        self.ls.shutdown(deadline=3.0)
+        self.assertLess(time.monotonic() - t0, 6.0)
+        self.assertEqual((self.relay.children, self.relay.adm.live), ({}, {}))
+        for p in kids:
+            self.assertFalse(alive(p))
+        self.assertEqual((self.ls.snapshot()["used"], self.ls.snapshot()["held"]), (0, 0))
+
+    # ---- construction guards -----------------------------------------------------------------------------------------------------------
+    def test_relay_argument_guards(self):
+        lsn, _ = self.mk_listener()
+        rl, _ = self.mk_listener()
+        busy = B.Broker("unused", lambda *a: ["/bin/true"], lambda u: True, listener=rl)
+        life = self.mk_broker()
+        with self.assertRaises(TypeError):
+            B.LifetimeSet([life], self.spawn, lsn, relay=object())
+        with self.assertRaises(ValueError):
+            B.LifetimeSet([life], self.spawn, lsn, relay=life)                    # a lifetime cannot be the relay owner
+        with self.assertRaises(ValueError):
+            B.LifetimeSet([self.mk_broker()], self.spawn, rl, relay=busy)         # intake must differ from the relay socket
+        busy.children[4242] = object()
+        with self.assertRaises(ValueError):
+            B.LifetimeSet([self.mk_broker()], self.spawn, self.mk_listener()[0], relay=busy)   # relay must start idle
+        busy.children.clear()
+        self.assertIsNone(B.LifetimeSet([self.mk_broker()], self.spawn, self.mk_listener()[0])._relay)   # default unchanged
+
+
+for _n in dir(LifetimeSetRecovery):
+    if _n.startswith("test") and _n not in LifetimeSetSharedRelay.__dict__:
+        setattr(LifetimeSetSharedRelay, _n, None)           # only this class's own tests; the inherited suites run once, unchanged
+
+
 if __name__ == "__main__":
     unittest.main()
