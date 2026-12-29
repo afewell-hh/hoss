@@ -4423,6 +4423,9 @@ class LifetimeSetRecovery(unittest.TestCase):
         self.assertIn(peek, src)
         self.assertIn(cons, src)
         self.assertEqual(self.wait_audit(src), [])
+        # the default anchor must be unique and independent of whatever parameter follows it in the signature
+        dflt = "collect_orphans=False"
+        self.assertEqual(src.count(dflt), 1)
         mutations = {
             "wildcard consume": src.replace(cons, "self._waitpid(-1, os.WNOHANG)", 1),
             "wildcard consume via non-pid name": src.replace(cons, "self._waitpid(rpid, os.WNOHANG)", 1),
@@ -4431,7 +4434,7 @@ class LifetimeSetRecovery(unittest.TestCase):
             "blocking peek": src.replace(peek, "self._waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)", 1),
             "keyword consume": src.replace(cons, "self._waitpid(pid, options=os.WNOHANG)", 1),
             "direct os wait in collector": src.replace(cons, "os.waitpid(pid, os.WNOHANG)", 1),
-            "collection on by default": src.replace("collect_orphans=False):", "collect_orphans=True):", 1),
+            "collection on by default": src.replace(dflt, "collect_orphans=True", 1),
             "extra injected binding": src.replace("os.waitid, os.waitpid, _is_child_reaper", "os.waitid, os.wait, _is_child_reaper", 1),
         }
         for label, mutated in mutations.items():
