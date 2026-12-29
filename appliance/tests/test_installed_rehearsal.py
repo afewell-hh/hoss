@@ -3428,6 +3428,30 @@ class OperatorSeedTreeBeforeWrite(unittest.TestCase):
                 r, work, spy = self.run_seg(seed, hook=hook)
                 self.stopped(r, work, spy, "staged seed tree does not match")
 
+    # hooks are armed only after the real mv published the tree, so they affect nothing but the glue verifier
+    ARM = 'mv() { command mv "$@" || return 1; %s; }'
+
+    def test_each_failing_enumeration_and_grep_check_refuses(self):
+        seed = self.seed([(RUN.AD_SEED_NAME, [RUN.AD_SEED_KEY]), ("bob", [self.GOODB])])
+        r, work, spy = self.run_seg(seed)                                    # valid control
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OK SEED_VERIFIED", r.stdout)
+        real_find = 'find() { case "$*" in %s) command find "$@"; return 1;; esac; command find "$@"; }'
+        cases = {
+            "find-top-level-fails": real_find % '*/seed\\ -mindepth\\ 1\\ -maxdepth\\ 1*',
+            "find-per-operator-fails": real_find % '*/seed/*\\ -mindepth\\ 1',
+            "grep-format-error": 'grep() { case "$*" in *-qv*) return 2;; esac; command grep "$@"; }',
+            "grep-format-match": 'grep() { case "$*" in *-qv*) return 0;; esac; command grep "$@"; }',
+            "grep-hash-error": 'grep() { case "$*" in *"$HASH"*) return 2;; esac; command grep "$@"; }',
+            "grep-hash-match": 'grep() { case "$*" in *"$HASH"*) return 0;; esac; command grep "$@"; }',
+            "grep-adminkey-error": 'grep() { case "$*" in *"${KEYS[0]}"*) return 2;; esac; command grep "$@"; }',
+            "grep-adminkey-match": 'grep() { case "$*" in *"${KEYS[0]}"*) return 0;; esac; command grep "$@"; }',
+        }
+        for label, body in cases.items():
+            with self.subTest(label):
+                r, work, spy = self.run_seg(seed, hook=self.ARM % body)
+                self.stopped(r, work, spy, "staged seed tree does not match")
+
     def test_verifier_uses_silent_cmp_not_command_substitution(self):
         _, full = self.segment()
         fnt = fn_text(full, "rh_verify_staged_tree")

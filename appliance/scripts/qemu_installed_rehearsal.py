@@ -366,20 +366,25 @@ JUMPBOX=false
 # removes it BEFORE composition and long before any disk write. Any refusal here leaves OPS_SCR to the EXIT cleanup (owned by WORK).
 @@SOS@@
 rh_verify_staged_tree() {   # SEED_DIR: exactly one entry per parsed name, one plain public-key file each, modes 0700/0600, no admin data
-  local d=$1 i n f me k
+  local d=$1 i n f me k out cnt
+  rh_nomatch() { local r=0; grep "$@" || r=$?; [ "$r" -eq 1 ]; }   # ONLY grep status 1 (no match) passes; a match (0) or an error (>=2) refuses
   me=$(id -u) || return 1
   { [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c '%u %a' -- "$d")" = "$me 700" ]; } || return 1
-  [ "$(find "$d" -mindepth 1 -maxdepth 1 | wc -l)" -eq "${#OPNAMES[@]}" ] || return 1
+  out=$(find "$d" -mindepth 1 -maxdepth 1) || return 1      # enumeration must SUCCEED before its entries are counted
+  cnt=0; [ -z "$out" ] || cnt=$(printf '%s\n' "$out" | wc -l) || return 1
+  [ "$cnt" -eq "${#OPNAMES[@]}" ] || return 1
   for i in "${!OPNAMES[@]}"; do
     n=${OPNAMES[$i]}
     { [ -d "$d/$n" ] && [ ! -L "$d/$n" ] && [ "$(stat -c '%u %a' -- "$d/$n")" = "$me 700" ]; } || return 1
-    [ "$(find "$d/$n" -mindepth 1 | wc -l)" -eq 1 ] || return 1
+    out=$(find "$d/$n" -mindepth 1) || return 1
+    cnt=0; [ -z "$out" ] || cnt=$(printf '%s\n' "$out" | wc -l) || return 1
+    [ "$cnt" -eq 1 ] || return 1
     f=$d/$n/$RH_AK
     { [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c '%u %a' -- "$f")" = "$me 600" ]; } || return 1
     printf '%s' "${OPKEYS[$i]}" | cmp -s -- "$f" - || return 1
-    ! grep -qv -E '^ssh-(ed25519|rsa) [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?$' "$f" || return 1
-    ! grep -qF -- "$HASH" "$f" || return 1
-    for k in "${KEYS[@]}"; do ! grep -qF -- "$k" "$f" || return 1; done
+    rh_nomatch -qv -E '^ssh-(ed25519|rsa) [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?$' "$f" || return 1
+    rh_nomatch -qF -- "$HASH" "$f" || return 1
+    for k in "${KEYS[@]}"; do rh_nomatch -qF -- "$k" "$f" || return 1; done
   done
 }
 { [ "${#OPNAMES[@]}" -ge 1 ] && [ "${#KEYS[@]}" -ge 1 ]; } || fail "seed parse produced no operator or admin data"
