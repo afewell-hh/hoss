@@ -124,6 +124,9 @@ SLICES = {
     "PAYLOAD": (lambda t: region(t, 'say "verifying payload digests', "\n# ---- 2. seed:"),
                 ("payload digest mismatch", 'trust anchor must list exactly the $want_n payload artifacts',
                  "trust anchor lacks the jumpbox-image artifact", "K3S_SHA=$(jq"), ()),
+    "SOS": (lambda t: _span(t, "SOS_NAME_RE=", "stage_operator_seed_tree"),
+            ("SOS_KEY_RE=", "hbtrans", 'mv -T -- "$SOS_TMP" "$scratch/seed"', "sos_refuse() {", "SOS_MAX_KEYS=16", "  return 0\n}\n"),
+            ('fail "', "flatcar-install", "poweroff", "reboot")),
     "SEEDPARSE": (lambda t: region(t, "# ---- 3. parse the verified bytes", "\n# ---- 4. target disk"),
                   ("unsupported or malformed structure", "INSTANCE_ID=$(cat /proc/sys/kernel/random/uuid)"), ()),
     "DISKWRITE": (lambda t: region(t, 'say "installing Flatcar image to $DISK"', 'printf \'%s\\n\' "$INSTANCE_ID" > "$WORK/state/instance-id"', inclusive_line=True),
@@ -158,9 +161,10 @@ N=@NONCE@
 DISKSER=@DISKSER@; MEDIASER=@MEDIASER@; DISK_BYTES=@DISK_BYTES@; SEED_SHA=@SEED_SHA@; HOME_MIB=@MIB@; HOME_INODES=@INODES@
 RH_LAYOUT='@LAYOUT@'
 RH_WANT='@WANT@'
-RUN=/run; LOG=$RUN/hoss-rh-install.log; WORK=$RUN/hoss-rh; MEDIA=$RUN/hoss-rh-media; STAGE=$WORK/stage
+RUN=/run; LOG=$RUN/hoss-rh-install.log; WORK=$RUN/hoss-rh; MEDIA=$RUN/hoss-rh-media; STAGE=$WORK/stage; OPS_SCR=$WORK/ops-scratch
+RH_AK='authorized_keys'
 TRUST=/opt/hoss/trust.json; JBASSETS=/opt/hoss/jumpbox; SEED_SRC=/opt/hoss/rehearsal-seed.yaml; SEED_MAX=@SEED_MAX@
-JUMPBOX=true   # input of the sliced payload loop only (it then expects the 4th artifact); reset to false before the seed parser
+JUMPBOX=true   # input of the sliced payload loop (it then expects the 4th artifact) and, again, of the seed-parse slice only; false before composition
 DISK=""; MEDIADEV=""; CLEAN_BAD=0
 # Cleanup eligibility is OWNERSHIP, not a fixed path. Each flag is raised only by this run's own EXCLUSIVE creation (mkdir without -p, which
 # fails if the path already exists), so a refusal before acquisition, or a pre-existing WORK/MEDIA, leaves every such path untouched.
@@ -208,7 +212,7 @@ rh_cleanup() {
       1) ;;
       *) rc=1; say "state mount status uncertain; left untouched" ;;
     esac
-    rm -rf -- "$STAGE" "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/config.ign.new" "$WORK/state-mount.sh" "$WORK/scrub.sh" \
+    rm -rf -- "$STAGE" "$OPS_SCR" "$WORK/seed.yaml" "$WORK/seed.env" "$WORK/config.ign" "$WORK/config.ign.new" "$WORK/state-mount.sh" "$WORK/scrub.sh" \
       "$WORK/pi-layout" "$WORK/pi-fragment.json" "$WORK/pi-home.sh" || { rc=1; say "work file removal failed"; }
   fi
   # MEDIA is released only if this run created the directory itself; a still-mounted media is never left behind or removed unowned.
@@ -354,8 +358,36 @@ size=$(stat -c %s "$WORK/seed.yaml")
 [ "$size" -gt 0 ] && [ "$size" -le "$SEED_MAX" ] || fail "seed empty or larger than $SEED_MAX bytes"
 got=$(sha256sum "$WORK/seed.yaml" | cut -d' ' -f1)
 [ "$got" = "$SEED_SHA" ] || fail "seed digest mismatch (seed not trusted; nothing was written)"
-JUMPBOX=false   # per-identity seeds carry no shared operators
+JUMPBOX=true   # the full installer parser incl. its seed validation, confined to this one slice; reset below before any composition
 @@SEEDPARSE@@
+JUMPBOX=false
+
+# ---- seed tree: the REAL staging helper builds the public-only tree in an exclusive private scratch; the glue verifies it exactly and
+# removes it BEFORE composition and long before any disk write. Any refusal here leaves OPS_SCR to the EXIT cleanup (owned by WORK).
+@@SOS@@
+rh_verify_staged_tree() {   # SEED_DIR: exactly one entry per parsed name, one plain public-key file each, modes 0700/0600, no admin data
+  local d=$1 i n f me k
+  me=$(id -u) || return 1
+  { [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c '%u %a' -- "$d")" = "$me 700" ]; } || return 1
+  [ "$(find "$d" -mindepth 1 -maxdepth 1 | wc -l)" -eq "${#OPNAMES[@]}" ] || return 1
+  for i in "${!OPNAMES[@]}"; do
+    n=${OPNAMES[$i]}
+    { [ -d "$d/$n" ] && [ ! -L "$d/$n" ] && [ "$(stat -c '%u %a' -- "$d/$n")" = "$me 700" ]; } || return 1
+    [ "$(find "$d/$n" -mindepth 1 | wc -l)" -eq 1 ] || return 1
+    f=$d/$n/$RH_AK
+    { [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c '%u %a' -- "$f")" = "$me 600" ]; } || return 1
+    [ "$(cat -- "$f")" = "$(printf '%s' "${OPKEYS[$i]}")" ] || return 1
+    ! grep -qv -E '^ssh-(ed25519|rsa) [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?$' "$f" || return 1
+    ! grep -qF -- "$HASH" "$f" || return 1
+    for k in "${KEYS[@]}"; do ! grep -qF -- "$k" "$f" || return 1; done
+  done
+}
+{ [ "${#OPNAMES[@]}" -ge 1 ] && [ "${#KEYS[@]}" -ge 1 ]; } || fail "seed parse produced no operator or admin data"
+mkdir -m 0700 "$OPS_SCR" || fail "private seed scratch already exists or cannot be created"
+stage_operator_seed_tree "$OPS_SCR" || fail "seed tree staging refused"
+rh_verify_staged_tree "$OPS_SCR/seed" || fail "staged seed tree does not match the verified seed"
+rm -rf -- "$OPS_SCR" || fail "cannot remove the staged seed tree"
+{ [ ! -e "$OPS_SCR" ] && [ ! -L "$OPS_SCR" ]; } || fail "staged seed tree still present"
 ok SEED_VERIFIED
 
 # ---- composition (actual installer helpers) BEFORE flatcar-install ----
@@ -410,7 +442,7 @@ emit 'HOSS-RH[%s]: RESULT PASS\n' "$N"
 exit 0
 '''
 
-SLICE_PLACEHOLDERS = ("PAYLOAD", "SEEDPARSE", "KEYS", "STATEBLK", "SJB", "HOME", "HOMEUNIT", "RENDER", "COMPOSE", "PPS", "DISKWRITE")
+SLICE_PLACEHOLDERS = ("PAYLOAD", "SEEDPARSE", "SOS", "KEYS", "STATEBLK", "SJB", "HOME", "HOMEUNIT", "RENDER", "COMPOSE", "PPS", "DISKWRITE")
 
 
 def guest_script(nonce, diskser, mediaser, seed_sha, installer_text, with_slices=True):

@@ -124,7 +124,7 @@ class Slices(unittest.TestCase):
                   "\ncompose_per_identity_node_config() {\n", 'PPS_TMP=""; PPS_TAR=""; PPS_AUDIT=""; PPS_HOME=""; PPS_MID=""', "\nprepare_mounted_state_for_rehearsal() {\n",
                   "STATE_GUID=$(cat /proc/sys/kernel/random/uuid)", "\nSCRUB_SRC=", "\nKEYS_JSON=$(printf", 'say "verifying payload digests',
                   "\n# ---- 2. seed:", "# ---- 3. parse the verified bytes", "\n# ---- 4. target disk", 'say "installing Flatcar image to $DISK"',
-                  "\nJB_HOME_UNIT=$'", "\nJB_HOME_DROPIN_SRC='"]
+                  "\nJB_HOME_UNIT=$'", "\nJB_HOME_DROPIN_SRC='", "SOS_NAME_RE=", "\nstage_operator_seed_tree() {\n"]
         for b in bounds:
             with self.subTest(marker=b[:40], kind="missing"):
                 self.assertEqual(INSTALLER_TEXT.count(b), 1)
@@ -174,7 +174,8 @@ class GeneratedScript(unittest.TestCase):
     def test_order_all_refusals_before_the_first_disk_write(self):
         s = script()
         marks = ["rh_trust_gate \"$TRUST\"   # gate-trust", "rh_target_gate # gate-1", 'say "verifying payload digests', 'fail "seed digest mismatch',
-                 "# ---- 3. parse the verified bytes", "\ncompose_per_identity_node_config \"$JBASSETS\"", "rh_target_gate # gate-2",
+                 "# ---- 3. parse the verified bytes", '\nstage_operator_seed_tree "$OPS_SCR"', '\nrm -rf -- "$OPS_SCR" ||', "\nok SEED_VERIFIED\n",
+                 "\ncompose_per_identity_node_config \"$JBASSETS\"", "rh_target_gate # gate-2",
                  'flatcar-install -d "$DISK"', "\nprepare_mounted_state_for_rehearsal \"$WORK/state\"", 'umount "$WORK/state" || fail "cannot unmount the state"']
         pos = [s.index(m) for m in marks]
         self.assertEqual(pos, sorted(pos), marks)
@@ -193,9 +194,15 @@ class GeneratedScript(unittest.TestCase):
         for st in R.STEPS:
             self.assertEqual(s.count("\nok %s\n" % st), 1, st)
         self.assertEqual(s.count("RESULT PASS"), 1)
-        self.assertEqual(s.count("JUMPBOX=true"), 1)
-        self.assertLess(s.index("JUMPBOX=true"), s.index('say "verifying payload digests'))
-        self.assertLess(s.index("\nJUMPBOX=false"), s.index("# ---- 3. parse the verified bytes"))
+        # JUMPBOX=true is assigned exactly twice: for the payload loop, and confined to the seed-parse slice; false again before composition
+        self.assertEqual(len(re.findall(r"^JUMPBOX=true", s, re.M)), 2)
+        self.assertEqual(len(re.findall(r"^JUMPBOX=false$", s, re.M)) + len(re.findall(r"^JUMPBOX=false ", s, re.M)), 1)
+        t = [m.start() for m in re.finditer(r"^JUMPBOX=true", s, re.M)]
+        self.assertLess(t[0], s.index('say "verifying payload digests'))
+        self.assertLess(s.index('fail "seed digest mismatch'), t[1])
+        self.assertLess(t[1], s.index("# ---- 3. parse the verified bytes"))
+        self.assertLess(s.index("# ---- 3. parse the verified bytes"), s.index("\nJUMPBOX=false\n"))
+        self.assertLess(s.index("\nJUMPBOX=false\n"), s.index("\ncompose_per_identity_node_config \"$JBASSETS\""))
 
     def test_glue_has_no_activation_ssh_listener_slots_or_identities(self):
         glue = script(with_slices=False)
@@ -1037,7 +1044,15 @@ class RunnerSeed(unittest.TestCase):
         self.assertTrue(RUN.secret_in("x " + seed["password"], lab.secrets_))
         self.assertFalse(RUN.secret_in("clean", lab.secrets_))
         self.assertNotIn(b"hostname", seed["bytes"])
-        self.assertNotIn(b"operators", seed["bytes"])
+        # one operator with the existing public test key, distinct from the admin key; no private material
+        self.assertEqual(seed["bytes"].count(b"operators:"), 1)
+        self.assertIn(("  - name: %s\n" % RUN.AD_SEED_NAME).encode(), seed["bytes"])
+        self.assertEqual(seed["bytes"].count(RUN.AD_SEED_KEY.encode()), 1)
+        self.assertEqual(seed["bytes"].count(b"ssh-ed25519 AAAA test-x"), 1)
+        self.assertNotIn(b"PRIVATE", seed["bytes"])
+        lab2 = type("L", (), {"secrets_": [], "new_keypair": lambda s, n: ("/k", RUN.AD_SEED_KEY)})()
+        with self.assertRaises(RUN.Refused):
+            RUN.make_seed(lab2, hasher=lambda pw: "$6$salt$" + "h" * 20)
         self.assertLessEqual(len(seed["bytes"]), R.SEED_MAX)
         self.assertNotIn(seed["password"].encode(), seed["bytes"])
 
@@ -3194,6 +3209,162 @@ class ManagerAdapterRehearsal(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         RUN.evaluate_adapter_rehearsal(rc, out)
         self.assertNotIn("partial-output", out)                                                     # adapter output never reaches the evidence
+
+
+@unittest.skipUnless(HAVE_BASH and HAVE_GNU_STAT, "bash and GNU stat required")
+class OperatorSeedTreeBeforeWrite(unittest.TestCase):
+    """The ACTUAL generated guest text from the seed read to `ok SEED_VERIFIED` (real installer parser + real stage_operator_seed_tree slice +
+    real glue verifier + real rh_cleanup) run in bash with only fail/ok/say stubbed and write tools replaced by canaries. Fixture-level: no VM,
+    no disk, no installer execution. A refusal must stop BEFORE `ok SEED_VERIFIED` (which the guest orders before composition and the disk write)."""
+
+    ADMIN = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIadminadminadminadminadminadminadmin admin@x"
+    HASH = "$6$salt$" + "a" * 86
+    OPK = None
+    GOODB = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIbobbobbobbobbobbobbobbobbobbobbob bob@x"
+
+    @classmethod
+    def segment(cls):
+        s = script()
+        a = s.index('{ [ -f "$SEED_SRC" ]')
+        e = s.index("\nok SEED_VERIFIED\n") + len("\nok SEED_VERIFIED\n")
+        return s[a:e], s
+
+    def seed(self, ops, admin=None):
+        t = 'admin:\n  password_hash: "%s"\n  ssh_authorized_keys:\n    - "%s"\n' % (self.HASH, admin or self.ADMIN)
+        if ops is not None:
+            t += "operators:\n"
+            for name, keys in ops:
+                t += "  - name: %s\n    ssh_authorized_keys:\n" % name + "".join('      - "%s"\n' % k for k in keys)
+        return t.encode()
+
+    def run_seg(self, seed, sha=None, hook=""):
+        seg, full = self.segment()
+        work = tempfile.mkdtemp(prefix="hossrh-seed-")
+        self.addCleanup(shutil.rmtree, work, True)
+        os.chmod(work, 0o700)
+        spy = work + ".spy"
+        self.addCleanup(shutil.rmtree, spy, True)
+        sp = os.path.join(work, "..", os.path.basename(work) + ".seed-src")
+        sp = os.path.abspath(sp)
+        open(sp, "wb").write(seed)
+        self.addCleanup(os.unlink, sp)
+        sha = sha or hashlib.sha256(seed).hexdigest()
+        harness = (
+            "set -euo pipefail\numask 077\n"
+            f"WORK={work}; SEED_SRC={sp}; SEED_SHA={sha}; SEED_MAX=65536; SPY={spy}\n"
+            "OPS_SCR=$WORK/ops-scratch; RH_AK='authorized_keys'; JUMPBOX=true; HOST_DEFAULT=hoss-appliance\n"
+            "OWN_WORK=1; OWN_MEDIA=0; STAGE=$WORK/stage; MEDIA=$WORK/media-unused; CLEAN_BAD=0\n"
+            "say() { echo \"NOTE $*\"; }\nok() { echo \"OK $1\"; }\nfail() { echo \"FAIL $*\"; exit 1; }\n"
+            "flatcar-install() { echo WROTE; }\nsgdisk() { echo WROTE; }\nmkfs.ext4() { echo WROTE; }\nwipefs() { echo WROTE; }\n"
+            + fn_text(full, "rh_mnt_state") + fn_text(full, "rh_cleanup") +
+            "trap 'rh_cleanup' EXIT\nmkdir -m 0700 \"$STAGE\"\n"
+            "rm() { if [ \"${3:-}\" = \"$OPS_SCR\" ] && [ ! -e \"$SPY\" ]; then command cp -a \"$3\" \"$SPY\"; fi; command rm \"$@\"; }\n"
+            + hook + "\n" + seg +
+            "\necho REACHED_AFTER\necho \"JUMPBOX=$JUMPBOX\"\necho \"NAMES=${OPNAMES[*]}\"\n")
+        r = bash(harness)
+        return r, work, spy
+
+    def stopped(self, r, work, spy, why):
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertIn("FAIL", out)
+        self.assertIn(why, out)
+        for bad in ("OK SEED_VERIFIED", "REACHED_AFTER", "WROTE"):
+            self.assertNotIn(bad, out)
+        # EXIT cleanup (the real rh_cleanup) removed every seed-derived path this run owned
+        for p in ("ops-scratch", "seed.yaml"):
+            self.assertFalse(os.path.lexists(os.path.join(work, p)), p)
+        for secret in (self.ADMIN.split()[1], self.HASH, RUN.AD_SEED_KEY.split()[1], self.GOODB.split()[1]):
+            self.assertNotIn(secret, out)                  # nothing secret on the serial-equivalent output
+        return out
+
+    def test_positive_distinct_admin_and_operator_staged_then_removed_before_composition(self):
+        seed = self.seed([(RUN.AD_SEED_NAME, [RUN.AD_SEED_KEY]), ("bob", [self.GOODB, self.GOODB.replace("bobbob", "robrob")])])
+        self.assertNotEqual(self.ADMIN.split()[1], RUN.AD_SEED_KEY.split()[1])
+        r, work, spy = self.run_seg(seed)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("OK SEED_VERIFIED", out)
+        self.assertIn("REACHED_AFTER", out)
+        self.assertIn("JUMPBOX=false", out)                      # reset before composition
+        self.assertIn("NAMES=%s bob" % RUN.AD_SEED_NAME, out)
+        self.assertNotIn("WROTE", out)
+        self.assertFalse(os.path.lexists(os.path.join(work, "ops-scratch")))       # removed before anything later
+        # snapshot taken immediately before the removal: exact public-only tree
+        tree = os.path.join(spy, "seed")
+        self.assertEqual(sorted(os.listdir(tree)), sorted([RUN.AD_SEED_NAME, "bob"]))
+        ak = os.path.join(tree, RUN.AD_SEED_NAME, "authorized_keys")
+        self.assertEqual(open(ak).read(), RUN.AD_SEED_KEY + "\n")
+        self.assertEqual(oct(os.stat(ak).st_mode & 0o777), "0o600")
+        self.assertEqual(oct(os.stat(os.path.join(tree, "bob")).st_mode & 0o777), "0o700")
+        self.assertEqual(len(open(os.path.join(tree, "bob", "authorized_keys")).read().splitlines()), 2)
+        for dp, dn, fn in os.walk(spy):
+            self.assertEqual(set(fn) - {"authorized_keys"}, set(), dp)
+            for f in fn:
+                c = open(os.path.join(dp, f)).read()
+                self.assertNotIn(self.ADMIN.split()[1], c)
+                self.assertNotIn(self.HASH, c)
+        # leak check on the serial-equivalent output: counts only, never names, keys or hash
+        serial = "\n".join(l for l in out.splitlines() if not l.startswith("NAMES="))      # NAMES= is this harness's own probe line
+        for secret in (self.ADMIN.split()[1], self.HASH, RUN.AD_SEED_KEY.split()[1], RUN.AD_SEED_NAME, "bob"):
+            self.assertNotIn(secret, serial)
+
+    def test_wrong_digest_stops_before_parse_or_staging(self):
+        seed = self.seed([(RUN.AD_SEED_NAME, [RUN.AD_SEED_KEY])])
+        r, work, spy = self.run_seg(seed, sha="00" * 32)
+        self.stopped(r, work, spy, "seed digest mismatch")
+        self.assertFalse(os.path.exists(spy))
+
+    def test_missing_operator_stops(self):
+        for ops in (None, []):
+            with self.subTest(ops=ops):
+                r, work, spy = self.run_seg(self.seed(ops))
+                self.stopped(r, work, spy, "needs at least one operator")
+                self.assertFalse(os.path.exists(spy))
+
+    def test_hbtrans_stops_at_the_real_staging_helper(self):
+        r, work, spy = self.run_seg(self.seed([("hbtrans", [RUN.AD_SEED_KEY])]))
+        self.stopped(r, work, spy, "seed tree staging refused")
+        self.assertIn("reserved", r.stdout + r.stderr)
+
+    def test_malformed_or_duplicate_key_within_one_operator_stops(self):
+        short = "ssh-ed25519 AAAA"                                  # accepted by the installer parser, refused by the stage helper
+        for label, keys, why in (("parser-malformed", [RUN.AD_SEED_KEY, "not a key!!"], "operator ssh key is malformed"),
+                                 ("stage-malformed", [RUN.AD_SEED_KEY, short], "seed tree staging refused"),
+                                 ("duplicate", [RUN.AD_SEED_KEY, RUN.AD_SEED_KEY], "seed tree staging refused")):
+            with self.subTest(label):
+                r, work, spy = self.run_seg(self.seed([(RUN.AD_SEED_NAME, keys)]))
+                self.stopped(r, work, spy, why)
+                self.assertFalse(os.path.exists(spy))             # never reached the removal of a published tree
+
+    def test_late_invalid_entry_leaves_nothing_behind(self):
+        r, work, spy = self.run_seg(self.seed([(RUN.AD_SEED_NAME, [RUN.AD_SEED_KEY]), ("bob", [self.GOODB]), ("hbtrans", [self.GOODB])]))
+        out = self.stopped(r, work, spy, "seed tree staging refused")
+        self.assertFalse(os.path.exists(spy))
+
+    def test_staging_failures_stop_and_clean(self):
+        seed = self.seed([(RUN.AD_SEED_NAME, [RUN.AD_SEED_KEY])])
+        r, work, spy = self.run_seg(seed, hook="mktemp() { return 1; }")
+        self.stopped(r, work, spy, "seed tree staging refused")
+        r, work, spy = self.run_seg(seed, hook='mkdir -m 0700 "$OPS_SCR"')            # scratch not exclusively ours
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("private seed scratch already exists", out)
+        self.assertNotIn("OK SEED_VERIFIED", out)
+        # the published tree differs from the verified seed (an extra file appears): verifier refuses, tree is removed on exit
+        r, work, spy = self.run_seg(seed, hook='mv() { command mv "$@" || return 1; echo junk >"${@: -1}/extra"; }')
+        self.stopped(r, work, spy, "staged seed tree does not match")
+
+    def test_glue_wiring_and_cleanup_ownership(self):
+        seg, full = self.segment()
+        self.assertEqual(len(re.findall(r"^JUMPBOX=true", seg, re.M)), 1)
+        self.assertIn('rm -rf -- "$STAGE" "$OPS_SCR"', fn_text(full, "rh_cleanup"))
+        self.assertEqual(full.count('mkdir -m 0700 "$OPS_SCR"'), 1)            # exclusive creation, no -p
+        # no operator tree path is passed to composition, installed config or the disk write
+        tail = full[full.index("\ncompose_per_identity_node_config \"$JBASSETS\""):]
+        self.assertNotIn("OPS_SCR", tail.split("rh_cleanup", 1)[0])
+        self.assertNotIn("OPNAMES", tail)
+        self.assertNotIn("OPKEYS", tail)
 
 
 if __name__ == "__main__":

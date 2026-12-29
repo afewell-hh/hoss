@@ -221,7 +221,11 @@ def make_seed(lab, hasher=None):
     h = hasher(pw)
     lab.secrets_.append(h)
     key, pub = lab.new_keypair("rehearsal")
-    body = f'admin:\n  password_hash: "{h}"\n  ssh_authorized_keys:\n    - "{pub}"\n'.encode()
+    if pub.split()[:2] == AD_SEED_KEY.split()[:2]:
+        raise Refused("admin key must differ from the operator test key")
+    # one operator carrying the existing disposable PUBLIC test key (never the admin key); the same bytes feed the digest and live Ignition
+    body = (f'admin:\n  password_hash: "{h}"\n  ssh_authorized_keys:\n    - "{pub}"\n'
+            f'operators:\n  - name: {AD_SEED_NAME}\n    ssh_authorized_keys:\n      - "{AD_SEED_KEY}"\n').encode()
     return {"bytes": body, "password": pw, "hash": h, "admin_key": key}
 
 
@@ -820,7 +824,8 @@ AD_RUN = 120          # seconds: hard outer bound on the one adapter run (client
 # disposable PUBLIC test key: a real, ssh-keygen-parseable ed25519 public key generated for this fixture; no private material was
 # retained, so nothing can authenticate with it. Never logged by the adapter.
 AD_SEED_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGPLzMl6GF7GSW1ixJqOSpo/bqE+Y6/kTfNQyZ293OvI hoss-adapter-test"
-AD_POLLS = 5         # bounded fresh manager reads (1 s apart) for the collected unit to read absent
+AD_SEED_NAME = "adaptertest"
+AD_POLLS = 5        # bounded fresh manager reads (1 s apart) for the collected unit to read absent
 _AD_TEMPLATE = (
     "(set +e; D=@RUN@/hoss-adapter-@HEX@; S=$D/state; DS=@DEFSTATE@; TOPO=@TOPO@; "
     "absent() { [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; }; "
