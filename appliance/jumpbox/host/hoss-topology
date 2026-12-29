@@ -941,11 +941,18 @@ vcap_begin() {   # private_dir : output scratch (may hold credential JSON; creat
 }
 vcap_more() {   # another attempt is allowed (never with a zero wait, never after a clock failure)
   local n; [ "$V_CAP" -gt 0 ] || return 1; vclk_bad && return 1
+  gdl_open || return 1   # the shared post-lock budget was tripped (a refused/late call, clock failure): no further attempt, whatever the local window says
   n=$(vcap_now) || return 1; [ "$n" -lt "$V_END" ]
 }
-vcap_sleep() {   # <= 1 s, never past the deadline; no sleep once the clock has failed
-  local n l; vclk_bad && return 0; n=$(vcap_now) || return 0
+vcap_sleep() {   # <= 1 s, never past the local deadline NOR the shared usable end; no sleep once either clock/budget has failed
+  local n l gn u gl; vclk_bad && return 0; gdl_open || return 0; n=$(vcap_now) || return 0
   l=$((V_END - n)); [ "$l" -gt 0 ] || return 0; [ "$l" -le 1000 ] || l=1000
+  if [ -n "${G_DIR:-}" ]; then
+    gn=$(gdl_now) || { gdl_trip; return 0; }
+    u=$((G_END - GRESERVE * 1000 - GKILL * 1000))   # a further call needs time left AFTER the sleep, with the kill grace reserved
+    gl=$((u - gn))
+    [ "$gl" -gt "$l" ] || { tlog "post-lock deadline: not enough time left to wait and retry; stopping"; gdl_trip; return 0; }
+  fi
   sleep "$(printf '%d.%03d' $((l / 1000)) $((l % 1000)))"
 }
 # Run a command with stdout captured; 124 = cap hit (or finished late: output discarded). stdout is re-emitted only for an in-time result.

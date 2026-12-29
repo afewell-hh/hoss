@@ -3628,6 +3628,60 @@ class ValidationCapProduction(unittest.TestCase):
         self.assertIn("more=1", r.stdout)
         self.assertIn("s=0", r.stdout)
 
+    # --- shared post-lock budget governs the validation retry loop (vcap_more / vcap_sleep), all five loops share these two helpers ---
+    SREC = 'sleep() { echo "$*" >> "$FAKE/sleep.log"; command sleep "$@"; }\n'
+
+    def sleeps(self):
+        p = os.path.join(self.fake, "sleep.log")
+        return open(p).read().splitlines() if os.path.exists(p) else []
+
+    def shared(self, body, *up, wait="10"):
+        self.uptime(*up)
+        return self.run_v(self.UP + self.SREC + 'gdl_begin || exit 9\n' + 'vcap_begin "' + self.scr + '"\n' + body + 'rm -rf "$G_DIR"\n', wait=wait)
+
+    def test_shared_trip_stops_retry_and_sleep_even_with_local_window_left(self):
+        # probe shape: shared start 1000 s, local window starts 1864 s with 10 s; the shared usable end is 1870 s. A call that tripped the
+        # shared budget (production kc/uc: refused/late) must end the loop: no sleep, no second attempt.
+        r, _ = self.shared('vcap_more; echo "m0=$?"\ngdl_trip\nvcap_more; echo "m1=$?"\nvcap_sleep; echo "s=$?"\n'
+                           'n=0; while vcap_more; do n=$((n+1)); vcap_sleep; done; echo "attempts=$n"\n',
+                           "1000.00 1.00", "1864.00 1.00")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for want in ("m0=0", "m1=1", "s=0", "attempts=0"):
+            self.assertIn(want, r.stdout, r.stdout)
+        self.assertEqual(self.sleeps(), [])
+        self.assertEqual(self.pids("stub.pids"), [])
+
+    def test_trip_inside_a_subshell_is_seen_by_the_loop(self):
+        r, _ = self.shared('n=0; while vcap_more; do n=$((n+1)); ( gdl_trip ); vcap_sleep; done; echo "attempts=$n"\n',
+                           "1000.00 1.00", "1000.00 1.00")
+        self.assertIn("attempts=1", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.sleeps(), [])
+
+    def test_sleep_is_refused_when_no_call_could_follow_within_the_shared_usable_end(self):
+        # local window has 10 s; shared usable end (ceiling - reserve - kill grace) is 1865 s, now 1864 s: a 1 s sleep leaves no call
+        r, _ = self.shared('vcap_more; echo "m0=$?"\nvcap_sleep; echo "s=$?"\nvcap_more; echo "m1=$?"\n'
+                           'out=$(vcap_call kc get x); echo "c=$? out=[$out]"\n', "1000.00 1.00", "1864.00 1.00")
+        self.assertIn("m0=0", r.stdout, r.stderr)
+        self.assertIn("m1=1", r.stdout)
+        self.assertEqual(self.sleeps(), [])
+
+    def test_in_budget_transient_recovery_still_sleeps_and_retries(self):
+        r, _ = self.shared('vcap_more; echo "m0=$?"\nvcap_sleep; vcap_more; echo "m1=$?"\n', "1000.00 1.00", "1000.00 1.00")
+        self.assertIn("m0=0", r.stdout, r.stderr)
+        self.assertIn("m1=0", r.stdout)
+        self.assertEqual(self.sleeps(), ["1.000"])
+
+    def test_shared_clock_failure_stops_the_loop_without_resetting_budgets(self):
+        r, _ = self.shared('touch "$G_DIR/.bad"\nvcap_more; echo "m=$?"\nvcap_sleep; echo "s=$?"\n', "1000.00 1.00", "1000.00 1.00")
+        self.assertIn("m=1", r.stdout, r.stderr)
+        self.assertEqual(self.sleeps(), [])
+
+    def test_standalone_without_shared_budget_is_unchanged(self):
+        self.uptime("100.00 1.00")
+        r, _ = self.run_v(self.UP + self.SREC + 'vcap_begin "' + self.scr + '"\nvcap_more; echo "m=$?"\nvcap_sleep\n', wait="5")
+        self.assertIn("m=0", r.stdout, r.stderr)
+        self.assertEqual(self.sleeps(), ["1.000"])
+
     def test_window_end_is_begin_plus_wait_minus_one_tick(self):
         self.uptime("100.00 1.00")
         r, _ = self.run_v(self.UP + 'vcap_begin "' + self.scr + '"\necho "end=$V_END"\n', wait="1")
