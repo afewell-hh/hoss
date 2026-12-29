@@ -67,8 +67,9 @@ topo_norm_keys() {   # file
 wait_gone() {   # ns selector
   local i out
   for ((i = 0; i < WAIT; i++)); do
+    gdl_open || break
     if out=$(kc get pods -n "$1" -l "$2" -o name) && [ -z "$out" ]; then return 0; fi
-    sleep 1
+    gdl_pause || break
   done
   tlog "pods in $1 ($2) not verified gone within ${WAIT}s"; return 1
 }
@@ -230,10 +231,11 @@ topo_recover_terminal_pod() {   # name uid gen pod_name pod_uid
   rm -f "$body"
   # restore ONLY after at least one successful query that positively observed absence (never on zero observations, e.g. WAIT=0)
   for ((i = 0; i < WAIT; i++)); do
+    gdl_open || break
     cur=$(kc get pod "$pn" -n "$NSB" --ignore-not-found -o 'jsonpath={.metadata.uid}') || { rm -f "$doc"; tlog "cannot verify terminal Pod $pn absent"; return 1; }
     if [ -z "$cur" ]; then observed=1; break; fi
     [ "$cur" = "$pu" ] || { rm -f "$doc"; tlog "Pod $pn was replaced by a different UID; left untouched"; return 1; }
-    sleep 1
+    gdl_pause || break
   done
   if [ "$observed" != 1 ]; then rm -f "$doc"; tlog "terminal Pod $pn not verified gone within ${WAIT}s; nothing restored"; return 1; fi
   kc create -f "$doc" >/dev/null || { rm -f "$doc"; tlog "create-only restore of backend Pod for $n failed (possible replacement race); not retried unguarded"; return 1; }
@@ -275,8 +277,9 @@ backend_ready() {   # name
   local n=$1 uid i
   uid=$(ident_field "$n" uid) || return 1
   for ((i = 0; i < READY_WAIT; i++)); do
+    gdl_open || return 1
     [ "$(kc get pod "hjb-$n-$uid" -n "$NSB" -o jsonpath='{.status.containerStatuses[0].ready}' 2>/dev/null)" = true ] && return 0
-    sleep 1
+    gdl_pause || return 1
   done
   return 1
 }
@@ -992,6 +995,20 @@ gdl_now() {   # prints a monotonic ms reading; returns 1 (and latches) on unread
   printf '%s\n' "$n" > "$G_DIR/.gclk.new" 2>/dev/null && mv -f "$G_DIR/.gclk.new" "$G_DIR/.gclk" 2>/dev/null || { gdl_latch; return 1; }
   echo "$n"
 }
+# Polling guards (same budget, no new one). gdl_open: 0 when ungoverned (no G_DIR: fixtures/sourced use) or the shared budget is still
+# usable (not tripped, clock not latched bad); 1 otherwise. State is file-based so it holds across subshells.
+gdl_open() { [ -z "${G_DIR:-}" ] || { [ ! -e "$G_DIR/.tripped" ] && [ ! -e "$G_DIR/.bad" ]; }; }
+# gdl_pause replaces `sleep 1` in polling loops: sleeps only when a further call could still run (>1 s + kill grace left before the
+# usable end); otherwise trips the budget (fail closed, no sleep) and returns 1 so the loop exits. Unreadable/regressing clock => 1.
+gdl_pause() {
+  local now u
+  [ -n "${G_DIR:-}" ] || { sleep 1; return 0; }
+  gdl_open || return 1
+  now=$(gdl_now) || { gdl_trip; return 1; }
+  u=$((G_END - GRESERVE * 1000 - GKILL * 1000))
+  [ $((u - now)) -gt 1000 ] || { tlog "post-lock deadline: not enough time left to poll again; stopping"; gdl_trip; return 1; }
+  sleep 1
+}
 gdl_begin() {   # called once, right after lock acquisition succeeded; returns 1 (caller refuses to run) if it cannot start a trustworthy ceiling
   local n
   G_DIR=$(mktemp -d) || { G_DIR=; return 1; }
@@ -1403,12 +1420,13 @@ topo_old_rejected() {   # proof file
   topo_write_kubeconfig "$SCR/old.kubeconfig" "$1" || return 1
   UKC=$SCR/old.kubeconfig
   for ((i = 0; i < VALIDATE_WAIT || i == 0; i++)); do
+    gdl_open || break
     out=$(uc get nodes --no-headers 2>&1); rc=$?
     if [ "$rc" -ne 0 ]; then
       if grep -Eqi 'unauthorized|must be logged in' <<<"$out" && ! grep -qi 'forbidden' <<<"$out"; then rm -f "$SCR/old.kubeconfig"; return 0; fi
       if topo_tokenreview_rejected "$1"; then rm -f "$SCR/old.kubeconfig"; return 0; fi
     fi
-    [ "$i" -ge $((VALIDATE_WAIT - 1)) ] || sleep 1
+    [ "$i" -ge $((VALIDATE_WAIT - 1)) ] || gdl_pause || break
   done
   rm -f "$SCR/old.kubeconfig"
   tlog "old credential rejection NOT confirmed (still accepted, 403, timeout or network failure): revocation is not claimed"; return 1

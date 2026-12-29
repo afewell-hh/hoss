@@ -3708,6 +3708,50 @@ class PostLockDeadline(unittest.TestCase):
         self.assertEqual(t[0], "60.000")                       # plenty left: configured cap
         self.assertEqual(t[2], "5.000")                        # vcap window offers 60 s, the shared ceiling leaves 1870-1860-5 = 5 s
 
+    # --- polling loops share the same budget: no sleep/poll once it cannot cover another call (controlled clock, recording sleep shim) ---
+    def sleeps(self):
+        p = os.path.join(self.fake, "sleep.log")
+        return len(open(p).read().split()) if os.path.exists(p) else 0
+
+    def poll_run(self, body, clock_after_begin=None, wait="5"):
+        sl = os.path.join(self.bin, "sleep")
+        open(sl, "w").write('#!/bin/bash\necho "$*" >> "$FAKE/sleep.log"\n')
+        os.chmod(sl, 0o755)
+        pre = 'gdl_begin || exit 9\nWAIT=%s; READY_WAIT=%s\nident_field() { echo 20001; }\n' % (wait, wait)
+        if clock_after_begin:
+            pre += 'echo "%s 1.00" > "$FAKE/clock"\n' % clock_after_begin
+        return self.run_g(pre + body)
+
+    def test_late_readiness_across_two_identities_does_not_sleep_or_poll_again(self):
+        # usable sleep end = 1870-30-5 = 1865.00; at 1864.50 a call still fits but a 1 s sleep does not
+        r = self.poll_run('backend_ready a; echo "a=$?"\nbackend_ready b; echo "b=$?"\n[ -e "$G_DIR/.tripped" ] && echo tripped\n', "1864.50")
+        self.assertIn("a=1", r.stdout, r.stderr); self.assertIn("b=1", r.stdout); self.assertIn("tripped", r.stdout)
+        self.assertEqual(self.sleeps(), 0)
+        self.assertEqual(self.calls(), 1)                      # only the first in-budget poll ran; the second identity polled nothing
+
+    def test_exhausted_wait_gone_does_not_sleep(self):
+        r = self.poll_run('wait_gone ns sel; echo "w=$?"\n', "1864.50")
+        self.assertIn("w=1", r.stdout, r.stderr)
+        self.assertEqual(self.sleeps(), 0)
+        self.assertEqual(self.calls(), 1)
+
+    def test_old_credential_rejection_loop_stops_at_budget(self):
+        r = self.poll_run('VALIDATE_WAIT=5\nSCR=%s; UKC=%s/ukc\ntopo_write_kubeconfig() { : > "$1"; }\ntopo_tokenreview_rejected() { return 1; }\n'
+                          'topo_old_rejected proof; echo "o=$?"\n' % (self.scr, self.t), "1864.50")
+        self.assertIn("o=1", r.stdout, r.stderr)               # revocation not claimed
+        self.assertEqual(self.sleeps(), 0)
+
+    def test_unreadable_clock_stops_polling_without_sleeping(self):
+        r = self.poll_run('rm -f "$FAKE/clock"\nbackend_ready a; echo "a=$?"\nwait_gone ns sel; echo "w=$?"\n')
+        self.assertIn("a=1", r.stdout, r.stderr); self.assertIn("w=1", r.stdout)
+        self.assertEqual(self.sleeps(), 0)
+
+    def test_in_budget_transient_polling_still_retries(self):
+        r = self.poll_run('backend_ready a; echo "a=$?"\n[ -e "$G_DIR/.tripped" ] && echo tripped || echo ok\n', wait="3")
+        self.assertIn("a=1", r.stdout, r.stderr); self.assertIn("ok", r.stdout)
+        self.assertEqual(self.sleeps(), 3)                     # ordinary retries are unchanged while the budget lasts
+        self.assertEqual(self.calls(), 3)
+
     def test_tighter_phase_cap_is_preserved(self):
         r = self.run_g('gdl_begin || exit 9\no=$(kc get a); echo "c=$? $o"\n', k="3")
         self.assertIn("c=0 OUT", r.stdout, r.stderr)
