@@ -1057,6 +1057,57 @@ class RunnerSeed(unittest.TestCase):
         self.assertNotIn(seed["password"].encode(), seed["bytes"])
 
 
+class AdapterSeedLogRedaction(unittest.TestCase):
+    """Public AD_SEED_KEY blob must not persist in saved serial logs (echoed adapter commands); real Lab.save_log, nothing mocked."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-redact-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.lab = RUN.O.Lab("unused.iso", os.path.join(self.t, "out"), kvm=False)
+        self.addCleanup(shutil.rmtree, self.lab.tmp, True)
+        self.blob = RUN.AD_SEED_KEY.split()[1]
+
+    def save(self, text):
+        vm = type("V", (), {})()
+        vm.name, vm.logfile = "boot1", os.path.join(self.t, "serial.log")
+        open(vm.logfile, "w").write(text)
+        return open(self.lab.save_log(vm)).read()
+
+    def log(self):
+        cmd = RUN.adapter_rehearsal_cmd("0123456789ab")
+        other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUNRELATEDKEYUNRELATEDKEYUNRELATEDKEYUNREL other@x"
+        return (f"login: root\nBOOT-MARKER-KEEP\n{cmd}; echo __ENDab12cd34__$?\r\n{cmd}\r\nraw {self.blob}\r\n"
+                f"ADAPTER-FRESH-DIR\nADAPTER-DONE\n{other}\nunrelated line KEEP-ME\n")
+
+    def test_unregistered_baseline_leaks_so_registration_is_what_fixes_it(self):
+        self.assertEqual(self.save(self.log()).count(self.blob), 3)
+
+    def test_registered_blob_and_full_key_never_saved(self):
+        RUN.register_adapter_seed_redaction(self.lab)
+        RUN.register_adapter_seed_redaction(self.lab)          # idempotent
+        self.assertEqual(len(self.lab.secrets_), 2)
+        saved = self.save(self.log())
+        self.assertNotIn(self.blob, saved)
+        self.assertNotIn(RUN.AD_SEED_KEY, saved)
+        # markers and diagnostic context retained; unrelated key and lines untouched
+        for keep in ("BOOT-MARKER-KEEP", "ADAPTER-FRESH-DIR", "ADAPTER-DONE", "unrelated line KEEP-ME", "UNRELATEDKEYUNRELATEDKEY", "mkdir -m 0700"):
+            self.assertIn(keep, saved)
+
+    def test_failure_after_registration_does_not_print_blob(self):
+        RUN.register_adapter_seed_redaction(self.lab)
+        out = self.lab.redact(f"adapter failed near {self.blob} and {RUN.AD_SEED_KEY}")
+        self.assertNotIn(self.blob, out)
+        self.assertIn("adapter failed near", out)
+        try:
+            RUN.evaluate_adapter_rehearsal(1, f"{self.blob}\n")
+        except RUN.O.InstrumentationError as e:
+            self.assertNotIn(self.blob, str(e))
+
+    def test_registered_after_live_refusal_and_before_boots(self):
+        src = inspect.getsource(RUN.execute)
+        self.assertLess(src.index("secret_in(serial, lab.secrets_)"), src.index("register_adapter_seed_redaction(lab)"))
+        self.assertLess(src.index("register_adapter_seed_redaction(lab)"), src.index("boot_disk_only(lab"))
+
 class RunnerProbes(unittest.TestCase):
     class FakeVM:
         def __init__(self, rc, out):

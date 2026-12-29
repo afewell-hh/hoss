@@ -229,6 +229,15 @@ def make_seed(lab, hasher=None):
     return {"bytes": body, "password": pw, "hash": h, "admin_key": key}
 
 
+def register_adapter_seed_redaction(lab):
+    """Register ONLY the disposable public AD_SEED_KEY (base64 blob and the full key line) for log redaction, so the adapter command
+    echoes on the installed serial console cannot persist it. Must run AFTER the live-phase secret refusal (the live seed legitimately
+    carries this key, and registering earlier would turn that into a false refusal) and BEFORE any adapter command or later exception."""
+    for s in (AD_SEED_KEY.split()[1], AD_SEED_KEY):
+        if s not in lab.secrets_:
+            lab.secrets_.append(s)
+
+
 def new_target_disk(path):
     """The ONE fresh private sparse disk (exclusive create; an existing path is refused)."""
     with open(path, "xb") as f:
@@ -1001,6 +1010,7 @@ def execute(lab, a):
         f.write(lab.redact(O.ANSI.sub(b"", serial.encode()).decode("utf-8", "replace")))
     ok, why = final_verdict(serial, nonce, timed_out, proc.returncode, gone)
     lab.step("live rehearsal: exact markers, exit 0, owned process group verified gone", ok, reason=why)
+    register_adapter_seed_redaction(lab)            # before any installed-boot adapter command echoes the public blob
     for p in (initrd, media):                       # live inputs are removed before the disk-only boots
         os.unlink(p)
     seed["bytes"] = b""
