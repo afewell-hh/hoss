@@ -566,7 +566,7 @@ class ConcurrentAllocation(unittest.TestCase):
         for n in ("token", "ca", "ak"):
             open(os.path.join(t, n), "w").write(TT.AK if n == "ak" else n + "\n")
         env = dict(os.environ, FAKE=fake, HOSS_TOPO_STATE=state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_K3S=k3s, HOSS_TOPO_WAIT="2",
-                   HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_LOCK_WAIT="90", HOSS_TOPO_FIXTURE_SEAM="1")
+                   HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_LOCK_WAIT="60", HOSS_TOPO_FIXTURE_SEAM="1")
         ps = [subprocess.Popen(["bash", TOPO, "add", n, "auto", f"{t}/token", f"{t}/ca", f"{t}/ak"], env=env, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True) for n in ("alice", "bob", "carol")]
         try:
@@ -2529,7 +2529,7 @@ class SeedOnboarding(unittest.TestCase):
         # and the own-identity/node-read behaviour (ROT_PRE) that the production gate calls, so the gate itself is unchanged
         env = dict(os.environ, FAKE=self.fake, BASE_K=self.base, PW_K=self.pw, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST,
                    HOSS_TOPO_SOURCE_ONLY="1", HOSS_TOPO_WAIT="2", HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_VALIDATE_WAIT="2",
-                   HOSS_TOPO_LOCK_WAIT="120", HOSS_TOPO_API_SERVER="https://example.invalid:6443")
+                   HOSS_TOPO_LOCK_WAIT="60", HOSS_TOPO_API_SERVER="https://example.invalid:6443")
         script = f'kc() {{ "{self.k}" "$@"; }}\nsource "{TOPO}"\n{ROT_PRE}topo_locked topo_reconcile\n'
         ps = [subprocess.Popen(["bash", "-c", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(3)]
         outs = [p.communicate(timeout=240) for p in ps]

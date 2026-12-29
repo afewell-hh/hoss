@@ -23,7 +23,10 @@ MAX_IDENTITIES=${HOSS_TOPO_MAX_IDENTITIES:-8}
 WAIT=${HOSS_TOPO_WAIT:-90}; READY_WAIT=${HOSS_TOPO_READY_WAIT:-120}
 NAME_RE='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$'
 export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
-LOCK_WAIT=${HOSS_TOPO_LOCK_WAIT:-600}
+# Lock-contention bound (installation plan §6.1): default AND ceiling 60 s. An override must be 0 (immediate, non-blocking) or 1..60
+# in plain decimal (no sign, no leading zero => no octal ambiguity, at most 2 digits => no overflow). An EMPTY override is refused too.
+LOCK_WAIT_MAX=60
+LOCK_WAIT=${HOSS_TOPO_LOCK_WAIT-60}
 FRONT_DIR=$TOPO_STATE/front
 BUNDLE_SECRET=front-bundle; BUNDLE_SCHEMA=hoss.front-bundle/v1; MAX_BUNDLE=262144
 # Names the FRONT image reserves (users + groups of /usr/share/hoss/{passwd,group}, incl. its own hbtrans transport account); the consumer
@@ -1920,12 +1923,14 @@ topo_reconcile() {
 # subshell (and so fd 9) ends.
 topo_locked() {   # cmd args...
   (
-    [[ $LOCK_WAIT =~ ^[0-9]+$ ]] || { tlog "invalid lock wait"; exit 1; }
+    # validated FIRST: before any state directory, lock file or cluster call exists
+    [[ $LOCK_WAIT =~ ^(0|[1-9][0-9]?)$ ]] && [ "$LOCK_WAIT" -le "$LOCK_WAIT_MAX" ] || { tlog "invalid lock wait (must be 0..${LOCK_WAIT_MAX} seconds, plain decimal)"; exit 1; }
     command -v flock >/dev/null 2>&1 || { tlog "flock unavailable; refusing"; exit 1; }
     mkdir -p "$TOPO_STATE" && chmod 0700 "$TOPO_STATE" || { tlog "cannot create state dir"; exit 1; }
     [ ! -L "$TOPO_STATE/.lock" ] || { tlog "lock path is a symlink; refusing"; exit 1; }
     exec 9>>"$TOPO_STATE/.lock" || { tlog "cannot open state lock"; exit 1; }
-    flock -w "$LOCK_WAIT" 9 || { tlog "could not acquire the topology state lock within ${LOCK_WAIT}s"; exit 1; }
+    if [ "$LOCK_WAIT" -eq 0 ]; then flock -n 9; else flock -w "$LOCK_WAIT" 9; fi \
+      || { tlog "could not acquire the topology state lock within ${LOCK_WAIT}s"; exit 1; }
     "$@"
   )
 }

@@ -1127,10 +1127,25 @@ class StateLock(unittest.TestCase):
         e = dict(os.environ, FAKE=self.fake, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_K3S=self.k3s,
                  HOSS_TOPO_WAIT="2", HOSS_TOPO_READY_WAIT="2", HOSS_TOPO_LOCK_WAIT="60", HOSS_TOPO_FIXTURE_SEAM="1")
         e.update(kw)
+        for k in [k for k, v in e.items() if v is None]:      # kw value None = variable absent
+            del e[k]
         return e
 
     def args(self, n, uid):
         return ["add", n, str(uid), f"{self.t}/token", f"{self.t}/ca", f"{self.t}/ak"]
+
+    def prod_add(self, n):
+        return ["add", n, f"{self.t}/ak"]
+
+    def flock_shim(self):
+        """PATH shim recording the effective flock arguments, then running the real flock."""
+        real = shutil.which("flock")
+        d = os.path.join(self.t, "shimbin")
+        os.makedirs(d, exist_ok=True)
+        log = os.path.join(self.t, "flock.args")
+        p = os.path.join(d, "flock")
+        open(p, "w").write(f'#!/bin/bash\necho "$*" >> "{log}"\nexec "{real}" "$@"\n'); os.chmod(p, 0o755)
+        return d, log
 
     def popen(self, *a, **kw):
         p = subprocess.Popen(["bash", TOPO, *a], env=self.env(**kw), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -1195,6 +1210,55 @@ class StateLock(unittest.TestCase):
             self.assertIn("could not acquire", r.stderr)
         self.assertEqual(self.ident(), [])
         self.assertFalse(os.path.isdir(os.path.join(self.fake, "secrets")))
+
+    def entries(self):
+        return [self.args("alice", 20001), self.prod_add("alice"), ["remove", "alice"], ["rotate", "alice"], ["reconcile"]]
+
+    def test_effective_flock_argument_default_and_boundaries(self):
+        shim, log = self.flock_shim()
+        path = shim + os.pathsep + os.environ["PATH"]
+        for wait, want in ((None, "-w 60 9"), ("60", "-w 60 9"), ("1", "-w 1 9"), ("30", "-w 30 9"), ("0", "-n 9")):
+            with self.subTest(wait=wait):
+                if os.path.exists(log):
+                    os.unlink(log)
+                r = self.run_t("reconcile", PATH=path, HOSS_TOPO_LOCK_WAIT=wait)
+                self.assertNotIn("invalid lock wait", r.stderr)      # post-lock outcome of reconcile is irrelevant here
+                self.assertEqual(open(log).read().split("\n")[0], want)
+
+    def test_malformed_or_excessive_lock_wait_refused_before_any_effect(self):
+        shim, log = self.flock_shim()
+        path = shim + os.pathsep + os.environ["PATH"]
+        bad = ("61", "100", "600", "99999999999999999999999999", "4294967297", "010", "060", "00", "-1", "+5", "1.5", " 5", "5 ", "",
+               "0x10", "1e2", "٣", "5;id")
+        for a in self.entries():
+            for b in bad:
+                with self.subTest(entry=a[0], wait=b):
+                    r = self.run_t(*a, PATH=path, HOSS_TOPO_LOCK_WAIT=b)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn("invalid lock wait", r.stderr)
+                    self.assertFalse(os.path.exists(log), "flock must not run")
+                    self.assertFalse(os.path.exists(self.state), "no state directory/lock file may be created")
+                    self.assertFalse(os.path.exists(os.path.join(self.fake, "calls")), "no cluster call on refusal")
+
+    def test_real_short_contention_every_entry_bounded_without_effects(self):
+        self.hold_lock()
+        for wait in ("1", "0"):
+            for a in self.entries():
+                with self.subTest(entry=a[0], wait=wait):
+                    t0 = time.monotonic()
+                    r = self.run_t(*a, HOSS_TOPO_LOCK_WAIT=wait)
+                    self.assertLess(time.monotonic() - t0, 8)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn("could not acquire", r.stderr)
+        self.assertEqual(self.ident(), [])
+        self.assertFalse(os.path.isdir(os.path.join(self.fake, "secrets")))
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "calls")))
+
+    def test_default_ceiling_is_sixty_in_source(self):
+        s = open(TOPO).read()
+        self.assertIn("LOCK_WAIT=${HOSS_TOPO_LOCK_WAIT-60}", s)
+        self.assertIn("LOCK_WAIT_MAX=60", s)
+        self.assertNotIn(":-600", s)
 
     def test_lock_released_after_success_failure_and_kill(self):
         self.assertEqual(self.run_t(*self.args("alice", 20001)).returncode, 0)
