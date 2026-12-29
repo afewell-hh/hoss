@@ -4249,7 +4249,7 @@ class MgrAdapter(unittest.TestCase):
 
     def die_after_worker(self):
         """Owner loss: the real worker runs, then the owner ends without any cleanup or proof (as in OwnedDrain)."""
-        return self.go("topo_locked topo_owned_op topo_mgr_worker vdie", pre="vdie() { exit 70; }\n")
+        return self.go("topo_locked topo_owned_op topo_mgr_worker vdie topo_mgr_prepare", pre="vdie() { exit 70; }\n")
 
     def p(self, *a):
         return os.path.join(self.state, *a)
@@ -4373,6 +4373,67 @@ class MgrAdapter(unittest.TestCase):
         self.assertIn("rc=70", r.stdout, r.stdout + r.stderr)
         self.assertEqual(self.n("requests"), 0)
         self.assertFalse(self.barrier())
+
+    def test_intent_is_durable_under_the_lock_before_the_worker_exists(self):
+        pre = 'pw() { cp "$TOPO_STATE/.mgr-op" "%s/rec_at_worker"; [ -e "$TOPO_STATE/.drain-pending" ] && echo b > "%s/barrier_at_worker"; topo_mgr_worker; }\n' % (self.f, self.f)
+        r = self.go("topo_locked topo_owned_op pw topo_mgr_verify topo_mgr_prepare", pre=pre)
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        seen = open(os.path.join(self.f, "rec_at_worker")).read().split()
+        self.assertEqual((seen[0], seen[2]), ("v1", "submitting"))
+        self.assertEqual(self.payload(), seen[1:2])
+        self.assertTrue(os.path.exists(os.path.join(self.f, "barrier_at_worker")))
+
+    def test_owner_lost_before_intent_means_no_worker_ever_existed(self):
+        # the lock holder ends inside prepare, after the barrier but before any record: finite, no process signals
+        pre = 'pw() { echo ran >> "%s/worker_ran"; topo_mgr_worker; }\nbadprep() { exit 70; }\n' % self.f
+        r = self.go("topo_locked topo_owned_op pw topo_mgr_verify badprep", pre=pre)
+        self.assertIn("rc=70", r.stdout, r.stdout + r.stderr)
+        self.assertTrue(self.barrier())
+        self.assertIsNone(self.rec())
+        self.assertFalse(os.path.exists(os.path.join(self.f, "worker_ran")))
+        self.assertEqual(self.n("requests"), 0)
+        r = self.go()                                         # provably nothing outstanding: recovery then a normal operation
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(len(self.payload()), 1)
+        self.assertEqual(self.n("requests"), 1)
+
+    def test_surviving_stalled_submitter_cannot_create_or_replace_intent_or_dispatch(self):
+        # a submitter survives the owner (detached, held by a file gate). Intent already exists, so recovery refuses while uncertain.
+        pre = ('sw() { ( for i in $(seq 1 200); do [ -e "%s/w_go" ] && break; sleep 0.05; done; topo_mgr_worker; echo "late rc=$?" >> "%s/late" ) '
+               '</dev/null >/dev/null 2>&1 & }\n') % (self.f, self.f)
+        r = self.go("topo_locked topo_owned_op sw topo_mgr_verify topo_mgr_prepare", pre=pre)
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        old = self.rec()
+        self.assertEqual((old[0], old[2]), ("v1", "revoked"))     # fenced by recovery, same operation id retained
+        self.assertTrue(self.barrier())
+        self.assertIn("rc=75", self.go().stdout)                  # still uncertain: nothing new admitted
+        self.assertEqual(self.rec(), old)
+        open(os.path.join(self.f, "w_go"), "w").close()           # the stale submitter is released only now
+        for _ in range(200):
+            if os.path.exists(os.path.join(self.f, "late")):
+                break
+            time.sleep(0.05)
+        self.assertIn("late rc=75", open(os.path.join(self.f, "late")).read())
+        self.assertEqual(self.n("requests"), 0, "stale submitter dispatched after release/fence")
+        self.assertEqual(self.payload(), [])
+        self.assertEqual(self.rec(), old, "stale submitter created or replaced intent")
+        self.assertTrue(self.barrier())
+        self.assertIn("rc=75", self.go().stdout)                  # never submitted => never settled => stays closed (reported limit)
+
+    def test_worker_without_prepared_intent_refuses_and_never_writes_it(self):
+        r = self.go("topo_locked topo_owned_op topo_mgr_worker topo_mgr_verify")
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.n("requests"), 0)
+        self.assertIsNone(self.rec())
+        s = open(TOPO).read()
+        body = s[s.index("topo_mgr_worker() {"):s.index("topo_mgr_verify() {")]
+        for forbidden in ("topo_mgr_put", "topo_mgr_newid", ".mgr-op\""):
+            self.assertNotIn(forbidden, body)
+
+    def test_cli_dispatch_is_the_only_first_selector(self):
+        s = open(TOPO).read()
+        self.assertEqual(s.count('case "${1:-}" in'), 1)
+        self.assertNotIn("topo_mgr", s[s.index('case "${1:-}" in'):])
 
     def test_unpersistable_intent_submits_nothing(self):
         pre = 'sync() { [ -e "$TOPO_STATE/.mgr-op.new" ] && return 1; command sync; }\n'

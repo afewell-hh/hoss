@@ -2041,11 +2041,12 @@ topo_budget_ok() {
   gdl_open && [ -n "${G_DIR:-}" ] || return 1
   now=$(gdl_now) && [ "$now" -lt "$G_END" ] || { gdl_trip; return 1; }
 }
-topo_owned_op() {   # worker_fn verify_fn
-  [ $# -eq 2 ] || { tlog "owned op: usage error"; return 64; }
-  local w=$1 v=$2 b="$TOPO_STATE/.drain-pending" wrc vrc
+topo_owned_op() {   # worker_fn verify_fn [prepare_fn]
+  [ $# -eq 2 ] || [ $# -eq 3 ] || { tlog "owned op: usage error"; return 64; }
+  local w=$1 v=$2 p=${3:-} b="$TOPO_STATE/.drain-pending" wrc vrc
   [[ $w =~ ^[A-Za-z_][A-Za-z0-9_]*$ && $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ "$(type -t "$w")" = function ] && [ "$(type -t "$v")" = function ] \
     || { tlog "owned op: callbacks must be defined shell functions"; return 64; }
+  [ -z "$p" ] || { [[ $p =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ "$(type -t "$p")" = function ]; } || { tlog "owned op: prepare must be a defined shell function"; return 64; }
   [ -n "${G_DIR:-}" ] && { : >&9; } 2>/dev/null || { tlog "owned op: must run inside topo_locked (lock not held); refusing"; return 75; }
   [ ! -L "$b" ] && [ ! -L "$b.new" ] || { tlog "owned op: barrier path is a symlink; refusing"; return 75; }
   # Proof counts only inside the EXISTING shared budget (no new timer): valid before the verifier, and again after it returns
@@ -2057,6 +2058,9 @@ topo_owned_op() {   # worker_fn verify_fn
   fi
   { printf 'pending\n' > "$b.new" && sync && mv -f "$b.new" "$b" && sync; } 2>/dev/null \
     || { rm -f "$b.new" "$b"; tlog "owned op: cannot persist the drain barrier; refusing to start"; return 75; }
+  # PREPARE runs here, in the lock holder itself, after the barrier is durable and BEFORE any worker exists: operation-specific intent is
+  # established under the lock, so no independently surviving submitter can exist without it. Failure: barrier stays, no worker starts.
+  if [ -n "$p" ]; then "$p" || { tlog "owned op: prepare failed; worker not started (barrier retained)"; return 75; }; fi
   # budget re-checked after persistence, immediately before dispatch; on failure the barrier stays and no worker starts
   topo_budget_ok || { tlog "owned op: shared budget not valid before dispatch; worker not started (barrier retained)"; return 75; }
   ( "$w" ) 9>&-; wrc=$?
@@ -2083,7 +2087,8 @@ TOPO_SELF=$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null) || TOPO_SELF=""
 MGR_TO=${HOSS_TOPO_MGR_TIMEOUT:-30}
 declare -F topo_mgr >/dev/null || topo_mgr() {   # run UNIT DESC -- argv... | show UNIT ; every call is bounded and never inherits the lock fd
   [[ $MGR_TO =~ ^[1-9][0-9]?$ ]] || return 64
-  case "${1:-}" in
+  local mgr_verb=${1:-}   # distinct internal selector: the CLI dispatch below is the ONLY `case "${1:-}" in`
+  case "$mgr_verb" in
     run) [ $# -ge 5 ] && [ "$4" = -- ] || return 64
       local unit=$2 desc=$3; shift 4
       timeout -k 5 "$MGR_TO" systemd-run --unit="$unit" --description="$desc" --collect --wait --quiet -- "$@" 9>&- ;;
@@ -2119,15 +2124,29 @@ topo_mgr_workload() {   # opid ; runs inside the manager's unit
   topo_mgr_put "$TOPO_STATE/.mgr-settled-$id" "v1 $id $res" || return 75
   [ "$res" != failed ]
 }
-topo_mgr_worker() {   # worker_fn of topo_owned_op
-  local id unit p rc
-  [ -n "$TOPO_SELF" ] && [ -r "$TOPO_SELF" ] || { tlog "manager op: cannot locate the workload source; refusing"; return 75; }
+MGR_OPID=""
+# prepare_fn of topo_owned_op: runs in the LOCK HOLDER, after the drain barrier and BEFORE the worker exists. It is the ONLY place that
+# creates intent. Intent is durable before any submitter can exist, so a barrier with no record means no worker ever existed.
+topo_mgr_prepare() {
+  local id p rc
+  MGR_OPID=""
   topo_mgr_rec_read; rc=$?
-  [ "$rc" -eq 1 ] || { tlog "manager op: a previous operation record exists or is invalid; refusing to submit"; return 75; }
+  [ "$rc" -eq 1 ] || { tlog "manager op: a previous operation record exists or is invalid; refusing"; return 75; }
   for p in "$TOPO_STATE"/.mgr-settled-*; do [ -e "$p" ] || [ -L "$p" ] || continue; rm -f "$p" || return 75; done   # stale, record-less markers
   id=$(topo_mgr_newid) && [[ $id =~ ^[0-9a-f]{24}$ ]] || { tlog "manager op: no valid operation id"; return 75; }
+  topo_mgr_put "$TOPO_STATE/.mgr-op" "v1 $id submitting" || { tlog "manager op: cannot persist the intent; nothing will be submitted"; return 75; }
+  MGR_OPID=$id
+}
+# worker_fn of topo_owned_op. NEVER creates or replaces intent: it may only submit the operation whose id was bound by prepare, and only
+# while the durable record still says `submitting` for exactly that id (a stale worker after release/recovery refuses: record revoked,
+# cleared or replaced, and its shared budget directory is gone).
+topo_mgr_worker() {
+  local id=${MGR_OPID:-} unit rc
+  [[ $id =~ ^[0-9a-f]{24}$ ]] || { tlog "manager op: no prepared operation id; refusing to submit"; return 75; }
+  [ -n "$TOPO_SELF" ] && [ -r "$TOPO_SELF" ] || { tlog "manager op: cannot locate the workload source; refusing"; return 75; }
   unit="hoss-topo-op-$id.service"
-  topo_mgr_put "$TOPO_STATE/.mgr-op" "v1 $id submitting" || { tlog "manager op: cannot persist the intent; nothing submitted"; return 75; }
+  topo_mgr_rec_read; rc=$?
+  { [ "$rc" -eq 0 ] && [ "$MR_ID" = "$id" ] && [ "$MR_ST" = submitting ]; } || { tlog "manager op: intent is not live for this operation; nothing submitted"; return 75; }
   topo_budget_ok || { tlog "manager op: shared budget not valid before submission; nothing submitted (intent retained)"; return 75; }
   topo_mgr run "$unit" "hoss-topo-op $id" -- env "HOSS_TOPO_STATE=$TOPO_STATE" HOSS_TOPO_SOURCE_ONLY=1 \
     /bin/bash -c 'source "$1" && topo_mgr_workload "$2"' x "$TOPO_SELF" "$id"
@@ -2137,7 +2156,7 @@ topo_mgr_verify() {   # verify_fn of topo_owned_op: 0 only with positive same-op
   local -A got=()
   topo_mgr_rec_read; rc=$?
   case $rc in
-    1) return 0 ;;   # no record: the intent is persisted before any request, so nothing was ever submitted
+    1) return 0 ;;   # no record: intent is persisted by prepare in the lock holder BEFORE any worker exists, so no submitter ever existed
     2) tlog "manager op: operation record unreadable/invalid; closed"; return 1 ;;
   esac
   id=$MR_ID; unit="hoss-topo-op-$id.service"; desc="hoss-topo-op $id"
@@ -2167,7 +2186,7 @@ topo_mgr_verify() {   # verify_fn of topo_owned_op: 0 only with positive same-op
   rm -f "$TOPO_STATE/.mgr-settled-$id"
   return 0
 }
-topo_mgr_op() { topo_owned_op topo_mgr_worker topo_mgr_verify; }
+topo_mgr_op() { MGR_OPID=""; topo_owned_op topo_mgr_worker topo_mgr_verify topo_mgr_prepare; }
 
 if [ "${HOSS_TOPO_SOURCE_ONLY:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 case "${1:-}" in
