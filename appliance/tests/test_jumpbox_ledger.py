@@ -3806,6 +3806,54 @@ class PostLockDeadline(unittest.TestCase):
         self.assertEqual(self.sleeps(), 3)                     # ordinary retries are unchanged while the budget lasts
         self.assertEqual(self.calls(), 3)
 
+    # --- validation retry loops (REAL topo_fetch_ca / topo_gate): a pause that itself trips the shared budget must stop the loop ----------
+    CERT = "-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----"
+
+    def val_stub(self):
+        """k3s stub: counts calls per kind in $FAKE/n.<kind>; the first configmap / whoami call FAILS, later ones succeed."""
+        open(self.k3s, "w").write(
+            '#!/bin/bash\n'
+            'a="$*"\n'
+            'cnt() { echo x >> "$FAKE/n.$1"; wc -l < "$FAKE/n.$1"; }\n'
+            'case "$a" in\n'
+            '  *--raw*) exit 0;;\n'
+            '  *configmap*) [ "$(cnt cm)" -gt 1 ] || exit 1; printf \'%b\\n\' "' + self.CERT + '"; exit 0;;\n'
+            '  *whoami*) [ "$(cnt who)" -gt 1 ] || exit 1; echo "system:serviceaccount:hoss-backend:op-20001-e1"; exit 0;;\n'
+            '  *nodes*) cnt nodes >/dev/null; echo "n1   Ready   <none>   1d   v1"; exit 0;;\n'
+            'esac\nexit 0\n')
+        os.chmod(self.k3s, 0o755)
+
+    def ncalls(self, kind):
+        p = os.path.join(self.fake, "n." + kind)
+        return len(open(p).read().split()) if os.path.exists(p) else 0
+
+    def val_run(self, fn, clock):
+        self.val_stub()
+        pre = 'VALIDATE_WAIT=10\nSCR=%s; UKC=%s/ukc; API_SERVER=https://x\n' % (self.scr, self.t)
+        call = {"ca": 'topo_fetch_ca; echo "rc=$?"\n', "gate": 'topo_gate 20001 1; echo "rc=$?"\n'}[fn]
+        return self.poll_run(pre + call + '[ -e "$G_DIR/.tripped" ] && echo tripped\n', clock)
+
+    def test_validation_pause_that_trips_the_budget_stops_before_another_call(self):
+        # usable sleep end 1865.00: at 1864.00 the first (failed) call fits but a 1 s pause does not
+        for fn, kind in (("ca", "cm"), ("gate", "who")):
+            with self.subTest(fn):
+                shutil.rmtree(self.fake); os.makedirs(self.fake); self.clock("1000.00")
+                r = self.val_run(fn, "1864.00")
+                self.assertIn("rc=1", r.stdout, r.stdout + r.stderr)
+                self.assertIn("tripped", r.stdout)
+                self.assertEqual(self.ncalls(kind), 1)           # no post-trip validation call, no late success
+                self.assertEqual(self.sleeps(), 0)
+
+    def test_validation_in_budget_pause_still_retries_and_succeeds(self):
+        for fn, kind in (("ca", "cm"), ("gate", "who")):
+            with self.subTest(fn):
+                shutil.rmtree(self.fake); os.makedirs(self.fake); self.clock("1000.00")
+                r = self.val_run(fn, "1001.00")
+                self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+                self.assertNotIn("tripped", r.stdout)
+                self.assertEqual(self.ncalls(kind), 2)           # failed once, one pause, then the correct identity / Ready / CA
+                self.assertEqual(self.sleeps(), 1)
+
     def test_tighter_phase_cap_is_preserved(self):
         r = self.run_g('gdl_begin || exit 9\no=$(kc get a); echo "c=$? $o"\n', k="3")
         self.assertIn("c=0 OUT", r.stdout, r.stderr)

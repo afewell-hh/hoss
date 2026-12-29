@@ -448,6 +448,7 @@ topo_deliver_check() {   # scratch name
     if [ "$who" = "$want" ] && vcap_call uc get nodes --no-headers | grep -Eq '[[:space:]]Ready([,[:space:]]|$)'; then ok=1; break; fi
     vcap_more || break
     vcap_sleep
+    gdl_open || break
   done
   [ "$ok" = 1 ] || { tlog "delivered credential of $n: phase=identity/node-read not confirmed within ${VALIDATE_WAIT}s; nothing published"; return 1; }
 }
@@ -465,6 +466,7 @@ topo_deliver_gate() {   # scratch names...
     [ -n "$ca" ] && break
     vcap_more || break
     vcap_sleep
+    gdl_open || break
   done
   { [ -n "$ca" ] && [ "${#ca}" -le 16384 ] && grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$ca" && ! grep -q 'PRIVATE KEY' <<<"$ca"; } \
     || { tlog "trusted cluster CA unavailable or malformed; nothing published"; return 1; }
@@ -1175,6 +1177,7 @@ topo_gate() {   # uid [epoch]
     if [ "$who" = "$want" ] && vcap_call uc get nodes --no-headers | grep -Eq '[[:space:]]Ready([,[:space:]]|$)'; then ok=1; break; fi
     vcap_more || break
     vcap_sleep
+    gdl_open || break
   done
   [ "$ok" = 1 ] || { tlog "own-identity or node-read validation failed within ${VALIDATE_WAIT}s; nothing published"; return 1; }
 }
@@ -1254,6 +1257,7 @@ topo_add_prod_run() {
     [ -n "$ca" ] && break
     vcap_more || break
     vcap_sleep
+    gdl_open || break
   done
   { [ -n "$ca" ] && [ "${#ca}" -le 16384 ] && grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$ca" && ! grep -q 'PRIVATE KEY' <<<"$ca"; } \
     || { topo_prod_fail "cluster CA unavailable or malformed; nothing published"; return 1; }
@@ -1380,6 +1384,7 @@ topo_fetch_ca() {   # -> $SCR/ca.crt
     [ -n "$ca" ] && break
     vcap_more || break
     vcap_sleep
+    gdl_open || break
   done
   { [ -n "$ca" ] && [ "${#ca}" -le 16384 ] && grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$ca" && ! grep -q 'PRIVATE KEY' <<<"$ca"; } \
     || { tlog "cluster CA unavailable or malformed"; return 1; }
