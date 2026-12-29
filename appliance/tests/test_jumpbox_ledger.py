@@ -4315,6 +4315,47 @@ class MgrAdapter(unittest.TestCase):
         self.deliver()                                        # replay of the old request after clearance: record is gone/other => inert
         self.assertEqual(len(self.payload()), 1)
 
+    def test_settlement_precedes_the_terminal_manager_observation(self):
+        old = self.delayed_owner_loss()
+        # unsettled: the manager must not even be read (a read taken now could be stale by the time the request lands)
+        r = self.go()
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.n("shows"), 0, "manager observed before settlement")
+        self.assertEqual(self.rec(), ["v1", old, "revoked"])
+        self.assertTrue(self.barrier())
+        self.assertEqual(self.deliver().returncode, 0)
+        # settled: every show must find this operation's marker already present when it STARTS
+        pre = ('eval "mgr_inner$(declare -f topo_mgr)"\n'
+               'topo_mgr() { if [ "$1" = show ]; then ls "$TOPO_STATE"/.mgr-settled-* >/dev/null 2>&1 && echo y >> "%s/settled_at_show" '
+               '|| echo n >> "%s/settled_at_show"; fi; mgr_inner "$@"; }\n') % (self.f, self.f)
+        r = self.go(pre=pre)
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        seen = open(os.path.join(self.f, "settled_at_show")).read().split()
+        self.assertTrue(seen and set(seen) == {"y"}, seen)
+
+    def test_stale_not_found_read_cannot_release_a_unit_that_started_before_settlement(self):
+        old = self.delayed_owner_loss()
+        # the unit starts (modelled live) while the old request is delivered; settlement is written when it finishes, but the manager
+        # still reports it live: settled-but-live must refuse, retain record+barrier, and submit nothing further
+        self.assertEqual(self.deliver().returncode, 0)
+        open(os.path.join(self.f, "live"), "w").write("hoss-topo-op-%s.service\n" % old)
+        for _ in range(2):
+            r = self.go()
+            self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+            self.assertEqual(self.n("requests"), 1, "second operation requested while the old unit was still live")
+            self.assertEqual(self.rec(), ["v1", old, "revoked"])
+            self.assertTrue(self.barrier())
+            self.assertEqual(self.payload(), [])
+        os.unlink(os.path.join(self.f, "live"))            # terminal proof now, after settlement, inside a fresh budget
+        self.clock("1000.00 1.00")
+        r = self.go()
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.n("requests"), 2)
+        self.assertIsNone(self.rec())
+        self.assertFalse(self.barrier())
+        self.assertEqual(len(self.payload()), 1)
+        self.assertNotIn(old, self.payload())
+
     def test_wrong_operation_evidence_is_refused(self):
         old = self.delayed_owner_loss()
         # settlement marker for a DIFFERENT operation only

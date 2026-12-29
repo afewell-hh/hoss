@@ -2087,7 +2087,7 @@ TOPO_SELF=$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null) || TOPO_SELF=""
 MGR_TO=${HOSS_TOPO_MGR_TIMEOUT:-30}
 declare -F topo_mgr >/dev/null || topo_mgr() {   # run UNIT DESC -- argv... | show UNIT ; every call is bounded and never inherits the lock fd
   [[ $MGR_TO =~ ^[1-9][0-9]?$ ]] || return 64
-  local mgr_verb=${1:-}   # distinct internal selector: the CLI dispatch below is the ONLY `case "${1:-}" in`
+  local mgr_verb=${1:-}   # distinct internal selector (not the CLI dispatch variable)
   case "$mgr_verb" in
     run) [ $# -ge 5 ] && [ "$4" = -- ] || return 64
       local unit=$2 desc=$3; shift 4
@@ -2164,6 +2164,11 @@ topo_mgr_verify() {   # verify_fn of topo_owned_op: 0 only with positive same-op
     topo_mgr_put "$TOPO_STATE/.mgr-op" "v1 $id revoked" || { tlog "manager op: cannot persist the revocation fence; closed"; return 1; }
   fi
   topo_budget_ok || return 1
+  # SETTLEMENT FIRST: the terminal manager observation below must START after this operation's settlement marker exists, so a read that
+  # captured not-found/inactive before the unit started (and was delayed) can never be the proof used for release.
+  sre="^v1 $id (ran|inert|failed)\$"
+  { [ -f "$TOPO_STATE/.mgr-settled-$id" ] && [ ! -L "$TOPO_STATE/.mgr-settled-$id" ] && IFS= read -r sline < "$TOPO_STATE/.mgr-settled-$id" && [[ $sline =~ $sre ]]; } 2>/dev/null \
+    || { tlog "manager op: submission not settled for this operation (a delayed request may still land); closed"; return 1; }
   out=$(topo_mgr show "$unit" 2>/dev/null) || { tlog "manager op: manager read failed or timed out; closed"; return 1; }
   topo_budget_ok || return 1
   while IFS= read -r line; do
@@ -2179,9 +2184,6 @@ topo_mgr_verify() {   # verify_fn of topo_owned_op: 0 only with positive same-op
     loaded/inactive|loaded/failed) [ "${got[Description]}" = "$desc" ] || { tlog "manager op: unit belongs to another operation; closed"; return 1; } ;;
     *) tlog "manager op: unit is not proven terminal; closed"; return 1 ;;
   esac
-  sre="^v1 $id (ran|inert|failed)\$"
-  { [ -f "$TOPO_STATE/.mgr-settled-$id" ] && [ ! -L "$TOPO_STATE/.mgr-settled-$id" ] && IFS= read -r sline < "$TOPO_STATE/.mgr-settled-$id" && [[ $sline =~ $sre ]]; } 2>/dev/null \
-    || { tlog "manager op: submission not settled for this operation (a delayed request may still land); closed"; return 1; }
   rm -f "$TOPO_STATE/.mgr-op" && sync || { tlog "manager op: proven, but the record could not be cleared; closed"; return 1; }
   rm -f "$TOPO_STATE/.mgr-settled-$id"
   return 0
