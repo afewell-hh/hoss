@@ -494,22 +494,41 @@ def count_probe(vm, field, cmd):
 
 
 K8S_IDENTITY_KEYS = ("node_uid", "cluster_ca_sha256")
-NODE_UID_CMD = "/var/lib/hoss/bin/k3s kubectl get nodes -o jsonpath='{.items[*].metadata.uid}'"   # [*]: a second node makes output ambiguous
-CA_LINE = re.compile(r"([0-9a-f]{64})  " + re.escape(O.CA_PATH))
+K3S_BIN = "/var/lib/hoss/bin/k3s"
+DIGEST_RX = re.compile(r"[0-9a-f]{64}")
+# The raw node UID and the CA checksum line are NEVER echoed on the serial console (QEMU logs the console independently of our JSON,
+# and Lab.save_log/finish persist it). The guest validates strictly and emits ONLY sha256(value); every failure emits nothing, exits
+# nonzero, and suppresses tool stderr. The command echo contains no value either, so malformed/nonzero/interrupted probes leak nothing.
+_DIG = ("d=$(printf '%s' \"$v\" | sha256sum) || exit 1; d=${d%% *}; [ ${#d} -eq 64 ] || exit 1; "
+        "case \"$d\" in *[!0-9a-f]*) exit 1;; esac; echo \"$d\"")
+
+
+def node_uid_digest_cmd(k3s=K3S_BIN):
+    # [*]: a second node makes the value ambiguous -> rejected by the length/charset/format checks
+    return (f"( v=$({k3s} kubectl get nodes -o jsonpath='{{.items[*].metadata.uid}}' 2>/dev/null) || exit 1; "
+            "[ ${#v} -eq 36 ] || exit 1; case \"$v\" in *[!0-9a-f-]*) exit 1;; esac; "
+            "printf '%s' \"$v\" | grep -Eqx '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' || exit 1; " + _DIG + " )")
+
+
+def ca_digest_cmd(path=O.CA_PATH):
+    # sha256sum's own line must carry the exact path; no trailing pipeline masks its failure; only the digest of the hex is printed
+    return (f"( l=$(sha256sum {path} 2>/dev/null) || exit 1; v=${{l%% *}}; [ \"$l\" = \"$v  {path}\" ] || exit 1; "
+            "[ ${#v} -eq 64 ] || exit 1; case \"$v\" in *[!0-9a-f]*) exit 1;; esac; " + _DIG + " )")
 
 
 def k8s_identity(vm):
-    """Kubernetes identity of one installed boot: exactly one node UID and the sha256 of the PUBLIC server CA certificate file.
-    Strict (command success + complete single well-formed value, correct path); errors name only the field, never the output."""
-    uid = probe(vm, "node_uid", NODE_UID_CMD, O.UUID_RE)
-    # no pipeline (a trailing cut would mask sha256sum's failure): parse sha256sum's own line, which must carry the exact path
-    line = probe(vm, "cluster_ca_sha256", f"sha256sum {O.CA_PATH}", CA_LINE)
-    return {"node_uid": uid, "cluster_ca_sha256": CA_LINE.fullmatch(line).group(1)}
+    """Kubernetes identity of one installed boot as guest-computed full SHA256 digests: sha256(exactly one node UID) and
+    sha256(hex sha256 of the PUBLIC server CA file). Strict; errors name only the field, never the output."""
+    return {"node_uid": probe(vm, "node_uid", node_uid_digest_cmd(), DIGEST_RX),
+            "cluster_ca_sha256": probe(vm, "cluster_ca_sha256", ca_digest_cmd(), DIGEST_RX)}
 
 
 def k8s_identity_digests(f):
-    """Deterministic full-length SHA256 comparison digests of the in-memory values (never the raw UID)."""
-    return {k + "_digest": hashlib.sha256(f[k].encode()).hexdigest() for k in K8S_IDENTITY_KEYS}
+    """Deterministic full-length comparison digests (already digests; validated, never a raw value)."""
+    for k in K8S_IDENTITY_KEYS:
+        if not isinstance(f.get(k), str) or not DIGEST_RX.fullmatch(f[k]):
+            raise O.InstrumentationError(f"identity digest {k} missing or malformed")
+    return {k + "_digest": f[k] for k in K8S_IDENTITY_KEYS}
 
 
 def installed_facts(lab, vm, tag, diskser):

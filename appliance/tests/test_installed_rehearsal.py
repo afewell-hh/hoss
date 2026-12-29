@@ -4,6 +4,7 @@ from pathlib import Path
 
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -1089,9 +1090,14 @@ CA1, CA2 = "a" * 64, "b" * 64
 class K8sIdentity(unittest.TestCase):
     """Strict node-UID / server-CA probes of the installed boots (fake console only; no launch)."""
 
+    DU1, DU2 = hashlib.sha256(UID1.encode()).hexdigest(), hashlib.sha256(UID2.encode()).hexdigest()
+    DC1, DC2 = hashlib.sha256(CA1.encode()).hexdigest(), hashlib.sha256(CA2.encode()).hexdigest()
+
     class VM:
-        def __init__(self, uid=(0, UID1 + "\n"), ca=(0, f"{CA1}  {RUN.O.CA_PATH}\n")):
-            self.uid, self.ca, self.cmds = uid, ca, []
+        def __init__(self, uid=None, ca=None):
+            self.uid = uid if uid is not None else (0, K8sIdentity.DU1 + "\n")
+            self.ca = ca if ca is not None else (0, K8sIdentity.DC1 + "\n")
+            self.cmds = []
 
         def run(self, cmd, timeout=60):
             self.cmds.append(cmd)
@@ -1099,37 +1105,150 @@ class K8sIdentity(unittest.TestCase):
 
     def test_stable_success_and_commands(self):
         vm = self.VM()
-        self.assertEqual(RUN.k8s_identity(vm), {"node_uid": UID1, "cluster_ca_sha256": CA1})
+        self.assertEqual(RUN.k8s_identity(vm), {"node_uid": self.DU1, "cluster_ca_sha256": self.DC1})
         self.assertIn("{.items[*].metadata.uid}", vm.cmds[0])
-        self.assertEqual(vm.cmds[1], f"sha256sum {RUN.O.CA_PATH}")
+        self.assertIn(f"sha256sum {RUN.O.CA_PATH}", vm.cmds[1])
         self.assertEqual(RUN.k8s_identity(self.VM()), RUN.k8s_identity(self.VM()))
+        for c in vm.cmds:   # the commands never print a raw value: only the final digest echo
+            self.assertEqual(c.count("echo "), 1)
+            self.assertIn('echo "$d"', c)
 
     def test_bad_results_fail_closed_without_echo(self):
         secret = "TOPSECRETOUTPUT"
-        uid_bad = ((1, UID1), (0, ""), (0, UID1 + " " + UID2), (0, UID1 + "\n" + UID2), (0, "err " + UID1), (0, UID1.upper()),
-                   (0, UID1[:-1]), (0, secret))
+        uid_bad = ((1, self.DU1), (0, ""), (0, self.DU1 + " " + self.DU2), (0, self.DU1 + "\n" + self.DU2), (0, "err " + self.DU1),
+                   (0, self.DU2.upper()), (0, self.DU1[:-1]), (0, secret))
         for r in uid_bad:
             with self.assertRaises(RUN.O.InstrumentationError) as c:
                 RUN.k8s_identity(self.VM(uid=r))
-            self.assertNotIn(secret, str(c.exception)); self.assertNotIn(UID1, str(c.exception))
-        good = f"{CA1}  {RUN.O.CA_PATH}"
-        ca_bad = ((1, good), (0, ""), (0, good + "\n" + good), (0, f"{CA1}  /etc/hostname"), (0, f"{CA1} {RUN.O.CA_PATH}"),
-                  (0, "A" * 64 + f"  {RUN.O.CA_PATH}"), (0, "a" * 63 + f"  {RUN.O.CA_PATH}"), (0, good + " extra"),
-                  (0, "sha256sum: " + RUN.O.CA_PATH + ": No such file or directory"), (0, secret))
+            for s in (secret, UID1, self.DU1, self.DU2, self.DU2.upper()):
+                self.assertNotIn(s, str(c.exception))
+        ca_bad = ((1, self.DC1), (0, ""), (0, self.DC1 + "\n" + self.DC1), (0, self.DC1 + " extra"), (0, self.DC2.upper()),
+                  (0, self.DC1[:-1]), (0, "sha256sum: " + RUN.O.CA_PATH + ": No such file or directory"), (0, secret))
         for r in ca_bad:
             with self.assertRaises(RUN.O.InstrumentationError) as c:
                 RUN.k8s_identity(self.VM(ca=r))
-            self.assertNotIn(secret, str(c.exception)); self.assertNotIn(CA1, str(c.exception))
+            for s in (secret, CA1, self.DC1, self.DC2.upper()):
+                self.assertNotIn(s, str(c.exception))
 
     def test_evidence_digests_are_full_length_deterministic_and_raw_free(self):
-        d = RUN.k8s_identity_digests({"node_uid": UID1, "cluster_ca_sha256": CA1})
-        self.assertEqual(d, RUN.k8s_identity_digests({"node_uid": UID1, "cluster_ca_sha256": CA1}))
-        self.assertEqual(set(d), {"node_uid_digest", "cluster_ca_sha256_digest"})
+        f = {"node_uid": self.DU1, "cluster_ca_sha256": self.DC1}
+        d = RUN.k8s_identity_digests(f)
+        self.assertEqual(d, RUN.k8s_identity_digests(dict(f)))
+        self.assertEqual(d, {"node_uid_digest": hashlib.sha256(UID1.encode()).hexdigest(),
+                             "cluster_ca_sha256_digest": hashlib.sha256(CA1.encode()).hexdigest()})
         for v in d.values():
             self.assertRegex(v, r"[0-9a-f]{64}")
-        self.assertNotEqual(d, RUN.k8s_identity_digests({"node_uid": UID2, "cluster_ca_sha256": CA2}))
+        self.assertNotEqual(d, RUN.k8s_identity_digests({"node_uid": self.DU2, "cluster_ca_sha256": self.DC2}))
         blob = json.dumps(d)
         self.assertNotIn(UID1, blob); self.assertNotIn(CA1, blob)
+        for bad in ({"node_uid": UID1, "cluster_ca_sha256": self.DC1}, {"node_uid": self.DU1}):
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.k8s_identity_digests(bad)
+
+
+class K8sIdentityGuestBoundary(unittest.TestCase):
+    """The ACTUAL generated guest commands run with sh on fixtures; their stdout is framed like the serial console would show it and
+    pushed through the REAL Lab.save_log (and Lab.finish's log path) on success and on malformed/nonzero/interrupted probes."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hoss-k8sid-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.k3s = os.path.join(self.t, "k3s")
+        self.ca = os.path.join(self.t, "ca.crt")
+        open(self.ca, "w").write("-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n")
+        self.cahex = hashlib.sha256(open(self.ca, "rb").read()).hexdigest()
+        self.uid_out = UID1
+
+    def kubectl(self, body):
+        open(self.k3s, "w").write("#!/bin/sh\n" + body + "\n")
+        os.chmod(self.k3s, 0o755)
+
+    def sh(self, cmd):
+        return subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=30)
+
+    def uid(self, out="", rc=0, err=""):
+        self.kubectl(f"printf '%s' '{out}'; printf '%s' '{err}' >&2; exit {rc}")
+        return self.sh(RUN.node_uid_digest_cmd(self.k3s))
+
+    def test_success_prints_only_the_expected_digests(self):
+        r = self.uid(UID1)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, hashlib.sha256(UID1.encode()).hexdigest() + "\n", ""))
+        c = self.sh(RUN.ca_digest_cmd(self.ca))
+        self.assertEqual((c.returncode, c.stdout), (0, hashlib.sha256(self.cahex.encode()).hexdigest() + "\n"))
+
+    def test_every_bad_probe_emits_nothing_and_fails(self):
+        for label, kw in (("nonzero", dict(out=UID1, rc=1)), ("empty", dict(out="")), ("two", dict(out=UID1 + " " + UID2)),
+                          ("upper", dict(out=UID2.upper())), ("short", dict(out=UID1[:-1])), ("junk", dict(out="TOPSECRET " + UID1)),
+                          ("stderr-uid", dict(out="", rc=1, err="error " + UID1))):
+            r = self.uid(**kw)
+            self.assertNotEqual(r.returncode, 0, label)
+            self.assertEqual((r.stdout, r.stderr), ("", ""), label)
+        for label, path in (("missing", os.path.join(self.t, "absent.crt")),):
+            r = self.sh(RUN.ca_digest_cmd(path))
+            self.assertNotEqual(r.returncode, 0, label)
+            self.assertEqual((r.stdout, r.stderr), ("", ""), label)
+        # a shim sha256sum with a wrong path / wrong width / extra text is refused with no output
+        b = os.path.join(self.t, "bin"); os.makedirs(b)
+        for label, line in (("wrongpath", f"{self.cahex}  /etc/hostname"), ("onespace", f"{self.cahex} {self.ca}"),
+                            ("upper", f"{self.cahex.upper()}  {self.ca}"), ("short", f"{self.cahex[:-1]}  {self.ca}"),
+                            ("extra", f"{self.cahex}  {self.ca} extra")):
+            open(os.path.join(b, "sha256sum"), "w").write(f"#!/bin/sh\n[ -n \"$1\" ] && echo '{line}' || cat | /usr/bin/sha256sum\n")
+            os.chmod(os.path.join(b, "sha256sum"), 0o755)
+            r = self.sh(f"PATH={b}:$PATH; " + RUN.ca_digest_cmd(self.ca))
+            self.assertNotEqual(r.returncode, 0, label)
+            self.assertEqual(r.stdout, "", label)
+            self.assertNotIn(self.cahex, r.stdout + r.stderr)
+
+    def serial(self, cmds_and_outputs, tail=""):
+        """What the console shows: command echo (value-free) + its stdout + unrelated serial lines the log must keep."""
+        parts = ["login: root\nunrelated boot line KEEP-ME\n"]
+        for cmd, out in cmds_and_outputs:
+            parts.append(f"{cmd}; echo __ENDab12cd34__$?\r\n{out}__ENDab12cd34__0 \r\n")
+        return "".join(parts) + tail
+
+    def save(self, text):
+        lab = RUN.O.Lab("unused.iso", os.path.join(self.t, "out"), kvm=False)
+        self.addCleanup(shutil.rmtree, lab.tmp, True)
+        vm = type("V", (), {})()
+        vm.name, vm.logfile = "boot1", os.path.join(self.t, "serial.log")
+        open(vm.logfile, "w").write(text)
+        dst = lab.save_log(vm)
+        saved = open(dst).read()
+        # Lab.finish persists logs through the same save_log over the same raw file
+        self.assertIn("save_log", inspect.getsource(RUN.O.Lab.finish))
+        return saved
+
+    def assert_clean(self, saved):
+        for raw in (UID1, UID2, self.cahex, UID1.upper(), "TOPSECRET", "BEGIN CERTIFICATE", "MIIBsynthetic"):
+            self.assertNotIn(raw, saved)
+        self.assertNotRegex(saved, r"[0-9a-f]{64}  " + re.escape(self.ca))
+        self.assertIn("unrelated boot line KEEP-ME", saved)
+
+    def test_saved_log_success_and_failures_carry_no_raw_identity(self):
+        du = hashlib.sha256(UID1.encode()).hexdigest()
+        dc = hashlib.sha256(self.cahex.encode()).hexdigest()
+        ucmd, ccmd = RUN.node_uid_digest_cmd(self.k3s), RUN.ca_digest_cmd(self.ca)
+        # success: only digests are on the console (full deterministic evidence digests survive)
+        r1, r2 = self.uid(UID1), self.sh(ccmd)
+        saved = self.save(self.serial([(ucmd, r1.stdout), (ccmd, r2.stdout)]))
+        self.assert_clean(saved)
+        self.assertIn(du, saved); self.assertIn(dc, saved)
+        # malformed / nonzero probes: run the real command, feed its (empty) stdout, nothing raw may be saved
+        for kw in (dict(out=UID1 + " " + UID2), dict(out=UID1, rc=1), dict(out="TOPSECRET " + UID1, err="TOPSECRET"),
+                   dict(out=UID2.upper()), dict(out=UID1[:-1])):
+            r = self.uid(**kw)
+            self.assertNotEqual(r.returncode, 0)
+            self.assert_clean(self.save(self.serial([(ucmd, r.stdout)])))
+        # interrupted: console cut right after the command echo / mid-output
+        self.assert_clean(self.save(self.serial([], tail=f"{ucmd}; echo __ENDab12cd34__$?\r\n")))
+        self.assert_clean(self.save(self.serial([], tail=f"{ccmd}; echo __ENDab12cd34__$?\r\n" + du[:20])))
+
+    def test_runner_and_finish_save_paths_exist(self):
+        self.assertIn("lab.save_log(vm)", RUN_TEXT)
+        self.assertEqual(RUN_TEXT.count("def node_uid_digest_cmd"), 1)
+        src = RUN_TEXT.split("def k8s_identity(vm)")[1].split("def k8s_identity_digests")[0]
+        self.assertNotIn("O.UUID_RE", src)
+        self.assertNotIn("CA_LINE", src)
 
     def test_wiring_in_installed_facts_and_evidence(self):
         src = RUN_TEXT.split("def installed_facts")[1].split("def no_activation")[0]
