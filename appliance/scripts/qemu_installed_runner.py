@@ -813,6 +813,71 @@ def check_manager_timeout_probe(lab, vm, tag):
              "(cgroup membership and lock observed, timeout observed, cgroup empty, lock reacquired early, scratch removed)", True)
 
 
+# --- installed manager-adapter rehearsal (#83 §6.1b): the EXACT installed topo_locked topo_mgr_op, once, isolated state ----------------
+AD_LINES = ("ADAPTER-DEFAULT-ABSENT-BEFORE", "ADAPTER-FRESH-DIR", "ADAPTER-RAN", "ADAPTER-PAYLOAD-ONE", "ADAPTER-NO-RESIDUE",
+            "ADAPTER-LOCK-FREE", "ADAPTER-UNIT-ABSENT", "ADAPTER-CLEANED", "ADAPTER-DEFAULT-ABSENT", "ADAPTER-DONE")
+AD_RUN = 120          # seconds: hard outer bound on the one adapter run (client default 30 s is NOT overridden)
+AD_POLLS = 5          # bounded fresh manager reads (1 s apart) for the collected unit to read absent
+_AD_TEMPLATE = (
+    "(set +e; D=@RUN@/hoss-adapter-@HEX@; S=$D/state; DS=@DEFSTATE@; TOPO=@TOPO@; "
+    "absent() { [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; }; "
+    # 1. the default topology state must not exist before; nothing below ever creates or touches it
+    "absent $DS || exit 1; echo ADAPTER-DEFAULT-ABSENT-BEFORE; "
+    # 2. fresh exclusive root-only directory: plain mkdir (no -p) fails on ANY collision; owner and mode verified
+    "mkdir -m 0700 $D || exit 1; [ \"$(stat -c '%u %a' $D)\" = \"$(id -u) 700\" ] || exit 1; echo ADAPTER-FRESH-DIR; "
+    # 3. the one run: clean environment (no HOSS_TOPO_MGR_TIMEOUT/LOCK_WAIT override => defaults), source-only, no command dispatch,
+    #    only topo_locked topo_mgr_op; all output kept inside $D. No retry. Outer timeout is bounded; nothing is ever stopped by name.
+    "timeout -k 5 @RUNLIM@ env -i PATH=\"$PATH\" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S "
+    "bash -c 'source \"$1\" && topo_locked topo_mgr_op' x $TOPO >$D/out 2>&1 </dev/null; rc=$?; "
+    "[ $rc = 0 ] || exit 1; echo ADAPTER-RAN; "
+    # 4. exactly one payload line holding one valid 24-hex id (file is 25 bytes: id + LF)
+    "P=$S/.mgr-payload-log; [ -f $P ] && [ ! -L $P ] && [ \"$(stat -c %s $P)\" = 25 ] && id=$(cat $P) && "
+    "[[ $id =~ ^[0-9a-f]{24}$ ]] || exit 1; echo ADAPTER-PAYLOAD-ONE; "
+    # 5. state holds ONLY the lock and the payload log: no barrier, operation record, settlement marker or temp file
+    "[ \"$(LC_ALL=C ls -A $S)\" = \"$(printf '.lock\\n.mgr-payload-log')\" ] || exit 1; echo ADAPTER-NO-RESIDUE; "
+    "( flock -n 9 ) 9>>$S/.lock || exit 1; echo ADAPTER-LOCK-FREE; "
+    # 6. fresh successful manager reads (each bounded) of exactly this unit: Id matches, not-found/inactive. A failed read is never proof.
+    "U=hoss-topo-op-$id.service; want=$(printf 'ActiveState=inactive\\nId=%s\\nLoadState=not-found' $U); ok=; n=0; "
+    "while [ $n -lt @POLLS@ ]; do o=$(timeout -k 2 10 systemctl show --no-pager -p Id -p LoadState -p ActiveState -- $U 2>/dev/null) && "
+    "[ \"$(printf %s \"$o\" | LC_ALL=C sort)\" = \"$want\" ] && { ok=1; break; }; n=$((n+1)); sleep 1; done; "
+    "[ -n \"$ok\" ] || exit 1; echo ADAPTER-UNIT-ABSENT; "
+    # 7. cleanup of the owned scratch only (mkdir succeeded above), verified; any failure above leaves $D as refusal evidence
+    "rm -rf $D; absent $D || exit 1; echo ADAPTER-CLEANED; "
+    "absent $DS || exit 1; echo ADAPTER-DEFAULT-ABSENT; echo ADAPTER-DONE)")
+
+
+def adapter_rehearsal_cmd(hexid, run="/run", topo=PF_TOPO, defstate="/var/lib/hoss/topology", runlim=AD_RUN, polls=AD_POLLS):
+    if not MP_HEX_RX.fullmatch(hexid):
+        raise ValueError("id must be 12 lowercase hex characters")
+    for v in (run, topo, defstate):
+        if not re.fullmatch(r"/[A-Za-z0-9._/-]+", v):
+            raise ValueError("unsafe path")
+    for v in (runlim, polls):
+        if type(v) is not int or v < 1:
+            raise ValueError("bounds must be positive integers")
+    c = _AD_TEMPLATE
+    for k, v in (("@HEX@", hexid), ("@RUN@", run), ("@TOPO@", topo), ("@DEFSTATE@", defstate), ("@RUNLIM@", str(runlim)), ("@POLLS@", str(polls))):
+        c = c.replace(k, v)
+    return c
+
+
+def evaluate_adapter_rehearsal(rc, out):
+    """Fail closed: exactly the fixed ordered markers and exit 0 (partial output or nonzero status is a refusal); names no guest data."""
+    if rc != 0:
+        raise O.InstrumentationError(f"installed manager-adapter rehearsal refused (exit {rc}); scratch retained for the disposable guest")
+    lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
+    if tuple(lines) != AD_LINES:
+        raise O.InstrumentationError("installed manager-adapter rehearsal incomplete or malformed")
+
+
+def check_manager_adapter_rehearsal(lab, vm, tag):
+    rc, out = vm.run(adapter_rehearsal_cmd(secrets.token_hex(6)), AD_RUN + 60)
+    evaluate_adapter_rehearsal(rc, out)
+    lab.step(f"{tag}: installed manager adapter (topo_locked topo_mgr_op, isolated state, default 30 s client) ran its fixed workload once: "
+             "one valid payload id, no barrier/operation/settlement residue, lock reacquirable, collected unit absent on a fresh read, "
+             "scratch removed, default state still absent", True)
+
+
 CRI_ID_RX = re.compile(r"sha256:[0-9a-f]{64}")
 
 
@@ -934,6 +999,7 @@ def execute(lab, a):
         check_installed_payload(lab, vm, tag, expected_assets)
         check_controller_preflight(lab, vm, tag)
         check_manager_timeout_probe(lab, vm, tag)
+        check_manager_adapter_rehearsal(lab, vm, tag)
         if i == 0:
             rc, _ = vm.run("echo marker-$RANDOM > /var/lib/hoss/marker; cat /var/lib/hoss/marker > /var/lib/hoss/marker.ref; "
                            "/var/lib/hoss/bin/k3s kubectl create configmap hoss-marker --from-literal=a=b && sync", 120)

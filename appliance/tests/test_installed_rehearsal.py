@@ -2497,7 +2497,7 @@ class ControllerPreflight(unittest.TestCase):
     def test_wired_on_both_boots_after_payload_check_before_marker_and_not_elsewhere(self):
         # the unchanged read-only preflight still directly follows the payload check; the separate bounded probe follows it
         i = RUN_TEXT.index("check_installed_payload(lab, vm, tag, expected_assets)\n        check_controller_preflight(lab, vm, tag)\n"
-                           "        check_manager_timeout_probe(lab, vm, tag)\n        if i == 0:")
+                           "        check_manager_timeout_probe(lab, vm, tag)\n        check_manager_adapter_rehearsal(lab, vm, tag)\n        if i == 0:")
         self.assertLess(RUN_TEXT.index('for i, name in enumerate(("rehearsal-boot1"'), i)           # inside the per-boot loop (both boots)
         import ast   # count actual calls, not text (the def line also contains the string)
         calls = [n for n in ast.walk(ast.parse(RUN_TEXT)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
@@ -2858,6 +2858,247 @@ shift 2; exec "$@"
             for bad in ("setsid", "pkill", "kill ", "&\n", "nohup", "disown", "pgid", "( "):
                 self.assertNotIn(bad, body)
         self.assertIn("exec sleep 300", self.SYSTEMCTL)               # the only waiting stub, killed by the probe's own bounded timeout
+
+
+class ManagerAdapterRehearsal(unittest.TestCase):
+    """Installed manager-adapter rehearsal (topo_locked topo_mgr_op). Unrun by the implementer (no interpreter permitted in the agent job).
+    The generated script is run against a FAKE topology (defines only topo_locked/topo_mgr_op) and a fake systemctl: no real service,
+    no host systemd, no production controller is ever touched."""
+
+    HEX = "0123456789ab"
+    PAYLOAD = "0123456789abcdef01234567"
+
+    def good(self):
+        return "\n".join(RUN.AD_LINES) + "\n"
+
+    # --- evidence evaluation -----------------------------------------------------------------------------------------------------------
+    def test_evaluate_requires_exact_ordered_markers_and_exit_zero(self):
+        RUN.evaluate_adapter_rehearsal(0, self.good())
+        RUN.evaluate_adapter_rehearsal(0, self.good().replace("\n", "\r\n"))
+        L = list(RUN.AD_LINES)
+        bad = [(1, self.good()), (75, ""), (0, ""), (0, "\n".join(L[:-1]) + "\n"), (0, "\n".join(L[1:]) + "\n"), (0, "\n".join(L[::-1]) + "\n"),
+               (0, self.good() + "extra\n"), (0, "junk\n" + self.good()), (0, "\n".join(L + L[:1]) + "\n"),
+               (0, self.good().replace("ADAPTER-RAN", "ADAPTER-RAN failed")), (0, self.good().replace("ADAPTER-UNIT-ABSENT\n", "")),
+               (1, "\n".join(L[:4]) + "\n")]     # partial output with a nonzero status is a refusal
+        for rc, text in bad:
+            with self.assertRaises(RUN.O.InstrumentationError, msg=repr(text)[:50]):
+                RUN.evaluate_adapter_rehearsal(rc, text)
+
+    # --- generated command ------------------------------------------------------------------------------------------------------------
+    def test_command_is_fixed_isolated_and_never_signals_or_dispatches(self):
+        c = RUN.adapter_rehearsal_cmd(self.HEX)
+        for need in ("HOSS_TOPO_SOURCE_ONLY=1", "HOSS_TOPO_STATE=$S", "topo_locked topo_mgr_op", "env -i", "mkdir -m 0700 $D || exit 1",
+                     "D=/run/hoss-adapter-" + self.HEX, "TOPO=/opt/bin/hoss-topology", "DS=/var/lib/hoss/topology", "flock -n 9",
+                     "systemctl show --no-pager -p Id -p LoadState -p ActiveState", "timeout -k 5 120"):
+            self.assertIn(need, c)
+        for bad in ("mkdir -p", "HOSS_TOPO_MGR_TIMEOUT", "HOSS_TOPO_LOCK_WAIT", "kill", "systemctl stop", "systemctl reset-failed", "systemd-run",
+                    "reconcile", "topo_reconcile", "topo_add", "topo_remove", "topo_rotate", "ssh", "curl", "reboot", "poweroff", "rm -rf /"):
+            self.assertNotIn(bad, c)
+        self.assertEqual(c.count("rm -rf "), 1)                      # only the owned scratch directory
+        self.assertEqual(c.count("topo_locked"), 1)
+        # ordering inside the script: default-absent, fresh dir, the one run, payload, residue, lock, unit read, cleanup, default-absent
+        marks = [c.index(m) for m in ("echo ADAPTER-DEFAULT-ABSENT-BEFORE", "echo ADAPTER-FRESH-DIR", "echo ADAPTER-RAN", "echo ADAPTER-PAYLOAD-ONE",
+                                       "echo ADAPTER-NO-RESIDUE", "echo ADAPTER-LOCK-FREE", "echo ADAPTER-UNIT-ABSENT", "echo ADAPTER-CLEANED",
+                                       "echo ADAPTER-DEFAULT-ABSENT;", "echo ADAPTER-DONE")]
+        self.assertEqual(marks, sorted(marks))
+        self.assertLess(c.index("mkdir -m 0700"), c.index("topo_locked"))
+        self.assertLess(c.index("rm -rf"), c.index("echo ADAPTER-CLEANED"))
+        self.assertEqual(tuple(re.findall(r"echo (ADAPTER-[A-Z-]+)", c)), RUN.AD_LINES)
+
+    def test_generated_bash_syntax_is_valid(self):
+        for kw in ({}, {"run": "/tmp/x-run", "topo": "/tmp/t/hoss-topology", "defstate": "/tmp/d/topology", "runlim": 7, "polls": 2}):
+            r = subprocess.run(["bash", "-n"], input=RUN.adapter_rehearsal_cmd(self.HEX, **kw), capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_arguments_are_validated(self):
+        for bad in ("", "xyz", "0123456789AB", "0123456789abc", "0123456789a;"):
+            with self.assertRaises(ValueError):
+                RUN.adapter_rehearsal_cmd(bad)
+        for kw in ({"run": "/run; rm -rf /"}, {"topo": "/opt/bin/x y"}, {"defstate": "relative"}, {"runlim": 0}, {"polls": -1}, {"runlim": "5"}):
+            with self.assertRaises(ValueError):
+                RUN.adapter_rehearsal_cmd(self.HEX, **kw)
+
+    def test_default_client_timeout_is_not_overridden_and_runs_are_bounded(self):
+        self.assertLessEqual(RUN.AD_RUN, 180)
+        self.assertGreater(RUN.AD_RUN, 60)           # outer bound exceeds the default 30 s manager client plus lock/budget, never replaces it
+        self.assertEqual(RUN.AD_POLLS, 5)
+
+    # --- wiring -------------------------------------------------------------------------------------------------------------------------
+    def test_wired_on_both_boots_after_synthetic_probe_once(self):
+        import ast
+        calls = [n for n in ast.walk(ast.parse(RUN_TEXT)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                 and n.func.id == "check_manager_adapter_rehearsal"]
+        self.assertEqual(len(calls), 1)               # one call site inside the per-boot loop => both boots, no retry
+        i = RUN_TEXT.index("check_manager_adapter_rehearsal(lab, vm, tag)\n")
+        self.assertLess(RUN_TEXT.index('for i, name in enumerate(("rehearsal-boot1"'), i)
+        self.assertLess(RUN_TEXT.index("check_manager_timeout_probe(lab, vm, tag)\n"), i)
+        self.assertLess(RUN_TEXT.index("check_controller_preflight(lab, vm, tag)\n"), i)
+        self.assertLess(RUN_TEXT.index("check_installed_payload(lab, vm, tag, expected_assets)\n"), i)
+        self.assertLess(i, RUN_TEXT.index("if i == 0:\n            rc, _ = vm.run(\"echo marker"))
+        body = RUN_TEXT[RUN_TEXT.index("def check_manager_adapter_rehearsal("):RUN_TEXT.index("CRI_ID_RX =")]
+        for bad in ("open(", "subprocess", "lab.ev", "retry", "for _ in", "while "):
+            self.assertNotIn(bad, body)
+
+    def test_check_records_only_a_fixed_step_and_raises_on_failure(self):
+        seen = []
+        class VM:
+            def __init__(s, rc, o): s.rc, s.o = rc, o
+            def run(s, cmd, timeout=60): seen.append((cmd, timeout)); return (s.rc, s.o)
+        lab = RUN.O.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        try:
+            RUN.check_manager_adapter_rehearsal(lab, VM(0, self.good()), "boot1")
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.check_manager_adapter_rehearsal(lab, VM(0, "SECRET-GUEST-TEXT\n"), "boot2")
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.check_manager_adapter_rehearsal(lab, VM(2, self.good()), "boot2")
+            self.assertNotIn("SECRET-GUEST-TEXT", json.dumps(lab.ev, default=str))
+            self.assertEqual(len(seen), 3)
+            self.assertNotEqual(seen[0][0], seen[1][0])          # fresh scratch name per call
+            self.assertTrue(all(t == RUN.AD_RUN + 60 for _, t in seen))
+        finally:
+            lab.finish()
+
+    # --- generated script against a fake topology and a fake systemctl ---------------------------------------------------------------
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-adapter-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.run_dir, self.fake, self.bin = (os.path.join(self.t, d) for d in ("run", "fake", "bin"))
+        for d in (self.run_dir, self.fake, self.bin):
+            os.makedirs(d)
+        self.defstate = os.path.join(self.t, "defstate")
+        self.topo = os.path.join(self.t, "hoss-topology")
+        F = self.fake
+        open(self.topo, "w").write(
+            'topo_locked() { ( mkdir -p "$TOPO_STATE" && exec 9>>"$TOPO_STATE/.lock" && "$@" ); }\n'
+            'topo_mgr_op() {\n'
+            f'  [ -e {F}/fail ] && return 75\n'
+            f'  printf "%s\\n" {self.PAYLOAD} >> "$TOPO_STATE/.mgr-payload-log"\n'
+            f'  [ -e {F}/twice ] && printf "%s\\n" {self.PAYLOAD} >> "$TOPO_STATE/.mgr-payload-log"\n'
+            f'  [ -e {F}/badid ] && printf "%s\\n" NOT-AN-ID > "$TOPO_STATE/.mgr-payload-log"\n'
+            f'  [ -e {F}/residue ] && : > "$TOPO_STATE/$(cat {F}/residue)"\n'
+            f'  [ -e {F}/partial ] && echo partial-output\n'
+            '  return 0\n}\n')
+        sc = os.path.join(self.bin, "systemctl")
+        open(sc, "w").write(
+            '#!/bin/bash\n'
+            f'echo "$*" >> {F}/sc.calls\n'
+            f'[ -e {F}/read_fails ] && exit 1\n'
+            'u=${@: -1}\n'
+            f'if [ -e {F}/loaded ]; then printf "Id=%s\\nLoadState=loaded\\nActiveState=active\\n" "$u"; exit 0; fi\n'
+            f'if [ -e {F}/other_unit ]; then printf "Id=other.service\\nLoadState=not-found\\nActiveState=inactive\\n"; exit 0; fi\n'
+            'printf "Id=%s\\nLoadState=not-found\\nActiveState=inactive\\n" "$u"\n')
+        os.chmod(sc, 0o755)
+
+    def flag(self, name, content=""):
+        open(os.path.join(self.fake, name), "w").write(content)
+
+    def run_gen(self, hexid=None, polls=2, **kw):
+        cmd = RUN.adapter_rehearsal_cmd(hexid or self.HEX, run=self.run_dir, topo=self.topo, defstate=self.defstate, runlim=20, polls=polls)
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
+        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=120, env=env, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout
+
+    def scratch(self):
+        return os.path.join(self.run_dir, "hoss-adapter-" + self.HEX)
+
+    def need_tools(self):
+        for t in ("flock", "stat", "timeout"):
+            if not shutil.which(t):
+                self.skipTest(t + " unavailable")
+
+    def test_success_emits_exact_markers_and_removes_scratch(self):
+        self.need_tools()
+        rc, out = self.run_gen()
+        self.assertEqual(rc, 0, out)
+        RUN.evaluate_adapter_rehearsal(rc, out)
+        self.assertFalse(os.path.exists(self.scratch()))
+        self.assertFalse(os.path.exists(self.defstate))
+        self.assertIn("hoss-topo-op-" + self.PAYLOAD + ".service", open(os.path.join(self.fake, "sc.calls")).read())
+
+    def refused(self, why, **kw):
+        rc, out = self.run_gen(**kw)
+        self.assertNotEqual(rc, 0, (why, out))
+        with self.assertRaises(RUN.O.InstrumentationError, msg=why):
+            RUN.evaluate_adapter_rehearsal(rc, out)
+        self.assertNotIn("ADAPTER-DONE", out, why)
+        return out
+
+    def test_nonzero_adapter_status_refuses_and_retains_scratch(self):
+        self.need_tools()
+        self.flag("fail")
+        out = self.refused("adapter rc 75")
+        self.assertEqual(out.split(), ["ADAPTER-DEFAULT-ABSENT-BEFORE", "ADAPTER-FRESH-DIR"])      # nothing after the failed run
+        self.assertTrue(os.path.isdir(self.scratch()))                                              # evidence kept for the disposable guest
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "sc.calls")))                       # no manager read, nothing stopped
+
+    def test_payload_must_be_exactly_one_valid_id(self):
+        self.need_tools()
+        self.flag("twice")
+        self.refused("two payload lines")
+        shutil.rmtree(self.scratch())
+        os.unlink(os.path.join(self.fake, "twice"))
+        self.flag("badid")
+        self.refused("malformed id")
+
+    def test_any_residue_refuses(self):
+        self.need_tools()
+        for name in (".drain-pending", ".drain-pending.new", ".mgr-op", ".mgr-op.new", ".mgr-settled-" + self.PAYLOAD, ".tmp-x"):
+            with self.subTest(name):
+                if os.path.exists(self.scratch()):
+                    shutil.rmtree(self.scratch())
+                self.flag("residue", name)
+                self.refused("residue " + name)
+                self.assertTrue(os.path.isdir(self.scratch()))
+
+    def test_unit_read_failure_or_non_absent_unit_refuses_without_stopping_anything(self):
+        self.need_tools()
+        for flag in ("read_fails", "loaded", "other_unit"):
+            with self.subTest(flag):
+                if os.path.exists(self.scratch()):
+                    shutil.rmtree(self.scratch())
+                self.flag(flag)
+                self.refused(flag)
+                calls = open(os.path.join(self.fake, "sc.calls")).read()
+                self.assertEqual({l.split()[0] for l in calls.splitlines()}, {"show"})            # only reads; never stop/reset/kill
+                os.unlink(os.path.join(self.fake, flag))
+                os.unlink(os.path.join(self.fake, "sc.calls"))
+
+    def test_collision_with_existing_directory_refuses_and_leaves_it_alone(self):
+        self.need_tools()
+        os.makedirs(self.scratch())
+        open(os.path.join(self.scratch(), "keep"), "w").write("x")
+        out = self.refused("collision")
+        self.assertEqual(out.split(), ["ADAPTER-DEFAULT-ABSENT-BEFORE"])
+        self.assertTrue(os.path.exists(os.path.join(self.scratch(), "keep")))                      # a foreign directory is never removed
+        shutil.rmtree(self.scratch())
+        os.symlink(self.t, self.scratch())                                                          # a pre-planted symlink is also a collision
+        self.refused("symlink collision")
+        self.assertTrue(os.path.islink(self.scratch()))
+
+    def test_default_state_present_refuses_before_anything_runs(self):
+        self.need_tools()
+        os.makedirs(self.defstate)
+        out = self.refused("default state exists")
+        self.assertEqual(out.strip(), "")
+        self.assertFalse(os.path.exists(self.scratch()))
+
+    def test_cleanup_failure_refuses(self):
+        self.need_tools()
+        # a scratch entry that cannot be removed (immutable-like: a read-only mount is unavailable, so model it with a failing rm shim)
+        rm = os.path.join(self.bin, "rm")
+        open(rm, "w").write("#!/bin/bash\nexit 1\n")
+        os.chmod(rm, 0o755)
+        out = self.refused("cleanup refused")
+        self.assertNotIn("ADAPTER-CLEANED", out)
+        self.assertTrue(os.path.isdir(self.scratch()))
+
+    def test_partial_run_output_is_confined_to_scratch(self):
+        self.need_tools()
+        self.flag("partial")
+        rc, out = self.run_gen()
+        self.assertEqual(rc, 0, out)
+        RUN.evaluate_adapter_rehearsal(rc, out)
+        self.assertNotIn("partial-output", out)                                                     # adapter output never reaches the evidence
 
 
 if __name__ == "__main__":
