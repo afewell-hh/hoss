@@ -117,7 +117,7 @@ stage_per_identity_layout() {
 }
 
 # ---- operator seed-tree STAGING helper (#83, plan §3.5) -- DEFINED ONLY, NOT CALLED by this installer ----
-# Turns the ALREADY PARSED, digest-verified OPNAMES/OPKEYS into the exact public-only tree `hoss-topology`'s topo_seed_scan accepts:
+# Turns the ALREADY PARSED, digest-verified OPNAMES/OPKEYS into the exact public-only tree that topo_seed_scan accepts:
 #   SCRATCH/seed/<name>/authorized_keys   (dirs 0700, files 0600, one plain public key per line; nothing else, no admin data, no uid)
 #   stage_operator_seed_tree SCRATCH      SCRATCH = existing, caller-owned, private (0700), EMPTY directory (not a symlink)
 # The WHOLE set is validated before anything is written; the tree is built in a private sibling `.seed-stage.*` inside SCRATCH and published
