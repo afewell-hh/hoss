@@ -2066,6 +2066,109 @@ topo_owned_op() {   # worker_fn verify_fn
   return "$wrc"
 }
 
+# DORMANT systemd manager adapter (#83 §6.1b; not referenced by any entry point). Runs ONLY as `topo_locked topo_mgr_op`, i.e. as the
+# worker/verify pair of topo_owned_op. The workload is ONE fixed harmless function (topo_mgr_workload) run as a transient unit; no
+# caller-supplied command, unit name, path or environment.
+# Why absence is not proof: a submission can be delayed (client timed out or its owner died while the request was still in flight) and
+# start the unit LATER. So release needs POSITIVE, same-operation evidence, never "no unit seen":
+#   1. durable record `v1 <opid> submitting` is flushed BEFORE any request is made; the opid names the unit and its description;
+#   2. recovery FIRST flips the record to `revoked` (flushed), and only then reads the manager; the workload re-reads the record at start
+#      and does nothing unless it is still `submitting` for ITS opid, so a request that lands after the fence is inert;
+#   3. settlement: the workload writes `.mgr-settled-<opid>` when it finishes (ran or inert). Release needs that marker for THIS opid
+#      AND a fresh manager read showing exactly this unit (Id, and Description for a loaded unit) terminal or not-found, inside the shared
+#      budget. A delayed request that has not yet landed leaves no marker => refusal (75), record and barrier retained.
+# Limit (reported, not hidden): a request that was truly lost never settles, so that state stays closed until an operator acts outside
+# this primitive; nothing here signals processes or removes anything it does not own. Reads are never cached or reused.
+TOPO_SELF=$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null) || TOPO_SELF=""
+MGR_TO=${HOSS_TOPO_MGR_TIMEOUT:-30}
+declare -F topo_mgr >/dev/null || topo_mgr() {   # run UNIT DESC -- argv... | show UNIT ; every call is bounded and never inherits the lock fd
+  [[ $MGR_TO =~ ^[1-9][0-9]?$ ]] || return 64
+  case "${1:-}" in
+    run) [ $# -ge 5 ] && [ "$4" = -- ] || return 64
+      local unit=$2 desc=$3; shift 4
+      timeout -k 5 "$MGR_TO" systemd-run --unit="$unit" --description="$desc" --collect --wait --quiet -- "$@" 9>&- ;;
+    show) [ $# -eq 2 ] || return 64
+      timeout -k 5 "$MGR_TO" systemctl show --no-pager -p Id -p LoadState -p ActiveState -p Description -- "$2" 9>&- ;;
+    *) return 64 ;;
+  esac
+}
+topo_mgr_newid() { od -An -N12 -tx1 /dev/urandom | tr -d ' \n'; }
+topo_mgr_payload() { printf '%s\n' "$1" >> "$TOPO_STATE/.mgr-payload-log"; }   # the fixed harmless test workload
+topo_mgr_put() {   # file content: durable atomic replace; any failure fails the caller
+  [ ! -L "$1" ] && [ ! -L "$1.new" ] || return 1
+  { printf '%s\n' "$2" > "$1.new" && sync && mv -f "$1.new" "$1" && sync; } 2>/dev/null || { rm -f "$1.new"; return 1; }
+}
+# 0 = record read into MR_ID/MR_ST, 1 = absent, 2 = unreadable/invalid (unknown => closed)
+topo_mgr_rec_read() {
+  local f="$TOPO_STATE/.mgr-op" line extra re='^v1 ([0-9a-f]{24}) (submitting|revoked)$'
+  MR_ID=""; MR_ST=""
+  [ ! -L "$f" ] || return 2
+  [ -e "$f" ] || return 1
+  [ -f "$f" ] && [ -r "$f" ] || return 2
+  # shellcheck disable=SC2034  # `extra` only detects a second line
+  { IFS= read -r line && ! IFS= read -r extra; } < "$f" 2>/dev/null || return 2
+  [[ $line =~ $re ]] || return 2
+  MR_ID=${BASH_REMATCH[1]}; MR_ST=${BASH_REMATCH[2]}
+}
+topo_mgr_workload() {   # opid ; runs inside the manager's unit
+  local id=${1:-} res=inert
+  [[ $id =~ ^[0-9a-f]{24}$ ]] || return 64
+  if topo_mgr_rec_read && [ "$MR_ID" = "$id" ] && [ "$MR_ST" = submitting ]; then
+    if topo_mgr_payload "$id"; then res=ran; else res=failed; fi
+  fi
+  topo_mgr_put "$TOPO_STATE/.mgr-settled-$id" "v1 $id $res" || return 75
+  [ "$res" != failed ]
+}
+topo_mgr_worker() {   # worker_fn of topo_owned_op
+  local id unit p rc
+  [ -n "$TOPO_SELF" ] && [ -r "$TOPO_SELF" ] || { tlog "manager op: cannot locate the workload source; refusing"; return 75; }
+  topo_mgr_rec_read; rc=$?
+  [ "$rc" -eq 1 ] || { tlog "manager op: a previous operation record exists or is invalid; refusing to submit"; return 75; }
+  for p in "$TOPO_STATE"/.mgr-settled-*; do [ -e "$p" ] || [ -L "$p" ] || continue; rm -f "$p" || return 75; done   # stale, record-less markers
+  id=$(topo_mgr_newid) && [[ $id =~ ^[0-9a-f]{24}$ ]] || { tlog "manager op: no valid operation id"; return 75; }
+  unit="hoss-topo-op-$id.service"
+  topo_mgr_put "$TOPO_STATE/.mgr-op" "v1 $id submitting" || { tlog "manager op: cannot persist the intent; nothing submitted"; return 75; }
+  topo_budget_ok || { tlog "manager op: shared budget not valid before submission; nothing submitted (intent retained)"; return 75; }
+  topo_mgr run "$unit" "hoss-topo-op $id" -- env "HOSS_TOPO_STATE=$TOPO_STATE" HOSS_TOPO_SOURCE_ONLY=1 \
+    /bin/bash -c 'source "$1" && topo_mgr_workload "$2"' x "$TOPO_SELF" "$id"
+}
+topo_mgr_verify() {   # verify_fn of topo_owned_op: 0 only with positive same-operation proof
+  local id unit desc out line k rc bad=0 re='^(Id|LoadState|ActiveState|Description)=(.*)$' sline sre
+  local -A got=()
+  topo_mgr_rec_read; rc=$?
+  case $rc in
+    1) return 0 ;;   # no record: the intent is persisted before any request, so nothing was ever submitted
+    2) tlog "manager op: operation record unreadable/invalid; closed"; return 1 ;;
+  esac
+  id=$MR_ID; unit="hoss-topo-op-$id.service"; desc="hoss-topo-op $id"
+  if [ "$MR_ST" = submitting ]; then   # fence FIRST: a request landing after this point finds the record revoked and does nothing
+    topo_mgr_put "$TOPO_STATE/.mgr-op" "v1 $id revoked" || { tlog "manager op: cannot persist the revocation fence; closed"; return 1; }
+  fi
+  topo_budget_ok || return 1
+  out=$(topo_mgr show "$unit" 2>/dev/null) || { tlog "manager op: manager read failed or timed out; closed"; return 1; }
+  topo_budget_ok || return 1
+  while IFS= read -r line; do
+    if [[ $line =~ $re ]]; then
+      k=${BASH_REMATCH[1]}
+      if [ -n "${got[$k]+x}" ]; then bad=1; fi
+      got[$k]=${BASH_REMATCH[2]}
+    else bad=1; fi
+  done <<<"$out"
+  [ "$bad" -eq 0 ] && [ "${#got[@]}" -eq 4 ] && [ "${got[Id]}" = "$unit" ] || { tlog "manager op: manager reply malformed or for another unit; closed"; return 1; }
+  case "${got[LoadState]}/${got[ActiveState]}" in
+    not-found/inactive) ;;
+    loaded/inactive|loaded/failed) [ "${got[Description]}" = "$desc" ] || { tlog "manager op: unit belongs to another operation; closed"; return 1; } ;;
+    *) tlog "manager op: unit is not proven terminal; closed"; return 1 ;;
+  esac
+  sre="^v1 $id (ran|inert|failed)\$"
+  { [ -f "$TOPO_STATE/.mgr-settled-$id" ] && [ ! -L "$TOPO_STATE/.mgr-settled-$id" ] && IFS= read -r sline < "$TOPO_STATE/.mgr-settled-$id" && [[ $sline =~ $sre ]]; } 2>/dev/null \
+    || { tlog "manager op: submission not settled for this operation (a delayed request may still land); closed"; return 1; }
+  rm -f "$TOPO_STATE/.mgr-op" && sync || { tlog "manager op: proven, but the record could not be cleared; closed"; return 1; }
+  rm -f "$TOPO_STATE/.mgr-settled-$id"
+  return 0
+}
+topo_mgr_op() { topo_owned_op topo_mgr_worker topo_mgr_verify; }
+
 if [ "${HOSS_TOPO_SOURCE_ONLY:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 case "${1:-}" in
   add) shift

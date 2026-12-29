@@ -4188,5 +4188,222 @@ class OwnedDrain(unittest.TestCase):
         self.assertNotIn("topo_owned_op", tail)
 
 
+MGR_FAKE = r'''
+topo_mgr() {
+  local F=@F@ unit mode
+  case $1 in
+    run)
+      unit=$2; shift 4
+      echo "$unit" >> "$F/requests"
+      case "$(cat "$F/runmode" 2>/dev/null)" in
+        delay) printf '%s\0' "$@" > "$F/queued.argv"; return 124;;
+        live) printf '%s\0' "$@" > "$F/queued.argv"; echo "$unit" > "$F/live"; return 124;;
+        *) "$@"; return $?;;
+      esac;;
+    show)
+      unit=$2; mode=$(cat "$F/showmode" 2>/dev/null); id=${unit#hoss-topo-op-}; id=${id%.service}
+      echo "$unit" >> "$F/shows"
+      case $mode in
+        timeout) return 124;;
+        garbage) echo nonsense; return 0;;
+        dup) printf 'Id=%s\nId=%s\nLoadState=not-found\nActiveState=inactive\n' "$unit" "$unit"; return 0;;
+        wrongop) printf 'Id=%s\nLoadState=loaded\nActiveState=inactive\nDescription=hoss-topo-op 000000000000000000000000\n' "$unit"; return 0;;
+        wrongid) printf 'Id=hoss-topo-op-000000000000000000000000.service\nLoadState=not-found\nActiveState=inactive\nDescription=x\n'; return 0;;
+        active) printf 'Id=%s\nLoadState=loaded\nActiveState=active\nDescription=hoss-topo-op %s\n' "$unit" "$id"; return 0;;
+        late) echo "1901.00 1.00" > "$F/clock";;
+      esac
+      if [ -e "$F/live" ] && [ "$(cat "$F/live")" = "$unit" ]; then
+        printf 'Id=%s\nLoadState=loaded\nActiveState=active\nDescription=hoss-topo-op %s\n' "$unit" "$id"; return 0
+      fi
+      printf 'Id=%s\nLoadState=not-found\nActiveState=inactive\nDescription=%s\n' "$unit" "$unit";;
+    *) return 64;;
+  esac
+}
+'''
+
+
+class MgrAdapter(unittest.TestCase):
+    """§6.1b dormant systemd-manager adapter over topo_owned_op, with an ISOLATED FAKE manager (shell function; files under $f). No real
+    systemctl/systemd-run, no CLI wiring. Written unrun by the agent."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-mgr-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.f, self.state = os.path.join(self.t, "f"), os.path.join(self.t, "state")
+        os.makedirs(self.f)
+        self.clock("1000.00 1.00")
+
+    def clock(self, v):
+        open(os.path.join(self.f, "clock"), "w").write(v + "\n")
+
+    def mode(self, name, v):
+        open(os.path.join(self.f, name), "w").write(v + "\n")
+
+    def env(self):
+        return dict(os.environ, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_TOPO_SOURCE_ONLY="1", TMPDIR=self.t)
+
+    def go(self, tail="topo_locked topo_mgr_op", pre=""):
+        script = ('source "%s"\nLOCK_WAIT=0\nvup_read() { cat "%s/clock"; }\n' % (TOPO, self.f)) + MGR_FAKE.replace("@F@", self.f) + pre \
+                 + tail + '; echo "rc=$?"\n'
+        return subprocess.run(["bash", "-c", script], env=self.env(), capture_output=True, text=True, timeout=120)
+
+    def die_after_worker(self):
+        """Owner loss: the real worker runs, then the owner ends without any cleanup or proof (as in OwnedDrain)."""
+        return self.go("topo_locked topo_owned_op topo_mgr_worker vdie", pre="vdie() { exit 70; }\n")
+
+    def p(self, *a):
+        return os.path.join(self.state, *a)
+
+    def rec(self):
+        return open(self.p(".mgr-op")).read().split() if os.path.exists(self.p(".mgr-op")) else None
+
+    def barrier(self):
+        return os.path.exists(self.p(".drain-pending"))
+
+    def n(self, name):
+        p = os.path.join(self.f, name)
+        return len(open(p).read().split()) if os.path.exists(p) else 0
+
+    def payload(self):
+        return open(self.p(".mgr-payload-log")).read().split() if os.path.exists(self.p(".mgr-payload-log")) else []
+
+    def deliver(self):
+        """The delayed request finally reaches the manager and starts the fixed workload (real script, real sourcing)."""
+        argv = open(os.path.join(self.f, "queued.argv"), "rb").read().split(b"\0")[:-1]
+        r = subprocess.run([a.decode() for a in argv], env=self.env(), capture_output=True, text=True, timeout=60)
+        return r
+
+    def delayed_owner_loss(self):
+        self.mode("runmode", "delay")
+        r = self.die_after_worker()
+        self.assertIn("rc=70", r.stdout, r.stdout + r.stderr)
+        rec = self.rec()
+        self.assertEqual(rec[2], "submitting")
+        self.assertTrue(self.barrier())
+        self.mode("runmode", "direct")
+        return rec[1]
+
+    def test_normal_operation_runs_once_and_releases_after_positive_proof(self):
+        r = self.go()
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(len(self.payload()), 1)
+        self.assertEqual(self.n("requests"), 1)
+        self.assertIsNone(self.rec())
+        self.assertFalse(self.barrier())
+        self.assertEqual([x for x in os.listdir(self.state) if x.startswith(".mgr-settled")], [])
+
+    def test_interrupted_owner_and_delayed_submission_stay_closed_until_settled_then_inert(self):
+        old = self.delayed_owner_loss()
+        for _ in range(2):                                   # unit absent, delayed request outstanding: absence is NOT proof
+            r = self.go()
+            self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+            self.assertEqual(self.n("requests"), 1, "a second operation was submitted while the first was unsettled")
+            self.assertEqual(self.payload(), [])
+            self.assertEqual(self.rec(), ["v1", old, "revoked"])      # intent retained, fenced
+            self.assertTrue(self.barrier())
+        d = self.deliver()                                    # late dispatch lands after the fence
+        self.assertEqual(d.returncode, 0, d.stderr)
+        self.assertEqual(self.payload(), [], "late dispatch did work after the fence")
+        self.assertEqual(open(self.p(".mgr-settled-" + old)).read().split(), ["v1", old, "inert"])
+        r = self.go()                                         # confirmed recovery, then the new operation runs
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.n("requests"), 2)
+        self.assertEqual(len(self.payload()), 1)
+        self.assertNotIn(old, self.payload())
+        self.assertIsNone(self.rec())
+        self.assertFalse(self.barrier())
+        self.deliver()                                        # replay of the old request after clearance: record is gone/other => inert
+        self.assertEqual(len(self.payload()), 1)
+
+    def test_wrong_operation_evidence_is_refused(self):
+        old = self.delayed_owner_loss()
+        # settlement marker for a DIFFERENT operation only
+        open(self.p(".mgr-settled-" + "0" * 24), "w").write("v1 %s ran\n" % ("0" * 24))
+        r = self.go()
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.rec(), ["v1", old, "revoked"])
+        self.assertEqual(self.deliver().returncode, 0)
+        for m in ("wrongop", "wrongid"):                      # settled, but the manager reply is about another operation/unit
+            self.mode("showmode", m)
+            r = self.go()
+            self.assertIn("rc=75", r.stdout, (m, r.stdout, r.stderr))
+            self.assertEqual(self.rec(), ["v1", old, "revoked"])
+            self.assertEqual(self.n("requests"), 1)
+        self.mode("showmode", "normal")
+        self.assertIn("rc=0", self.go().stdout)
+
+    def test_live_helper_blocks_admission_until_it_ends(self):
+        self.mode("runmode", "live")
+        r = self.die_after_worker()
+        self.assertIn("rc=70", r.stdout, r.stdout + r.stderr)
+        old = self.rec()[1]
+        self.mode("runmode", "direct")
+        r = self.go()                                         # manager reports this unit active
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.n("requests"), 1)
+        os.unlink(os.path.join(self.f, "live"))               # helper ends; request has not settled yet => still closed
+        self.assertIn("rc=75", self.go().stdout)
+        self.assertEqual(self.deliver().returncode, 0)
+        self.assertEqual(self.payload(), [])
+        self.assertIn("rc=0", self.go().stdout)
+        self.assertNotIn(old, self.payload())
+
+    def test_uncertain_and_late_reads_keep_everything_closed(self):
+        for m in ("timeout", "garbage", "dup", "active", "late"):
+            with self.subTest(m):
+                shutil.rmtree(self.state, True)
+                for x in os.listdir(self.f):
+                    os.unlink(os.path.join(self.f, x))
+                self.clock("1000.00 1.00")
+                old = self.delayed_owner_loss()
+                self.assertEqual(self.deliver().returncode, 0)      # settled, so only the read can refuse
+                self.mode("showmode", m)
+                r = self.go()
+                self.assertIn("rc=75", r.stdout, (m, r.stdout, r.stderr))
+                self.assertEqual(self.rec(), ["v1", old, "revoked"])
+                self.assertTrue(self.barrier())
+                self.assertEqual(self.n("requests"), 1)
+                self.assertTrue(os.path.exists(self.p(".mgr-settled-" + old)))
+                self.mode("showmode", "normal")
+                self.clock("1000.00 1.00")
+                self.assertIn("rc=0", self.go().stdout)
+
+    def test_owner_lost_before_any_submission_is_provably_empty(self):
+        r = self.go("topo_locked topo_owned_op w0 topo_mgr_verify", pre="w0() { exit 70; }\n")
+        self.assertIn("rc=70", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.n("requests"), 0)
+        self.assertFalse(self.barrier())
+
+    def test_unpersistable_intent_submits_nothing(self):
+        pre = 'sync() { [ -e "$TOPO_STATE/.mgr-op.new" ] && return 1; command sync; }\n'
+        r = self.go(pre=pre)
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.n("requests"), 0)
+        self.assertIsNone(self.rec())
+
+    def test_symlinked_or_corrupt_record_is_refused(self):
+        os.makedirs(self.state, exist_ok=True)
+        os.symlink(os.path.join(self.t, "elsewhere"), self.p(".mgr-op"))
+        r = self.go()
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.n("requests"), 0)
+        os.unlink(self.p(".mgr-op"))
+        open(self.p(".mgr-op"), "w").write("garbage\n")
+        r = self.go()
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.n("requests"), 0)
+        self.assertEqual(open(self.p(".mgr-op")).read(), "garbage\n")
+
+    def test_dormant_unwired_and_no_process_signals(self):
+        s = open(TOPO).read()
+        tail = s[s.index('case "${1:-}" in'):]
+        for needle in ("topo_mgr", "topo_owned_op"):
+            self.assertNotIn(needle, tail)
+        region = s[s.index("DORMANT systemd manager adapter"):s.index('if [ "${HOSS_TOPO_SOURCE_ONLY:-}" = 1 ]')]
+        self.assertNotRegex(region, r"\b(kill|pkill|killall)\b")
+        r = subprocess.run(["bash", "-c", 'source "%s"\ntopo_mgr bogus; echo "rc=$?"\n' % TOPO], env=self.env(), capture_output=True, text=True, timeout=30)
+        self.assertIn("rc=64", r.stdout, r.stdout + r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
