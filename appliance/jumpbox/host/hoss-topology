@@ -2110,6 +2110,17 @@ topo_mgr_payload() {
   if [ -e "$SEED_DIR" ] || [ -L "$SEED_DIR" ]; then
     topo_seed_scan || return 1
     [ "${#SEED_NAMES[@]}" -eq 1 ] && [ "${#SEED_EMPTY[@]}" -eq 0 ] || { tlog "manager payload: a present seed must hold exactly one valid entry and no interrupted entry; refusing"; return 1; }
+    # Render-only: the scanned name, fixed rehearsal uid and THIS operation id (as generation) drive the installed canonical Pod renderer.
+    # The document stays in a shell variable (never logged, never written to state); nothing is applied or contacted.
+    local rn=${SEED_NAMES[0]} ru=20001 rg=$1 pod
+    pod=$(topo_render_doc Pod "$rn" "$ru" "$rg" 2>/dev/null) && [ -n "$pod" ] \
+      && grep -qFx "  name: hjb-$rn-$ru" <<<"$pod" \
+      && grep -qFx "    hoss.dev/uid: \"$ru\"" <<<"$pod" \
+      && grep -qFx "    hoss.dev/generation: \"$rg\"" <<<"$pod" \
+      && grep -qFx "        - {name: HOSS_UID, value: \"$ru\"}" <<<"$pod" \
+      && grep -qFx "        - {name: HOSS_GEN, value: \"$rg\"}" <<<"$pod" \
+      && grep -qFx "        claimName: hjb-home-$ru" <<<"$pod" \
+      || { tlog "manager payload: canonical backend Pod render did not match the seed identity; refusing"; return 1; }
   fi
   printf '%s\n' "$1" >> "$TOPO_STATE/.mgr-payload-log"
 }

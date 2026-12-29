@@ -2871,6 +2871,14 @@ class ManagerAdapterRehearsal(unittest.TestCase):
     def good(self):
         return "\n".join(RUN.AD_LINES) + "\n"
 
+    def test_evidence_wording_names_the_pod_render_and_every_marker_is_preserved(self):
+        import inspect
+        src = inspect.getsource(RUN.check_manager_adapter_rehearsal)
+        for needle in ("rendered a matching canonical backend Pod", "render only, nothing applied or logged", "home claim"):
+            self.assertIn(needle, src)
+        for m in ("ADAPTER-PAYLOAD-ONE", "ADAPTER-NO-RESIDUE", "ADAPTER-LOCK-FREE", "ADAPTER-UNIT-ABSENT", "ADAPTER-CLEANED"):
+            self.assertIn(m, RUN.AD_LINES)
+
     # --- evidence evaluation -----------------------------------------------------------------------------------------------------------
     def test_evaluate_requires_exact_ordered_markers_and_exit_zero(self):
         RUN.evaluate_adapter_rehearsal(0, self.good())

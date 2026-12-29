@@ -4240,7 +4240,7 @@ class MgrAdapter(unittest.TestCase):
         open(os.path.join(self.f, name), "w").write(v + "\n")
 
     def env(self):
-        return dict(os.environ, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_TOPO_SOURCE_ONLY="1", TMPDIR=self.t)
+        return dict(os.environ, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=getattr(self, "assets", HOST), HOSS_TOPO_SOURCE_ONLY="1", TMPDIR=self.t)
 
     def go(self, tail="topo_locked topo_mgr_op", pre=""):
         script = ('source "%s"\nLOCK_WAIT=0\nvup_read() { cat "%s/clock"; }\n' % (TOPO, self.f)) + MGR_FAKE.replace("@F@", self.f) + pre \
@@ -4341,6 +4341,49 @@ class MgrAdapter(unittest.TestCase):
         self.assertNotIn(self.SKEY.split()[1], r.stdout + r.stderr)
         self.assertFalse(os.path.exists(self.p("seed.consumed")))
         self.assertFalse(os.path.exists(self.p("ident")))
+
+    # --- render-only canonical backend Pod check driven by the scanned identity (real installed-shape template; nothing applied) ---------
+    def test_real_template_pod_render_for_scanned_and_alternate_names_leaves_no_residue(self):
+        for name in ("adaptertest", "other-name"):
+            with self.subTest(name):
+                shutil.rmtree(self.state, ignore_errors=True)
+                self.stage(name=name, content=self.SKEY + "\n")
+                before = self.snapshot()
+                r = self.go()
+                self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+                self.assertEqual(len(self.payload()), 1)
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(sorted(os.listdir(self.state)), [".lock", ".mgr-payload-log", "seed"])
+                out = r.stdout + r.stderr
+                for leak in ("kind: Pod", "claimName", "HOSS_GEN", self.SKEY.split()[1]):
+                    self.assertNotIn(leak, out)
+
+    def broken_assets(self, mutate):
+        a = os.path.join(self.t, "assets")
+        shutil.rmtree(a, ignore_errors=True)
+        os.makedirs(a)
+        if mutate is not None:
+            txt = open(os.path.join(HOST, "backend.yaml.tmpl")).read()
+            open(os.path.join(a, "backend.yaml.tmpl"), "w").write(mutate(txt))
+        self.assets = a
+
+    def test_missing_or_mismatched_template_refuses_before_success_log(self):
+        cases = {
+            "missing": None,
+            "empty": lambda t: "",
+            "wrong-claim": lambda t: t.replace("claimName: hjb-home-@UID@", "claimName: hjb-home-99999"),
+            "no-generation-label": lambda t: t.replace('    hoss.dev/generation: "@GEN@"\n', ""),
+            "wrong-env-uid": lambda t: t.replace('{name: HOSS_UID, value: "@UID@"}', '{name: HOSS_UID, value: "20002"}'),
+            "no-pod": lambda t: t.replace("kind: Pod", "kind: Other"),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label):
+                shutil.rmtree(self.state, ignore_errors=True)
+                self.stage(content=self.SKEY + "\n")
+                before = self.snapshot()
+                self.broken_assets(mutate)
+                self.assert_refused_clean(before)
+        del self.assets
 
     def test_malformed_empty_symlink_and_ambiguous_seeds_refuse_without_success_log(self):
         cases = {}
