@@ -376,7 +376,7 @@ rh_verify_staged_tree() {   # SEED_DIR: exactly one entry per parsed name, one p
     [ "$(find "$d/$n" -mindepth 1 | wc -l)" -eq 1 ] || return 1
     f=$d/$n/$RH_AK
     { [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c '%u %a' -- "$f")" = "$me 600" ]; } || return 1
-    cmp -s -- "$f" <(printf '%s\n' "${OPKEYS[$i]}") || return 1   # exact bytes incl. the single final LF; silent (no key bytes logged)
+    printf '%s' "${OPKEYS[$i]}" | cmp -s -- "$f" - || return 1
     ! grep -qv -E '^ssh-(ed25519|rsa) [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?$' "$f" || return 1
     ! grep -qF -- "$HASH" "$f" || return 1
     for k in "${KEYS[@]}"; do ! grep -qF -- "$k" "$f" || return 1; done
