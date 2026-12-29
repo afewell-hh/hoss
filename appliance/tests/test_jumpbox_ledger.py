@@ -3645,5 +3645,120 @@ class ValidationCapProduction(unittest.TestCase):
             self.assertNotIn(bad, blk, bad)
 
 
+@unittest.skipUnless(shutil.which("bash") and shutil.which("timeout") and shutil.which("flock"), "bash, timeout and flock required")
+class PostLockDeadline(unittest.TestCase):
+    """§6.1 shared post-lock ceiling, REAL production kc/uc wrappers (own `timeout`) against an owned synthetic K3S and a controlled
+    monotonic clock: vup_read prints $FAKE/clock, and the stub advances it (one line of $FAKE/advq per call). No sleeping, no PID walking.
+    Fixture-level evidence only (not Flatcar). Ceiling 900 s, reserve 30 s, kill grace 5 s => usable end = begin + 870 s."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-gdl-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.fake, self.scr, self.bin = (os.path.join(self.t, n) for n in ("fake", "scr", "bin"))
+        for d in (self.fake, self.scr, self.bin):
+            os.makedirs(d)
+        self.k3s = os.path.join(self.t, "k3s")
+        open(self.k3s, "w").write('#!/bin/bash\necho $$ >> "$FAKE/stub.pids"\n'
+                                  'if [ -s "$FAKE/advq" ]; then a=$(head -n1 "$FAKE/advq"); sed -i 1d "$FAKE/advq"; echo "$a 1.00" > "$FAKE/clock"; fi\n'
+                                  'echo OUT\n[ -z "${STUB_RC:-}" ] || exit "$STUB_RC"\n')
+        os.chmod(self.k3s, 0o755)
+        shim = os.path.join(self.bin, "timeout")
+        open(shim, "w").write(f'#!/bin/bash\necho "$*" >> "$FAKE/timeout.log"\nexec {shutil.which("timeout")} "$@"\n')
+        os.chmod(shim, 0o755)
+        self.clock("1000.00")
+
+    def clock(self, v):
+        open(os.path.join(self.fake, "clock"), "w").write(v + " 1.00\n")
+
+    def adv(self, *vals):
+        open(os.path.join(self.fake, "advq"), "w").write("\n".join(vals) + "\n")
+
+    def run_g(self, body, k=None, rc=None):
+        env = dict(os.environ, FAKE=self.fake, HOSS_K3S=self.k3s, HOSS_TOPO_STATE=os.path.join(self.t, "state"), HOSS_JUMPBOX_ASSETS=HOST,
+                   HOSS_TOPO_SOURCE_ONLY="1", PATH=self.bin + os.pathsep + os.environ["PATH"])
+        if k is not None:
+            env["HOSS_KC_TIMEOUT"] = str(k)
+        if rc is not None:
+            env["STUB_RC"] = str(rc)
+        script = ('source "%s"\nUKC=%s/ukc\nvup_read() { cat "$FAKE/clock"; }\n' % (TOPO, self.t)) + body
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)
+
+    def calls(self):
+        p = os.path.join(self.fake, "stub.pids")
+        return len(open(p).read().split()) if os.path.exists(p) else 0
+
+    def tlog(self):
+        p = os.path.join(self.fake, "timeout.log")
+        return [l.split() for l in open(p).read().splitlines()] if os.path.exists(p) else []
+
+    def test_successive_kc_uc_share_one_ceiling_and_vcap_begin_does_not_renew_it(self):
+        # begin 1000.00 -> usable end 1870.00. kc call advances to 1500, uc call to 1860; a fresh vcap window (60 s) must NOT renew it
+        self.adv("1500.00", "1860.00", "1865.00")
+        r = self.run_g('gdl_begin || exit 9\n'
+                       'o=$(kc get a); echo "c1=$? $o"\n'
+                       'o=$(uc get b); echo "c2=$? $o"\n'
+                       'vcap_begin "%s"\n'
+                       'o=$(vcap_call kc get c); echo "c3=$? $o"\n'
+                       'o=$(kc get d); echo "c4=$? $o"\n' % self.scr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("c1=0 OUT", r.stdout); self.assertIn("c2=0 OUT", r.stdout); self.assertIn("c3=0 OUT", r.stdout)
+        self.assertIn("c4=124", r.stdout)                      # clock 1865: 1870 - 1865 - 5 s kill grace = 0 usable, refused
+        self.assertEqual(self.calls(), 3)                      # the refused call never ran
+        t = [x[2] for x in self.tlog()]
+        self.assertEqual(t[0], "60.000")                       # plenty left: configured cap
+        self.assertEqual(t[2], "5.000")                        # vcap window offers 60 s, the shared ceiling leaves 1870-1860-5 = 5 s
+
+    def test_tighter_phase_cap_is_preserved(self):
+        r = self.run_g('gdl_begin || exit 9\no=$(kc get a); echo "c=$? $o"\n', k="3")
+        self.assertIn("c=0 OUT", r.stdout, r.stderr)
+        self.assertEqual(self.tlog()[0][2], "3.000")
+
+    def test_late_success_is_rejected_and_output_discarded(self):
+        self.adv("1875.00")                                    # the call "finishes" after the usable end
+        r = self.run_g('gdl_begin || exit 9\no=$(kc get a); echo "c=$? [$o]"\nkc get b; echo "d=$?"\n')
+        self.assertIn("c=124 []", r.stdout, r.stdout + r.stderr)
+        self.assertIn("d=124", r.stdout)
+        self.assertEqual(self.calls(), 1)
+
+    def test_clock_regression_latches_even_if_the_clock_recovers(self):
+        self.adv("900.00")                                     # goes backwards during the call
+        r = self.run_g('gdl_begin || exit 9\no=$(kc get a); echo "c=$? [$o]"\n'
+                       'echo "1100.00 1.00" > "$FAKE/clock"\nkc get b; echo "d=$?"\n')
+        self.assertIn("c=124 []", r.stdout, r.stdout + r.stderr)
+        self.assertIn("d=124", r.stdout)
+        self.assertEqual(self.calls(), 1)
+
+    def test_clock_loss_refuses_calls_and_unusable_clock_at_begin_refuses_to_start(self):
+        r = self.run_g('gdl_begin || exit 9\nrm -f "$FAKE/clock"\nkc get a; echo "c=$?"\n')
+        self.assertIn("c=124", r.stdout, r.stderr)
+        self.assertEqual(self.calls(), 0)
+        r = self.run_g('rm -f "$FAKE/clock"\ngdl_begin; echo "b=$?"\n')
+        self.assertIn("b=1", r.stdout)
+
+    def test_exhaustion_passes_through_pass_exit_keeps_intent_and_cleans_up(self):
+        self.adv("1500.00", "1866.00")
+        intent = os.path.join(self.t, "intent")
+        # a pass that swallows kc failures and would otherwise return 0 must still exit non-zero; local intent is untouched
+        body = ('f() { echo "$G_DIR" > "%s.dir"; kc get a >/dev/null; echo journaled > "%s"; kc get b >/dev/null; kc get c >/dev/null; return 0; }\n'
+                'topo_locked f; echo "rc=$?"\n') % (intent, intent)
+        r = self.run_g(body)
+        self.assertIn("rc=1", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(open(intent).read().strip(), "journaled")
+        self.assertEqual(self.calls(), 2)                      # third call refused: 1866 + 5 s grace is past the usable end
+        self.assertFalse(os.path.exists(open(intent + ".dir").read().strip()), "deadline scratch dir leaked")
+
+    def test_in_time_pass_keeps_status_and_stdout(self):
+        r = self.run_g('f() { kc get a; return $?; }\ntopo_locked f; echo "rc=$?"\n', rc=3)
+        self.assertIn("OUT", r.stdout)
+        self.assertIn("rc=3", r.stdout)
+        r = self.run_g('f() { kc get a; return 0; }\ntopo_locked f; echo "rc=$?"\n')
+        self.assertIn("rc=0", r.stdout, r.stderr)
+
+    def test_invalid_phase_cap_is_refused_not_defaulted(self):
+        r = self.run_g('gdl_begin || exit 9\nkc get a; echo "c=$?"\n', k="abc")
+        self.assertIn("c=1", r.stdout, r.stderr)
+        self.assertEqual(self.calls(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

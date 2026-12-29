@@ -40,7 +40,7 @@ SEED_DIR=$TOPO_STATE/seed; SEEDC=$TOPO_STATE/seed.consumed
 # commit so the seed pass can publish ONCE for the whole processed set.
 SEED_SRC=; NOAPPLY=0
 # fd 9 (the state lock) is closed for kubectl children so an orphaned child can never keep the lock alive.
-declare -F kc >/dev/null || kc() { timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl "$@" 9>&-; }
+declare -F kc >/dev/null || kc() { if [ -n "${G_DIR:-}" ]; then gdl_call "$K3S" kubectl "$@"; return; fi; timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl "$@" 9>&-; }
 tlog() { echo "hoss-topology: $*" >&2; }
 
 # The pinned Alpine images reserve UID 65534 for nobody. All other base-account
@@ -893,7 +893,7 @@ VALIDATE_WAIT=${HOSS_TOPO_VALIDATE_WAIT:-60}
 API_SERVER=${HOSS_TOPO_API_SERVER:-https://127.0.0.1:6443}
 topo_now() { date +%s; }
 # operator-identity client: a minimal root-private kubeconfig ($UKC) only; the admin KUBECONFIG is stripped from the environment.
-declare -F uc >/dev/null || uc() { env -u KUBECONFIG timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl --kubeconfig "$UKC" "$@" 9>&-; }
+declare -F uc >/dev/null || uc() { if [ -n "${G_DIR:-}" ]; then gdl_call env -u KUBECONFIG "$K3S" kubectl --kubeconfig "$UKC" "$@"; return; fi; env -u KUBECONFIG timeout -k 5 "${HOSS_KC_TIMEOUT:-60}" "$K3S" kubectl --kubeconfig "$UKC" "$@" 9>&-; }
 
 # ---- local ELAPSED validation cap (plan §4.5). One window of VALIDATE_WAIT seconds per gate: every call is clamped to the time left (a
 # wedged call is stopped by the timeout that owns it), every retry sleep is clamped, and a call that finishes AFTER the deadline is rejected
@@ -967,6 +967,54 @@ vcap_call() {   # cmd...
   f=$(mktemp "$V_DIR/.v-XXXXXX") || return 1
   HOSS_KC_TIMEOUT=$t "$@" >"$f" 2>/dev/null 9>&-; rc=$?
   if vclk_bad || ! fr=$(vcap_now) || [ "$fr" -gt "$V_END" ]; then rm -f "$f"; return 124; fi
+  cat "$f"; rm -f "$f"; return $rc
+}
+
+# ---- shared POST-LOCK deadline (plan §6.1). ONE monotonic ceiling GCEIL seconds starts immediately after the state flock is acquired and
+# is shared by EVERY production kc/uc call of the public entry (across command substitutions, validation windows and vcap_begin resets:
+# its state lives in its own private dir $G_DIR, which vcap_begin never touches). Each call's `timeout` is min(its configured/phase cap,
+# time left before the usable end), where usable end = ceiling - GRESERVE (shutdown/intent) and GKILL (timeout's kill grace) is reserved
+# on top. A call is refused (124) once nothing usable is left; a result that finishes at/after the usable end is rejected and its output
+# discarded; an unreadable/regressing clock or lost state latches refusal for the rest of the pass. Any refusal/rejection forces a
+# non-zero pass exit (topo_locked) while local intent/journal state is left untouched, so the next reconcile recovers it.
+# Scope: only production kc/uc. Fixture-defined kc/uc, other external waits, an independent watchdog and helper teardown are NOT covered.
+GCEIL=900; GRESERVE=30; GKILL=5
+gdl_trip() { [ -z "${G_DIR:-}" ] || : > "$G_DIR/.tripped" 2>/dev/null; return 0; }
+gdl_latch() { [ -z "${G_DIR:-}" ] || : > "$G_DIR/.bad" 2>/dev/null; return 0; }
+gdl_now() {   # prints a monotonic ms reading; returns 1 (and latches) on unreadable clock, regression or lost state
+  local n last
+  [ ! -e "$G_DIR/.bad" ] || return 1
+  n=$(vnow_ms)
+  if [ "$n" -ge "$VCLK_BAD" ]; then gdl_latch; return 1; fi
+  IFS= read -r -n 20 last < "$G_DIR/.gclk" 2>/dev/null || [ -n "${last:-}" ] || { gdl_latch; return 1; }
+  [[ $last =~ ^[0-9]{1,15}$ ]] || { gdl_latch; return 1; }
+  if [ "$n" -lt "$((10#$last))" ]; then gdl_latch; return 1; fi
+  printf '%s\n' "$n" > "$G_DIR/.gclk.new" 2>/dev/null && mv -f "$G_DIR/.gclk.new" "$G_DIR/.gclk" 2>/dev/null || { gdl_latch; return 1; }
+  echo "$n"
+}
+gdl_begin() {   # called once, right after the flock succeeded; returns 1 (caller refuses to run) if it cannot start a trustworthy ceiling
+  local n
+  G_DIR=$(mktemp -d) || { G_DIR=; return 1; }
+  n=$(vnow_ms)
+  if [ "$n" -ge "$VCLK_BAD" ] || ! printf '%s\n' "$n" > "$G_DIR/.gclk"; then rm -rf "$G_DIR"; G_DIR=; return 1; fi
+  G_END=$((n + GCEIL * 1000))
+}
+gdl_call() {   # command tail run under `timeout -k GKILL <bounded>`; stdout is held until the result is known to be in time
+  local k=${HOSS_KC_TIMEOUT:-60} kms fr t u now rem f rc
+  if [[ $k =~ ^([0-9]+)(\.([0-9]*))?$ ]]; then
+    fr=${BASH_REMATCH[3]}000; kms=$((10#${BASH_REMATCH[1]} * 1000 + 10#${fr:0:3}))
+  else kms=0; fi
+  [ "$kms" -gt 0 ] || { tlog "HOSS_KC_TIMEOUT='$k' is not a positive number of seconds; refusing"; gdl_trip; return 1; }
+  [ ! -e "$G_DIR/.bad" ] || { gdl_trip; return 124; }
+  now=$(gdl_now) || { gdl_trip; return 124; }
+  u=$((G_END - GRESERVE * 1000))
+  rem=$((u - now - GKILL * 1000))
+  [ "$rem" -gt 0 ] || { tlog "post-lock deadline exhausted; call refused"; gdl_trip; return 124; }
+  [ "$rem" -lt "$kms" ] && kms=$rem
+  t=$(printf '%d.%03d' $((kms / 1000)) $((kms % 1000)))
+  f=$(mktemp "$G_DIR/.o-XXXXXX") || { gdl_trip; return 1; }
+  timeout -k "$GKILL" "$t" "$@" >"$f" 9>&-; rc=$?
+  if [ -e "$G_DIR/.bad" ] || ! fr=$(gdl_now) || [ "$fr" -ge "$u" ]; then rm -f "$f"; tlog "post-lock deadline passed during a call; result rejected"; gdl_trip; return 124; fi
   cat "$f"; rm -f "$f"; return $rc
 }
 
@@ -1931,7 +1979,13 @@ topo_locked() {   # cmd args...
     exec 9>>"$TOPO_STATE/.lock" || { tlog "cannot open state lock"; exit 1; }
     if [ "$LOCK_WAIT" -eq 0 ]; then flock -n 9; else flock -w "$LOCK_WAIT" 9; fi \
       || { tlog "could not acquire the topology state lock within ${LOCK_WAIT}s"; exit 1; }
-    "$@"
+    # one shared monotonic ceiling starts HERE, immediately after the lock; it must be established or nothing runs
+    gdl_begin || { tlog "cannot start the post-lock deadline (monotonic clock unusable); refusing"; exit 1; }
+    trap 'rm -rf "${G_DIR:-}"' EXIT
+    local rc
+    "$@"; rc=$?
+    if [ "$rc" -eq 0 ] && [ -e "$G_DIR/.tripped" ]; then tlog "post-lock deadline tripped during the pass: failing closed (intent retained for the next reconcile)"; rc=1; fi
+    exit "$rc"
   )
 }
 
