@@ -692,6 +692,42 @@ def check_installed_payload(lab, vm, tag, expected):
     lab.step(f"{tag}: installed per-identity assets are exact regular root-owned files, trusted modes and digests", not fp, problems=fp)
 
 
+PF_TOPO = "/opt/bin/hoss-topology"
+PF_K3S = "/var/lib/hoss/bin/k3s"
+PF_TS, PF_EPOCH = "2001-09-09T01:46:40Z", "1000000000"      # fixed synthetic UTC timestamp and its known epoch
+PF_LINES = ("BASH-SYNTAX-OK", "SSH-KEYGEN-OK", "FLOCK-OK", "KUBECTL-OK", "TIMEOUT-OK", "JQ-DATE-OK", "PREFLIGHT-DONE")
+
+
+def preflight_cmd(topo=PF_TOPO, k3s=PF_K3S):
+    """Read-only guest probe of hoss-topology's host prerequisites. Never executes the controller (bash -n only parses it), creates no
+    key/file/state, touches no cluster (kubectl --client only) and no network. Each fixed marker is printed only on success."""
+    js = '{"status":{"expirationTimestamp":"%s"}}' % PF_TS
+    return (f'bash -n {topo} >/dev/null 2>&1 && echo BASH-SYNTAX-OK; '
+            'command -v ssh-keygen >/dev/null 2>&1 && echo SSH-KEYGEN-OK; '
+            'command -v flock >/dev/null 2>&1 && flock --version >/dev/null 2>&1 && echo FLOCK-OK; '
+            f'o=$(timeout -k 1 20 {k3s} kubectl version --client 2>/dev/null) && case "$o" in *"Client Version:"*) echo KUBECTL-OK;; esac; '
+            'timeout -k 1 1 sleep 5 >/dev/null 2>&1; [ "$?" = 124 ] && echo TIMEOUT-OK; '
+            f"e=$(printf %s '{js}' | jq -r .status.expirationTimestamp 2>/dev/null) && [ \"$e\" = {PF_TS} ] && "
+            f'[ "$(date -u -d "$e" +%s 2>/dev/null)" = {PF_EPOCH} ] && echo JQ-DATE-OK; '
+            'echo PREFLIGHT-DONE')
+
+
+def evaluate_preflight(rc, out):
+    """Fail closed: exactly the fixed marker lines, in order, exit 0. Anything else is an InstrumentationError naming no guest data."""
+    if rc != 0:
+        raise O.InstrumentationError(f"controller preflight failed (exit {rc})")
+    lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
+    if tuple(lines) != PF_LINES:
+        missing = [m for m in PF_LINES if m not in lines]
+        raise O.InstrumentationError("controller preflight incomplete or malformed" + (f" (missing: {', '.join(missing)})" if missing and all(m in PF_LINES for m in lines) else ""))
+
+
+def check_controller_preflight(lab, vm, tag):
+    rc, out = vm.run(preflight_cmd(), 90)
+    evaluate_preflight(rc, out)
+    lab.step(f"{tag}: installed controller host prerequisites (bash syntax, ssh-keygen, flock, timeout -k, kubectl --client, jq, date -u -d) pass read-only", True)
+
+
 CRI_ID_RX = re.compile(r"sha256:[0-9a-f]{64}")
 
 
@@ -811,6 +847,7 @@ def execute(lab, a):
         facts.append(installed_facts(lab, vm, tag, dser))
         no_activation(lab, vm, tag)
         check_installed_payload(lab, vm, tag, expected_assets)
+        check_controller_preflight(lab, vm, tag)
         if i == 0:
             rc, _ = vm.run("echo marker-$RANDOM > /var/lib/hoss/marker; cat /var/lib/hoss/marker > /var/lib/hoss/marker.ref; "
                            "/var/lib/hoss/bin/k3s kubectl create configmap hoss-marker --from-literal=a=b && sync", 120)

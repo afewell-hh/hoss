@@ -2351,5 +2351,143 @@ class InstalledPayloadEvidence(unittest.TestCase):
             self.assertNotIn(bad, body)
 
 
+class ControllerPreflight(unittest.TestCase):
+    """Read-only guest preflight of hoss-topology's host prerequisites. Unrun by the implementer (no interpreter permitted in the agent job)."""
+
+    TOOLS = ("bash", "jq", "date", "timeout", "sleep")
+
+    def good(self):
+        return "\n".join(RUN.PF_LINES) + "\n"
+
+    def test_evaluate_requires_exact_ordered_markers_and_exit_zero(self):
+        RUN.evaluate_preflight(0, self.good())
+        RUN.evaluate_preflight(0, self.good().replace("\n", "\r\n"))
+        L = list(RUN.PF_LINES)
+        bad = [(1, self.good()), (0, ""), (0, "\n".join(L[:-1]) + "\n"), (0, "\n".join(L[1:]) + "\n"), (0, "\n".join(L[::-1]) + "\n"),
+               (0, self.good() + "extra\n"), (0, "junk\n" + self.good()), (0, "\n".join(L + L[:1]) + "\n"),
+               (0, self.good().replace("FLOCK-OK", "FLOCK-OK /usr/bin/flock"))]
+        for rc, text in bad:
+            with self.assertRaises(RUN.O.InstrumentationError, msg=repr(text)[:50]):
+                RUN.evaluate_preflight(rc, text)
+
+    def test_command_is_read_only_and_fixed(self):
+        c = RUN.preflight_cmd()
+        self.assertIn("bash -n /opt/bin/hoss-topology", c)
+        self.assertIn("timeout -k", c)
+        self.assertIn("/var/lib/hoss/bin/k3s kubectl version --client", c)
+        self.assertIn(RUN.PF_TS, c); self.assertIn(RUN.PF_EPOCH, c)
+        self.assertEqual(RUN.PF_EPOCH, "1000000000")
+        for bad in ("ssh-keygen -", "mkdir", "touch ", "tee ", "rm ", "sync", "curl", "wget", "hoss-topology add", "hoss-topology remove",
+                    "hoss-topology reconcile", "KUBECONFIG", "get nodes", "k3s.yaml", "bash /opt", "sh /opt"):
+            self.assertNotIn(bad, c)
+        self.assertTrue(all(t.startswith(("/dev/null", "&")) for t in re.findall(r">\s*(\S+)", c)))   # redirects only to /dev/null or fd
+
+    def test_fixed_timestamp_has_the_claimed_epoch(self):
+        import calendar, time
+        self.assertEqual(str(calendar.timegm(time.strptime(RUN.PF_TS, "%Y-%m-%dT%H:%M:%SZ"))), RUN.PF_EPOCH)
+
+    # --- generated probe run against controlled tools --------------------------------------------------------------------------------
+    def env(self, drop=(), k3s_body='echo "Client Version: v1.37.3"', tool_override=None):
+        if not all(shutil.which(t) for t in self.TOOLS):
+            self.skipTest("bash/jq/date/timeout/sleep required")
+        d = tempfile.mkdtemp(prefix="hossjb-pf-")
+        self.addCleanup(shutil.rmtree, d, True)
+        bindir = os.path.join(d, "bin"); os.makedirs(bindir)
+        for t in self.TOOLS:
+            if t not in drop:
+                os.symlink(shutil.which(t), os.path.join(bindir, t))
+        for t in ("ssh-keygen", "flock"):
+            if t not in drop:
+                p = os.path.join(bindir, t)
+                open(p, "w").write("#!/bin/bash\nexit 0\n"); os.chmod(p, 0o755)
+        for n, body in (tool_override or {}).items():
+            p = os.path.join(bindir, n)
+            if os.path.lexists(p): os.unlink(p)
+            open(p, "w").write("#!/bin/bash\n" + body + "\n"); os.chmod(p, 0o755)
+        topo = os.path.join(d, "topo"); open(topo, "w").write("#!/bin/bash\ntouch \"" + os.path.join(d, "EXECUTED") + "\"\nif true; then :; fi\n")
+        k3s = os.path.join(d, "k3s"); open(k3s, "w").write("#!/bin/bash\n" + k3s_body + "\n"); os.chmod(k3s, 0o755)
+        self.dir, self.topo = d, topo
+        return {"PATH": bindir}, k3s
+
+    def run_probe(self, env, k3s, topo=None):
+        cmd = RUN.preflight_cmd(topo=topo or self.topo, k3s=k3s)
+        bash = shutil.which("bash")
+        r = subprocess.run([bash, "-c", cmd], env=env, capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout
+
+    def test_good_tools_pass_and_controller_is_never_executed(self):
+        env, k3s = self.env()
+        rc, out = self.run_probe(env, k3s)
+        RUN.evaluate_preflight(rc, out)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "EXECUTED")))
+
+    def fails(self, env, k3s, topo=None):
+        rc, out = self.run_probe(env, k3s, topo)
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.evaluate_preflight(rc, out)
+
+    def test_missing_tool_fails_closed(self):
+        for t in ("ssh-keygen", "flock", "jq", "timeout", "date"):
+            with self.subTest(t):
+                env, k3s = self.env(drop=(t,))
+                self.fails(env, k3s)
+
+    def test_bad_syntax_controller_fails(self):
+        env, k3s = self.env()
+        open(self.topo, "w").write("if then fi (\n")
+        self.fails(env, k3s)
+
+    def test_missing_controller_or_k3s_fails(self):
+        env, k3s = self.env()
+        self.fails(env, k3s, topo=os.path.join(self.dir, "nope"))
+        self.fails(env, os.path.join(self.dir, "nok3s"))
+
+    def test_kubectl_failure_or_malformed_output_fails(self):
+        for body in ("exit 1", "echo garbage", "exit 0", 'echo "Client Version: v1"; exit 3'):
+            with self.subTest(body):
+                env, k3s = self.env(k3s_body=body)
+                self.fails(env, k3s)
+
+    def test_kubectl_hang_is_bounded_by_timeout(self):
+        env, k3s = self.env(k3s_body="exec sleep 300")
+        import time
+        t0 = time.monotonic()
+        self.fails(env, k3s)
+        self.assertLess(time.monotonic() - t0, 45)
+
+    def test_wrong_epoch_or_jq_output_fails(self):
+        env, k3s = self.env(tool_override={"date": 'echo 1000000001'})
+        self.fails(env, k3s)
+        env, k3s = self.env(tool_override={"jq": 'echo 2001-09-09T01:46:41Z'})
+        self.fails(env, k3s)
+        env, k3s = self.env(tool_override={"jq": 'exit 1'})
+        self.fails(env, k3s)
+
+    def test_timeout_that_does_not_report_124_fails(self):
+        env, k3s = self.env(tool_override={"timeout": 'exit 0'})
+        self.fails(env, k3s)
+
+    def test_wired_on_both_boots_after_payload_check_before_marker_and_not_elsewhere(self):
+        i = RUN_TEXT.index("check_installed_payload(lab, vm, tag, expected_assets)\n        check_controller_preflight(lab, vm, tag)\n        if i == 0:")
+        self.assertLess(RUN_TEXT.index('for i, name in enumerate(("rehearsal-boot1"'), i)           # inside the per-boot loop (both boots)
+        self.assertEqual(RUN_TEXT.count("check_controller_preflight(lab, vm, tag)"), 1)
+        body = RUN_TEXT[RUN_TEXT.index("def check_controller_preflight("):RUN_TEXT.index("CRI_ID_RX =")]
+        for bad in ("open(", "subprocess", "lab.ev"):
+            self.assertNotIn(bad, body)
+
+    def test_check_records_only_a_fixed_step_and_raises_on_failure(self):
+        class VM:
+            def __init__(s, rc, o): s.rc, s.o = rc, o
+            def run(s, cmd, timeout=60): return (s.rc, s.o)
+        lab = RUN.O.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        try:
+            RUN.check_controller_preflight(lab, VM(0, self.good()), "boot1")
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.check_controller_preflight(lab, VM(0, "SECRET-GUEST-TEXT\n"), "boot2")
+            self.assertNotIn("SECRET-GUEST-TEXT", json.dumps(lab.ev, default=str))
+        finally:
+            lab.finish()
+
+
 if __name__ == "__main__":
     unittest.main()
