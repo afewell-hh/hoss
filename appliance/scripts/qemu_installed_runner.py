@@ -817,8 +817,9 @@ def check_manager_timeout_probe(lab, vm, tag):
 AD_LINES = ("ADAPTER-DEFAULT-ABSENT-BEFORE", "ADAPTER-FRESH-DIR", "ADAPTER-RAN", "ADAPTER-PAYLOAD-ONE", "ADAPTER-NO-RESIDUE",
             "ADAPTER-LOCK-FREE", "ADAPTER-UNIT-ABSENT", "ADAPTER-CLEANED", "ADAPTER-DEFAULT-ABSENT", "ADAPTER-DONE")
 AD_RUN = 120          # seconds: hard outer bound on the one adapter run (client default 30 s is NOT overridden)
-# disposable PUBLIC test key: well-formed, has no private counterpart, never logged by the adapter
-AD_SEED_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHossAdapterDisposablePublicTestKeyNoPrivatePart00 hoss-adapter-test"
+# disposable PUBLIC test key: a real, ssh-keygen-parseable ed25519 public key generated for this fixture; no private material was
+# retained, so nothing can authenticate with it. Never logged by the adapter.
+AD_SEED_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGPLzMl6GF7GSW1ixJqOSpo/bqE+Y6/kTfNQyZ293OvI hoss-adapter-test"
 AD_POLLS = 5         # bounded fresh manager reads (1 s apart) for the collected unit to read absent
 _AD_TEMPLATE = (
     "(set +e; D=@RUN@/hoss-adapter-@HEX@; S=$D/state; DS=@DEFSTATE@; TOPO=@TOPO@; "

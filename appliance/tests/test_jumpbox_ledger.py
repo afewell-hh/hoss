@@ -4293,7 +4293,8 @@ class MgrAdapter(unittest.TestCase):
         self.assertEqual([x for x in os.listdir(self.state) if x.startswith(".mgr-settled")], [])
 
     # --- staged public seed validation inside the fixed workload (real topo_seed_scan; no consumption, no onboarding) ---------------------
-    SKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHossAdapterDisposablePublicTestKeyNoPrivatePart00 hoss-adapter-test"
+    SKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGPLzMl6GF7GSW1ixJqOSpo/bqE+Y6/kTfNQyZ293OvI hoss-adapter-test"
+    SKEY2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFlFklQpXTPR4oxorRDZ3CIPrO+af545dLgC5tJGpu0X hoss-second-test"   # distinct valid second entry
 
     def stage(self, name="adaptertest", content=None, mode=0o600):
         os.makedirs(self.state, mode=0o700, exist_ok=True)
@@ -4352,7 +4353,7 @@ class MgrAdapter(unittest.TestCase):
         mk("bad-name", lambda: self.stage(name="Bad_Name", content=self.SKEY + "\n"))
         mk("reserved-name", lambda: self.stage(name="root", content=self.SKEY + "\n"))
         def two():
-            self.stage(content=self.SKEY + "\n"); self.stage(name="second", content=self.SKEY.replace("Part00", "Part01") + "\n")
+            self.stage(content=self.SKEY + "\n"); self.stage(name="second", content=self.SKEY2 + "\n")
         mk("two-entries", two)
         def extra():
             d = self.stage(content=self.SKEY + "\n"); open(os.path.join(d, "extra"), "w").write("x")

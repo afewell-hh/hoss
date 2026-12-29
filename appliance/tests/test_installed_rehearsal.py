@@ -2892,9 +2892,16 @@ class ManagerAdapterRehearsal(unittest.TestCase):
                      "systemctl show --no-pager -p Id -p LoadState -p ActiveState", "timeout -k 5 120"):
             self.assertIn(need, c)
         for bad in ("mkdir -p", "HOSS_TOPO_MGR_TIMEOUT", "HOSS_TOPO_LOCK_WAIT", "kill", "systemctl stop", "systemctl reset-failed", "systemd-run",
-                    "reconcile", "topo_reconcile", "topo_add", "topo_remove", "topo_rotate", "ssh", "curl", "reboot", "poweroff", "rm -rf /"):
+                    "reconcile", "topo_reconcile", "topo_add", "topo_remove", "topo_rotate", "curl", "reboot", "poweroff", "rm -rf /"):
             self.assertNotIn(bad, c)
-        self.assertEqual(c.count("rm -rf "), 1)                      # only the owned scratch directory
+        # "ssh" is checked on the ORIGINAL command except for the single expected literal quoted staging fragment: the staged public
+        # key's own text ("ssh-ed25519 ...") legitimately contains it. Exactly one such fragment must exist; nothing else is excluded.
+        frag = "printf '%s\\n' '" + RUN.AD_SEED_KEY + "' > $SK"
+        self.assertEqual(c.count(frag), 1)
+        self.assertNotIn("ssh", c.replace(frag, "", 1))
+        for inj in (" ssh host id", "; ssh x", "/usr/bin/ssh x", "ssh-keygen -lf $SK"):      # added invocations are still rejected
+            self.assertIn("ssh", (c + "\n" + inj).replace(frag, "", 1))
+        self.assertEqual(c.count("rm -rf "), 1)                     # only the owned scratch directory
         self.assertEqual(c.count("topo_locked"), 1)
         # ordering inside the script: default-absent, fresh dir, the one run, payload, residue, lock, unit read, cleanup, default-absent
         marks = [c.index(m) for m in ("echo ADAPTER-DEFAULT-ABSENT-BEFORE", "echo ADAPTER-FRESH-DIR", "echo ADAPTER-RAN", "echo ADAPTER-PAYLOAD-ONE",
