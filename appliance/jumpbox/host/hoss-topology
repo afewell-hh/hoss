@@ -2027,6 +2027,36 @@ topo_locked() {   # cmd args...
   )
 }
 
+# DORMANT ownership primitive (#83 §6.1; not referenced by any entry point below). Runs ONLY as `topo_locked topo_owned_op WORKER VERIFY`,
+# so the one real bounded lock, its validation and the shared post-lock budget are reused and never nested. WORKER and VERIFY are names of
+# shell functions already defined in this shell (no commands, no environment-supplied callbacks, no CLI exposure).
+# Invariant: the lock alone is NOT trusted (worker/helper get fd 9 closed, and the owner can die). A durable barrier file is written and
+# flushed BEFORE the worker starts and removed ONLY after VERIFY gives positive proof (rc 0, budget untripped) that nothing is left
+# draining. Every admission checks the barrier under the lock first: if it exists, VERIFY must prove empty before anything new runs.
+# Missing proof / interrupted owner / failed flush => barrier stays => refusal (rc 75). Worker status is returned unchanged once proven;
+# the primitive never touches intent, journal or ledger state.
+topo_owned_op() {   # worker_fn verify_fn
+  [ $# -eq 2 ] || { tlog "owned op: usage error"; return 64; }
+  local w=$1 v=$2 b="$TOPO_STATE/.drain-pending" wrc vrc
+  [[ $w =~ ^[A-Za-z_][A-Za-z0-9_]*$ && $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ "$(type -t "$w")" = function ] && [ "$(type -t "$v")" = function ] \
+    || { tlog "owned op: callbacks must be defined shell functions"; return 64; }
+  [ -n "${G_DIR:-}" ] && { : >&9; } 2>/dev/null || { tlog "owned op: must run inside topo_locked (lock not held); refusing"; return 75; }
+  [ ! -L "$b" ] && [ ! -L "$b.new" ] || { tlog "owned op: barrier path is a symlink; refusing"; return 75; }
+  local proven=0
+  topo_drain_proof() { ! [ -e "$G_DIR/.tripped" ] && ! [ -e "$G_DIR/.bad" ] && "$v" 9>&-; }
+  if [ -e "$b" ]; then
+    topo_drain_proof || { tlog "owned op: a previous drain is not proven empty; refusing admission (barrier retained)"; return 75; }
+    rm -f "$b" && sync || { tlog "owned op: cannot clear the barrier; refusing"; return 75; }
+  fi
+  { printf 'pending\n' > "$b.new" && sync && mv -f "$b.new" "$b" && sync; } 2>/dev/null \
+    || { rm -f "$b.new" "$b"; tlog "owned op: cannot persist the drain barrier; refusing to start"; return 75; }
+  ( "$w" ) 9>&-; wrc=$?
+  topo_drain_proof; vrc=$?
+  if [ "$vrc" -ne 0 ]; then tlog "owned op: no positive teardown proof; barrier retained, later admissions refused until proven empty"; return 75; fi
+  rm -f "$b" && sync || { tlog "owned op: proven empty but barrier not cleared; refusing further admission"; return 75; }
+  return "$wrc"
+}
+
 if [ "${HOSS_TOPO_SOURCE_ONLY:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 case "${1:-}" in
   add) shift

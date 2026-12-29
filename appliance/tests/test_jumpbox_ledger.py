@@ -3947,5 +3947,152 @@ class PostLockDeadline(unittest.TestCase):
         self.assertEqual(self.calls(), 0)
 
 
+class OwnedDrain(unittest.TestCase):
+    """§6.1 dormant ownership primitive `topo_owned_op` under the REAL bounded lock (real flock contention between separate processes).
+    Only the worker/verify callbacks are controlled fixtures (marker files); no manager, cluster, PID tracking. Written unrun by the agent."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-own-")
+        self.procs = []
+        self.addCleanup(self.cleanup)
+        self.f = os.path.join(self.t, "f")
+        self.state = os.path.join(self.t, "state")
+        os.makedirs(self.f)
+
+    def cleanup(self):
+        for p in self.procs:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            p.wait()
+        shutil.rmtree(self.t, True)
+
+    def script(self, tag, rc=0):
+        """Callbacks: worker records start + fd-9 state, waits for $f/hold-<tag> to vanish, returns rc. verify records fd-9 state, waits
+        for $f/vhold-<tag> to vanish, then proves empty only if $f/empty exists."""
+        f = self.f
+        return (
+            'w() { echo started > "%(f)s/w-%(tag)s"; { : >&9; } 2>/dev/null && echo open > "%(f)s/wfd-%(tag)s" || echo closed > "%(f)s/wfd-%(tag)s";\n'
+            '  for i in $(seq 1 200); do [ -e "%(f)s/hold-%(tag)s" ] || break; sleep 0.1; done; echo done > "%(f)s/wdone-%(tag)s"; return %(rc)d; }\n'
+            'v() { { : >&9; } 2>/dev/null && echo open > "%(f)s/vfd-%(tag)s" || echo closed > "%(f)s/vfd-%(tag)s";\n'
+            '  for i in $(seq 1 200); do [ -e "%(f)s/vhold-%(tag)s" ] || break; sleep 0.1; done; [ -e "%(f)s/empty" ]; }\n'
+        ) % {"f": f, "tag": tag, "rc": rc}
+
+    def env(self):
+        return dict(os.environ, HOSS_TOPO_STATE=self.state, HOSS_JUMPBOX_ASSETS=HOST, HOSS_TOPO_SOURCE_ONLY="1", TMPDIR=self.t)
+
+    def body(self, tag, rc=0, wait=0, callbacks="w v"):
+        return ('source "%s"\nLOCK_WAIT=%d\n' % (TOPO, wait) + self.script(tag, rc)
+                + 'topo_locked topo_owned_op %s; echo "rc=$?"\n' % callbacks)
+
+    def start(self, tag, **kw):
+        p = subprocess.Popen(["bash", "-c", self.body(tag, **kw)], env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, start_new_session=True)
+        self.procs.append(p)
+        return p
+
+    def run_one(self, tag, **kw):
+        return subprocess.run(["bash", "-c", self.body(tag, **kw)], env=self.env(), capture_output=True, text=True, timeout=60)
+
+    def exists(self, n):
+        return os.path.exists(os.path.join(self.f, n))
+
+    def wait_for(self, n, to=20):
+        end = time.time() + to
+        while time.time() < end:
+            if self.exists(n):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def barrier(self):
+        return os.path.exists(os.path.join(self.state, ".drain-pending"))
+
+    def test_second_admission_refused_during_drain_after_worker_exit_then_clean_release(self):
+        os.makedirs(self.state, exist_ok=True)
+        intent = os.path.join(self.state, "intent-marker")
+        open(intent, "w").write("keep\n")
+        open(os.path.join(self.f, "vhold-A"), "w").close()      # verification of A is still draining after its worker exited
+        a = self.start("A", rc=3)
+        self.assertTrue(self.wait_for("wdone-A"))
+        self.assertTrue(self.wait_for("vfd-A"))                 # owner is in the verify phase: worker already exited
+        self.assertEqual(open(os.path.join(self.f, "wfd-A")).read().strip(), "closed")
+        self.assertEqual(open(os.path.join(self.f, "vfd-A")).read().strip(), "closed")
+        self.assertTrue(self.barrier())
+        r = self.run_one("B")                                    # real lock contention, no waiting
+        self.assertIn("rc=1", r.stdout, r.stdout + r.stderr)
+        self.assertIn("could not acquire", r.stderr)
+        self.assertFalse(self.exists("w-B"), "second admission ran while the first was still draining")
+        open(os.path.join(self.f, "empty"), "w").close()
+        os.unlink(os.path.join(self.f, "vhold-A"))
+        out, err = a.communicate(timeout=30)
+        self.assertIn("rc=3", out, out + err)                    # worker status preserved after positive proof
+        self.assertFalse(self.barrier())
+        r = self.run_one("C", rc=0)
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertTrue(self.exists("w-C"))
+        self.assertEqual(open(intent).read(), "keep\n")
+
+    def test_missing_proof_keeps_barrier_and_refuses_later_admission(self):
+        a = self.run_one("A")                                    # verify fails: no `empty` marker
+        self.assertIn("rc=75", a.stdout, a.stdout + a.stderr)
+        self.assertTrue(self.barrier())
+        b = self.run_one("B")                                    # lock is free, barrier still refuses; worker never starts
+        self.assertIn("rc=75", b.stdout, b.stdout + b.stderr)
+        self.assertFalse(self.exists("w-B"))
+        self.assertTrue(self.barrier())
+        open(os.path.join(self.f, "empty"), "w").close()
+        c = self.run_one("C")                                    # proof arrives: barrier cleared under lock, then C runs and is proven
+        self.assertIn("rc=0", c.stdout, c.stdout + c.stderr)
+        self.assertTrue(self.exists("w-C"))
+        self.assertFalse(self.barrier())
+
+    def test_interrupted_owner_with_live_worker_is_still_exclusive_via_barrier(self):
+        open(os.path.join(self.f, "hold-A"), "w").close()
+        a = self.start("A")
+        self.assertTrue(self.wait_for("w-A"))
+        os.killpg(a.pid, signal.SIGKILL)                         # owner dies; its lock goes with it (worker has no fd 9)
+        a.wait()
+        self.assertTrue(self.barrier())
+        r = self.run_one("B")                                    # lock acquirable, but admission is refused
+        self.assertNotIn("could not acquire", r.stderr)
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        self.assertFalse(self.exists("w-B"))
+        open(os.path.join(self.f, "empty"), "w").close()
+        r = self.run_one("C")
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertFalse(self.barrier())
+
+    def test_failed_worker_with_proof_keeps_status_and_releases(self):
+        open(os.path.join(self.f, "empty"), "w").close()
+        r = self.run_one("A", rc=7)
+        self.assertIn("rc=7", r.stdout, r.stdout + r.stderr)
+        self.assertFalse(self.barrier())
+
+    def test_callbacks_must_be_defined_functions_and_run_under_the_lock(self):
+        for cbs in ("id v", "w id", "w nosuchfn", "'w;id' v", "w"):
+            r = self.run_one("X", callbacks=cbs)
+            self.assertNotIn("rc=0", r.stdout, cbs)
+            self.assertFalse(self.exists("w-X"), cbs)
+        # called directly, without topo_locked: no lock held, no budget => refused, worker never runs
+        r = subprocess.run(["bash", "-c", 'source "%s"\nmkdir -p "$HOSS_TOPO_STATE"\n%s topo_owned_op w v; echo "rc=$?"\n' % (TOPO, self.script("Y"))],
+                           env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        self.assertFalse(self.exists("w-Y"))
+
+    def test_symlinked_barrier_refused(self):
+        os.makedirs(self.state, exist_ok=True)
+        os.symlink(os.path.join(self.t, "elsewhere"), os.path.join(self.state, ".drain-pending"))
+        r = self.run_one("A")
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        self.assertFalse(self.exists("w-A"))
+
+    def test_not_wired_into_any_entry_point(self):
+        s = open(TOPO).read()
+        tail = s[s.index('case "${1:-}" in'):]
+        self.assertNotIn("topo_owned_op", tail)
+
+
 if __name__ == "__main__":
     unittest.main()
