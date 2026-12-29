@@ -300,7 +300,7 @@ case "$verb" in
     case "$kind" in
       pod) [ -e "$S/stuck_pods" ] && [ "$ns" = hoss-backend ] && exit 0; rm -f "$S/pods/$ns"/*
            # fake Deployment controller: while spec.replicas > 0 a deleted front pod is immediately replaced by a Pending one
-           if [ "$ns" = hoss-front ] && [ -e "$S/deploy_replicas" ] && [ "$(cat "$S/deploy_replicas")" -gt 0 ]; then
+           if [ "$ns" = hoss-front ] && [ ! -e "$S/no_recreate" ] && [ -e "$S/deploy_replicas" ] && [ "$(cat "$S/deploy_replicas")" -gt 0 ]; then
              mkdir -p "$S/pods/hoss-front"; touch "$S/pods/hoss-front/hoss-front-pending"; fi ;;
       secret) if [ -n "$sel" ]; then rm -f "$S/secrets/$ns"/*; else rm -f "$S/secrets/$ns/$name"; fi;;
       *) echo "$kind $name" >> "$S/deleted_other";;
@@ -876,6 +876,81 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.routes(), ["front-bundle"])
         self.assertEqual(open(os.path.join(self.fake, "deploy_replicas")).read().strip(), "1")
         self.assertIn("hjb-alice-20001", open(os.path.join(self.fake, "deleted_other")).read())
+
+    # --- failed scale-down while a RUNNING front (cached routes, independent of the deleted bundle) exists -----------------------------
+    def live_front(self):
+        d = os.path.join(self.fake, "pods", "hoss-front")
+        os.makedirs(d, exist_ok=True)
+        open(os.path.join(d, "hoss-front-live"), "w").close()
+
+    def front_pods(self):
+        return self.pods("hoss-front")
+
+    def calls(self):
+        return open(os.path.join(self.fake, "calls")).read().splitlines()
+
+    def test_failed_scale_terminates_live_front_non_force_but_stays_incomplete(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        self.deploy(1); self.live_front()
+        open(os.path.join(self.fake, "fail_scale"), "w").close()
+        open(os.path.join(self.fake, "no_recreate"), "w").close()      # front pod disappears and is not recreated
+        before = len(self.calls())
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)                             # pods gone does NOT make the failed scale a success
+        self.assertIn("INCOMPLETE", r.stderr)
+        self.assertEqual(self.front_pods(), [])                          # live front terminated defensively
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])   # front-before-backend: backends untouched
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "deleted_other")))
+        self.assertEqual(self.scales(), [])                              # no restoration
+        calls = self.calls()[before:]
+        self.assertTrue(any(c.startswith("delete pod -n hoss-front -l app=hoss-front") for c in calls))
+        self.assertFalse([c for c in calls if "--force" in c or "--grace-period" in c])
+        self.assertFalse([c for c in calls if c.startswith("delete pod -n hoss-backend")])
+        self.assertTrue(os.path.exists(os.path.join(self.state, "front", "replicas")))   # restoration intent preserved
+        os.unlink(os.path.join(self.fake, "fail_scale")); os.unlink(os.path.join(self.fake, "no_recreate"))
+        r = self.run_topo("topo_apply_all\n")                            # verified recovery
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.pods(), ["hjb-bob-20002"])
+        self.assertEqual(self.routes(), ["front-bundle"])
+        self.assertEqual(open(os.path.join(self.fake, "deploy_replicas")).read().strip(), "1")
+
+    def test_failed_scale_with_controller_recreation_is_not_verified_and_refuses(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        self.deploy(1); self.live_front()
+        open(os.path.join(self.fake, "fail_scale"), "w").close()         # controller keeps recreating the front pod
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not verified gone", r.stderr)
+        self.assertEqual(self.front_pods(), ["hoss-front-pending"])      # replacement exists: never reported as terminated
+        self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])
+        self.assertEqual(self.routes(), [])
+        self.assertNotEqual(self.run_topo("topo_apply_all\n").returncode, 0)   # still refused while scale keeps failing
+        self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])
+        self.assertEqual(self.routes(), [])
+        os.unlink(os.path.join(self.fake, "fail_scale"))
+        r = self.run_topo("topo_apply_all\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.pods(), ["hjb-bob-20002"])
+        self.assertEqual(self.routes(), ["front-bundle"])
+
+    def test_failed_scale_and_failed_front_pod_deletion_refuses(self):
+        self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
+        self.deploy(1); self.live_front()
+        open(os.path.join(self.fake, "fail_scale"), "w").close()
+        open(os.path.join(self.fake, "fail_delete_pod"), "w").close()
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot delete front pods after failed scale", r.stderr)
+        self.assertEqual(self.front_pods(), ["hoss-front-live"])
+        self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])
+        self.assertEqual(self.routes(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "deleted_other")))
+        for f in ("fail_scale", "fail_delete_pod"):
+            os.unlink(os.path.join(self.fake, f))
+        r = self.run_topo("topo_apply_all\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.pods(), ["hjb-bob-20002"])
 
     def test_replicas_state_unread_and_api_error_fail_closed(self):
         self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)

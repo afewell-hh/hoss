@@ -88,9 +88,27 @@ topo_front_scale_zero() {
     mkdir -p "$FRONT_DIR" && { printf '%s\n' "$cur" > "$FRONT_DIR/replicas.new" && sync && mv -f "$FRONT_DIR/replicas.new" "$FRONT_DIR/replicas" && sync; } \
       || { tlog "cannot persist intended front replicas"; return 1; }
   fi
-  kc scale deployment hoss-front -n "$NSF" --replicas=0 >/dev/null || { tlog "cannot scale the front to zero"; return 1; }
-  cur=$(kc get deployment hoss-front -n "$NSF" -o 'jsonpath={.spec.replicas}') || { tlog "cannot verify front scale-down"; return 1; }
-  [ "${cur:-0}" = 0 ] || { tlog "front Deployment still wants replicas"; return 1; }
+  kc scale deployment hoss-front -n "$NSF" --replicas=0 >/dev/null || { tlog "cannot scale the front to zero"; topo_front_terminate_defensive; return 1; }
+  cur=$(kc get deployment hoss-front -n "$NSF" -o 'jsonpath={.spec.replicas}') || { tlog "cannot verify front scale-down"; topo_front_terminate_defensive; return 1; }
+  [ "${cur:-0}" = 0 ] || { tlog "front Deployment still wants replicas"; topo_front_terminate_defensive; return 1; }
+}
+
+# Defensive only: the route bundle is already gone but the controller could not be stopped, and a RUNNING front keeps its cached routes
+# (losing the Secret does not terminate it). Try ONE bounded, non-force termination of the front pods and verify (same selector and the
+# same WAIT bound as everywhere else). The result NEVER turns the failed scale into success: the caller always returns failure, so
+# the withdrawal stays incomplete, pending intent stays, and nothing is published, restored or reported revoked. If the Deployment
+# controller recreates a pod, the verification does not pass and that is logged; recovery is a later teardown whose scale succeeds.
+topo_front_terminate_defensive() {
+  tlog "scale failed: attempting bounded non-force termination of live front pods (withdrawal remains INCOMPLETE)"
+  if ! kc delete pod -n "$NSF" -l app=hoss-front --ignore-not-found >/dev/null; then
+    tlog "cannot delete front pods after failed scale; a running front may still hold cached routes"; return 1
+  fi
+  if wait_gone "$NSF" app=hoss-front; then
+    tlog "front pods verified gone, but the Deployment was not scaled down: withdrawal still incomplete"
+  else
+    tlog "front pods not verified gone (deletion pending or controller recreated them): withdrawal incomplete"
+  fi
+  return 1
 }
 
 # After a verified publication: give the front back its intended replicas (if it had any). Never done before publication.
