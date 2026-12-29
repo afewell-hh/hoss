@@ -4292,6 +4292,102 @@ class MgrAdapter(unittest.TestCase):
         self.assertFalse(self.barrier())
         self.assertEqual([x for x in os.listdir(self.state) if x.startswith(".mgr-settled")], [])
 
+    # --- staged public seed validation inside the fixed workload (real topo_seed_scan; no consumption, no onboarding) ---------------------
+    SKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHossAdapterDisposablePublicTestKeyNoPrivatePart00 hoss-adapter-test"
+
+    def stage(self, name="adaptertest", content=None, mode=0o600):
+        os.makedirs(self.state, mode=0o700, exist_ok=True)
+        d = self.p("seed", name)
+        os.makedirs(d, mode=0o700)
+        if content is not None:
+            with open(os.path.join(d, "authorized_keys"), "w") as fh:
+                fh.write(content)
+            os.chmod(os.path.join(d, "authorized_keys"), mode)
+        return d
+
+    def tree(self):
+        out = []
+        for root, dirs, files in os.walk(self.p("seed")):
+            out += [os.path.relpath(os.path.join(root, x), self.p("seed")) for x in dirs + files]
+        return sorted(out)
+
+    def snapshot(self):
+        return {r: open(self.p("seed", r), "rb").read() for r in self.tree() if os.path.isfile(self.p("seed", r))}
+
+    def assert_refused_clean(self, before):
+        r = self.go()
+        self.assertRegex(r.stdout, r"rc=[1-9]", r.stdout + r.stderr)   # refused payload => the operation never reports success
+        self.assertEqual(self.payload(), [], "success logged despite a refused seed")
+        self.assertEqual(self.snapshot(), before, "refused input was modified or consumed")
+        self.assertEqual([x for x in os.listdir(self.state) if x.startswith(".tmp")], [], "scan scratch left behind")
+        self.assertNotIn(self.SKEY.split()[1], r.stdout + r.stderr, "key material logged")
+
+    def test_seed_absent_is_unchanged_control(self):
+        r = self.go()
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(len(self.payload()), 1)
+        self.assertFalse(os.path.exists(self.p("seed")))
+
+    def test_one_valid_seed_runs_once_unchanged_without_consumption_or_residue(self):
+        self.stage(content=self.SKEY + "\n")
+        before = self.snapshot()
+        r = self.go()
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(len(self.payload()), 1)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.tree(), ["adaptertest", "adaptertest/authorized_keys"])
+        self.assertEqual(sorted(os.listdir(self.state)), [".lock", ".mgr-payload-log", "seed"])      # nothing consumed, issued or left over
+        self.assertNotIn(self.SKEY.split()[1], r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(self.p("seed.consumed")))
+        self.assertFalse(os.path.exists(self.p("ident")))
+
+    def test_malformed_empty_symlink_and_ambiguous_seeds_refuse_without_success_log(self):
+        cases = {}
+        def mk(label, fn):
+            cases[label] = fn
+        mk("bad-key", lambda: self.stage(content='command="x" ' + self.SKEY + "\n"))
+        mk("empty-file", lambda: self.stage(content=""))
+        mk("garbage", lambda: self.stage(content="not a key\n"))
+        mk("empty-dir", lambda: self.stage())
+        mk("bad-name", lambda: self.stage(name="Bad_Name", content=self.SKEY + "\n"))
+        mk("reserved-name", lambda: self.stage(name="root", content=self.SKEY + "\n"))
+        def two():
+            self.stage(content=self.SKEY + "\n"); self.stage(name="second", content=self.SKEY.replace("Part00", "Part01") + "\n")
+        mk("two-entries", two)
+        def extra():
+            d = self.stage(content=self.SKEY + "\n"); open(os.path.join(d, "extra"), "w").write("x")
+        mk("extra-file", extra)
+        def linkfile():
+            d = self.stage(); real = os.path.join(self.t, "real"); open(real, "w").write(self.SKEY + "\n")
+            os.symlink(real, os.path.join(d, "authorized_keys"))
+        mk("symlinked-keyfile", linkfile)
+        def linkdir():
+            os.makedirs(self.state, mode=0o700, exist_ok=True); tgt = os.path.join(self.t, "elsewhere"); os.makedirs(tgt)
+            os.symlink(tgt, self.p("seed", ))
+        mk("symlinked-seed-dir", linkdir)
+        def nonempty_junk():
+            os.makedirs(self.state, mode=0o700, exist_ok=True); os.makedirs(self.p("seed")); open(self.p("seed", "stray"), "w").write("x")
+        mk("stray-file", nonempty_junk)
+        for label, fn in cases.items():
+            with self.subTest(label):
+                shutil.rmtree(self.state, ignore_errors=True)
+                shutil.rmtree(os.path.join(self.t, "elsewhere"), ignore_errors=True)
+                fn()
+                before = self.snapshot() if os.path.isdir(self.p("seed")) and not os.path.islink(self.p("seed")) else {}
+                self.assert_refused_clean(before)
+
+    def test_seed_directory_present_but_empty_refuses(self):
+        os.makedirs(self.p("seed"), mode=0o700)
+        self.assert_refused_clean({})
+
+    def test_interrupted_entry_with_marker_is_not_accepted_by_the_payload(self):
+        # an interrupted retirement (empty entry + consumption marker) is tolerated by the scan itself, but the fixed payload requires none
+        d = self.stage(content=self.SKEY + "\n")
+        os.unlink(os.path.join(d, "authorized_keys"))
+        os.makedirs(self.p("seed.consumed"))
+        open(self.p("seed.consumed", "adaptertest"), "w").write("x\n")
+        self.assert_refused_clean({})
+
     def test_interrupted_owner_and_delayed_submission_stay_closed_until_settled_then_inert(self):
         old = self.delayed_owner_loss()
         for _ in range(2):                                   # unit absent, delayed request outstanding: absence is NOT proof

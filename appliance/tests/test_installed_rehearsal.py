@@ -2983,6 +2983,10 @@ class ManagerAdapterRehearsal(unittest.TestCase):
             f'  [ -e {F}/twice ] && printf "%s\\n" {self.PAYLOAD} >> "$TOPO_STATE/.mgr-payload-log"\n'
             f'  [ -e {F}/badid ] && printf "%s\\n" NOT-AN-ID > "$TOPO_STATE/.mgr-payload-log"\n'
             f'  [ -e {F}/residue ] && : > "$TOPO_STATE/$(cat {F}/residue)"\n'
+            f'  [ -e {F}/seedmod ] && printf "x\\n" >> "$TOPO_STATE/seed/adaptertest/authorized_keys"\n'
+            f'  [ -e {F}/seedrm ] && rm -rf "$TOPO_STATE/seed/adaptertest"\n'
+            f'  [ -e {F}/seedextra ] && mkdir "$TOPO_STATE/seed/other"\n'
+            f'  [ -e {F}/seedlink ] && rm "$TOPO_STATE/seed/adaptertest/authorized_keys" && ln -s /dev/null "$TOPO_STATE/seed/adaptertest/authorized_keys"\n'
             f'  [ -e {F}/partial ] && echo partial-output\n'
             '  return 0\n}\n')
         sc = os.path.join(self.bin, "systemctl")
@@ -3110,6 +3114,44 @@ class ManagerAdapterRehearsal(unittest.TestCase):
         os.symlink(self.t, self.scratch())                                                          # a pre-planted symlink is also a collision
         self.refused("symlink collision", 1)
         self.assertTrue(os.path.islink(self.scratch()))
+
+    def test_exact_seed_staged_only_in_scratch_and_accounted(self):
+        c = RUN.adapter_rehearsal_cmd(self.HEX)
+        self.assertEqual(c.count(RUN.AD_SEED_KEY), 1)
+        self.assertLess(c.index("mkdir -m 0700 $S $S/seed"), c.index("echo ADAPTER-FRESH-DIR"))
+        self.assertLess(c.index("echo ADAPTER-FRESH-DIR"), c.index("topo_locked topo_mgr_op"))
+        self.assertLess(c.index("absent $DS || exit 1; echo ADAPTER-DEFAULT-ABSENT-BEFORE"), c.index("mkdir -m 0700 $S"))
+        self.assertIn(r".lock\n.mgr-payload-log\nseed", c)
+        self.assertEqual(RUN.AD_SEED_KEY.split()[0], "ssh-ed25519")
+        self.assertNotIn("PRIVATE", RUN.AD_SEED_KEY)
+
+    def test_seed_is_staged_before_the_run_and_left_byte_identical(self):
+        self.need_tools()
+        seen = os.path.join(self.fake, "seed.seen")
+        # the adapter (fake) records what it found: the staged tree must already exist when it starts
+        with open(self.topo, "a") as fh:
+            fh.write(f'topo_mgr_op_orig=$(declare -f topo_mgr_op)\ntopo_mgr_op() {{ cat "$TOPO_STATE/seed/adaptertest/authorized_keys" > {seen} || return 1; '
+                     f'find "$TOPO_STATE/seed" | LC_ALL=C sort >> {seen}; printf "%s\\n" {self.PAYLOAD} >> "$TOPO_STATE/.mgr-payload-log"; }}\n')
+        rc, out = self.run_gen()
+        self.assertEqual(rc, 0, out)
+        RUN.evaluate_adapter_rehearsal(rc, out)
+        got = open(seen).read().splitlines()
+        self.assertEqual(got[0], RUN.AD_SEED_KEY)
+        self.assertTrue(got[1].endswith("/state/seed"))
+        self.assertFalse(os.path.exists(self.scratch()))
+        self.assertFalse(os.path.exists(self.defstate))
+
+    def test_seed_modified_consumed_extended_or_replaced_refuses_at_the_residue_stage(self):
+        self.need_tools()
+        for flag in ("seedmod", "seedrm", "seedextra", "seedlink"):
+            with self.subTest(flag):
+                if os.path.exists(self.scratch()):
+                    shutil.rmtree(self.scratch())
+                self.flag(flag)
+                self.refused(flag, 4)                   # payload accepted, refusal exactly where the extra seed tree is accounted
+                self.assertTrue(os.path.isdir(self.scratch()))
+                self.assertFalse(os.path.exists(os.path.join(self.fake, "sc.calls")))
+                os.unlink(os.path.join(self.fake, flag))
 
     def test_default_state_present_refuses_before_anything_runs(self):
         self.need_tools()

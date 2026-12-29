@@ -817,14 +817,21 @@ def check_manager_timeout_probe(lab, vm, tag):
 AD_LINES = ("ADAPTER-DEFAULT-ABSENT-BEFORE", "ADAPTER-FRESH-DIR", "ADAPTER-RAN", "ADAPTER-PAYLOAD-ONE", "ADAPTER-NO-RESIDUE",
             "ADAPTER-LOCK-FREE", "ADAPTER-UNIT-ABSENT", "ADAPTER-CLEANED", "ADAPTER-DEFAULT-ABSENT", "ADAPTER-DONE")
 AD_RUN = 120          # seconds: hard outer bound on the one adapter run (client default 30 s is NOT overridden)
-AD_POLLS = 5          # bounded fresh manager reads (1 s apart) for the collected unit to read absent
+# disposable PUBLIC test key: well-formed, has no private counterpart, never logged by the adapter
+AD_SEED_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHossAdapterDisposablePublicTestKeyNoPrivatePart00 hoss-adapter-test"
+AD_POLLS = 5         # bounded fresh manager reads (1 s apart) for the collected unit to read absent
 _AD_TEMPLATE = (
     "(set +e; D=@RUN@/hoss-adapter-@HEX@; S=$D/state; DS=@DEFSTATE@; TOPO=@TOPO@; "
     "absent() { [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; }; "
     # 1. the default topology state must not exist before; nothing below ever creates or touches it
     "absent $DS || exit 1; echo ADAPTER-DEFAULT-ABSENT-BEFORE; "
     # 2. fresh exclusive root-only directory: plain mkdir (no -p) fails on ANY collision; owner and mode verified
-    "mkdir -m 0700 $D || exit 1; [ \"$(stat -c '%u %a' $D)\" = \"$(id -u) 700\" ] || exit 1; echo ADAPTER-FRESH-DIR; "
+    "mkdir -m 0700 $D || exit 1; [ \"$(stat -c '%u %a' $D)\" = \"$(id -u) 700\" ] || exit 1; "
+    # 2b. stage ONE disposable PUBLIC test key (no private counterpart exists) as the only seed entry, only inside this exclusive scratch;
+    #     its digest is recorded so the same input can be proven unchanged. Never staged in the default state.
+    "SK=$S/seed/adaptertest/authorized_keys; mkdir -m 0700 $S $S/seed $S/seed/adaptertest || exit 1; "
+    "printf '%s\\n' '@SEEDKEY@' > $SK && chmod 0600 $SK || exit 1; K0=$(sha256sum < $SK | cut -c1-64); "
+    "[[ $K0 =~ ^[0-9a-f]{64}$ ]] || exit 1; echo ADAPTER-FRESH-DIR; "
     # 3. the one run: clean environment (no HOSS_TOPO_MGR_TIMEOUT/LOCK_WAIT override => defaults), source-only, no command dispatch,
     #    only topo_locked topo_mgr_op; all output kept inside $D. No retry. Outer timeout is bounded; nothing is ever stopped by name.
     "timeout -k 5 @RUNLIM@ env -i PATH=\"$PATH\" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S "
@@ -833,8 +840,12 @@ _AD_TEMPLATE = (
     # 4. exactly one payload line holding one valid 24-hex id (file is 25 bytes: id + LF)
     "P=$S/.mgr-payload-log; [ -f $P ] && [ ! -L $P ] && [ \"$(stat -c %s $P)\" = 25 ] && id=$(cat $P) && "
     "[[ $id =~ ^[0-9a-f]{24}$ ]] || exit 1; echo ADAPTER-PAYLOAD-ONE; "
-    # 5. state holds ONLY the lock and the payload log: no barrier, operation record, settlement marker or temp file
-    "[ \"$(LC_ALL=C ls -A $S)\" = \"$(printf '.lock\\n.mgr-payload-log')\" ] || exit 1; echo ADAPTER-NO-RESIDUE; "
+    # 5. state holds ONLY the lock, the payload log and the one staged seed tree: no barrier, operation record, settlement marker or temp
+    #    file; the seed tree is exactly the staged entry and its key file is byte-identical (not consumed, rewritten or added to)
+    "[ \"$(LC_ALL=C ls -A $S)\" = \"$(printf '.lock\\n.mgr-payload-log\\nseed')\" ] || exit 1; "
+    "[ \"$(cd $S/seed && find . | LC_ALL=C sort)\" = \"$(printf '.\\n./adaptertest\\n./adaptertest/authorized_keys')\" ] || exit 1; "
+    "[ -f $SK ] && [ ! -L $SK ] && [ \"$(stat -c '%u %a' $SK)\" = \"$(id -u) 600\" ] && [ \"$(sha256sum < $SK | cut -c1-64)\" = \"$K0\" ] || exit 1; "
+    "echo ADAPTER-NO-RESIDUE; "
     "( flock -n 9 ) 9>>$S/.lock || exit 1; echo ADAPTER-LOCK-FREE; "
     # 6. fresh successful manager reads (each bounded) of exactly this unit: Id matches, not-found/inactive. A failed read is never proof.
     "U=hoss-topo-op-$id.service; want=$(printf 'ActiveState=inactive\\nId=%s\\nLoadState=not-found' $U); ok=; n=0; "
@@ -856,7 +867,7 @@ def adapter_rehearsal_cmd(hexid, run="/run", topo=PF_TOPO, defstate="/var/lib/ho
         if type(v) is not int or v < 1:
             raise ValueError("bounds must be positive integers")
     c = _AD_TEMPLATE
-    for k, v in (("@HEX@", hexid), ("@RUN@", run), ("@TOPO@", topo), ("@DEFSTATE@", defstate), ("@RUNLIM@", str(runlim)), ("@POLLS@", str(polls))):
+    for k, v in (("@SEEDKEY@", AD_SEED_KEY), ("@HEX@", hexid), ("@RUN@", run), ("@TOPO@", topo), ("@DEFSTATE@", defstate), ("@RUNLIM@", str(runlim)), ("@POLLS@", str(polls))):
         c = c.replace(k, v)
     return c
 

@@ -2103,7 +2103,16 @@ declare -F topo_mgr >/dev/null || topo_mgr() {   # run UNIT DESC -- argv... | sh
   esac
 }
 topo_mgr_newid() { od -An -N12 -tx1 /dev/urandom | tr -d ' \n'; }
-topo_mgr_payload() { printf '%s\n' "$1" >> "$TOPO_STATE/.mgr-payload-log"; }   # the fixed harmless test workload
+# the fixed harmless test workload. Read-only seed validation first: an ABSENT seed directory is the unchanged control path; a PRESENT one
+# must hold exactly one valid test identity and no interrupted entry (the real scan, which never consumes, logs keys or touches the cluster).
+# Any refusal returns non-zero BEFORE the success log is written.
+topo_mgr_payload() {
+  if [ -e "$SEED_DIR" ] || [ -L "$SEED_DIR" ]; then
+    topo_seed_scan || return 1
+    [ "${#SEED_NAMES[@]}" -eq 1 ] && [ "${#SEED_EMPTY[@]}" -eq 0 ] || { tlog "manager payload: a present seed must hold exactly one valid entry and no interrupted entry; refusing"; return 1; }
+  fi
+  printf '%s\n' "$1" >> "$TOPO_STATE/.mgr-payload-log"
+}
 topo_mgr_put() {   # file content: durable atomic replace; any failure fails the caller
   [ ! -L "$1" ] && [ ! -L "$1.new" ] || return 1
   { printf '%s\n' "$2" > "$1.new" && sync && mv -f "$1.new" "$1" && sync; } 2>/dev/null || { rm -f "$1.new"; return 1; }
