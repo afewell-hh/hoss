@@ -955,10 +955,30 @@ class Lifecycle(unittest.TestCase):
     def test_replicas_state_unread_and_api_error_fail_closed(self):
         self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)
         self.deploy(1)
+        self.live_front()
         open(os.path.join(self.fake, "fail_get_deploy"), "w").close()
-        self.assertNotEqual(self.run_topo("topo_remove alice\n").returncode, 0)
+        open(os.path.join(self.fake, "no_recreate"), "w").close()
+        before = len(self.calls())
+        r = self.run_topo("topo_remove alice\n")
+        self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self.routes(), [])
+        self.assertEqual(self.front_pods(), [])                          # independently live front terminated despite the lookup error
         self.assertEqual(self.pods(), ["hjb-alice-20001", "hjb-bob-20002"])
+        self.assertEqual(self.scales(), [])                              # no restoration
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "deleted_other")))
+        calls = self.calls()[before:]
+        dels = [i for i, c in enumerate(calls) if c.startswith("delete pod -n hoss-front -l app=hoss-front")]
+        self.assertEqual(len(dels), 1)                                   # exactly one termination attempt
+        sec = next(i for i, c in enumerate(calls) if c.startswith("delete secret -n hoss-front"))
+        self.assertLess(sec, dels[0])                                    # after the bundle deletion
+        self.assertTrue(any(c.startswith("get pods -n hoss-front") for c in calls[dels[0]:]))   # absence checked
+        self.assertFalse([c for c in calls if "--force" in c or "--grace-period" in c])
+        self.assertFalse([c for c in calls if c.startswith("delete pod -n hoss-backend")])
+        os.unlink(os.path.join(self.fake, "fail_get_deploy")); os.unlink(os.path.join(self.fake, "no_recreate"))
+        r = self.run_topo("topo_apply_all\n")                            # recovery once the fault clears
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.pods(), ["hjb-bob-20002"])
+        self.assertEqual(self.routes(), ["front-bundle"])
 
     def test_uninstalled_zero_replicas_never_scaled_up(self):
         self.assertEqual(self.run_topo(self.add("alice", 20001) + self.add("bob", 20002)).returncode, 0)

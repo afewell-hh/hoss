@@ -88,9 +88,9 @@ topo_front_scale_zero() {
     mkdir -p "$FRONT_DIR" && { printf '%s\n' "$cur" > "$FRONT_DIR/replicas.new" && sync && mv -f "$FRONT_DIR/replicas.new" "$FRONT_DIR/replicas" && sync; } \
       || { tlog "cannot persist intended front replicas"; return 1; }
   fi
-  kc scale deployment hoss-front -n "$NSF" --replicas=0 >/dev/null || { tlog "cannot scale the front to zero"; topo_front_terminate_defensive; return 1; }
-  cur=$(kc get deployment hoss-front -n "$NSF" -o 'jsonpath={.spec.replicas}') || { tlog "cannot verify front scale-down"; topo_front_terminate_defensive; return 1; }
-  [ "${cur:-0}" = 0 ] || { tlog "front Deployment still wants replicas"; topo_front_terminate_defensive; return 1; }
+  kc scale deployment hoss-front -n "$NSF" --replicas=0 >/dev/null || { tlog "cannot scale the front to zero"; return 1; }
+  cur=$(kc get deployment hoss-front -n "$NSF" -o 'jsonpath={.spec.replicas}') || { tlog "cannot verify front scale-down"; return 1; }
+  [ "${cur:-0}" = 0 ] || { tlog "front Deployment still wants replicas"; return 1; }
 }
 
 # Defensive only: the route bundle is already gone but the controller could not be stopped, and a RUNNING front keeps its cached routes
@@ -128,7 +128,9 @@ topo_front_restore() {
 
 topo_teardown_all() {
   kc delete secret -n "$NSF" -l hoss.dev/front=true --ignore-not-found >/dev/null || { tlog "cannot delete front routes"; return 1; }
-  topo_front_scale_zero || return 1
+  # Every failed scale path (lookup, replica read, intent persistence, scale, verify) gets exactly ONE bounded non-force termination
+  # attempt here, after the bundle was deleted. The outcome never changes the failure.
+  topo_front_scale_zero || { topo_front_terminate_defensive; return 1; }
   kc delete pod -n "$NSF" -l app=hoss-front --ignore-not-found >/dev/null || { tlog "cannot delete front pods"; return 1; }
   wait_gone "$NSF" app=hoss-front || return 1
   kc delete pod -n "$NSB" -l app=hoss-backend --ignore-not-found >/dev/null || { tlog "cannot delete backend pods"; return 1; }
