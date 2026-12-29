@@ -3762,6 +3762,47 @@ class PostLockDeadline(unittest.TestCase):
         self.assertEqual(t[0], "60.000")                       # plenty left: configured cap
         self.assertEqual(t[2], "5.000")                        # vcap window offers 60 s, the shared ceiling leaves 1870-1860-5 = 5 s
 
+    # --- topo_locked reports success only inside the shared budget (real topo_locked, fake uptime, controlled local callback, no API call) ---
+    def locked(self, reading, cb_rc=0, bad_state=False):
+        scratch = os.path.join(self.t, "tmpd")
+        os.makedirs(scratch, exist_ok=True)
+        cb = 'cb() { %s echo "%s" > "$FAKE/clock"; return %d; }\n' % (
+            'rm -f "$G_DIR/.gclk";' if bad_state else "", ("%s 1.00" % reading) if reading != "MALFORMED" else "garbage", cb_rc)
+        body = ('export TMPDIR="%s"\nLOCK_WAIT=0\n' % scratch + cb +
+                'topo_locked cb; echo "rc=$?"\n'
+                'ok() { :; }\ntopo_locked ok; echo "second=$?"\n')    # lock must be released: a second entry (clock still late) gets the lock
+        r = self.run_g(body)
+        return r, scratch
+
+    def test_locked_success_only_inside_the_shared_budget(self):
+        r, scratch = self.locked("1001.00")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("rc=0", r.stdout)
+        self.assertEqual(os.listdir(scratch), [])                    # G_DIR scratch removed
+        self.assertEqual(self.calls(), 0)                            # no API call was needed to hit the check
+        for late in ("1900.00", "1901.00", "999.00", "MALFORMED"):
+            with self.subTest(late):
+                self.clock("1000.00")
+                r, scratch = self.locked(late)
+                self.assertIn("rc=1", r.stdout, (late, r.stdout, r.stderr))
+                self.assertNotIn("rc=0", r.stdout)
+                self.assertIn("failing closed", r.stderr)
+                self.assertEqual(os.listdir(scratch), [])
+                self.assertIn("second=", r.stdout)                   # lock released (second entry acquired it; its own result is not the point)
+                self.assertNotIn("could not acquire", r.stderr)
+
+    def test_locked_lost_clock_state_and_prior_failure(self):
+        self.clock("1000.00")
+        r, scratch = self.locked("1001.00", bad_state=True)           # shared clock state lost at completion: refuse
+        self.assertIn("rc=1", r.stdout, (r.stdout, r.stderr))
+        self.assertEqual(os.listdir(scratch), [])
+        for rc in (7, 1):                                             # a failing callback keeps its own status, even when also late
+            for reading in ("1001.00", "1901.00"):
+                self.clock("1000.00")
+                r, scratch = self.locked(reading, cb_rc=rc)
+                self.assertIn("rc=%d" % rc, r.stdout, (rc, reading, r.stdout, r.stderr))
+                self.assertEqual(os.listdir(scratch), [])
+
     # --- polling loops share the same budget: no sleep/poll once it cannot cover another call (controlled clock, recording sleep shim) ---
     def sleeps(self):
         p = os.path.join(self.fake, "sleep.log")

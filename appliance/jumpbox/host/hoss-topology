@@ -2015,6 +2015,14 @@ topo_locked() {   # cmd args...
     local rc
     "$@"; rc=$?
     if [ "$rc" -eq 0 ] && [ -e "$G_DIR/.tripped" ]; then tlog "post-lock deadline tripped during the pass: failing closed (intent retained for the next reconcile)"; rc=1; fi
+    # success is only reported inside the shared budget: re-read the SAME shared clock before release (a successful local callback
+    # that consumed the window without any API call must not pass). Unreadable/regressing clock, latched-bad state or now >= G_END fail closed.
+    if [ "$rc" -eq 0 ]; then
+      local fin
+      if [ -e "$G_DIR/.bad" ] || ! fin=$(gdl_now) || [ "$fin" -ge "$G_END" ]; then
+        tlog "post-lock deadline: the pass finished outside the shared budget (or its clock failed): failing closed (intent retained for the next reconcile)"; rc=1
+      fi
+    fi
     exit "$rc"
   )
 }
