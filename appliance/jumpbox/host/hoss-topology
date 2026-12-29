@@ -970,7 +970,7 @@ vcap_call() {   # cmd...
   cat "$f"; rm -f "$f"; return $rc
 }
 
-# ---- shared POST-LOCK deadline (plan §6.1). ONE monotonic ceiling GCEIL seconds starts immediately after the state flock is acquired and
+# ---- shared POST-LOCK deadline (plan §6.1). ONE monotonic ceiling GCEIL seconds starts immediately after the state lock is acquired and
 # is shared by EVERY production kc/uc call of the public entry (across command substitutions, validation windows and vcap_begin resets:
 # its state lives in its own private dir $G_DIR, which vcap_begin never touches). Each call's `timeout` is min(its configured/phase cap,
 # time left before the usable end), where usable end = ceiling - GRESERVE (shutdown/intent) and GKILL (timeout's kill grace) is reserved
@@ -992,7 +992,7 @@ gdl_now() {   # prints a monotonic ms reading; returns 1 (and latches) on unread
   printf '%s\n' "$n" > "$G_DIR/.gclk.new" 2>/dev/null && mv -f "$G_DIR/.gclk.new" "$G_DIR/.gclk" 2>/dev/null || { gdl_latch; return 1; }
   echo "$n"
 }
-gdl_begin() {   # called once, right after the flock succeeded; returns 1 (caller refuses to run) if it cannot start a trustworthy ceiling
+gdl_begin() {   # called once, right after lock acquisition succeeded; returns 1 (caller refuses to run) if it cannot start a trustworthy ceiling
   local n
   G_DIR=$(mktemp -d) || { G_DIR=; return 1; }
   n=$(vnow_ms)
