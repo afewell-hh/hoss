@@ -736,41 +736,60 @@ def check_controller_preflight(lab, vm, tag):
 MP_LINES = ("PROBE-STARTED", "PROBE-MEMBER", "PROBE-LOCK-HELD", "PROBE-TIMEOUT-OBSERVED", "PROBE-LOCK-REACQUIRED", "PROBE-CGROUP-EMPTY",
             "PROBE-CLEANED", "PROBE-DONE")
 MP_HEX_RX = re.compile(r"[0-9a-f]{12}")
-MP_LIMIT = 18          # seconds from start by which the manager must have stopped everything (natural helper expiry is 40 s)
+MP_MGR = 10            # seconds: hard bound on every service-manager call
+MP_LIMIT = 18         # seconds from start by which the manager must have stopped everything (natural helper expiry is 40 s)
 _MP_TEMPLATE = (
-    "(set +e; U=hoss-probe-@HEX@; D=@RUN@/$U; L=$D/lock; G=@CGROOT@; T0=$SECONDS; "
+    "(set +e; U=hoss-probe-@HEX@; D=@RUN@/$U; L=$D/lock; G=@CGROOT@; T0=$SECONDS; SVC=0; DIRO=0; "
     "F=$(command -v flock); TO=$(command -v timeout); "
-    "q() { systemctl stop $U.service >/dev/null 2>&1; systemctl reset-failed $U.service >/dev/null 2>&1; rm -rf $D; }; "
-    "trap q EXIT; "
-    'w() { while ! eval "$1"; do [ $((SECONDS-T0)) -ge $2 ] && return 1; sleep 0.5; done; }; '
-    "sv() { systemctl show -p $1 --value $U.service 2>/dev/null; }; "
-    '[ -n "$F" ] && [ -n "$TO" ] && mkdir -m 0700 $D && : > $L && '
+    'w() { s=$SECONDS; while ! eval "$1"; do [ $((SECONDS-s)) -ge $2 ] && return 1; sleep 0.5; done; }; '
+    "sv() { $TO -k 2 @MGR@ systemctl show -p $1 --value $U.service 2>/dev/null; }; "
+    # cgroup v2 cgroup.events: exactly one "populated 0|1" line; "gone" = the owned cgroup directory was removed; anything else is bad
+    r"""pop() { [ -d $G$cg ] || { echo gone; return; }; [ -r $G$cg/cgroup.events ] || { echo bad; return; }; n=0; x=bad; """
+    r"""while IFS= read -r l || [ -n "$l" ]; do case "$l" in "populated "*) n=$((n+1)); x=${l#populated }; """
+    r"""case "$x" in 0|1) ;; *) x=bad;; esac;; esac; done 2>/dev/null < $G$cg/cgroup.events; [ $n = 1 ] && echo $x || echo bad; }; """
+    'em() { p=$(pop); [ "$p" = 0 ] || [ "$p" = gone ]; }; '
+    # cleanup touches ONLY what this run positively acquired (SVC after a successful systemd-run, DIRO after a successful mkdir), is
+    # verified, and clears its own flags so the EXIT trap cannot repeat it
+    "q() { r=0; if [ $SVC = 1 ]; then $TO -k 2 @MGR@ systemctl stop $U.service >/dev/null 2>&1; "
+    "$TO -k 2 @MGR@ systemctl reset-failed $U.service >/dev/null 2>&1; "
+    "if w '[ \"$(sv LoadState)\" = not-found ]' @CLEAN@; then SVC=0; else r=1; fi; fi; "
+    "if [ $DIRO = 1 ]; then rm -rf $D; if [ ! -e $D ]; then DIRO=0; else r=1; fi; fi; return $r; }; "
+    "trap 'q || exit 1' EXIT; "
+    '[ -n "$F" ] && [ -n "$TO" ] || exit 1; '
+    "mkdir -m 0700 $D || exit 1; DIRO=1; : > $L || exit 1; "
     r"""printf '#!/bin/sh\nsh -c \047trap "" TERM; cat @SELFCG@ > %s/cg; exec sleep 40\047 &\nwait\n' "$D" > $D/h.sh || exit 1; """
-    "systemd-run --unit=$U --service-type=oneshot --no-block --quiet -p TimeoutStartSec=5 -p TimeoutStopSec=5 "
-    "-p KillMode=control-group -p Restart=no $F -x $L $TO -k 1 60 /bin/sh $D/h.sh >/dev/null 2>&1 || exit 1; T0=$SECONDS; "
+    '[ "$(sv LoadState)" = not-found ] || exit 1; '
+    "$TO -k 2 @MGR@ systemd-run --unit=$U --service-type=oneshot --no-block --quiet -p TimeoutStartSec=5 -p TimeoutStopSec=5 "
+    "-p KillMode=control-group -p Restart=no $F -x $L $TO -k 1 60 /bin/sh $D/h.sh >/dev/null 2>&1 || exit 1; SVC=1; T0=$SECONDS; "
     "w '[ -s $D/cg ]' 3 || exit 1; "
     'cg=$(sv ControlGroup); [ "$cg" = /system.slice/$U.service ] && [ "$(sv ActiveState)" = activating ] && echo PROBE-STARTED || exit 1; '
-    '[ "$(cat $D/cg)" = "0::$cg" ] && [ -s $G$cg/cgroup.procs ] && echo PROBE-MEMBER || exit 1; '
+    '[ "$(cat $D/cg)" = "0::$cg" ] && [ "$(pop)" = 1 ] && echo PROBE-MEMBER || exit 1; '
     "$F -n $L /bin/true; [ $? = 1 ] && echo PROBE-LOCK-HELD || exit 1; "
     "w '[ \"$(sv ActiveState)\" = failed ]' @OBS@ && [ \"$(sv Result)\" = timeout ] && echo PROBE-TIMEOUT-OBSERVED || exit 1; "
     "w '$F -n $L /bin/true' @LIMIT@ && [ $((SECONDS-T0)) -le @LIMIT@ ] && echo PROBE-LOCK-REACQUIRED || exit 1; "
-    "w '[ ! -s $G$cg/cgroup.procs ]' @LIMIT2@ && echo PROBE-CGROUP-EMPTY || exit 1; "
-    "q; w '[ \"$(sv LoadState)\" = not-found ] && [ ! -e $D ]' @LIMIT3@ && echo PROBE-CLEANED || exit 1; "
+    "w em @LIMIT2@ && echo PROBE-CGROUP-EMPTY || exit 1; "
+    "q && echo PROBE-CLEANED || exit 1; "
     "echo PROBE-DONE)")
 
 
-def manager_probe_cmd(hexid, run="/run", cgroot="/sys/fs/cgroup", selfcg="/proc/self/cgroup", limit=MP_LIMIT):
+def manager_probe_cmd(hexid, run="/run", cgroot="/sys/fs/cgroup", selfcg="/proc/self/cgroup", limit=MP_LIMIT, mgr=MP_MGR, clean=None):
     """One disposable transient oneshot unit (unique name, short Start/Stop timeouts, KillMode=control-group, no restart) running
     `flock -x LOCK timeout -k 1 60 sh helper`; the helper's descendant ignores SIGTERM, reports its own cgroup, and sleeps 40 s.
-    Only the exact owned unit is ever addressed; nothing is signalled by PID. Scratch lives under RUN/<unit>, removed on every path."""
+    Only the exact owned unit is ever addressed; nothing is signalled by PID. Scratch lives under RUN/<unit>.
+    Acquisition is separate for the directory (mkdir succeeded) and the unit (unknown to the manager beforehand, systemd-run succeeded);
+    cleanup touches only what was acquired, is verified, and runs at most once per acquisition. Every manager call is bounded by `mgr` s."""
     if not MP_HEX_RX.fullmatch(hexid):
         raise ValueError("probe id must be 12 lowercase hex characters")
     for v in (run, cgroot, selfcg):
         if not re.fullmatch(r"/[A-Za-z0-9._/-]+", v):
             raise ValueError("unsafe path")
+    for v in (limit, mgr, 0 if clean is None else clean):
+        if type(v) is not int or v < 0:
+            raise ValueError("bounds must be non-negative integers")
+    clean = limit + 6 if clean is None else clean
     c = _MP_TEMPLATE
     for k, v in (("@HEX@", hexid), ("@RUN@", run), ("@CGROOT@", cgroot), ("@SELFCG@", selfcg), ("@OBS@", str(limit - 4)),
-                 ("@LIMIT@", str(limit)), ("@LIMIT2@", str(limit + 2)), ("@LIMIT3@", str(limit + 6))):
+                 ("@LIMIT@", str(limit)), ("@LIMIT2@", str(limit + 2)), ("@MGR@", str(mgr)), ("@CLEAN@", str(clean))):
         c = c.replace(k, v)
     return c
 

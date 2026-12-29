@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from helpers import ROOT
@@ -2545,9 +2546,18 @@ class ManagerTimeoutProbe(unittest.TestCase):
     def test_command_is_fixed_owned_and_never_signals_or_walks_pids(self):
         c = RUN.manager_probe_cmd(self.HEX)
         for need in ("systemd-run --unit=$U", "--service-type=oneshot", "TimeoutStartSec=5", "TimeoutStopSec=5", "KillMode=control-group",
-                     "Restart=no", "$TO -k 1 60", "$F -x $L", "sleep 40", "U=hoss-probe-" + self.HEX, "rm -rf $D", "trap q EXIT",
-                     "reset-failed $U.service", "stop $U.service", "= timeout ]", "= activating ]", "/proc/self/cgroup"):
+                     "Restart=no", "$TO -k 1 60", "$F -x $L", "sleep 40", "U=hoss-probe-" + self.HEX, "rm -rf $D", "trap 'q || exit 1' EXIT",
+                     "reset-failed $U.service", "stop $U.service", "= timeout ]", "= activating ]", "/proc/self/cgroup",
+                     "cgroup.events", '"populated "*)', "SVC=1", "DIRO=1", "mkdir -m 0700 $D || exit 1", "$TO -k 2 10 systemd-run"):
             self.assertIn(need, c)
+        self.assertNotIn("cgroup.procs", c)         # populated evidence comes from cgroup.events only
+        # the unit is only ever stopped/reset when it was positively acquired; the pre-launch check refuses a known unit first
+        self.assertLess(c.index('= not-found ] || exit 1'), c.index("systemd-run --unit"))
+        self.assertLess(c.index("systemd-run --unit"), c.index("SVC=1;"))
+        self.assertIn("if [ $SVC = 1 ]", c); self.assertIn("if [ $DIRO = 1 ]", c)
+        # every manager call is bounded
+        for m in re.findall(r"\$TO[^;]*(?:systemctl|systemd-run)", c):
+            self.assertRegex(m, r"-k 2 10 ")
         for bad in ("kill", "pkill", "killall", "pgrep", " ps ", "/proc/[", "pstree", "--collect", "--wait", "daemon-reload", "systemctl restart",
                     "systemctl start", "systemctl disable", "systemctl enable", "/etc/", "/var/", "ssh", "curl", "iptables", "reboot", "poweroff"):
             self.assertNotIn(bad, c)
@@ -2555,6 +2565,7 @@ class ManagerTimeoutProbe(unittest.TestCase):
         for m in re.findall(r"systemctl [^;}]*", c):
             self.assertIn("$U.service", m)
         self.assertEqual(c.count("systemctl "), 3)
+        self.assertEqual(c.count("systemctl stop"), 1); self.assertEqual(c.count("systemctl reset-failed"), 1)
 
     def test_id_and_paths_are_validated(self):
         for bad in ("", "xyz", "0123456789AB", "0123456789abc", "0123456789a;"):
@@ -2595,77 +2606,121 @@ class ManagerTimeoutProbe(unittest.TestCase):
             lab.finish()
 
     # --- generated script against fake systemd-run/systemctl ---------------------------------------------------------------------------
+    # STATE-ONLY stubs: no process is launched, signalled or left behind. Progress is a deterministic function of how many manager/lock
+    # queries were made after the launch (TICK_AT), never of wall time. The "helper" is represented by FAKE/lock_held (lock owner) and the
+    # cgroup.events file under FAKE_CG; the helper's self-reported cgroup is copied from FAKE_SELFCG exactly as the helper would have.
+    TICK_AT = 5
+    TICK = r'''# sourced by the stubs: advance the simulated manager after the launch
+[ -e "$FAKE/launched" ] || return 0 2>/dev/null || exit 0
+n=$(cat "$FAKE/ticks" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$FAKE/ticks"
+if [ "$n" -ge TICK_AT ] && [ ! -e "$FAKE/mode_never" ] && [ ! -e "$FAKE/transitioned" ]; then
+  : > "$FAKE/transitioned"
+  echo failed > "$FAKE/state"
+  if [ -e "$FAKE/mode_generic" ]; then echo exit-code > "$FAKE/result"; else echo timeout > "$FAKE/result"; fi
+  cgd="$FAKE_CG/system.slice/$(cat "$FAKE/unit").service"
+  if [ ! -e "$FAKE/mode_nokill" ]; then rm -f "$FAKE/lock_held"; fi
+  if   [ -e "$FAKE/mode_nokill" ] || [ -e "$FAKE/mode_linger" ]; then :
+  elif [ -e "$FAKE/mode_gone" ]; then rm -rf "$cgd"
+  elif [ -e "$FAKE/mode_badafter" ]; then printf 'populated 7\nfrozen 0\n' > "$cgd/cgroup.events"
+  elif [ -e "$FAKE/mode_missingafter" ]; then rm -f "$cgd/cgroup.events"
+  else printf 'populated 0\nfrozen 0\n' > "$cgd/cgroup.events"; fi
+fi
+'''
     SYSTEMD_RUN = r'''#!/bin/bash
 U=
 while [ $# -gt 0 ]; do case "$1" in --unit=*) U=${1#--unit=}; shift;; --service-type=*|--no-block|--quiet) shift;; -p) shift 2;; *) break;; esac; done
 echo "run $U" >> "$FAKE/calls"
 [ -e "$FAKE/mode_runfail" ] && exit 1
-echo activating > "$FAKE/state"; echo none > "$FAKE/result"; echo loaded > "$FAKE/load"
-mkdir -p "$FAKE_CG/system.slice/$U.service"; echo 1 > "$FAKE_CG/system.slice/$U.service/cgroup.procs"
-setsid "$@" >/dev/null 2>&1 &
-echo $! > "$FAKE/pgid"
-(
-  sleep 1
-  [ -e "$FAKE/mode_never" ] && exit 0
-  if [ ! -e "$FAKE/mode_nokill" ]; then kill -KILL -- -"$(cat "$FAKE/pgid")" 2>/dev/null; fi
-  [ -e "$FAKE/mode_linger" ] || : > "$FAKE_CG/system.slice/$U.service/cgroup.procs"
-  echo failed > "$FAKE/state"
-  if [ -e "$FAKE/mode_generic" ]; then echo exit-code > "$FAKE/result"; else echo timeout > "$FAKE/result"; fi
-) >/dev/null 2>&1 &
+echo "$U" > "$FAKE/unit"; echo activating > "$FAKE/state"; echo none > "$FAKE/result"; echo loaded > "$FAKE/load"
+: > "$FAKE/lock_held"; : > "$FAKE/launched"
+cgd="$FAKE_CG/system.slice/$U.service"; mkdir -p "$cgd"
+if   [ -e "$FAKE/mode_badevents" ]; then printf 'populated 7\n' > "$cgd/cgroup.events"
+elif [ -e "$FAKE/mode_dupevents" ]; then printf 'populated 1\npopulated 1\n' > "$cgd/cgroup.events"
+elif [ -e "$FAKE/mode_garbageevents" ]; then printf 'xyz\n' > "$cgd/cgroup.events"
+elif [ -e "$FAKE/mode_noevents" ]; then :
+elif [ -e "$FAKE/mode_procsonly" ]; then echo 1 > "$cgd/cgroup.procs"
+else printf 'populated 1\nfrozen 0\n' > "$cgd/cgroup.events"; fi
+cp "$FAKE_SELFCG" "$FAKE_RUN/$U/cg"
 exit 0
 '''
     SYSTEMCTL = r'''#!/bin/bash
 echo "ctl $*" >> "$FAKE/calls"
+. "$FAKE/tick.sh"
 case "$1" in
-  show) p=$3; u=$5
+  show) [ -e "$FAKE/mode_hang" ] && exec sleep 300
+        p=$3; u=$5
         case "$p" in ControlGroup) echo "/system.slice/${u}";; ActiveState) cat "$FAKE/state";; Result) cat "$FAKE/result";;
-                     LoadState) cat "$FAKE/load";; esac;;
-  stop) [ -s "$FAKE/pgid" ] && kill -KILL -- -"$(cat "$FAKE/pgid")" 2>/dev/null; exit 0;;
+                     LoadState) if [ -e "$FAKE/load" ]; then cat "$FAKE/load"; elif [ -e "$FAKE/mode_preexisting" ]; then echo loaded; else echo not-found; fi;; esac;;
+  stop) rm -f "$FAKE/lock_held"; exit 0;;
   reset-failed) [ -e "$FAKE/mode_stuckload" ] || echo not-found > "$FAKE/load"; exit 0;;
 esac
 exit 0
 '''
+    FLOCK = r'''#!/bin/bash
+# only the form the probe uses: flock -n LOCK CMD...
+. "$FAKE/tick.sh"
+[ "$1" = -n ] || exit 64
+[ -e "$FAKE/lock_held" ] && exit 1
+shift 2; exec "$@"
+'''
 
     def setup_fake(self, *modes, selfcg_text=None):
-        for t in ("flock", "timeout", "sleep", "bash", "setsid"):
+        for t in ("timeout", "sleep", "bash"):
             if not shutil.which(t):
                 self.skipTest(t + " required")
         d = tempfile.mkdtemp(prefix="hossjb-mp-")
-        self.addCleanup(self.reap, d)
         self.addCleanup(shutil.rmtree, d, True)
         self.d = d
         self.fake, self.cg, self.run_dir = os.path.join(d, "fake"), os.path.join(d, "cg"), os.path.join(d, "run")
         for p in (self.fake, self.cg, self.run_dir, os.path.join(d, "bin")):
             os.makedirs(p)
-        for n, body in (("systemd-run", self.SYSTEMD_RUN), ("systemctl", self.SYSTEMCTL)):
+        for n, body in (("systemd-run", self.SYSTEMD_RUN), ("systemctl", self.SYSTEMCTL), ("flock", self.FLOCK)):
             p = os.path.join(d, "bin", n); open(p, "w").write(body); os.chmod(p, 0o755)
+        open(os.path.join(self.fake, "tick.sh"), "w").write(self.TICK.replace("TICK_AT", str(self.TICK_AT)))
         for m in modes:
             open(os.path.join(self.fake, "mode_" + m), "w").close()
         self.selfcg = os.path.join(d, "selfcg")
         open(self.selfcg, "w").write(selfcg_text if selfcg_text is not None else f"0::/system.slice/{self.UNIT}.service\n")
 
-    def reap(self, d):
-        subprocess.run(["pkill", "-KILL", "-f", d], capture_output=True)   # test-owned fixture processes only (their argv carries the tmpdir)
-
-    def probe(self, limit=7):
-        cmd = RUN.manager_probe_cmd(self.HEX, run=self.run_dir, cgroot=self.cg, selfcg=self.selfcg, limit=limit)
-        env = dict(os.environ, PATH=os.path.join(self.d, "bin") + os.pathsep + os.environ["PATH"], FAKE=self.fake, FAKE_CG=self.cg)
+    def probe(self, limit=6, **kw):
+        cmd = RUN.manager_probe_cmd(self.HEX, run=self.run_dir, cgroot=self.cg, selfcg=self.selfcg, limit=limit, **kw)
+        env = dict(os.environ, PATH=os.path.join(self.d, "bin") + os.pathsep + os.environ["PATH"], FAKE=self.fake, FAKE_CG=self.cg,
+                   FAKE_SELFCG=self.selfcg, FAKE_RUN=self.run_dir)
         r = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
         return r.returncode, r.stdout
 
+    def calls(self):
+        p = os.path.join(self.fake, "calls")
+        return open(p).read().splitlines() if os.path.exists(p) else []
+
+    def n_calls(self, prefix):
+        return sum(1 for c in self.calls() if c.startswith(prefix))
+
+    def unit_dir(self):
+        return os.path.join(self.run_dir, self.UNIT)
+
     def assert_clean(self):
-        self.assertFalse(os.path.exists(os.path.join(self.run_dir, self.UNIT)))          # owned scratch removed on every path
-        calls = open(os.path.join(self.fake, "calls")).read().splitlines()
-        self.assertTrue(calls and all(self.UNIT in c for c in calls), calls)             # only the exact owned unit was ever addressed
-        self.assertTrue(any(c.startswith("ctl stop") for c in calls) and any(c.startswith("ctl reset-failed") for c in calls))
+        """Acquired-then-released: scratch gone, only the exact owned unit addressed, stop and reset-failed each exactly once."""
+        self.assertFalse(os.path.exists(self.unit_dir()))
+        calls = self.calls()
+        self.assertTrue(calls and all(self.UNIT in c for c in calls), calls)
+        self.assertEqual(self.n_calls("ctl stop"), 1, calls)
+        self.assertEqual(self.n_calls("ctl reset-failed"), 1, calls)
+        self.assertEqual(self.n_calls("run "), 1, calls)
 
-    def accepts(self):
-        rc, out = self.probe()
+    def assert_nothing_unowned_touched(self):
+        calls = self.calls()
+        self.assertEqual(self.n_calls("ctl stop"), 0, calls)
+        self.assertEqual(self.n_calls("ctl reset-failed"), 0, calls)
+
+    def accepts(self, **kw):
+        rc, out = self.probe(**kw)
         RUN.evaluate_manager_probe(rc, out)
+        return out
 
-    def refuses(self, *modes, **kw):
+    def refuses(self, *modes, pk=None, **kw):
         self.setup_fake(*modes, **kw)
-        rc, out = self.probe()
+        rc, out = self.probe(**(pk or {}))
         with self.assertRaises(RUN.O.InstrumentationError):
             RUN.evaluate_manager_probe(rc, out)
         self.assert_clean()
@@ -2673,6 +2728,11 @@ exit 0
 
     def test_acceptance_with_manager_timeout_and_everything_cleaned(self):
         self.setup_fake()
+        self.accepts()
+        self.assert_clean()                                     # cleanup exactly once: the EXIT trap does not repeat it
+
+    def test_acceptance_when_the_owned_cgroup_is_removed(self):
+        self.setup_fake("gone")                                 # verified removal of that cgroup instead of populated 0
         self.accepts()
         self.assert_clean()
 
@@ -2688,8 +2748,8 @@ exit 0
         rc, out = self.refuses("nokill")
         self.assertIn("PROBE-TIMEOUT-OBSERVED", out); self.assertNotIn("PROBE-LOCK-REACQUIRED", out)
 
-    def test_lingering_cgroup_members_fail(self):
-        rc, out = self.refuses("linger")
+    def test_stuck_populated_cgroup_fails(self):
+        rc, out = self.refuses("linger")                        # cgroup.events stays "populated 1"
         self.assertIn("PROBE-LOCK-REACQUIRED", out); self.assertNotIn("PROBE-CGROUP-EMPTY", out)
 
     def test_descendant_in_a_different_cgroup_fails_membership(self):
@@ -2699,13 +2759,70 @@ exit 0
     def test_malformed_membership_evidence_fails(self):
         self.refuses(selfcg_text="garbage\n")
 
-    def test_start_failure_fails_and_cleans(self):
-        rc, out = self.refuses("runfail")
-        self.assertEqual(out.strip(), "")
+    def test_malformed_missing_or_procs_only_events_refuse_membership(self):
+        for mode in ("badevents", "dupevents", "garbageevents", "noevents", "procsonly"):
+            with self.subTest(mode):
+                rc, out = self.refuses(mode)
+                self.assertIn("PROBE-STARTED", out); self.assertNotIn("PROBE-MEMBER", out)
+
+    def test_malformed_or_missing_events_after_timeout_refuse_empty(self):
+        for mode in ("badafter", "missingafter"):
+            with self.subTest(mode):
+                rc, out = self.refuses(mode)
+                self.assertIn("PROBE-LOCK-REACQUIRED", out); self.assertNotIn("PROBE-CGROUP-EMPTY", out)
+
+    def test_start_failure_fails_and_removes_only_its_own_directory(self):
+        self.setup_fake("runfail")
+        rc, out = self.probe()
+        self.assertNotEqual(rc, 0); self.assertEqual(out.strip(), "")
+        self.assertFalse(os.path.exists(self.unit_dir()))
+        self.assertTrue(all(self.UNIT in c for c in self.calls()))      # nothing but the owned name was ever addressed
 
     def test_unloadable_unit_leftover_is_not_reported_cleaned(self):
-        rc, out = self.refuses("stuckload")
-        self.assertNotIn("PROBE-CLEANED", out)
+        self.setup_fake("stuckload")
+        rc, out = self.probe(clean=3)
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.evaluate_manager_probe(rc, out)
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("PROBE-CLEANED", out); self.assertNotIn("PROBE-DONE", out)
+        # cleanup was NOT verified, so it was not released: the EXIT trap retries it once (2 attempts in total), still failing closed
+        self.assertEqual(self.n_calls("ctl stop"), 2); self.assertEqual(self.n_calls("ctl reset-failed"), 2)
+        self.assertFalse(os.path.exists(self.unit_dir()))
+
+    def test_directory_collision_preserves_the_prior_directory_and_touches_no_unit(self):
+        self.setup_fake()
+        os.makedirs(self.unit_dir())
+        sentinel = os.path.join(self.unit_dir(), "sentinel")
+        open(sentinel, "w").write("keep\n")
+        rc, out = self.probe()
+        self.assertNotEqual(rc, 0); self.assertEqual(out.strip(), "")
+        self.assertEqual(open(sentinel).read(), "keep\n")               # a failed mkdir never removes what it did not create
+        self.assertEqual(self.calls(), [])                              # no manager call at all: nothing was acquired
+        self.assert_nothing_unowned_touched()
+
+    def test_preexisting_unit_is_refused_without_stop_or_reset(self):
+        self.setup_fake("preexisting")
+        rc, out = self.probe()
+        self.assertNotEqual(rc, 0); self.assertEqual(out.strip(), "")
+        self.assertEqual(self.n_calls("run "), 0)                       # never launched over a unit the manager already knows
+        self.assert_nothing_unowned_touched()
+        self.assertFalse(os.path.exists(self.unit_dir()))               # only the directory this run created was removed
+
+    def test_hung_manager_call_is_bounded_and_nothing_is_cleaned_up_blindly(self):
+        self.setup_fake("hang")
+        t0 = time.monotonic()
+        rc, out = self.probe(mgr=2)
+        self.assertNotEqual(rc, 0); self.assertEqual(out.strip(), "")
+        self.assertLess(time.monotonic() - t0, 30)
+        self.assertEqual(self.n_calls("run "), 0)
+        self.assert_nothing_unowned_touched()
+        self.assertFalse(os.path.exists(self.unit_dir()))
+
+    def test_fakes_are_state_only(self):
+        for body in (self.SYSTEMD_RUN, self.SYSTEMCTL, self.FLOCK, self.TICK):
+            for bad in ("setsid", "pkill", "kill ", "&\n", "nohup", "disown", "pgid", "( "):
+                self.assertNotIn(bad, body)
+        self.assertIn("exec sleep 300", self.SYSTEMCTL)               # the only waiting stub, killed by the probe's own bounded timeout
 
 
 if __name__ == "__main__":
