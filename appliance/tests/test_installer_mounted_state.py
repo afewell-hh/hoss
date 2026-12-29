@@ -995,3 +995,221 @@ class MountedState(unittest.TestCase):
         self.assertLess(s.index("unsupported layout"), s.index("blkid -t LABEL=HOSS-ISO"))
         self.assertLess(s.index("shared-operator jumpbox, which is unavailable"), s.index("blkid -t LABEL=HOSS-ISO"))
         self.assertNotIn("emit_home_script", slice_fn(s))                                    # the home script source is untouched
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# stage_operator_seed_tree (dormant, plan §3.5): the REAL installer parser loop produces OPNAMES/OPKEYS from a seed.yaml, the REAL helper
+# stages SCRATCH/seed, and the REAL source-only topo_seed_scan of hoss-topology must accept exactly that tree. Written unrun by the author
+# (no shell in the agent job): CI is its first execution.
+TOPO = os.path.join(ROOT, "jumpbox", "host", "hoss-topology")
+ADMIN_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIADMINADMINADMINADMINADM admin@lab"
+
+
+def op_key(tag, kind="ed25519"):
+    return f"ssh-{kind} AAAAC3NzaC1lZDI1NTE5AAAAI{tag}{'X' * 24} {tag}@lab"
+
+
+def parser_slice(text):
+    a = text.index('HASH=""; HOSTN=""; KEYS=()')
+    return text[a:text.index('done < "$WORK/seed.yaml"\n', a) + len('done < "$WORK/seed.yaml"\n')]
+
+
+def helper_slice(text):
+    a = text.index("SOS_NAME_RE=")
+    return text[a:text.index("\n}\n", text.index("\nstage_operator_seed_tree() {")) + 3]
+
+
+def seed_yaml(ops):
+    """ops: list of (name, [keys]); a None key list emits the name without ssh_authorized_keys."""
+    s = 'admin:\n  password_hash: "$6$salt$' + "a" * 86 + '"\n  ssh_authorized_keys:\n    - "' + ADMIN_KEY + '"\n'
+    if ops:
+        s += "operators:\n"
+    for n, keys in ops:
+        s += f"  - name: {n}\n"
+        if keys is not None:
+            s += "    ssh_authorized_keys:\n" + "".join(f'      - "{k}"\n' for k in keys)
+    return s
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash required")
+class OperatorSeedTree(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-sos-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.work = os.path.join(self.t, "work")
+        os.makedirs(self.work)
+        self.scr = os.path.join(self.t, "scratch")
+        os.mkdir(self.scr, 0o700)
+        self.text = open(INSTALLER).read()
+
+    def stage(self, ops, pre="", scratch=None):
+        open(os.path.join(self.work, "seed.yaml"), "w").write(seed_yaml(ops))
+        scr = scratch or self.scr
+        s = (f'WORK="{self.work}"; SCR="{scr}"\nfail() {{ echo "PARSEFAIL $*" >&2; exit 97; }}\nset -euo pipefail\numask 077\n'
+             + parser_slice(self.text) + helper_slice(self.text) +
+             f'\n{pre}\nrc=0; stage_operator_seed_tree "$SCR" || rc=$?\necho "rc=$rc"\nprintf "parsed=%s\\n" "${{OPNAMES[*]:-}}"\n')
+        r = subprocess.run(["bash", "-c", s], capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(r.returncode, 97, r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return int(re.search(r"^rc=(\d+)$", r.stdout, re.M).group(1)), r
+
+    def scan(self, scratch=None):
+        scr = scratch or self.scr
+        s = (f'source "{TOPO}"\nrc=0; topo_seed_scan || rc=$?\necho "rc=$rc"\nprintf "name=%s\\n" "${{SEED_NAMES[@]}}"\necho "empty=${{#SEED_EMPTY[@]}}"\n')
+        e = dict(os.environ, HOSS_TOPO_STATE=scr, HOSS_JUMPBOX_ASSETS=os.path.join(ROOT, "jumpbox", "host"), HOSS_TOPO_SOURCE_ONLY="1")
+        r = subprocess.run(["bash", "-c", s], capture_output=True, text=True, timeout=120, env=e)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return int(re.search(r"^rc=(\d+)$", r.stdout, re.M).group(1)), re.findall(r"^name=(.+)$", r.stdout, re.M), r
+
+    def tree(self, root):
+        out = {}
+        for d, ds, fs in os.walk(root, followlinks=False):
+            for n in ds + fs:
+                p = os.path.join(d, n)
+                out[os.path.relpath(p, root)] = (oct(os.lstat(p).st_mode & 0o7777), None if os.path.isdir(p) else open(p, "rb").read())
+        return out
+
+    def assert_untouched_empty(self, label=""):
+        self.assertEqual(os.listdir(self.scr), [], label)
+
+    # --- accepted shapes: exactly what the real scanner accepts ----------------------------------------------------------------------
+    def check_accepts(self, ops):
+        rc, r = self.stage(ops)
+        self.assertEqual(rc, 0, r.stderr)
+        for _, keys in ops:
+            for k in keys:
+                self.assertNotIn(k, r.stdout + r.stderr)
+        self.assertEqual(os.listdir(self.scr), ["seed"])                     # no staging leftovers, nothing but the one tree
+        got = self.tree(os.path.join(self.scr, "seed"))
+        want = {}
+        for n, keys in ops:
+            want[n] = ("0o700", None)
+            want[f"{n}/authorized_keys"] = ("0o600", ("\n".join(keys) + "\n").encode())
+        self.assertEqual(got, want)
+        blob = b"".join(v[1] or b"" for v in got.values())
+        self.assertNotIn(ADMIN_KEY.encode(), blob)                           # no admin data
+        self.assertEqual(oct(os.stat(os.path.join(self.scr, "seed")).st_mode & 0o777), "0o700")
+        rc2, names, r2 = self.scan()
+        self.assertEqual((rc2, names), (0, sorted(n for n, _ in ops)), r2.stderr)
+        self.assertIn("empty=0", r2.stdout)
+
+    def test_one_operator_accepted_by_the_real_scanner(self):
+        self.check_accepts([("alice", [op_key("ALICE")])])
+
+    def test_eight_operators_with_multiple_keys_accepted_by_the_real_scanner(self):
+        ops = [(f"op{i}", [op_key(f"K{i}A"), op_key(f"K{i}B", "rsa")]) for i in range(8)]
+        self.check_accepts(ops)
+
+    # --- refusals: nothing written, scratch exactly as given -------------------------------------------------------------------------
+    def check_refuses(self, ops, **kw):
+        rc, r = self.stage(ops, **kw)
+        self.assertEqual(rc, 1, r.stderr)
+        self.assertIn("REFUSED: operator seed staging", r.stderr)
+        for _, keys in ops:
+            for k in keys or []:
+                self.assertNotIn(k, r.stdout + r.stderr)
+        return r
+
+    def test_zero_and_nine_operators_refused(self):
+        r = self.check_refuses([])
+        self.assertIn("parsed=\n", r.stdout)
+        self.assert_untouched_empty()
+        self.check_refuses([(f"op{i}", [op_key(f"K{i}")]) for i in range(9)])
+        self.assert_untouched_empty()
+
+    def test_reserved_names_refused_including_hbtrans_which_the_legacy_check_accepts(self):
+        for bad in ("hbtrans", "root", "nobody", "core", "hoss-operators", "kvm", "tty"):
+            with self.subTest(bad):
+                r = self.check_refuses([("alice", [op_key("ALICE")]), (bad, [op_key("BAD")])])
+                self.assertIn(f"parsed=alice {bad}", r.stdout)               # the real parser did produce it
+                self.assert_untouched_empty(bad)
+
+    def test_malformed_names_refused(self):
+        for bad in ("Alice", "alice-", "-alice", "a_b", "1abc", "a" * 32):
+            with self.subTest(bad):
+                self.check_refuses([(bad, [op_key("ALICE")])])
+                self.assert_untouched_empty(bad)
+
+    def test_duplicate_name_and_duplicate_key_refused(self):
+        self.check_refuses([("alice", [op_key("A")]), ("alice", [op_key("B")])])
+        self.assert_untouched_empty()
+        k = op_key("DUP")
+        self.check_refuses([("alice", [k, k])])
+        self.assert_untouched_empty()
+
+    def test_malformed_options_short_or_missing_keys_refused(self):
+        cases = {"options": ["command=x " + op_key("A")], "type": ["ssh-dss AAAAB3NzaC1kc3MAAACBAAAAAAAAAAAAAAAA x"],
+                 "short": ["ssh-ed25519 AAAA x"], "bad-comment": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIXXXXXXXXXXXXXXXXX a b"],
+                 "none": []}
+        for label, keys in cases.items():
+            with self.subTest(label):
+                self.check_refuses([("alice", keys)])
+                self.assert_untouched_empty(label)
+        self.check_refuses([("alice", None)])                               # name without any ssh_authorized_keys
+        self.assert_untouched_empty()
+        self.check_refuses([("alice", [op_key(f"K{i}") for i in range(17)])])  # more than 16 keys
+        self.assert_untouched_empty()
+
+    def test_late_invalid_entry_leaves_nothing_behind(self):
+        ops = [(f"op{i}", [op_key(f"K{i}")]) for i in range(7)] + [("hbtrans", [op_key("LATE")])]
+        self.check_refuses(ops)
+        self.assert_untouched_empty()
+        ops = [(f"op{i}", [op_key(f"K{i}")]) for i in range(7)] + [("op7", ["ssh-ed25519 short"])]
+        self.check_refuses(ops)
+        self.assert_untouched_empty()
+
+    # --- scratch / destination safety ------------------------------------------------------------------------------------------------
+    def test_destination_collision_and_links_refused_and_foreign_state_untouched(self):
+        ops = [("alice", [op_key("ALICE")])]
+        os.mkdir(os.path.join(self.scr, "seed"))
+        open(os.path.join(self.scr, "seed", "foreign"), "w").write("keep")
+        before = self.tree(self.scr)
+        self.check_refuses(ops)
+        self.assertEqual(self.tree(self.scr), before)
+        shutil.rmtree(os.path.join(self.scr, "seed"))
+        victim = os.path.join(self.t, "victim")
+        os.mkdir(victim)
+        os.symlink(victim, os.path.join(self.scr, "seed"))
+        self.check_refuses(ops)
+        self.assertTrue(os.path.islink(os.path.join(self.scr, "seed")))
+        self.assertEqual(os.listdir(victim), [])
+        os.unlink(os.path.join(self.scr, "seed"))
+        os.symlink("/nonexistent-target", os.path.join(self.scr, "seed"))   # dangling link still counts
+        self.check_refuses(ops)
+        self.assertEqual(os.listdir(self.scr), ["seed"])
+
+    def test_scratch_must_be_a_private_empty_plain_directory(self):
+        ops = [("alice", [op_key("ALICE")])]
+        open(os.path.join(self.scr, ".hidden"), "w").write("x")
+        self.check_refuses(ops)
+        self.assertEqual(os.listdir(self.scr), [".hidden"])
+        os.unlink(os.path.join(self.scr, ".hidden"))
+        os.chmod(self.scr, 0o750)
+        self.check_refuses(ops)
+        os.chmod(self.scr, 0o700)
+        link = os.path.join(self.t, "scratch-link")
+        os.symlink(self.scr, link)
+        rc, r = self.stage(ops, scratch=link)
+        self.assertEqual(rc, 1, r.stderr)
+        self.assertEqual(os.listdir(self.scr), [])
+        rc, r = self.stage(ops, scratch=os.path.join(self.t, "missing"))
+        self.assertEqual(rc, 1, r.stderr)
+
+    def test_write_failure_removes_only_the_private_directory(self):
+        # real EFBIG: SIGXFSZ ignored and the file-size limit set to 0, so the key write itself fails (creating empty files still works)
+        self.check_refuses([("alice", [op_key("ALICE")]), ("bob", [op_key("BOB")])], pre="trap '' XFSZ; ulimit -f 0")
+        self.assert_untouched_empty()
+        rc, _ = self.stage([("alice", [op_key("ALICE")])])                  # the very same scratch is usable afterwards
+        self.assertEqual(rc, 0)
+
+    # --- scope -----------------------------------------------------------------------------------------------------------------------
+    def test_helper_is_dormant_and_legacy_parser_is_unchanged(self):
+        s = self.text
+        calls = [l for l in s.splitlines() if "stage_operator_seed_tree" in l and not l.lstrip().startswith("#")]
+        self.assertEqual(calls, ["stage_operator_seed_tree() {"])           # defined, never called
+        h = helper_slice(s)
+        code = re.sub(r"#.*", "", h)
+        for needle in (r"uid", r"ledger", r"admin", r"\bKEYS\b", r"\bHASH\b", r"\$WORK", r"mount"):
+            self.assertIsNone(re.search(needle, code), needle)
+        self.assertIn('[[ ${OPNAMES[$i]} =~ ^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$ ]]', s)   # legacy checks still in place
+        self.assertNotIn("hbtrans", s[s.index("# ---- 3. parse"):s.index("INSTANCE_ID=$(cat")])

@@ -116,6 +116,75 @@ stage_per_identity_layout() {
   SJB_TMP=""
 }
 
+# ---- operator seed-tree STAGING helper (#83, plan §3.5) -- DEFINED ONLY, NOT CALLED by this installer ----
+# Turns the ALREADY PARSED, digest-verified OPNAMES/OPKEYS into the exact public-only tree `hoss-topology`'s topo_seed_scan accepts:
+#   SCRATCH/seed/<name>/authorized_keys   (dirs 0700, files 0600, one plain public key per line; nothing else, no admin data, no uid)
+#   stage_operator_seed_tree SCRATCH      SCRATCH = existing, caller-owned, private (0700), EMPTY directory (not a symlink)
+# The WHOLE set is validated before anything is written; the tree is built in a private sibling `.seed-stage.*` inside SCRATCH and published
+# with ONE rename to SCRATCH/seed, so a refusal leaves SCRATCH exactly as given. Only the private directory this call created is ever removed.
+# Returns non-zero (message on stderr, no key material) instead of calling fail(): it never touches $WORK or exits the installer.
+# Rules = legacy installer name rules + reserved list AND the topology's own (name, reserved incl. hbtrans, plain-key shape, 1..16 unique
+# keys per operator, 1..8 operators). Legacy parsing is untouched.
+SOS_NAME_RE='^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$'
+SOS_RESERVED_LEGACY_RE='^(root|bin|daemon|adm|lp|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|ftp|sshd|games|ntp|guest|nobody|smmsp|xfs|at|core|hoss-operators)$'
+SOS_RESERVED_TOPO_RE='^(root|bin|daemon|sys|adm|tty|disk|lp|mem|kmem|wheel|floppy|sync|shutdown|halt|mail|news|uucp|operator|man|postmaster|cron|console|audio|cdrom|dialout|ftp|sshd|input|tape|video|netdev|kvm|games|shadow|www-data|users|ntp|abuild|utmp|ping|nogroup|guest|nobody|smmsp|locate|xfs|at|core|hbtrans|hoss-operators)$'
+SOS_KEY_RE='^ssh-(ed25519|rsa) [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?$'
+SOS_MAX_OPERATORS=8
+SOS_MAX_KEYS=16
+SOS_TMP=""
+sos_refuse() { printf 'HOSS-INSTALL: REFUSED: operator seed staging: %s\n' "$*" >&2; [ -z "$SOS_TMP" ] || rm -rf -- "$SOS_TMP"; SOS_TMP=""; return 1; }
+stage_operator_seed_tree() {
+  [ "$#" -eq 1 ] || { SOS_TMP=""; sos_refuse "internal usage error"; return 1; }
+  local scratch=$1 i n k line nkeys me ent
+  local -A seen=()
+  local -a lines=()
+  SOS_TMP=""
+  # 1. scratch: caller-owned private empty plain directory
+  { [ -d "$scratch" ] && [ ! -L "$scratch" ]; } || { sos_refuse "scratch is not a plain directory"; return 1; }
+  me=$(id -u) || { sos_refuse "cannot determine caller"; return 1; }
+  [ "$(stat -c '%u %a' -- "$scratch" 2>/dev/null)" = "$me 700" ] || { sos_refuse "scratch must be owned by the caller with mode 0700"; return 1; }
+  for ent in "$scratch"/* "$scratch"/.[!.]* "$scratch"/..?*; do
+    if [ -e "$ent" ] || [ -L "$ent" ]; then sos_refuse "scratch is not empty"; return 1; fi
+  done
+  # 2. validate the WHOLE set before any write
+  [ "${#OPNAMES[@]}" -eq "${#OPKEYS[@]}" ] || { sos_refuse "operator names and keys are not aligned"; return 1; }
+  { [ "${#OPNAMES[@]}" -ge 1 ] && [ "${#OPNAMES[@]}" -le "$SOS_MAX_OPERATORS" ]; } || { sos_refuse "operator count must be 1..$SOS_MAX_OPERATORS"; return 1; }
+  for i in "${!OPNAMES[@]}"; do
+    n=${OPNAMES[$i]}
+    [[ $n =~ $SOS_NAME_RE ]] || { sos_refuse "operator name malformed"; return 1; }
+    if [[ $n =~ $SOS_RESERVED_LEGACY_RE ]] || [[ $n =~ $SOS_RESERVED_TOPO_RE ]]; then sos_refuse "operator name '$n' is reserved"; return 1; fi
+    [ -z "${seen[$n]:-}" ] || { sos_refuse "duplicate operator name"; return 1; }
+    seen[$n]=1
+    nkeys=0; lines=()
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      { [ "${#line}" -le 600 ] && [[ $line =~ $SOS_KEY_RE ]]; } || { sos_refuse "an operator key for '$n' is not a plain ssh-ed25519/ssh-rsa public key"; return 1; }
+      for k in "${lines[@]}"; do [ "$k" != "$line" ] || { sos_refuse "duplicate key for operator '$n'"; return 1; }; done
+      lines+=("$line"); nkeys=$((nkeys + 1))
+    done <<<"${OPKEYS[$i]}"
+    { [ "$nkeys" -ge 1 ] && [ "$nkeys" -le "$SOS_MAX_KEYS" ]; } || { sos_refuse "operator '$n' needs 1..$SOS_MAX_KEYS keys"; return 1; }
+  done
+  # 3. build privately inside scratch (exclusive creates; any failure removes ONLY this private directory)
+  SOS_TMP=$(mktemp -d "$scratch/.seed-stage.XXXXXX") || { SOS_TMP=""; sos_refuse "cannot create the private staging directory"; return 1; }
+  chmod 0700 -- "$SOS_TMP" || { sos_refuse "cannot restrict the staging directory"; return 1; }
+  for i in "${!OPNAMES[@]}"; do
+    n=${OPNAMES[$i]}
+    mkdir -m 0700 -- "$SOS_TMP/$n" || { sos_refuse "cannot create the seed entry for '$n'"; return 1; }
+    ( set -C; umask 077; : >"$SOS_TMP/$n/authorized_keys" ) || { sos_refuse "cannot create authorized_keys for '$n'"; return 1; }
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      printf '%s\n' "$line" >>"$SOS_TMP/$n/authorized_keys" || { sos_refuse "cannot write authorized_keys for '$n'"; return 1; }
+    done <<<"${OPKEYS[$i]}"
+    chmod 0600 -- "$SOS_TMP/$n/authorized_keys" || { sos_refuse "cannot restrict authorized_keys for '$n'"; return 1; }
+    [ "$(stat -c '%a' -- "$SOS_TMP/$n/authorized_keys")" = 600 ] && [ "$(stat -c '%a' -- "$SOS_TMP/$n")" = 700 ] || { sos_refuse "staged modes are wrong"; return 1; }
+  done
+  # 4. single publish; the destination must still be absent (checked again here: no replacement, no following of a link)
+  { [ ! -e "$scratch/seed" ] && [ ! -L "$scratch/seed" ]; } || { sos_refuse "destination already exists"; return 1; }
+  mv -T -- "$SOS_TMP" "$scratch/seed" || { sos_refuse "cannot publish the staged tree"; return 1; }
+  SOS_TMP=""
+  return 0
+}
+
 # ---- 1. media + payload verification against the trust anchor carried by the booted initrd ----
 # The media volume is untrusted bytes: its manifest is informational only. Every payload file must match
 # a digest from $TRUST, so a replacement manifest + replacement payload on another volume cannot pass.
