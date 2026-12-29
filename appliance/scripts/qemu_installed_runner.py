@@ -493,6 +493,25 @@ def count_probe(vm, field, cmd):
     return probe(vm, field, f"n=$({cmd} || true); echo \"$n\"", re.compile(r"[0-9]+"))
 
 
+K8S_IDENTITY_KEYS = ("node_uid", "cluster_ca_sha256")
+NODE_UID_CMD = "/var/lib/hoss/bin/k3s kubectl get nodes -o jsonpath='{.items[*].metadata.uid}'"   # [*]: a second node makes output ambiguous
+CA_LINE = re.compile(r"([0-9a-f]{64})  " + re.escape(O.CA_PATH))
+
+
+def k8s_identity(vm):
+    """Kubernetes identity of one installed boot: exactly one node UID and the sha256 of the PUBLIC server CA certificate file.
+    Strict (command success + complete single well-formed value, correct path); errors name only the field, never the output."""
+    uid = probe(vm, "node_uid", NODE_UID_CMD, O.UUID_RE)
+    # no pipeline (a trailing cut would mask sha256sum's failure): parse sha256sum's own line, which must carry the exact path
+    line = probe(vm, "cluster_ca_sha256", f"sha256sum {O.CA_PATH}", CA_LINE)
+    return {"node_uid": uid, "cluster_ca_sha256": CA_LINE.fullmatch(line).group(1)}
+
+
+def k8s_identity_digests(f):
+    """Deterministic full-length SHA256 comparison digests of the in-memory values (never the raw UID)."""
+    return {k + "_digest": hashlib.sha256(f[k].encode()).hexdigest() for k in K8S_IDENTITY_KEYS}
+
+
 def installed_facts(lab, vm, tag, diskser):
     """Exact-value probes of one installed boot. Raises on any instrumentation fault; returns the facts to compare across boots."""
     f = {"boot_id": probe(vm, "boot_id", "cat /proc/sys/kernel/random/boot_id", UUID_ANY).lower()}
@@ -531,6 +550,7 @@ def installed_facts(lab, vm, tag, diskser):
             and set(("hoss-state.service", "hoss-jumpbox-home.service")) <= set(k.get("After", "").split())
             and "hoss-state.service" in h.get("Requires", "").split() and "hoss-k3s.service" in h.get("Before", "").split())
     lab.step(f"{tag}: hoss-state -> hoss-jumpbox-home -> hoss-k3s active with the expected dependencies", ok_state and deps)
+    f.update(k8s_identity(vm))
     return f
 
 
@@ -683,6 +703,10 @@ def compare_boots(lab, a, b):
     lab.step("boot ids differ between the two boots", a["boot_id"] != b["boot_id"])
     for k in ("instance_id", "state_partuuid", "state_label", "state_disk_serial"):
         lab.step(f"same {k} across both boots", a[k] == b[k])
+    for k in K8S_IDENTITY_KEYS:
+        if not a.get(k) or not b.get(k):
+            raise O.InstrumentationError(f"{k} missing; cannot compare")
+        lab.step(f"same Kubernetes {k} across both boots", a[k] == b[k])   # full values compared in memory; none is recorded
 
 
 # ------------------------------------------------------------------------------------------------------------------ orchestration
@@ -783,7 +807,8 @@ def execute(lab, a):
             vm.kill()
         lab.save_log(vm)
     compare_boots(lab, facts[0], facts[1])
-    lab.ev["facts_redacted"] = [{k: hashlib.sha256(v.encode()).hexdigest()[:12] for k, v in x.items()} for x in facts]
+    lab.ev["facts_redacted"] = [{k: hashlib.sha256(v.encode()).hexdigest()[:12] for k, v in x.items() if k not in K8S_IDENTITY_KEYS} for x in facts]
+    lab.ev["k8s_identity_digests"] = [k8s_identity_digests(x) for x in facts]
     lab.ev["elapsed_seconds"] = round(time.time() - t_start, 1)
 
 

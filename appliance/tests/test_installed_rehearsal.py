@@ -1066,12 +1066,77 @@ class RunnerProbes(unittest.TestCase):
             def step(self, n, ok, **k):
                 if not ok:
                     raise AssertionError(n)
-        a = {"boot_id": "1", "instance_id": "i", "state_partuuid": "p", "state_label": "l", "state_disk_serial": "s"}
+        a = {"boot_id": "1", "instance_id": "i", "state_partuuid": "p", "state_label": "l", "state_disk_serial": "s",
+             "node_uid": UID1, "cluster_ca_sha256": CA1}
         RUN.compare_boots(FakeLab(), a, dict(a, boot_id="2"))
         with self.assertRaises(AssertionError):
             RUN.compare_boots(FakeLab(), a, dict(a))
         with self.assertRaises(AssertionError):
             RUN.compare_boots(FakeLab(), a, dict(a, boot_id="2", instance_id="j"))
+        for k, v in (("node_uid", UID2), ("cluster_ca_sha256", CA2)):
+            with self.assertRaises(AssertionError):
+                RUN.compare_boots(FakeLab(), a, dict(a, boot_id="2", **{k: v}))
+        for k in ("node_uid", "cluster_ca_sha256"):
+            for bad in ("", None):
+                with self.assertRaises(RUN.O.InstrumentationError):
+                    RUN.compare_boots(FakeLab(), a, dict(a, boot_id="2", **{k: bad}))
+
+
+UID1, UID2 = "11111111-2222-3333-4444-555555555555", "66666666-7777-8888-9999-aaaaaaaaaaaa"
+CA1, CA2 = "a" * 64, "b" * 64
+
+
+class K8sIdentity(unittest.TestCase):
+    """Strict node-UID / server-CA probes of the installed boots (fake console only; no launch)."""
+
+    class VM:
+        def __init__(self, uid=(0, UID1 + "\n"), ca=(0, f"{CA1}  {RUN.O.CA_PATH}\n")):
+            self.uid, self.ca, self.cmds = uid, ca, []
+
+        def run(self, cmd, timeout=60):
+            self.cmds.append(cmd)
+            return self.uid if "get nodes" in cmd else self.ca
+
+    def test_stable_success_and_commands(self):
+        vm = self.VM()
+        self.assertEqual(RUN.k8s_identity(vm), {"node_uid": UID1, "cluster_ca_sha256": CA1})
+        self.assertIn("{.items[*].metadata.uid}", vm.cmds[0])
+        self.assertEqual(vm.cmds[1], f"sha256sum {RUN.O.CA_PATH}")
+        self.assertEqual(RUN.k8s_identity(self.VM()), RUN.k8s_identity(self.VM()))
+
+    def test_bad_results_fail_closed_without_echo(self):
+        secret = "TOPSECRETOUTPUT"
+        uid_bad = ((1, UID1), (0, ""), (0, UID1 + " " + UID2), (0, UID1 + "\n" + UID2), (0, "err " + UID1), (0, UID1.upper()),
+                   (0, UID1[:-1]), (0, secret))
+        for r in uid_bad:
+            with self.assertRaises(RUN.O.InstrumentationError) as c:
+                RUN.k8s_identity(self.VM(uid=r))
+            self.assertNotIn(secret, str(c.exception)); self.assertNotIn(UID1, str(c.exception))
+        good = f"{CA1}  {RUN.O.CA_PATH}"
+        ca_bad = ((1, good), (0, ""), (0, good + "\n" + good), (0, f"{CA1}  /etc/hostname"), (0, f"{CA1} {RUN.O.CA_PATH}"),
+                  (0, "A" * 64 + f"  {RUN.O.CA_PATH}"), (0, "a" * 63 + f"  {RUN.O.CA_PATH}"), (0, good + " extra"),
+                  (0, "sha256sum: " + RUN.O.CA_PATH + ": No such file or directory"), (0, secret))
+        for r in ca_bad:
+            with self.assertRaises(RUN.O.InstrumentationError) as c:
+                RUN.k8s_identity(self.VM(ca=r))
+            self.assertNotIn(secret, str(c.exception)); self.assertNotIn(CA1, str(c.exception))
+
+    def test_evidence_digests_are_full_length_deterministic_and_raw_free(self):
+        d = RUN.k8s_identity_digests({"node_uid": UID1, "cluster_ca_sha256": CA1})
+        self.assertEqual(d, RUN.k8s_identity_digests({"node_uid": UID1, "cluster_ca_sha256": CA1}))
+        self.assertEqual(set(d), {"node_uid_digest", "cluster_ca_sha256_digest"})
+        for v in d.values():
+            self.assertRegex(v, r"[0-9a-f]{64}")
+        self.assertNotEqual(d, RUN.k8s_identity_digests({"node_uid": UID2, "cluster_ca_sha256": CA2}))
+        blob = json.dumps(d)
+        self.assertNotIn(UID1, blob); self.assertNotIn(CA1, blob)
+
+    def test_wiring_in_installed_facts_and_evidence(self):
+        src = RUN_TEXT.split("def installed_facts")[1].split("def no_activation")[0]
+        self.assertIn("f.update(k8s_identity(vm))", src)
+        ex = RUN_TEXT.split("def execute")[1]
+        self.assertIn('lab.ev["k8s_identity_digests"]', ex)
+        self.assertIn("if k not in K8S_IDENTITY_KEYS", ex)
 
 
 class RunnerNoSlots(unittest.TestCase):
