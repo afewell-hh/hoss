@@ -4325,7 +4325,7 @@ class MgrAdapter(unittest.TestCase):
         self.assertTrue(self.barrier())
         self.assertEqual(self.deliver().returncode, 0)
         # settled: every show must find this operation's marker already present when it STARTS
-        pre = ('eval "mgr_inner$(declare -f topo_mgr)"\n'
+        pre = ('eval "mgr_inner() $(declare -f topo_mgr | tail -n +2)"\n'
                'topo_mgr() { if [ "$1" = show ]; then ls "$TOPO_STATE"/.mgr-settled-* >/dev/null 2>&1 && echo y >> "%s/settled_at_show" '
                '|| echo n >> "%s/settled_at_show"; fi; mgr_inner "$@"; }\n') % (self.f, self.f)
         r = self.go(pre=pre)
@@ -4337,6 +4337,9 @@ class MgrAdapter(unittest.TestCase):
         old = self.delayed_owner_loss()
         # the unit starts (modelled live) while the old request is delivered; settlement is written when it finishes, but the manager
         # still reports it live: settled-but-live must refuse, retain record+barrier, and submit nothing further
+        r = self.go()                                         # revocation first: the old payload must not run before the fence
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.rec(), ["v1", old, "revoked"])
         self.assertEqual(self.deliver().returncode, 0)
         open(os.path.join(self.f, "live"), "w").write("hoss-topo-op-%s.service\n" % old)
         for _ in range(2):
