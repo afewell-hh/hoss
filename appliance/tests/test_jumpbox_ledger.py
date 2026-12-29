@@ -3960,12 +3960,21 @@ class OwnedDrain(unittest.TestCase):
         os.makedirs(self.f)
 
     def cleanup(self):
+        # No group/PID signalling: release every controlled marker so each finite fixture loop ends, then wait/reap only the
+        # subprocesses this test started. A still-unreaped direct child is killed via its own Popen handle only after a bounded wait.
+        for n in os.listdir(self.f):
+            if n.startswith(("hold-", "vhold-")):
+                try:
+                    os.unlink(os.path.join(self.f, n))
+                except OSError:
+                    pass
         for p in self.procs:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            p.wait()
+            if p.poll() is None:
+                try:
+                    p.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
         shutil.rmtree(self.t, True)
 
     def script(self, tag, rc=0):
@@ -3988,7 +3997,7 @@ class OwnedDrain(unittest.TestCase):
 
     def start(self, tag, **kw):
         p = subprocess.Popen(["bash", "-c", self.body(tag, **kw)], env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, start_new_session=True)
+                             text=True)
         self.procs.append(p)
         return p
 
@@ -4048,21 +4057,106 @@ class OwnedDrain(unittest.TestCase):
         self.assertTrue(self.exists("w-C"))
         self.assertFalse(self.barrier())
 
-    def test_interrupted_owner_with_live_worker_is_still_exclusive_via_barrier(self):
-        open(os.path.join(self.f, "hold-A"), "w").close()
-        a = self.start("A")
-        self.assertTrue(self.wait_for("w-A"))
-        os.killpg(a.pid, signal.SIGKILL)                         # owner dies; its lock goes with it (worker has no fd 9)
-        a.wait()
+    def run_raw(self, body, pre=""):
+        script = ('source "%s"\nLOCK_WAIT=0\nvup_read() { cat "%s/clock"; }\n' % (TOPO, self.f)) + pre + body
+        return subprocess.run(["bash", "-c", script], env=self.env(), capture_output=True, text=True, timeout=60)
+
+    def count(self, n):
+        p = os.path.join(self.f, n)
+        return len(open(p).read().split()) if os.path.exists(p) else 0
+
+    def test_interrupted_owner_with_live_helper_is_still_exclusive_via_barrier(self):
+        # separately owned, finite helper: heartbeats into hb until hold-H is removed (<= 10 s)
+        open(os.path.join(self.f, "hold-H"), "w").close()
+        helper = subprocess.Popen(["bash", "-c", 'for i in $(seq 1 100); do [ -e "%s/hold-H" ] || break; echo $i >> "%s/hb"; sleep 0.1; done'
+                                  % (self.f, self.f)])
+        self.procs.append(helper)
+        self.assertTrue(self.wait_for("hb"))
+        self.clock("1000.00 1.00")
+        # controlled verifier ends the lock subshell without any cleanup, after the worker returned
+        r = self.run_raw(self.script("A") + 'v() { exit 70; }\ntopo_locked topo_owned_op w v; echo "rc=$?"\n')
+        self.assertIn("rc=70", r.stdout, r.stdout + r.stderr)
         self.assertTrue(self.barrier())
-        r = self.run_one("B")                                    # lock acquirable, but admission is refused
+        n1 = self.count("hb")
+        end = time.time() + 10
+        while self.count("hb") <= n1 and time.time() < end:
+            time.sleep(0.1)
+        self.assertGreater(self.count("hb"), n1, "helper not actually still active")
+        self.assertIsNone(helper.poll())
+        # lock is reacquirable (no 'could not acquire') yet admission is refused while the helper is live and unproven
+        r = self.run_raw(self.script("B") + 'topo_locked topo_owned_op w v; echo "rc=$?"\n')
         self.assertNotIn("could not acquire", r.stderr)
         self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
         self.assertFalse(self.exists("w-B"))
+        self.assertTrue(self.barrier())
+        # resolve: helper finishes (owned, reaped), proof becomes available, recovery is clean
+        os.unlink(os.path.join(self.f, "hold-H"))
+        helper.wait(timeout=30)
+        n2 = self.count("hb")
+        time.sleep(0.5)
+        self.assertEqual(self.count("hb"), n2, "helper still active after release")
         open(os.path.join(self.f, "empty"), "w").close()
-        r = self.run_one("C")
+        r = self.run_raw(self.script("C") + 'topo_locked topo_owned_op w v; echo "rc=$?"\n')
         self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertTrue(self.exists("w-C"))
         self.assertFalse(self.barrier())
+
+    # --- proofs only count inside the existing shared budget (fake uptime: begin 1000.00 => G_END 1900.00; boundary and later refuse) ---
+    def clock(self, v):
+        open(os.path.join(self.f, "clock"), "w").write(v + "\n")
+
+    def verdict(self, mode):
+        """verifier: records its run, perturbs the clock/budget per mode, then claims proof."""
+        eff = {"late": 'echo "1901.00 1.00" > "{f}/clock"', "boundary": 'echo "1900.00 1.00" > "{f}/clock"',
+               "ok": 'echo "1899.99 1.00" > "{f}/clock"', "malformed": 'echo garbage > "{f}/clock"',
+               "regress": 'echo "999.00 1.00" > "{f}/clock"', "trip": ': > "$G_DIR/.tripped"'}[mode].format(f=self.f)
+        return 'v() { echo ran >> "%s/vruns"; %s; return 0; }\n' % (self.f, eff)
+
+    MODES = ("late", "boundary", "malformed", "regress", "trip")
+    RUN = 'topo_locked topo_owned_op w v; echo "rc=$?"\n'
+
+    def test_prior_proof_must_be_inside_budget_before_and_after(self):
+        os.makedirs(self.state, exist_ok=True)
+        for mode in self.MODES:
+            with self.subTest(mode):
+                self.clock("1000.00 1.00")
+                for n in ("w-A", "vruns"):
+                    if self.exists(n):
+                        os.unlink(os.path.join(self.f, n))
+                open(os.path.join(self.state, ".drain-pending"), "w").write("pending\n")
+                r = self.run_raw(self.script("A") + self.verdict(mode) + self.RUN)
+                self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+                self.assertTrue(self.barrier(), "barrier dropped on late/uncertain prior proof")
+                self.assertFalse(self.exists("w-A"), "worker ran without a valid prior proof")
+        # a budget-valid prior proof clears the barrier and the worker runs (final proof also valid)
+        self.clock("1000.00 1.00")
+        for n in ("w-A", "vruns"):
+            if self.exists(n):
+                os.unlink(os.path.join(self.f, n))
+        open(os.path.join(self.state, ".drain-pending"), "w").write("pending\n")
+        r = self.run_raw(self.script("A") + self.verdict("ok") + self.RUN)
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertTrue(self.exists("w-A"))
+        self.assertFalse(self.barrier())
+
+    def test_final_proof_must_be_inside_budget_before_barrier_clears(self):
+        for mode in self.MODES:
+            with self.subTest(mode):
+                self.clock("1000.00 1.00")
+                shutil.rmtree(self.state, True)
+                r = self.run_raw(self.script("A") + self.verdict(mode) + self.RUN)
+                self.assertTrue(self.exists("w-A"))
+                self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+                self.assertTrue(self.barrier(), "barrier cleared on late/uncertain final proof")
+                os.unlink(os.path.join(self.f, "w-A"))
+
+    def test_budget_invalid_after_persistence_prevents_dispatch_and_keeps_barrier(self):
+        self.clock("1000.00 1.00")
+        pre = 'sync() { echo "1901.00 1.00" > "%s/clock"; command sync; }\n' % self.f
+        r = self.run_raw(self.script("A") + 'v() { echo ran >> "%s/vruns"; return 0; }\n' % self.f + self.RUN, pre=pre)
+        self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+        self.assertFalse(self.exists("w-A"), "worker dispatched with an exhausted budget")
+        self.assertTrue(self.barrier())
 
     def test_failed_worker_with_proof_keeps_status_and_releases(self):
         open(os.path.join(self.f, "empty"), "w").close()

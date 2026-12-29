@@ -2035,6 +2035,12 @@ topo_locked() {   # cmd args...
 # draining. Every admission checks the barrier under the lock first: if it exists, VERIFY must prove empty before anything new runs.
 # Missing proof / interrupted owner / failed flush => barrier stays => refusal (rc 75). Worker status is returned unchanged once proven;
 # the primitive never touches intent, journal or ledger state.
+# 0 only if the shared budget exists, is untripped/unlatched, its clock reads validly (no regression) and now < G_END; otherwise trips it.
+topo_budget_ok() {
+  local now
+  gdl_open && [ -n "${G_DIR:-}" ] || return 1
+  now=$(gdl_now) && [ "$now" -lt "$G_END" ] || { gdl_trip; return 1; }
+}
 topo_owned_op() {   # worker_fn verify_fn
   [ $# -eq 2 ] || { tlog "owned op: usage error"; return 64; }
   local w=$1 v=$2 b="$TOPO_STATE/.drain-pending" wrc vrc
@@ -2042,14 +2048,17 @@ topo_owned_op() {   # worker_fn verify_fn
     || { tlog "owned op: callbacks must be defined shell functions"; return 64; }
   [ -n "${G_DIR:-}" ] && { : >&9; } 2>/dev/null || { tlog "owned op: must run inside topo_locked (lock not held); refusing"; return 75; }
   [ ! -L "$b" ] && [ ! -L "$b.new" ] || { tlog "owned op: barrier path is a symlink; refusing"; return 75; }
-  local proven=0
-  topo_drain_proof() { ! [ -e "$G_DIR/.tripped" ] && ! [ -e "$G_DIR/.bad" ] && "$v" 9>&-; }
+  # Proof counts only inside the EXISTING shared budget (no new timer): valid before the verifier, and again after it returns
+  # (tripped/latched during the verifier, late, boundary now >= G_END, unreadable/malformed/regressing clock all refuse).
+  topo_drain_proof() { topo_budget_ok && "$v" 9>&- && topo_budget_ok; }
   if [ -e "$b" ]; then
-    topo_drain_proof || { tlog "owned op: a previous drain is not proven empty; refusing admission (barrier retained)"; return 75; }
+    topo_drain_proof || { tlog "owned op: a previous drain is not proven empty inside the shared budget; refusing admission (barrier retained)"; return 75; }
     rm -f "$b" && sync || { tlog "owned op: cannot clear the barrier; refusing"; return 75; }
   fi
   { printf 'pending\n' > "$b.new" && sync && mv -f "$b.new" "$b" && sync; } 2>/dev/null \
     || { rm -f "$b.new" "$b"; tlog "owned op: cannot persist the drain barrier; refusing to start"; return 75; }
+  # budget re-checked after persistence, immediately before dispatch; on failure the barrier stays and no worker starts
+  topo_budget_ok || { tlog "owned op: shared budget not valid before dispatch; worker not started (barrier retained)"; return 75; }
   ( "$w" ) 9>&-; wrc=$?
   topo_drain_proof; vrc=$?
   if [ "$vrc" -ne 0 ]; then tlog "owned op: no positive teardown proof; barrier retained, later admissions refused until proven empty"; return 75; fi
