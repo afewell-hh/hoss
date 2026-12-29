@@ -2404,7 +2404,8 @@ class ControllerPreflight(unittest.TestCase):
             p = os.path.join(bindir, n)
             if os.path.lexists(p): os.unlink(p)
             open(p, "w").write("#!/bin/bash\n" + body + "\n"); os.chmod(p, 0o755)
-        topo = os.path.join(d, "topo"); open(topo, "w").write("#!/bin/bash\ntouch \"" + os.path.join(d, "EXECUTED") + "\"\nif true; then :; fi\n")
+        # builtin redirection only: the restricted PATH has no touch
+        topo = os.path.join(d, "topo"); open(topo, "w").write("#!/bin/bash\n: > \"" + os.path.join(d, "EXECUTED") + "\"\nif true; then :; fi\n")
         k3s = os.path.join(d, "k3s"); open(k3s, "w").write("#!/bin/bash\n" + k3s_body + "\n"); os.chmod(k3s, 0o755)
         self.dir, self.topo = d, topo
         return {"PATH": bindir}, k3s
@@ -2442,11 +2443,29 @@ class ControllerPreflight(unittest.TestCase):
         self.fails(env, k3s, topo=os.path.join(self.dir, "nope"))
         self.fails(env, os.path.join(self.dir, "nok3s"))
 
+    def test_sentinel_works_on_the_synthetic_controller_under_restricted_path(self):
+        # fixture-only proof: if the synthetic script WERE executed, the sentinel would appear (never run the real controller)
+        env, _ = self.env()
+        r = subprocess.run([shutil.which("bash"), self.topo], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "EXECUTED")))
+
     def test_kubectl_failure_or_malformed_output_fails(self):
-        for body in ("exit 1", "echo garbage", "exit 0", 'echo "Client Version: v1"; exit 3'):
+        for body in ("exit 1", "echo garbage", "exit 0", 'echo "Client Version: v1"; exit 3',
+                     'echo "bogus Client Version:"', 'echo "bogus Client Version: v1.37.3"', 'echo "Client Version:"',
+                     'echo "Client Version: v1.37"', 'echo "Client Version: v1.37.3 junk"', 'echo "Client Version: v1.37.3+evil"',
+                     'echo "Client Version: v1.37.3"; exit 3'):
             with self.subTest(body):
                 env, k3s = self.env(k3s_body=body)
                 self.fails(env, k3s)
+
+    def test_valid_kubectl_variants_pass(self):
+        for body in ('echo "Client Version: v1.37.3+k3s1"', 'printf "Client Version: v1.37.3\\nKustomize Version: v5.7.1\\n"',
+                     'printf "Client Version: v1.37.3+k3s1\\nKustomize Version: v5.7.1\\n"'):
+            with self.subTest(body):
+                env, k3s = self.env(k3s_body=body)
+                rc, out = self.run_probe(env, k3s)
+                RUN.evaluate_preflight(rc, out)
 
     def test_kubectl_hang_is_bounded_by_timeout(self):
         env, k3s = self.env(k3s_body="exec sleep 300")
@@ -2463,6 +2482,13 @@ class ControllerPreflight(unittest.TestCase):
         env, k3s = self.env(tool_override={"jq": 'exit 1'})
         self.fails(env, k3s)
 
+    def test_date_nonzero_status_fails_even_with_the_exact_epoch(self):
+        env, k3s = self.env(tool_override={"date": 'echo 1000000000; exit 3'})
+        self.fails(env, k3s)
+        env, k3s = self.env(tool_override={"date": 'echo 1000000000'})   # control: status 0 and exact epoch passes
+        rc, out = self.run_probe(env, k3s)
+        RUN.evaluate_preflight(rc, out)
+
     def test_timeout_that_does_not_report_124_fails(self):
         env, k3s = self.env(tool_override={"timeout": 'exit 0'})
         self.fails(env, k3s)
@@ -2470,7 +2496,10 @@ class ControllerPreflight(unittest.TestCase):
     def test_wired_on_both_boots_after_payload_check_before_marker_and_not_elsewhere(self):
         i = RUN_TEXT.index("check_installed_payload(lab, vm, tag, expected_assets)\n        check_controller_preflight(lab, vm, tag)\n        if i == 0:")
         self.assertLess(RUN_TEXT.index('for i, name in enumerate(("rehearsal-boot1"'), i)           # inside the per-boot loop (both boots)
-        self.assertEqual(RUN_TEXT.count("check_controller_preflight(lab, vm, tag)"), 1)
+        import ast   # count actual calls, not text (the def line also contains the string)
+        calls = [n for n in ast.walk(ast.parse(RUN_TEXT)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                 and n.func.id == "check_controller_preflight"]
+        self.assertEqual(len(calls), 1)
         body = RUN_TEXT[RUN_TEXT.index("def check_controller_preflight("):RUN_TEXT.index("CRI_ID_RX =")]
         for bad in ("open(", "subprocess", "lab.ev"):
             self.assertNotIn(bad, body)

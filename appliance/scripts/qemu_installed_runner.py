@@ -705,10 +705,14 @@ def preflight_cmd(topo=PF_TOPO, k3s=PF_K3S):
     return (f'bash -n {topo} >/dev/null 2>&1 && echo BASH-SYNTAX-OK; '
             'command -v ssh-keygen >/dev/null 2>&1 && echo SSH-KEYGEN-OK; '
             'command -v flock >/dev/null 2>&1 && flock --version >/dev/null 2>&1 && echo FLOCK-OK; '
-            f'o=$(timeout -k 1 20 {k3s} kubectl version --client 2>/dev/null) && case "$o" in *"Client Version:"*) echo KUBECTL-OK;; esac; '
+            # exit status must be 0 AND one whole line must be an anchored client version (optional +k3sN); other lines (Kustomize) are ignored
+            "rx='^Client Version: v[0-9]+\\.[0-9]+\\.[0-9]+(\\+k3s[0-9]+)?$'; kok=; "
+            f'o=$(timeout -k 1 20 {k3s} kubectl version --client 2>/dev/null) && '
+            'while IFS= read -r l; do [[ $l =~ $rx ]] && kok=1; done <<<"$o"; [ -n "$kok" ] && echo KUBECTL-OK; '
             'timeout -k 1 1 sleep 5 >/dev/null 2>&1; [ "$?" = 124 ] && echo TIMEOUT-OK; '
+            # date's own exit status is checked (command substitution in its own assignment) AND the exact epoch
             f"e=$(printf %s '{js}' | jq -r .status.expirationTimestamp 2>/dev/null) && [ \"$e\" = {PF_TS} ] && "
-            f'[ "$(date -u -d "$e" +%s 2>/dev/null)" = {PF_EPOCH} ] && echo JQ-DATE-OK; '
+            f't=$(date -u -d "$e" +%s 2>/dev/null) && [ "$t" = {PF_EPOCH} ] && echo JQ-DATE-OK; '
             'echo PREFLIGHT-DONE')
 
 
