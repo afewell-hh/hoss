@@ -2547,12 +2547,12 @@ class ManagerTimeoutProbe(unittest.TestCase):
         c = RUN.manager_probe_cmd(self.HEX)
         for need in ("systemd-run --unit=$U", "--service-type=oneshot", "TimeoutStartSec=5", "TimeoutStopSec=5", "KillMode=control-group",
                      "Restart=no", "$TO -k 1 60", "$F -x $L", "sleep 40", "U=hoss-probe-" + self.HEX, "rm -rf $D", "trap 'q || exit 1' EXIT",
-                     "reset-failed $U.service", "stop $U.service", "= timeout ]", "= activating ]", "/proc/self/cgroup",
+                     "reset-failed $U.service", "stop $U.service", "sveq Result timeout", "sveq ActiveState activating", "/proc/self/cgroup",
                      "cgroup.events", '"populated "*)', "SVC=1", "DIRO=1", "mkdir -m 0700 $D || exit 1", "$TO -k 2 10 systemd-run"):
             self.assertIn(need, c)
         self.assertNotIn("cgroup.procs", c)         # populated evidence comes from cgroup.events only
         # the unit is only ever stopped/reset when it was positively acquired; the pre-launch check refuses a known unit first
-        self.assertLess(c.index('= not-found ] || exit 1'), c.index("systemd-run --unit"))
+        self.assertLess(c.index('sveq LoadState not-found || exit 1'), c.index("systemd-run --unit"))
         self.assertLess(c.index("systemd-run --unit"), c.index("SVC=1;"))
         self.assertIn("if [ $SVC = 1 ]", c); self.assertIn("if [ $DIRO = 1 ]", c)
         # every manager call is bounded
@@ -2649,8 +2649,12 @@ echo "ctl $*" >> "$FAKE/calls"
 case "$1" in
   show) [ -e "$FAKE/mode_hang" ] && exec sleep 300
         p=$3; u=$5
-        case "$p" in ControlGroup) echo "/system.slice/${u}";; ActiveState) cat "$FAKE/state";; Result) cat "$FAKE/result";;
-                     LoadState) if [ -e "$FAKE/load" ]; then cat "$FAKE/load"; elif [ -e "$FAKE/mode_preexisting" ]; then echo loaded; else echo not-found; fi;; esac;;
+        case "$p" in ControlGroup) echo "/system.slice/${u}";; ActiveState) cat "$FAKE/state";;
+                     Result) cat "$FAKE/result"; [ -e "$FAKE/mode_slowresult" ] && exec sleep 5;;
+                     LoadState) if [ -e "$FAKE/mode_prefail" ]; then echo not-found; exit 1; fi
+                                if [ -e "$FAKE/load" ]; then cat "$FAKE/load"
+                                  if [ -e "$FAKE/mode_slowload" ] && [ "$(cat "$FAKE/load")" = not-found ]; then exec sleep 5; fi
+                                elif [ -e "$FAKE/mode_preexisting" ]; then echo loaded; else echo not-found; fi;; esac;;
   stop) rm -f "$FAKE/lock_held"; exit 0;;
   reset-failed) [ -e "$FAKE/mode_stuckload" ] || echo not-found > "$FAKE/load"; exit 0;;
 esac
@@ -2788,6 +2792,37 @@ shift 2; exec "$@"
         # cleanup was NOT verified, so it was not released: the EXIT trap retries it once (2 attempts in total), still failing closed
         self.assertEqual(self.n_calls("ctl stop"), 2); self.assertEqual(self.n_calls("ctl reset-failed"), 2)
         self.assertFalse(os.path.exists(self.unit_dir()))
+
+    # --- a manager read counts only if the bounded call completed successfully: a printed-then-timed-out value is never trusted --------
+    SLOW = dict(limit=18, mgr=1, clean=1)
+
+    def test_timed_out_result_read_is_not_a_timeout_observation(self):
+        self.setup_fake("slowresult")                         # prints "timeout" for Result, then hangs past the 1 s manager bound (rc 124)
+        rc, out = self.probe(**self.SLOW)
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("PROBE-TIMEOUT-OBSERVED", out); self.assertNotIn("PROBE-DONE", out)
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.evaluate_manager_probe(rc, out)
+        self.assert_clean()
+
+    def test_timed_out_post_reset_load_read_is_not_verified_cleanup(self):
+        self.setup_fake("slowload")                           # prints "not-found" after reset-failed, then hangs past the bound
+        rc, out = self.probe(**self.SLOW)
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("PROBE-CLEANED", out); self.assertNotIn("PROBE-DONE", out)
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.evaluate_manager_probe(rc, out)
+        # unverified cleanup is not released: the EXIT trap retries it once more, still failing closed
+        self.assertEqual(self.n_calls("ctl stop"), 2); self.assertEqual(self.n_calls("ctl reset-failed"), 2)
+        self.assertFalse(os.path.exists(self.unit_dir()))
+
+    def test_preflight_not_found_with_failed_status_refuses_launch(self):
+        self.setup_fake("prefail")                            # prints not-found but exits 1: not a successful absence read
+        rc, out = self.probe(**self.SLOW)
+        self.assertNotEqual(rc, 0); self.assertEqual(out.strip(), "")
+        self.assertEqual(self.n_calls("run "), 0)             # no launch
+        self.assert_nothing_unowned_touched()                 # no stop / reset-failed of a unit we never acquired
+        self.assertFalse(os.path.exists(self.unit_dir()))     # only our own directory was removed
 
     def test_directory_collision_preserves_the_prior_directory_and_touches_no_unit(self):
         self.setup_fake()

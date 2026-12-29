@@ -742,7 +742,10 @@ _MP_TEMPLATE = (
     "(set +e; U=hoss-probe-@HEX@; D=@RUN@/$U; L=$D/lock; G=@CGROOT@; T0=$SECONDS; SVC=0; DIRO=0; "
     "F=$(command -v flock); TO=$(command -v timeout); "
     'w() { s=$SECONDS; while ! eval "$1"; do [ $((SECONDS-s)) -ge $2 ] && return 1; sleep 0.5; done; }; '
-    "sv() { $TO -k 2 @MGR@ systemctl show -p $1 --value $U.service 2>/dev/null; }; "
+    # A manager read is trusted only if the bounded call COMPLETED successfully (timeout 124 / any failure => no value at all, so partial
+    # output is never used). systemctl show exits 0 with LoadState=not-found for an absent unit, so not-found is a successful read.
+    "sv() { o=$($TO -k 2 @MGR@ systemctl show -p $1 --value $U.service 2>/dev/null) || return 1; printf %s \"$o\"; }; "
+    'sveq() { v=$(sv $1) || return 1; [ "$v" = "$2" ]; }; '
     # cgroup v2 cgroup.events: exactly one "populated 0|1" line; "gone" = the owned cgroup directory was removed; anything else is bad
     r"""pop() { [ -d $G$cg ] || { echo gone; return; }; [ -r $G$cg/cgroup.events ] || { echo bad; return; }; n=0; x=bad; """
     r"""while IFS= read -r l || [ -n "$l" ]; do case "$l" in "populated "*) n=$((n+1)); x=${l#populated }; """
@@ -752,20 +755,20 @@ _MP_TEMPLATE = (
     # verified, and clears its own flags so the EXIT trap cannot repeat it
     "q() { r=0; if [ $SVC = 1 ]; then $TO -k 2 @MGR@ systemctl stop $U.service >/dev/null 2>&1; "
     "$TO -k 2 @MGR@ systemctl reset-failed $U.service >/dev/null 2>&1; "
-    "if w '[ \"$(sv LoadState)\" = not-found ]' @CLEAN@; then SVC=0; else r=1; fi; fi; "
+    "if w 'sveq LoadState not-found' @CLEAN@; then SVC=0; else r=1; fi; fi; "
     "if [ $DIRO = 1 ]; then rm -rf $D; if [ ! -e $D ]; then DIRO=0; else r=1; fi; fi; return $r; }; "
     "trap 'q || exit 1' EXIT; "
     '[ -n "$F" ] && [ -n "$TO" ] || exit 1; '
     "mkdir -m 0700 $D || exit 1; DIRO=1; : > $L || exit 1; "
     r"""printf '#!/bin/sh\nsh -c \047trap "" TERM; cat @SELFCG@ > %s/cg; exec sleep 40\047 &\nwait\n' "$D" > $D/h.sh || exit 1; """
-    '[ "$(sv LoadState)" = not-found ] || exit 1; '
+    'sveq LoadState not-found || exit 1; '
     "$TO -k 2 @MGR@ systemd-run --unit=$U --service-type=oneshot --no-block --quiet -p TimeoutStartSec=5 -p TimeoutStopSec=5 "
     "-p KillMode=control-group -p Restart=no $F -x $L $TO -k 1 60 /bin/sh $D/h.sh >/dev/null 2>&1 || exit 1; SVC=1; T0=$SECONDS; "
     "w '[ -s $D/cg ]' 3 || exit 1; "
-    'cg=$(sv ControlGroup); [ "$cg" = /system.slice/$U.service ] && [ "$(sv ActiveState)" = activating ] && echo PROBE-STARTED || exit 1; '
+    'cg=$(sv ControlGroup) || exit 1; [ "$cg" = /system.slice/$U.service ] && sveq ActiveState activating && echo PROBE-STARTED || exit 1; '
     '[ "$(cat $D/cg)" = "0::$cg" ] && [ "$(pop)" = 1 ] && echo PROBE-MEMBER || exit 1; '
     "$F -n $L /bin/true; [ $? = 1 ] && echo PROBE-LOCK-HELD || exit 1; "
-    "w '[ \"$(sv ActiveState)\" = failed ]' @OBS@ && [ \"$(sv Result)\" = timeout ] && echo PROBE-TIMEOUT-OBSERVED || exit 1; "
+    "w 'sveq ActiveState failed' @OBS@ && sveq Result timeout && echo PROBE-TIMEOUT-OBSERVED || exit 1; "
     "w '$F -n $L /bin/true' @LIMIT@ && [ $((SECONDS-T0)) -le @LIMIT@ ] && echo PROBE-LOCK-REACQUIRED || exit 1; "
     "w em @LIMIT2@ && echo PROBE-CGROUP-EMPTY || exit 1; "
     "q && echo PROBE-CLEANED || exit 1; "
