@@ -901,8 +901,8 @@ def check_manager_timeout_probe(lab, vm, tag):
 
 
 # --- installed manager-adapter rehearsal (#83 §6.1b): the EXACT installed topo_locked topo_mgr_op, once, isolated state ----------------
-AD_LINES = ("ADAPTER-DEFAULT-ABSENT-BEFORE", "ADAPTER-FRESH-DIR", "ADAPTER-RAN", "ADAPTER-PAYLOAD-ONE", "ADAPTER-NO-RESIDUE",
-            "ADAPTER-LOCK-FREE", "ADAPTER-UNIT-ABSENT", "ADAPTER-CLEANED", "ADAPTER-DEFAULT-ABSENT", "ADAPTER-DONE")
+AD_LINES = ("ADAPTER-SEED-ONLY-BEFORE", "ADAPTER-FRESH-DIR", "ADAPTER-RAN", "ADAPTER-PAYLOAD-ONE", "ADAPTER-NO-RESIDUE",
+            "ADAPTER-LOCK-FREE", "ADAPTER-UNIT-ABSENT", "ADAPTER-CLEANED", "ADAPTER-SEED-ONLY-AFTER", "ADAPTER-DONE")
 AD_RUN = 120          # seconds: hard outer bound on the one adapter run (client default 30 s is NOT overridden)
 # disposable PUBLIC test key: a real, ssh-keygen-parseable ed25519 public key generated for this fixture; no private material was
 # retained, so nothing can authenticate with it. Never logged by the adapter.
@@ -921,7 +921,7 @@ _AD_TEMPLATE = (
     "[ \"$(printf '%s\\n' \"$o\" | LC_ALL=C sort)\" = \"$w\" ] && [ -f $KS ] && [ ! -L $KS ] && [ \"$(stat -c %h -- $KS)\" = 1 ] && "
     "d=$(sha256sum < $KS) && [ \"${d%% *}\" = @SEEDDIGEST@ ]; }; "
     # 1. the persistent seed-only tree must be intact before; nothing below writes to it
-    "seedok || exit 1; echo ADAPTER-DEFAULT-ABSENT-BEFORE; "
+    "seedok || exit 1; echo ADAPTER-SEED-ONLY-BEFORE; "
     # 2. fresh exclusive root-only directory: plain mkdir (no -p) fails on ANY collision; owner and mode verified
     "mkdir -m 0700 $D || exit 1; [ \"$(stat -c '%u %a' $D)\" = \"$(id -u) 700\" ] || exit 1; "
     # 2b. stage ONE disposable PUBLIC test key (no private counterpart exists) as the only seed entry, only inside this exclusive scratch;
@@ -951,7 +951,7 @@ _AD_TEMPLATE = (
     "[ -n \"$ok\" ] || exit 1; echo ADAPTER-UNIT-ABSENT; "
     # 7. cleanup of the owned scratch only (mkdir succeeded above), verified; any failure above leaves $D as refusal evidence
     "rm -rf $D; absent $D || exit 1; echo ADAPTER-CLEANED; "
-    "seedok || exit 1; echo ADAPTER-DEFAULT-ABSENT; echo ADAPTER-DONE)")
+    "seedok || exit 1; echo ADAPTER-SEED-ONLY-AFTER; echo ADAPTER-DONE)")
 
 
 def adapter_rehearsal_cmd(hexid, run="/run", topo=PF_TOPO, defstate="/var/lib/hoss/topology", runlim=AD_RUN, polls=AD_POLLS, owner="0 0"):
@@ -987,7 +987,7 @@ def check_manager_adapter_rehearsal(lab, vm, tag):
              "the one scanned seed identity (fixed rehearsal uid, operation id as generation) rendered a matching canonical backend Pod "
              "from the installed template (identity, uid, generation, home claim; render only, nothing applied or logged), "
              "one valid payload id, no barrier/operation/settlement residue, lock reacquirable, collected unit absent on a fresh read, "
-             "scratch removed, default state still absent", True)
+             "scratch removed, default state still holds exactly the verified seed-only tree (before and after)", True)
 
 
 CRI_ID_RX = re.compile(r"sha256:[0-9a-f]{64}")

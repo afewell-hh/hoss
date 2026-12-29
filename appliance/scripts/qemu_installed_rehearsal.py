@@ -170,7 +170,7 @@ DISK=""; MEDIADEV=""; CLEAN_BAD=0
 # fails if the path already exists), so a refusal before acquisition, or a pre-existing WORK/MEDIA, leaves every such path untouched.
 OWN_WORK=0; OWN_MEDIA=0
 # Raised only after this run's own EXCLUSIVE mkdir of the persistent seed directory on the mounted state volume (never for a pre-existing path).
-OWN_TOPO=0; RH_TOPO='topology'
+OWN_TOPO=0; RH_TOPO='topology'; RH_TOPO_REC=''
 RH_STEPS=(@STEPLIST@)
 RH_DONE=0; RH_LAST=none
 # Serial output that can never abort the caller: the inherited stdout first, then a fresh open of the console; a failure of both is ignored.
@@ -402,32 +402,63 @@ rh_verify_topo_seed() {   # DIR
   for n in "${OPNAMES[@]}"; do [ "$(stat -c %h -- "$t/seed/$n/$RH_AK")" = 1 ] || return 1; done
 }
 # Stage on the SAME verified state volume: exclusive private directory (mkdir without -p fails on any collision, leaving prior state alone).
+# The mounted state volume is the verified one: mounted (exactly), the expected source partition and the expected PARTUUID.
+rh_state_bound() {   # MOUNTPOINT
+  rh_mnt_state "$1" || return 1
+  [ "$(findmnt -n -o SOURCE --mountpoint "$1")" = "$PART" ] || return 1
+  [ "$(blkid -s PARTUUID -o value "$PART" | tr 'A-F' 'a-f')" = "$STATE_GUID" ] || return 1
+}
+# Identity snapshot: device:inode of WORK, the state mountpoint root, the topology dir, seed dir and every entry dir and key file (lstat, never
+# followed). Any stat failure fails the snapshot. Equality of two snapshots means the SAME objects on the SAME volume (single-writer assumption).
+rh_topo_snapshot() {
+  local t=$WORK/state/$RH_TOPO p n id
+  for p in "$WORK" "$WORK/state" "$t" "$t/seed"; do
+    id=$(stat -c '%d:%i' -- "$p") || return 1
+    printf '%s %s\n' "$p" "$id"
+  done
+  for n in "${OPNAMES[@]}"; do
+    for p in "$t/seed/$n" "$t/seed/$n/$RH_AK"; do
+      id=$(stat -c '%d:%i' -- "$p") || return 1
+      printf '%s %s\n' "$p" "$id"
+    done
+  done
+}
+# Stage on the SAME verified state volume: exclusive private directory (mkdir without -p fails on any collision, leaving prior state alone).
+# The identity record is taken ONLY after the whole tree verified; before that OWN_TOPO=1 with an empty record means "acquired but not proven".
 rh_stage_topo_seed() {
   local s=$WORK/state t
   t=$s/$RH_TOPO
-  rh_mnt_state "$s" || return 1
-  [ "$(findmnt -n -o SOURCE --mountpoint "$s")" = "$PART" ] || return 1
-  [ "$(blkid -s PARTUUID -o value "$PART" | tr 'A-F' 'a-f')" = "$STATE_GUID" ] || return 1
+  RH_TOPO_REC=""
+  rh_state_bound "$s" || return 1
   mkdir -m 0700 -- "$t" || return 1
   OWN_TOPO=1
   stage_operator_seed_tree "$t" || return 1
   rh_verify_topo_seed "$t" || return 1
+  RH_TOPO_REC=$(rh_topo_snapshot) || { RH_TOPO_REC=""; return 1; }
+  [ -n "$RH_TOPO_REC" ] || return 1
 }
-# Rollback of ONLY what this run positively owns: named files and directories one by one (no recursion, no glob). Anything unexpected
-# makes rmdir fail, which is reported as incomplete cleanup and left in place.
+# Rollback of ONLY what this run positively owns AND can still prove is the same object: every precondition is checked BEFORE the first
+# deletion, and any failure refuses (returns 1, OWN_TOPO stays 1, nothing touched). Preconditions: an identity record exists (acquisition
+# completed), the state volume is currently the verified mount (an unmounted or different volume refuses), the full tree still verifies
+# exactly (bytes, modes, single links, no extras), and the current identity snapshot equals the recorded one (replaced files, moved or replaced
+# ancestors and a different mount all differ). Then named files and directories are removed one by one (no recursion, no glob).
+# Assumptions: disposable, private, single-writer volume; no concurrent actor between the check and the removal.
 rh_rollback_topo_seed() {
-  local t=$WORK/state/$RH_TOPO rc=0 n f d
+  local t=$WORK/state/$RH_TOPO rc=0 n f d now
   [ "${OWN_TOPO:-0}" = 1 ] || return 0
-  if [ -e "$t" ] || [ -L "$t" ]; then
-    for n in "${OPNAMES[@]}"; do
-      f=$t/seed/$n/$RH_AK; d=$t/seed/$n
-      if [ -f "$f" ] && [ ! -L "$f" ]; then rm -f -- "$f" || rc=1; fi
-      if [ -d "$d" ] && [ ! -L "$d" ]; then rmdir -- "$d" || rc=1; fi
-    done
-    if [ -d "$t/seed" ] && [ ! -L "$t/seed" ]; then rmdir -- "$t/seed" || rc=1; fi
-    rmdir -- "$t" || rc=1
-  fi
-  [ "$rc" -ne 0 ] || OWN_TOPO=0
+  [ -n "${RH_TOPO_REC:-}" ] || return 1
+  rh_state_bound "$WORK/state" || return 1
+  rh_verify_topo_seed "$t" || return 1
+  now=$(rh_topo_snapshot) || return 1
+  [ "$now" = "$RH_TOPO_REC" ] || return 1
+  for n in "${OPNAMES[@]}"; do
+    f=$t/seed/$n/$RH_AK; d=$t/seed/$n
+    rm -f -- "$f" || rc=1
+    rmdir -- "$d" || rc=1
+  done
+  rmdir -- "$t/seed" || rc=1
+  rmdir -- "$t" || rc=1
+  [ "$rc" -ne 0 ] || { OWN_TOPO=0; RH_TOPO_REC=""; }
   return "$rc"
 }
 { [ "${#OPNAMES[@]}" -ge 1 ] && [ "${#KEYS[@]}" -ge 1 ]; } || fail "seed parse produced no operator or admin data"
