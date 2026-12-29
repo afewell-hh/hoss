@@ -2090,8 +2090,13 @@ declare -F topo_mgr >/dev/null || topo_mgr() {   # run UNIT DESC -- argv... | sh
   local mgr_verb=${1:-}   # distinct internal selector (not the CLI dispatch variable)
   case "$mgr_verb" in
     run) [ $# -ge 5 ] && [ "$4" = -- ] || return 64
-      local unit=$2 desc=$3; shift 4
-      timeout -k 5 "$MGR_TO" systemd-run --unit="$unit" --description="$desc" --collect --wait --quiet -- "$@" 9>&- ;;
+      local unit=$2 desc=$3 ut st=3; shift 4
+      # The manager bounds the unit itself, independently of this client: oneshot start/stop timeouts strictly inside the client
+      # timeout, no restart, control-group teardown. A timeout or client loss is NEVER evidence of drain; only settlement + terminal read is.
+      ut=1; [ "$MGR_TO" -gt 8 ] && ut=$((MGR_TO - 8))
+      timeout -k 5 "$MGR_TO" systemd-run --unit="$unit" --description="$desc" --collect --wait --quiet \
+        --service-type=oneshot --property=TimeoutStartSec="$ut" --property=TimeoutStopSec="$st" \
+        --property=Restart=no --property=KillMode=control-group -- "$@" 9>&- ;;
     show) [ $# -eq 2 ] || return 64
       timeout -k 5 "$MGR_TO" systemctl show --no-pager -p Id -p LoadState -p ActiveState -p Description -- "$2" 9>&- ;;
     *) return 64 ;;

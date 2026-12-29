@@ -4499,6 +4499,60 @@ class MgrAdapter(unittest.TestCase):
         self.assertEqual(self.n("requests"), 0)
         self.assertEqual(open(self.p(".mgr-op")).read(), "garbage\n")
 
+    def real_run_argv(self, mgr_to):
+        """Real topo_mgr with a stub systemd-run on PATH recording its exact argv (no real service)."""
+        b = os.path.join(self.t, "stubbin")
+        os.makedirs(b, exist_ok=True)
+        out = os.path.join(self.f, "sdrun.argv")
+        open(os.path.join(b, "systemd-run"), "w").write('#!/bin/bash\nprintf "%%s\\0" "$@" > "%s"\nexit 0\n' % out)
+        os.chmod(os.path.join(b, "systemd-run"), 0o755)
+        e = dict(self.env(), PATH=b + os.pathsep + os.environ["PATH"], HOSS_TOPO_MGR_TIMEOUT=str(mgr_to))
+        r = subprocess.run(["bash", "-c", 'source "%s"\ntopo_mgr run hoss-topo-op-aa.service "hoss-topo-op aa" -- echo hi; echo "rc=$?"\n' % TOPO],
+                           env=e, capture_output=True, text=True, timeout=60)
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        return [a.decode() for a in open(out, "rb").read().split(b"\0")[:-1]]
+
+    def test_unit_is_bounded_by_the_manager_independently_of_the_client(self):
+        a = self.real_run_argv(30)
+        for want in ("--unit=hoss-topo-op-aa.service", "--description=hoss-topo-op aa", "--collect", "--wait", "--quiet",
+                     "--service-type=oneshot", "--property=TimeoutStartSec=22", "--property=TimeoutStopSec=3",
+                     "--property=Restart=no", "--property=KillMode=control-group"):
+            self.assertIn(want, a)
+        self.assertEqual(a[a.index("--") + 1:], ["echo", "hi"])
+        self.assertLess(22 + 3, 30)                              # unit start+stop limit fits inside the client timeout
+        self.assertIn("--property=TimeoutStartSec=1", self.real_run_argv(5))
+        s = open(TOPO).read()
+        self.assertIn('timeout -k 5 "$MGR_TO" systemd-run', s)
+        self.assertIn("9>&-", s[s.index("topo_mgr()"):s.index("topo_mgr_newid")])
+
+    def test_client_loss_or_unit_timeout_without_settlement_keeps_barrier_and_intent(self):
+        for m in ("delay", "live"):
+            with self.subTest(m):
+                shutil.rmtree(self.state, True)
+                for x in os.listdir(self.f):
+                    os.unlink(os.path.join(self.f, x))
+                self.clock("1000.00 1.00")
+                self.mode("runmode", m)
+                r = self.go()                                    # client returns 124 (timed out/lost): no inference of drain
+                self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+                rec = self.rec()
+                self.assertEqual(rec[2], "revoked")
+                self.assertTrue(self.barrier())
+                self.assertEqual(self.n("requests"), 1)
+                self.mode("runmode", "direct")
+                r = self.go()                                    # still unsettled: closed, nothing new submitted
+                self.assertIn("rc=75", r.stdout, r.stdout + r.stderr)
+                self.assertEqual(self.n("requests"), 1)
+                self.assertEqual(self.rec(), rec)
+                self.assertTrue(self.barrier())
+                if m == "live":
+                    os.unlink(os.path.join(self.f, "live"))
+                self.assertEqual(self.deliver().returncode, 0)    # same-operation settlement
+                r = self.go()                                    # recovery needs settlement + fresh terminal proof
+                self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+                self.assertIsNone(self.rec())
+                self.assertFalse(self.barrier())
+
     def test_dormant_unwired_and_no_process_signals(self):
         s = open(TOPO).read()
         tail = s[s.index('case "${1:-}" in'):]
