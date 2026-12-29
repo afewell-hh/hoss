@@ -3355,6 +3355,34 @@ class OperatorSeedTreeBeforeWrite(unittest.TestCase):
         r, work, spy = self.run_seg(seed, hook='mv() { command mv "$@" || return 1; echo junk >"${@: -1}/extra"; }')
         self.stopped(r, work, spy, "staged seed tree does not match")
 
+    def test_exact_bytes_single_and_multiple_keys_accepted(self):
+        for label, ops in (("single", [(RUN.AD_SEED_NAME, [RUN.AD_SEED_KEY])]),
+                           ("multiple", [(RUN.AD_SEED_NAME, [RUN.AD_SEED_KEY, self.GOODB, self.GOODB.replace("bobbob", "robrob")])])):
+            with self.subTest(label):
+                r, work, spy = self.run_seg(self.seed(ops))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("OK SEED_VERIFIED", r.stdout)
+
+    def test_final_lf_and_content_mutations_after_real_mv_refused(self):
+        # mutate the staged file AFTER the real mv succeeded; the verifier must refuse before SEED_VERIFIED
+        seed = self.seed([(RUN.AD_SEED_NAME, [RUN.AD_SEED_KEY, self.GOODB])])
+        muts = {
+            "missing-final-lf": 'f="${@: -1}/%s/authorized_keys"; printf %%s "$(cat "$f")" >"$f"',
+            "extra-final-lf": 'f="${@: -1}/%s/authorized_keys"; printf "\\n" >>"$f"',
+            "altered-content": 'f="${@: -1}/%s/authorized_keys"; sed -i "s/AAAAC3NzaC1lZDI1NTE5AAAAI/AAAAC3NzaC1lZDI1NTE5AAAAJ/" "$f"',
+        }
+        for label, body in muts.items():
+            with self.subTest(label):
+                hook = 'mv() { command mv "$@" || return 1; ' + (body % RUN.AD_SEED_NAME) + '; }'
+                r, work, spy = self.run_seg(seed, hook=hook)
+                self.stopped(r, work, spy, "staged seed tree does not match")
+
+    def test_verifier_uses_silent_cmp_not_command_substitution(self):
+        _, full = self.segment()
+        fnt = fn_text(full, "rh_verify_staged_tree")
+        self.assertIn("cmp -s --", fnt)
+        self.assertNotIn('"$(cat -- "$f")"', fnt)
+
     def test_glue_wiring_and_cleanup_ownership(self):
         seg, full = self.segment()
         self.assertEqual(len(re.findall(r"^JUMPBOX=true", seg, re.M)), 1)
