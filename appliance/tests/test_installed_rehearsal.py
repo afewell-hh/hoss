@@ -2968,7 +2968,14 @@ class ManagerAdapterRehearsal(unittest.TestCase):
         self.defstate = os.path.join(self.t, "defstate")
         self.topo = os.path.join(self.t, "hoss-topology")
         F = self.fake
+        # Mirrors the real hoss-topology line 18: TOPO_STATE comes from HOSS_TOPO_STATE. Required and nonempty (no default fallback), and it
+        # must be inside this run's isolated scratch directory; the bound path is recorded so tests can assert it.
         open(self.topo, "w").write(
+            '[ -n "${HOSS_TOPO_STATE:-}" ] || { echo "fake topology: HOSS_TOPO_STATE required" >&2; return 1 2>/dev/null || exit 1; }\n'
+            f'case "$HOSS_TOPO_STATE" in "{self.scratch()}/state") ;; *) echo "fake topology: state outside isolated scratch" >&2; '
+            'return 1 2>/dev/null || exit 1;; esac\n'
+            'TOPO_STATE=$HOSS_TOPO_STATE\n'
+            f'printf "%s\\n" "$TOPO_STATE" > {F}/state.seen\n'
             'topo_locked() { ( mkdir -p "$TOPO_STATE" && exec 9>>"$TOPO_STATE/.lock" && "$@" ); }\n'
             'topo_mgr_op() {\n'
             f'  [ -e {F}/fail ] && return 75\n'
@@ -3014,31 +3021,58 @@ class ManagerAdapterRehearsal(unittest.TestCase):
         self.assertFalse(os.path.exists(self.scratch()))
         self.assertFalse(os.path.exists(self.defstate))
         self.assertIn("hoss-topo-op-" + self.PAYLOAD + ".service", open(os.path.join(self.fake, "sc.calls")).read())
+        self.assertEqual(open(os.path.join(self.fake, "state.seen")).read().strip(), os.path.join(self.scratch(), "state"))
 
-    def refused(self, why, **kw):
+    STAGES = ("ADAPTER-DEFAULT-ABSENT-BEFORE", "ADAPTER-FRESH-DIR", "ADAPTER-RAN", "ADAPTER-PAYLOAD-ONE", "ADAPTER-NO-RESIDUE",
+              "ADAPTER-LOCK-FREE", "ADAPTER-UNIT-ABSENT")
+
+    def refused(self, why, reached, **kw):
+        """Refusal must happen at the intended stage: output is EXACTLY the first `reached` stage markers (an early unrelated error cannot pass)."""
         rc, out = self.run_gen(**kw)
         self.assertNotEqual(rc, 0, (why, out))
         with self.assertRaises(RUN.O.InstrumentationError, msg=why):
             RUN.evaluate_adapter_rehearsal(rc, out)
         self.assertNotIn("ADAPTER-DONE", out, why)
+        self.assertEqual(tuple(out.split()), self.STAGES[:reached], why)
+        if reached >= 3:    # the adapter really ran against the bound isolated state
+            self.assertEqual(open(os.path.join(self.fake, "state.seen")).read().strip(), os.path.join(self.scratch(), "state"), why)
+            self.assertTrue(os.path.isfile(os.path.join(self.scratch(), "state", ".mgr-payload-log")), why)
         return out
+
+    def test_fake_topology_requires_bound_isolated_state(self):
+        for env in ({}, {"HOSS_TOPO_STATE": ""}, {"HOSS_TOPO_STATE": self.defstate}):
+            e = {k: v for k, v in os.environ.items() if k != "HOSS_TOPO_STATE"}
+            e.update(env)
+            r = subprocess.run(["bash", "-c", 'source "$1" && echo SOURCED', "x", self.topo], capture_output=True, text=True, timeout=30, env=e)
+            self.assertNotEqual(r.returncode, 0, env)
+            self.assertNotIn("SOURCED", r.stdout)
+        self.assertFalse(os.path.exists(self.defstate))
 
     def test_nonzero_adapter_status_refuses_and_retains_scratch(self):
         self.need_tools()
         self.flag("fail")
-        out = self.refused("adapter rc 75")
+        rc, out = self.run_gen()
+        self.assertNotEqual(rc, 0, out)
         self.assertEqual(out.split(), ["ADAPTER-DEFAULT-ABSENT-BEFORE", "ADAPTER-FRESH-DIR"])      # nothing after the failed run
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.evaluate_adapter_rehearsal(rc, out)
+        # the adapter was really entered with the bound isolated state (failed at its own rc 75, not on an unbound/empty state)
+        self.assertEqual(open(os.path.join(self.fake, "state.seen")).read().strip(), os.path.join(self.scratch(), "state"))
+        self.assertTrue(os.path.isfile(os.path.join(self.scratch(), "state", ".lock")))
+        self.assertFalse(os.path.exists(os.path.join(self.scratch(), "state", ".mgr-payload-log")))
         self.assertTrue(os.path.isdir(self.scratch()))                                              # evidence kept for the disposable guest
         self.assertFalse(os.path.exists(os.path.join(self.fake, "sc.calls")))                       # no manager read, nothing stopped
 
     def test_payload_must_be_exactly_one_valid_id(self):
         self.need_tools()
         self.flag("twice")
-        self.refused("two payload lines")
+        self.refused("two payload lines", 3)
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "sc.calls")))
         shutil.rmtree(self.scratch())
         os.unlink(os.path.join(self.fake, "twice"))
         self.flag("badid")
-        self.refused("malformed id")
+        self.refused("malformed id", 3)
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "sc.calls")))
 
     def test_any_residue_refuses(self):
         self.need_tools()
@@ -3047,7 +3081,9 @@ class ManagerAdapterRehearsal(unittest.TestCase):
                 if os.path.exists(self.scratch()):
                     shutil.rmtree(self.scratch())
                 self.flag("residue", name)
-                self.refused("residue " + name)
+                self.refused("residue " + name, 4)           # payload accepted, refusal exactly at the residue stage
+                self.assertTrue(os.path.isfile(os.path.join(self.scratch(), "state", name)))
+                self.assertFalse(os.path.exists(os.path.join(self.fake, "sc.calls")))
                 self.assertTrue(os.path.isdir(self.scratch()))
 
     def test_unit_read_failure_or_non_absent_unit_refuses_without_stopping_anything(self):
@@ -3057,7 +3093,7 @@ class ManagerAdapterRehearsal(unittest.TestCase):
                 if os.path.exists(self.scratch()):
                     shutil.rmtree(self.scratch())
                 self.flag(flag)
-                self.refused(flag)
+                self.refused(flag, 6)                                  # payload, residue and lock stages all passed before the unit read refused
                 calls = open(os.path.join(self.fake, "sc.calls")).read()
                 self.assertEqual({l.split()[0] for l in calls.splitlines()}, {"show"})            # only reads; never stop/reset/kill
                 os.unlink(os.path.join(self.fake, flag))
@@ -3067,19 +3103,20 @@ class ManagerAdapterRehearsal(unittest.TestCase):
         self.need_tools()
         os.makedirs(self.scratch())
         open(os.path.join(self.scratch(), "keep"), "w").write("x")
-        out = self.refused("collision")
-        self.assertEqual(out.split(), ["ADAPTER-DEFAULT-ABSENT-BEFORE"])
+        out = self.refused("collision", 1)
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "state.seen")))                    # the adapter never ran
         self.assertTrue(os.path.exists(os.path.join(self.scratch(), "keep")))                      # a foreign directory is never removed
         shutil.rmtree(self.scratch())
         os.symlink(self.t, self.scratch())                                                          # a pre-planted symlink is also a collision
-        self.refused("symlink collision")
+        self.refused("symlink collision", 1)
         self.assertTrue(os.path.islink(self.scratch()))
 
     def test_default_state_present_refuses_before_anything_runs(self):
         self.need_tools()
         os.makedirs(self.defstate)
-        out = self.refused("default state exists")
+        out = self.refused("default state exists", 0)
         self.assertEqual(out.strip(), "")
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "state.seen")))
         self.assertFalse(os.path.exists(self.scratch()))
 
     def test_cleanup_failure_refuses(self):
@@ -3088,7 +3125,8 @@ class ManagerAdapterRehearsal(unittest.TestCase):
         rm = os.path.join(self.bin, "rm")
         open(rm, "w").write("#!/bin/bash\nexit 1\n")
         os.chmod(rm, 0o755)
-        out = self.refused("cleanup refused")
+        out = self.refused("cleanup refused", 7)                  # every stage through the fresh unit read passed; only cleanup refused
+        self.assertTrue(os.path.isfile(os.path.join(self.fake, "sc.calls")))
         self.assertNotIn("ADAPTER-CLEANED", out)
         self.assertTrue(os.path.isdir(self.scratch()))
 
