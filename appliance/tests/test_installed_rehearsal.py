@@ -2363,9 +2363,9 @@ class InstalledPayloadEvidence(unittest.TestCase):
                     RUN.evaluate_payload(0, out, self.exp)
 
     def test_unexpected_topology_or_legacy_state_is_reported(self):
-        for absent in (("PRESENT", "ABSENT"), ("ABSENT", "PRESENT")):
-            ap, fp = RUN.evaluate_payload(0, self.out(absent), self.exp)
-            self.assertEqual(len(ap), 1); self.assertEqual(fp, [])
+        self.assertEqual(RUN.ABSENT_STATE, ("/var/lib/hoss/jumpbox",))        # the topology directory is seed-only evidence, not absence
+        ap, fp = RUN.evaluate_payload(0, self.out(("PRESENT",)), self.exp)
+        self.assertEqual(len(ap), 1); self.assertEqual(fp, [])
 
     def test_asset_drift_is_reported_per_kind(self):
         d = next(iter(self.exp)); m, s = self.exp[d]
@@ -2382,7 +2382,7 @@ class InstalledPayloadEvidence(unittest.TestCase):
         good = self.out()
         for rc, text in ((1, good), (0, ""), (0, good.replace(RUN.PAYLOAD_DONE + "\n", "")), (0, good + "extra\n" + RUN.PAYLOAD_DONE + "\n"),
                          (0, self.out(over={d: "F junk"})), (0, good.replace(f"ABSENT {RUN.ABSENT_STATE[0]}\n", "")),
-                         (0, good.replace(f"ABSENT {RUN.ABSENT_STATE[0]}\n", f"ABSENT {RUN.ABSENT_STATE[1]}\n"))):
+                         (0, good.replace(f"ABSENT {RUN.ABSENT_STATE[0]}\n", "ABSENT /var/lib/hoss/topology\n"))):
             with self.assertRaises(RUN.O.InstrumentationError, msg=repr(text)[:60]):
                 RUN.evaluate_payload(rc, text, self.exp)
 
@@ -2405,7 +2405,7 @@ class InstalledPayloadEvidence(unittest.TestCase):
             RUN.check_installed_payload(lab, VM(self.out()), "boot1", self.exp)
             self.assertEqual(lab.ev["installed_payload"]["boot1"]["asset_problems"], [])
             with self.assertRaises(AssertionError):
-                RUN.check_installed_payload(lab, VM(self.out(("PRESENT", "ABSENT"))), "boot2", self.exp)
+                RUN.check_installed_payload(lab, VM(self.out(("PRESENT",))), "boot2", self.exp)
         finally:
             lab.finish()
 
@@ -2562,8 +2562,10 @@ class ControllerPreflight(unittest.TestCase):
 
     def test_wired_on_both_boots_after_payload_check_before_marker_and_not_elsewhere(self):
         # the unchanged read-only preflight still directly follows the payload check; the separate bounded probe follows it
-        i = RUN_TEXT.index("check_installed_payload(lab, vm, tag, expected_assets)\n        check_controller_preflight(lab, vm, tag)\n"
-                           "        check_manager_timeout_probe(lab, vm, tag)\n        check_manager_adapter_rehearsal(lab, vm, tag)\n        if i == 0:")
+        i = RUN_TEXT.index("check_installed_payload(lab, vm, tag, expected_assets)\n        check_topology_seed(lab, vm, tag, \"before\")\n"
+                           "        check_controller_preflight(lab, vm, tag)\n"
+                           "        check_manager_timeout_probe(lab, vm, tag)\n        check_manager_adapter_rehearsal(lab, vm, tag)\n"
+                           "        check_topology_seed(lab, vm, tag, \"after\")\n        if i == 0:")
         self.assertLess(RUN_TEXT.index('for i, name in enumerate(("rehearsal-boot1"'), i)           # inside the per-boot loop (both boots)
         import ast   # count actual calls, not text (the def line also contains the string)
         calls = [n for n in ast.walk(ast.parse(RUN_TEXT)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
@@ -2970,11 +2972,13 @@ class ManagerAdapterRehearsal(unittest.TestCase):
             self.assertNotIn(bad, c)
         # "ssh" is checked on the ORIGINAL command except for the single expected literal quoted staging fragment: the staged public
         # key's own text ("ssh-ed25519 ...") legitimately contains it. Exactly one such fragment must exist; nothing else is excluded.
-        frag = "printf '%s\\n' '" + RUN.AD_SEED_KEY + "' > $SK"
-        self.assertEqual(c.count(frag), 1)
-        self.assertNotIn("ssh", c.replace(frag, "", 1))
+        # the fixture key text never appears in the command (it is read from the verified persistent file), so "ssh" appears nowhere
+        self.assertNotIn(RUN.AD_SEED_KEY, c)
+        self.assertNotIn(RUN.AD_SEED_KEY.split()[1], c)
+        self.assertNotIn("ssh", c)
         for inj in (" ssh host id", "; ssh x", "/usr/bin/ssh x", "ssh-keygen -lf $SK"):      # added invocations are still rejected
-            self.assertIn("ssh", (c + "\n" + inj).replace(frag, "", 1))
+            self.assertIn("ssh", c + "\n" + inj)
+        self.assertIn(RUN.AD_SEED_DIGEST, c)                                                # digest pinned by the host
         self.assertEqual(c.count("rm -rf "), 1)                     # only the owned scratch directory
         self.assertEqual(c.count("topo_locked"), 1)
         # ordering inside the script: default-absent, fresh dir, the one run, payload, residue, lock, unit read, cleanup, default-absent
@@ -3047,6 +3051,7 @@ class ManagerAdapterRehearsal(unittest.TestCase):
         for d in (self.run_dir, self.fake, self.bin):
             os.makedirs(d)
         self.defstate = os.path.join(self.t, "defstate")
+        self.build_seed_tree()
         self.topo = os.path.join(self.t, "hoss-topology")
         F = self.fake
         # Mirrors the real hoss-topology line 18: TOPO_STATE comes from HOSS_TOPO_STATE. Required and nonempty (no default fallback), and it
@@ -3081,11 +3086,31 @@ class ManagerAdapterRehearsal(unittest.TestCase):
             'printf "Id=%s\\nLoadState=not-found\\nActiveState=inactive\\n" "$u"\n')
         os.chmod(sc, 0o755)
 
+    def build_seed_tree(self):
+        """The verified persistent seed-only tree the installed disk carries (fixture owner = the current user instead of root)."""
+        for d in (self.defstate, self.defstate + "/seed", self.defstate + "/seed/adaptertest"):
+            os.mkdir(d); os.chmod(d, 0o700)
+        self.keyf = self.defstate + "/seed/adaptertest/authorized_keys"
+        open(self.keyf, "w").write(RUN.AD_SEED_KEY + "\n"); os.chmod(self.keyf, 0o600)
+
+    def tree_snapshot(self):
+        out = []
+        for dp, dn, fn in os.walk(self.defstate):
+            for n in dn + fn:
+                p = os.path.join(dp, n)
+                st = os.lstat(p)
+                out.append((p, st.st_mode, st.st_uid, open(p, "rb").read() if os.path.isfile(p) and not os.path.islink(p) else b""))
+        return sorted(out)
+
+    def owner(self):
+        return f"{os.getuid()} {os.getgid()}"
+
     def flag(self, name, content=""):
         open(os.path.join(self.fake, name), "w").write(content)
 
     def run_gen(self, hexid=None, polls=2, **kw):
-        cmd = RUN.adapter_rehearsal_cmd(hexid or self.HEX, run=self.run_dir, topo=self.topo, defstate=self.defstate, runlim=20, polls=polls)
+        cmd = RUN.adapter_rehearsal_cmd(hexid or self.HEX, run=self.run_dir, topo=self.topo, defstate=self.defstate, runlim=20, polls=polls,
+                                        owner=self.owner())
         env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
         r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=120, env=env, stdin=subprocess.DEVNULL)
         return r.returncode, r.stdout
@@ -3100,11 +3125,12 @@ class ManagerAdapterRehearsal(unittest.TestCase):
 
     def test_success_emits_exact_markers_and_removes_scratch(self):
         self.need_tools()
+        before = self.tree_snapshot()
         rc, out = self.run_gen()
         self.assertEqual(rc, 0, out)
         RUN.evaluate_adapter_rehearsal(rc, out)
         self.assertFalse(os.path.exists(self.scratch()))
-        self.assertFalse(os.path.exists(self.defstate))
+        self.assertEqual(self.tree_snapshot(), before)                  # the persistent seed tree is untouched by the render
         self.assertIn("hoss-topo-op-" + self.PAYLOAD + ".service", open(os.path.join(self.fake, "sc.calls")).read())
         self.assertEqual(open(os.path.join(self.fake, "state.seen")).read().strip(), os.path.join(self.scratch(), "state"))
 
@@ -3131,7 +3157,6 @@ class ManagerAdapterRehearsal(unittest.TestCase):
             r = subprocess.run(["bash", "-c", 'source "$1" && echo SOURCED', "x", self.topo], capture_output=True, text=True, timeout=30, env=e)
             self.assertNotEqual(r.returncode, 0, env)
             self.assertNotIn("SOURCED", r.stdout)
-        self.assertFalse(os.path.exists(self.defstate))
 
     def test_nonzero_adapter_status_refuses_and_retains_scratch(self):
         self.need_tools()
@@ -3198,10 +3223,12 @@ class ManagerAdapterRehearsal(unittest.TestCase):
 
     def test_exact_seed_staged_only_in_scratch_and_accounted(self):
         c = RUN.adapter_rehearsal_cmd(self.HEX)
-        self.assertEqual(c.count(RUN.AD_SEED_KEY), 1)
+        self.assertEqual(c.count(RUN.AD_SEED_KEY), 0)
+        self.assertEqual(c.count("cat -- $KS > $SK"), 1)                     # the verified persistent key file is the render input
         self.assertLess(c.index("mkdir -m 0700 $S $S/seed"), c.index("echo ADAPTER-FRESH-DIR"))
         self.assertLess(c.index("echo ADAPTER-FRESH-DIR"), c.index("topo_locked topo_mgr_op"))
-        self.assertLess(c.index("absent $DS || exit 1; echo ADAPTER-DEFAULT-ABSENT-BEFORE"), c.index("mkdir -m 0700 $S"))
+        self.assertLess(c.index("seedok || exit 1; echo ADAPTER-DEFAULT-ABSENT-BEFORE"), c.index("mkdir -m 0700 $S"))
+        self.assertLess(c.index("echo ADAPTER-CLEANED"), c.index("seedok || exit 1; echo ADAPTER-DEFAULT-ABSENT;"))   # validated again after render
         self.assertIn(r".lock\n.mgr-payload-log\nseed", c)
         self.assertEqual(RUN.AD_SEED_KEY.split()[0], "ssh-ed25519")
         self.assertNotIn("PRIVATE", RUN.AD_SEED_KEY)
@@ -3220,7 +3247,6 @@ class ManagerAdapterRehearsal(unittest.TestCase):
         self.assertEqual(got[0], RUN.AD_SEED_KEY)
         self.assertTrue(got[1].endswith("/state/seed"))
         self.assertFalse(os.path.exists(self.scratch()))
-        self.assertFalse(os.path.exists(self.defstate))
 
     def test_seed_modified_consumed_extended_or_replaced_refuses_at_the_residue_stage(self):
         self.need_tools()
@@ -3234,13 +3260,44 @@ class ManagerAdapterRehearsal(unittest.TestCase):
                 self.assertFalse(os.path.exists(os.path.join(self.fake, "sc.calls")))
                 os.unlink(os.path.join(self.fake, flag))
 
-    def test_default_state_present_refuses_before_anything_runs(self):
+    def test_bad_persistent_tree_refuses_before_anything_runs(self):
         self.need_tools()
-        os.makedirs(self.defstate)
-        out = self.refused("default state exists", 0)
-        self.assertEqual(out.strip(), "")
-        self.assertFalse(os.path.exists(os.path.join(self.fake, "state.seen")))
-        self.assertFalse(os.path.exists(self.scratch()))
+        ent = self.defstate + "/seed/adaptertest"
+        def extra_file(): open(self.defstate + "/extra", "w").close()
+        def extra_dir(): os.mkdir(self.defstate + "/seed/other")
+        def extra_in_entry(): open(ent + "/more", "w").close()
+        def bad_content(): open(self.keyf, "w").write(RUN.AD_SEED_KEY + "\n\n")
+        def missing_lf(): open(self.keyf, "w").write(RUN.AD_SEED_KEY)
+        def other_key(): open(self.keyf, "w").write(RUN.AD_SEED_KEY.replace("AAAAC3", "AAAAD3") + "\n")
+        def file_mode(): os.chmod(self.keyf, 0o644)
+        def dir_mode(): os.chmod(ent, 0o755)
+        def symlink_file(): os.unlink(self.keyf); os.symlink("/dev/null", self.keyf)
+        def hardlink(): os.link(self.keyf, self.defstate + "/hl")
+        def missing_key(): os.unlink(self.keyf)
+        def symlink_dir(): shutil.rmtree(ent); os.symlink(self.t, ent)
+        for fn in (extra_file, extra_dir, extra_in_entry, bad_content, missing_lf, other_key, file_mode, dir_mode, symlink_file, hardlink,
+                   missing_key, symlink_dir):
+            with self.subTest(fn.__name__):
+                shutil.rmtree(self.defstate); self.build_seed_tree()
+                fn()
+                out = self.refused(fn.__name__, 0)
+                self.assertEqual(out.strip(), "")
+                self.assertFalse(os.path.exists(os.path.join(self.fake, "state.seen")))
+                self.assertFalse(os.path.exists(self.scratch()))
+
+    def test_wrong_owner_refuses(self):
+        self.need_tools()
+        cmd = RUN.adapter_rehearsal_cmd(self.HEX, run=self.run_dir, topo=self.topo, defstate=self.defstate, runlim=20, polls=2, owner="12345 12345")
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
+        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(r.stdout.strip(), "")
+
+    def test_enumeration_failure_refuses(self):
+        self.need_tools()
+        fb = os.path.join(self.bin, "find")
+        open(fb, "w").write("#!/bin/bash\nexit 1\n"); os.chmod(fb, 0o755)
+        self.assertEqual(self.refused("find fails", 0).strip(), "")
 
     def test_cleanup_failure_refuses(self):
         self.need_tools()
@@ -3468,6 +3525,252 @@ class OperatorSeedTreeBeforeWrite(unittest.TestCase):
         self.assertNotIn("OPS_SCR", tail.split("rh_cleanup", 1)[0])
         self.assertNotIn("OPNAMES", tail)
         self.assertNotIn("OPKEYS", tail)
+
+
+@unittest.skipUnless(HAVE_BASH and HAVE_GNU_STAT, "bash and GNU stat required")
+class PersistentSeedStaging(unittest.TestCase):
+    """The ACTUAL generated guest text: real installer parser, real stage_operator_seed_tree slice, real rh_verify_staged_tree and the real
+    rh_stage_topo_seed / rh_verify_topo_seed / rh_rollback_topo_seed run in bash against a temp dir standing in for the mounted state volume.
+    Only the mount/identity probes (rh_mnt_state, findmnt, blkid) are stubbed. Fixture-level: no VM, device, mount or installer execution."""
+
+    NAMES = OperatorSeedTreeBeforeWrite
+
+    def run_scn(self, scenario, pre="", seed_ops=None):
+        seg, full = OperatorSeedTreeBeforeWrite.segment()
+        helper = OperatorSeedTreeBeforeWrite()
+        seed = helper.seed(seed_ops if seed_ops is not None else [(RUN.AD_SEED_NAME, [RUN.AD_SEED_KEY])])
+        work = tempfile.mkdtemp(prefix="hossrh-topo-")
+        self.addCleanup(shutil.rmtree, work, True)
+        os.chmod(work, 0o700)
+        sp = work + ".seed-src"
+        open(sp, "wb").write(seed)
+        self.addCleanup(os.unlink, sp)
+        funcs = "".join(fn_text(full, n) for n in ("rh_verify_topo_seed", "rh_stage_topo_seed", "rh_rollback_topo_seed"))
+        harness = (
+            "set -euo pipefail\numask 077\n"
+            f"WORK={work}; SEED_SRC={sp}; SEED_SHA={hashlib.sha256(seed).hexdigest()}; SEED_MAX=65536; PART=/dev/fake; STATE_GUID=abc\n"
+            "OPS_SCR=$WORK/ops-scratch; RH_AK='authorized_keys'; RH_TOPO='topology'; OWN_TOPO=0; JUMPBOX=true; HOST_DEFAULT=hoss-appliance\n"
+            "say() { echo \"NOTE $*\"; }\nok() { echo \"OK $1\"; }\nfail() { echo \"FAIL $*\"; exit 1; }\n"
+            + seg + "mkdir -m 0700 \"$WORK/state\"\n" + funcs +
+            "rh_mnt_state() { return 0; }\nfindmnt() { echo \"$PART\"; }\nblkid() { echo \"$STATE_GUID\"; }\n"
+            "T=$WORK/state/topology; K=$T/seed/" + RUN.AD_SEED_NAME + "/authorized_keys\n"
+            + pre + "\n" + scenario + "\n")
+        r = bash(harness)
+        return r, work, r.stdout + r.stderr
+
+    def test_positive_persistence_exact_tree(self):
+        r, work, out = self.run_scn('rh_stage_topo_seed && echo STAGED; rh_verify_topo_seed "$T" && echo VERIFIED; echo "OWN=$OWN_TOPO"')
+        self.assertEqual(r.returncode, 0, out)
+        for m in ("STAGED", "VERIFIED", "OWN=1"):
+            self.assertIn(m, out)
+        t = os.path.join(work, "state", "topology")
+        entries = sorted(os.path.relpath(os.path.join(dp, n), t) for dp, dn, fn in os.walk(t) for n in dn + fn)
+        self.assertEqual(entries, ["seed", "seed/" + RUN.AD_SEED_NAME, "seed/%s/authorized_keys" % RUN.AD_SEED_NAME])
+        k = os.path.join(t, "seed", RUN.AD_SEED_NAME, "authorized_keys")
+        self.assertEqual(open(k).read(), RUN.AD_SEED_KEY + "\n")
+        self.assertEqual(oct(os.stat(k).st_mode & 0o777), "0o600")
+        for d in (t, t + "/seed", os.path.dirname(k)):
+            self.assertEqual(oct(os.stat(d).st_mode & 0o777), "0o700")
+        self.assertEqual(os.stat(k).st_nlink, 1)
+        self.assertEqual(hashlib.sha256(open(k, "rb").read()).hexdigest(), RUN.AD_SEED_DIGEST)
+        for secret in (RUN.AD_SEED_KEY.split()[1], "hbtrans"):
+            self.assertNotIn(secret, out)                                   # nothing secret printed
+
+    def test_collision_preserves_prior_state_and_owns_nothing(self):
+        pre = 'mkdir -m 0700 "$WORK/state/topology"; echo prior > "$WORK/state/topology/prior"; mkdir "$WORK/state/topology/seed"'
+        r, work, out = self.run_scn('rh_stage_topo_seed && echo STAGED || echo "REFUSED"; echo "OWN=$OWN_TOPO"; rh_rollback_topo_seed; echo "RB=$?"', pre=pre)
+        self.assertIn("REFUSED", out)
+        self.assertNotIn("STAGED\n", out.replace("REFUSED", ""))
+        self.assertIn("OWN=0", out)
+        self.assertIn("RB=0", out)                                          # nothing owned: no rollback action
+        t = os.path.join(work, "state", "topology")
+        self.assertEqual(open(os.path.join(t, "prior")).read(), "prior\n")
+        self.assertTrue(os.path.isdir(os.path.join(t, "seed")))
+        self.assertEqual(os.listdir(os.path.join(t, "seed")), [])
+
+    def test_symlink_at_the_topology_path_is_not_followed(self):
+        pre = 'mkdir "$WORK/elsewhere"; ln -s "$WORK/elsewhere" "$WORK/state/topology"'
+        r, work, out = self.run_scn('rh_stage_topo_seed && echo STAGED || echo REFUSED; echo "OWN=$OWN_TOPO"', pre=pre)
+        self.assertIn("REFUSED", out)
+        self.assertIn("OWN=0", out)
+        self.assertEqual(os.listdir(os.path.join(work, "elsewhere")), [])
+
+    def test_rollback_removes_only_the_owned_tree_and_nothing_else(self):
+        pre = 'echo keep > "$WORK/state/sibling"'
+        r, work, out = self.run_scn('rh_stage_topo_seed; rh_rollback_topo_seed; echo "RB=$? OWN=$OWN_TOPO"', pre=pre)
+        self.assertIn("RB=0 OWN=0", out)
+        self.assertFalse(os.path.lexists(os.path.join(work, "state", "topology")))
+        self.assertEqual(open(os.path.join(work, "state", "sibling")).read(), "keep\n")
+
+    def test_rollback_reports_incomplete_cleanup_and_leaves_unexpected_content(self):
+        r, work, out = self.run_scn('rh_stage_topo_seed; echo x > "$T/seed/%s/extra"; rh_rollback_topo_seed && echo CLEAN || echo "INCOMPLETE OWN=$OWN_TOPO"' % RUN.AD_SEED_NAME)
+        self.assertIn("INCOMPLETE OWN=1", out)
+        self.assertNotIn("CLEAN", out)
+        self.assertTrue(os.path.exists(os.path.join(work, "state", "topology", "seed", RUN.AD_SEED_NAME, "extra")))
+
+    def test_rollback_is_a_noop_when_not_owned(self):
+        pre = 'mkdir -m 0700 "$WORK/state/topology"; echo prior > "$WORK/state/topology/prior"'
+        r, work, out = self.run_scn('rh_rollback_topo_seed; echo "RB=$?"', pre=pre)
+        self.assertIn("RB=0", out)
+        self.assertEqual(open(os.path.join(work, "state", "topology", "prior")).read(), "prior\n")
+
+    def test_verifier_refuses_every_deviation(self):
+        mut = {
+            "changed-bytes": 'printf "%s\\n" "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIbobbobbobbobbobbobbobbobbobbobbob bob@x" > "$K"',
+            "missing-final-lf": 'printf "%s" "$(cat "$K")" > "$K"',
+            "extra-top-file": 'echo x > "$T/extra"',
+            "extra-seed-entry": 'mkdir "$T/seed/other"',
+            "extra-in-entry": 'echo x > "$T/seed/%s/extra"' % RUN.AD_SEED_NAME,
+            "key-symlink": 'rm "$K"; ln -s /dev/null "$K"',
+            "entry-symlink": 'rm -r "$T/seed/%s"; ln -s "$WORK" "$T/seed/%s"' % (RUN.AD_SEED_NAME, RUN.AD_SEED_NAME),
+            "hardlink": 'ln "$K" "$WORK/hl"',
+            "file-mode": 'chmod 0644 "$K"',
+            "entry-mode": 'chmod 0750 "$T/seed/%s"' % RUN.AD_SEED_NAME,
+            "seed-mode": 'chmod 0755 "$T/seed"',
+            "topo-mode": 'chmod 0755 "$T"',
+            "key-removed": 'rm "$K"',
+        }
+        for label, cmd in mut.items():
+            with self.subTest(label):
+                r, work, out = self.run_scn('rh_stage_topo_seed; %s; rh_verify_topo_seed "$T" && echo VERIFIED || echo REFUSED' % cmd)
+                self.assertIn("REFUSED", out)
+                self.assertNotIn("VERIFIED", out.replace("REFUSED", ""))
+
+    def test_utility_errors_refuse(self):
+        for label, shim in (("find", "find() { return 1; }"), ("stat", "stat() { return 1; }"), ("id", "id() { return 1; }"),
+                            ("cmp", "cmp() { return 1; }")):
+            with self.subTest(label):
+                r, work, out = self.run_scn('rh_stage_topo_seed; %s; rh_verify_topo_seed "$T" && echo VERIFIED || echo REFUSED' % shim)
+                self.assertIn("REFUSED", out)
+                self.assertNotIn("VERIFIED", out.replace("REFUSED", ""))
+
+    def test_staging_refuses_unverified_state_volume(self):
+        for label, shim in (("not-mounted", "rh_mnt_state() { return 1; }"), ("uncertain-mount", "rh_mnt_state() { return 2; }"),
+                            ("wrong-source", "findmnt() { echo /dev/other; }"), ("wrong-guid", "blkid() { echo zzz; }")):
+            with self.subTest(label):
+                r, work, out = self.run_scn('%s; rh_stage_topo_seed && echo STAGED || echo REFUSED; echo "OWN=$OWN_TOPO"' % shim)
+                self.assertIn("REFUSED", out)
+                self.assertIn("OWN=0", out)
+                self.assertFalse(os.path.lexists(os.path.join(work, "state", "topology")))
+
+    def test_stage_failure_midway_rolls_back_only_owned_files(self):
+        r, work, out = self.run_scn('stage_operator_seed_tree() { mkdir -m 0700 "$1/seed" && echo x > "$1/seed/junk"; return 1; }; '
+                                    'rh_stage_topo_seed && echo STAGED || echo REFUSED; rh_rollback_topo_seed && echo CLEAN || echo "INCOMPLETE OWN=$OWN_TOPO"')
+        self.assertIn("REFUSED", out)
+        self.assertIn("INCOMPLETE OWN=1", out)                                # unknown content is never deleted
+        self.assertTrue(os.path.exists(os.path.join(work, "state", "topology", "seed", "junk")))
+
+    def test_generated_ordering_and_cleanup_wiring(self):
+        s = script()
+        prep = s.index('prepare_mounted_state_for_rehearsal "$WORK/state"')
+        stage = s.index('rh_stage_topo_seed || fail "persistent seed staging refused"')
+        sync = s.index('sync || fail "cannot sync the staged persistent seed"')
+        pre = s.index('rh_verify_topo_seed "$WORK/state/$RH_TOPO" || fail')
+        prepared = s.index("ok STATE_PREPARED")
+        umount = s.index('umount "$WORK/state" || fail "cannot unmount the state"')
+        remount = s.index("ok REMOUNTED")
+        post = s.index('rh_verify_topo_seed "$M/$RH_TOPO" || fail')
+        verified = s.index("ok STATE_VERIFIED")
+        self.assertLess(prep, stage); self.assertLess(stage, sync); self.assertLess(sync, pre); self.assertLess(pre, prepared)
+        self.assertLess(prepared, umount); self.assertLess(umount, remount); self.assertLess(remount, post); self.assertLess(post, verified)
+        self.assertEqual(s.count("ok STATE_PREPARED"), 1)
+        self.assertEqual(s.count("ok STATE_VERIFIED"), 1)
+        cl = fn_text(s, "rh_cleanup")
+        self.assertIn("rh_rollback_topo_seed", cl)
+        self.assertEqual(len(re.findall(r"rm -rf", fn_text(s, "rh_rollback_topo_seed"))), 0)           # no recursive deletion in the rollback
+
+
+class TopologySeedEvidence(unittest.TestCase):
+    """Boot-side strict seed-only evidence (fixture-level fake guest output; not guest evidence)."""
+
+    TOPO = RUN.TOPO_DIR
+
+    def out(self, ents=None, hl="1", dg=None, done=True, extra=()):
+        d = ents if ents is not None else [("d", "0", "0", "700", self.TOPO), ("d", "0", "0", "700", self.TOPO + "/seed"),
+                                           ("d", "0", "0", "700", self.TOPO + "/seed/adaptertest"),
+                                           ("f", "0", "0", "600", self.TOPO + "/seed/adaptertest/authorized_keys")]
+        lines = ["E %s %s %s %s %s" % e for e in d]
+        if hl is not None:
+            lines.append("H " + hl)
+        if dg is not False:
+            lines.append("D " + (dg or RUN.AD_SEED_DIGEST))
+        lines.extend(extra)
+        if done:
+            lines.append(RUN.SEED_DONE)
+        return "\n".join(lines) + "\n"
+
+    def test_digest_is_pinned_independently_of_the_guest(self):
+        self.assertEqual(RUN.AD_SEED_DIGEST, hashlib.sha256((RUN.AD_SEED_KEY + "\n").encode()).hexdigest())
+        self.assertNotEqual(RUN.AD_SEED_DIGEST, hashlib.sha256(RUN.AD_SEED_KEY.encode()).hexdigest())       # the final LF is part of the pin
+        self.assertEqual(RUN.TOPO_DIR + "/seed/adaptertest/authorized_keys", RUN.SEED_FILE)
+
+    def test_probe_is_read_only_bounded_and_prints_no_key_text(self):
+        c = RUN.seed_probe_cmd()
+        for bad in ("rm ", "mv ", "cp ", "chmod", "chown", "mkdir", "tee", ">>", "ssh", "cat "):
+            self.assertNotIn(bad, c)
+        self.assertNotIn(RUN.AD_SEED_KEY.split()[1], c)
+        self.assertIn("SEED-ENUM-FAILED", c)
+        self.assertIn(RUN.SEED_DONE, c)
+        with self.assertRaises(ValueError):
+            RUN.seed_probe_cmd(topo="/x; rm -rf /")
+
+    def test_exact_tree_passes(self):
+        self.assertEqual(RUN.evaluate_topology_seed(0, self.out()), [])
+
+    def test_every_deviation_is_reported(self):
+        T = self.TOPO
+        base = [("d", "0", "0", "700", T), ("d", "0", "0", "700", T + "/seed"), ("d", "0", "0", "700", T + "/seed/adaptertest"),
+                ("f", "0", "0", "600", T + "/seed/adaptertest/authorized_keys")]
+        cases = {
+            "extra-file": (dict(ents=base + [("f", "0", "0", "600", T + "/extra")]), "tree-shape"),
+            "extra-dir": (dict(ents=base + [("d", "0", "0", "700", T + "/seed/other")]), "tree-shape"),
+            "missing-key": (dict(ents=base[:3], hl=None, dg=False), "tree-shape"),
+            "symlink-key": (dict(ents=base[:3] + [("l", "0", "0", "777", T + "/seed/adaptertest/authorized_keys")], hl=None, dg=False), "tree-shape"),
+            "symlink-dir": (dict(ents=[base[0], base[1], ("l", "0", "0", "777", T + "/seed/adaptertest"), base[3]]), "tree-shape"),
+            "wrong-owner": (dict(ents=[base[0], base[1], base[2], ("f", "1000", "0", "600", base[3][4])]), "owner"),
+            "wrong-group": (dict(ents=[("d", "0", "5", "700", T)] + base[1:]), "owner"),
+            "file-mode": (dict(ents=base[:3] + [("f", "0", "0", "644", base[3][4])]), "mode"),
+            "dir-mode": (dict(ents=[base[0], ("d", "0", "0", "755", T + "/seed")] + base[2:]), "mode"),
+            "hardlinked": (dict(hl="2"), "links"),
+            "wrong-digest": (dict(dg="0" * 64), "digest"),
+            "no-final-lf-digest": (dict(dg=hashlib.sha256(RUN.AD_SEED_KEY.encode()).hexdigest()), "digest"),
+            "no-digest": (dict(dg=False), "digest"),
+        }
+        for label, (kw, code) in cases.items():
+            with self.subTest(label):
+                self.assertIn(code, RUN.evaluate_topology_seed(0, self.out(**kw)))
+
+    def test_incomplete_or_malformed_probe_is_an_instrumentation_error(self):
+        for label, rc, out in (("rc", 1, self.out()), ("no-done", 0, self.out(done=False)), ("empty", 0, ""),
+                               ("garbage", 0, self.out(extra=("rubbish",))), ("repeated-digest", 0, self.out(extra=("D " + "a" * 64,))),
+                               ("enum-failed", 1, "SEED-ENUM-FAILED\n")):
+            with self.subTest(label):
+                with self.assertRaises(RUN.O.InstrumentationError):
+                    RUN.evaluate_topology_seed(rc, out)
+
+    def test_check_records_a_step_and_never_the_key(self):
+        class Lab:
+            def __init__(self): self.ev = {}; self.steps = []
+            def step(self, name, ok, **kw): self.steps.append((name, ok, kw))
+        class VM:
+            def __init__(self, o): self.o = o
+            def run(self, cmd, t): return 0, self.o
+        for out, ok in ((self.out(), True), (self.out(dg="0" * 64), False)):
+            lab = Lab()
+            RUN.check_topology_seed(lab, VM(out), "boot1", "before")
+            self.assertEqual(lab.steps[0][1], ok)
+            self.assertIn("boot1:before", lab.ev["topology_seed"])
+            self.assertNotIn(RUN.AD_SEED_KEY.split()[1], json.dumps(lab.ev) + lab.steps[0][0])
+
+    def test_both_boots_check_before_and_after_the_render(self):
+        src = inspect.getsource(RUN.execute)
+        a = src.index("check_installed_payload(")
+        b = src.index('check_topology_seed(lab, vm, tag, "before")')
+        c = src.index("check_controller_preflight(")
+        d = src.index("check_manager_adapter_rehearsal(")
+        e = src.index('check_topology_seed(lab, vm, tag, "after")')
+        self.assertTrue(a < b < c < d < e)
+        self.assertEqual(src.count("check_topology_seed("), 2)
 
 
 if __name__ == "__main__":

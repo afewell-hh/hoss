@@ -617,7 +617,7 @@ SJB_INSTALLED = {"hoss-topology": ("/opt/bin/hoss-topology", 0o755),
                  "topology.yaml": ("/etc/hoss/jumpbox/topology.yaml", 0o444),
                  "backend.yaml.tmpl": ("/etc/hoss/jumpbox/backend.yaml.tmpl", 0o444),
                  "audit-policy.yaml": ("/etc/hoss/jumpbox/audit-policy.yaml", 0o444)}
-ABSENT_STATE = ("/var/lib/hoss/topology", "/var/lib/hoss/jumpbox")
+ABSENT_STATE = ("/var/lib/hoss/jumpbox",)     # legacy state only; the topology directory is seed-only evidence (check_topology_seed)
 PAYLOAD_DONE = "PAYLOAD-DONE"
 
 
@@ -701,9 +701,83 @@ def check_installed_payload(lab, vm, tag, expected):
     ap, fp = evaluate_payload(rc, out, expected)
     lab.ev.setdefault("installed_payload", {})[tag] = {"absent_problems": ap, "asset_problems": fp,
                                                        "expected": {d: {"mode": format(m, "o"), "sha256": s} for d, (m, s) in expected.items()}}
-    lab.step(f"{tag}: no default topology state and no legacy jumpbox state (dangling symlinks included)", not ap, problems=ap)
+    lab.step(f"{tag}: no legacy jumpbox state (dangling symlinks included)", not ap, problems=ap)
     lab.step(f"{tag}: installed per-identity assets are exact regular root-owned files, trusted modes and digests", not fp, problems=fp)
 
+
+# --- persistent public seed tree: strict seed-only evidence (the ONLY content permitted under the default topology directory) -----------
+TOPO_DIR = "/var/lib/hoss/topology"
+SEED_DIR = TOPO_DIR + "/seed"
+SEED_ENTRY = SEED_DIR + "/" + "adaptertest"
+SEED_FILE = SEED_ENTRY + "/authorized_keys"
+SEED_DONE = "SEED-DONE"
+_SEED_E = re.compile(r"E ([a-z]) (\d+) (\d+) ([0-7]{3,4}) (/[A-Za-z0-9_./-]+)")
+_SEED_D = re.compile(r"D ([0-9a-f]{64})")
+
+
+def seed_probe_cmd(topo=TOPO_DIR, seed_file=SEED_FILE):
+    """Read-only guest probe: bounded enumeration (must succeed), type/owner/mode per entry, link count and digest of the one key file.
+    Never prints key text, follows nothing (find does not follow links; the file is read only when it is a plain regular file)."""
+    for v in (topo, seed_file):
+        if not re.fullmatch(r"/[A-Za-z0-9._/-]+", v):
+            raise ValueError("unsafe path")
+    return (f'(o=$(find {topo} -printf "%y %U %G %m %p\\n" 2>/dev/null) || {{ echo SEED-ENUM-FAILED; exit 1; }}; '
+            'printf "%s\\n" "$o" | LC_ALL=C sort | sed "s/^/E /"; '
+            f'if [ -f {seed_file} ] && [ ! -L {seed_file} ]; then echo "H $(stat -c %h -- {seed_file})"; '
+            f'd=$(sha256sum < {seed_file}) && echo "D ${{d%% *}}"; fi; echo {SEED_DONE})')
+
+
+def evaluate_topology_seed(rc, out, topo=TOPO_DIR, owner=("0", "0"), digest=None):
+    """Problem codes (fixed text only, never guest data) for anything but exactly: topology (d 0700), seed (d 0700), adaptertest (d 0700),
+    authorized_keys (f 0600, one link, exact digest), all owned by `owner`, nothing else. Malformed/incomplete output raises."""
+    digest = AD_SEED_DIGEST if digest is None else digest
+    if rc != 0:
+        raise O.InstrumentationError(f"seed probe failed (exit {rc})")
+    lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
+    if not lines or lines[-1] != SEED_DONE:
+        raise O.InstrumentationError("seed probe did not complete")
+    ents, hl, dg = [], [], []
+    for l in lines[:-1]:
+        m = _SEED_E.fullmatch(l)
+        if m:
+            ents.append(m.groups())
+            continue
+        if re.fullmatch(r"H [0-9]+", l):
+            hl.append(l[2:])
+            continue
+        m = _SEED_D.fullmatch(l)
+        if m:
+            dg.append(m.group(1))
+            continue
+        raise O.InstrumentationError("seed probe returned a malformed line")
+    if len(hl) > 1 or len(dg) > 1:
+        raise O.InstrumentationError("seed probe repeated a record")
+    want = [("d", topo), ("d", topo + "/seed"), ("d", topo + "/seed/adaptertest"), ("f", topo + "/seed/adaptertest/authorized_keys")]
+    got = sorted((t, p) for t, _u, _g, _m, p in ents)
+    prob = []
+    if got != sorted(want):
+        prob.append("tree-shape")          # missing entries, extras, links (type l), devices, anything else
+    for t, u, g, m, p in ents:
+        if (u, g) != owner:
+            prob.append("owner")
+            break
+    for t, u, g, m, p in ents:
+        if (t == "d" and m.lstrip("0") != "700") or (t == "f" and m.lstrip("0") != "600"):
+            prob.append("mode")
+            break
+    if hl != ["1"]:
+        prob.append("links")
+    if dg != [digest]:
+        prob.append("digest")
+    return prob
+
+
+def check_topology_seed(lab, vm, tag, when):
+    rc, out = vm.run(seed_probe_cmd(), 60)
+    prob = evaluate_topology_seed(rc, out)
+    lab.ev.setdefault("topology_seed", {})[f"{tag}:{when}"] = {"problems": prob, "expected_sha256": AD_SEED_DIGEST}
+    lab.step(f"{tag}: persistent topology directory is seed-only {when} the isolated render: exactly root-owned 0700 seed/adaptertest "
+             "directories and one 0600 single-link key file with the pinned digest (key text never printed), no extras or links", not prob, problems=prob)
 
 PF_TOPO = "/opt/bin/hoss-topology"
 PF_K3S = "/var/lib/hoss/bin/k3s"
@@ -834,19 +908,27 @@ AD_RUN = 120          # seconds: hard outer bound on the one adapter run (client
 # retained, so nothing can authenticate with it. Never logged by the adapter.
 AD_SEED_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGPLzMl6GF7GSW1ixJqOSpo/bqE+Y6/kTfNQyZ293OvI hoss-adapter-test"
 AD_SEED_NAME = "adaptertest"
+# Pinned on the HOST from the fixture constant (never read back from the guest): the public key line plus its final LF.
+AD_SEED_DIGEST = hashlib.sha256((AD_SEED_KEY + "\n").encode()).hexdigest()
 AD_POLLS = 5        # bounded fresh manager reads (1 s apart) for the collected unit to read absent
 _AD_TEMPLATE = (
-    "(set +e; D=@RUN@/hoss-adapter-@HEX@; S=$D/state; DS=@DEFSTATE@; TOPO=@TOPO@; "
+    "(set +e; D=@RUN@/hoss-adapter-@HEX@; S=$D/state; DS=@DEFSTATE@; KS=$DS/seed/adaptertest/authorized_keys; TOPO=@TOPO@; "
     "absent() { [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; }; "
-    # 1. the default topology state must not exist before; nothing below ever creates or touches it
-    "absent $DS || exit 1; echo ADAPTER-DEFAULT-ABSENT-BEFORE; "
+    # seedok: the persistent default topology directory holds EXACTLY the verified public seed tree (find enumeration must succeed; exact
+    # type/owner/mode listing; the key file is a plain single-link regular file whose digest equals the host-pinned one). Read-only.
+    "seedok() { o=$(find $DS -printf '%y %U %G %m %p\\n' 2>/dev/null) || return 1; "
+    "w=$(printf 'd @OWNER@ 700 %s\\nd @OWNER@ 700 %s/seed\\nd @OWNER@ 700 %s/seed/adaptertest\\nf @OWNER@ 600 %s/seed/adaptertest/authorized_keys' $DS $DS $DS $DS); "
+    "[ \"$(printf '%s\\n' \"$o\" | LC_ALL=C sort)\" = \"$w\" ] && [ -f $KS ] && [ ! -L $KS ] && [ \"$(stat -c %h -- $KS)\" = 1 ] && "
+    "d=$(sha256sum < $KS) && [ \"${d%% *}\" = @SEEDDIGEST@ ]; }; "
+    # 1. the persistent seed-only tree must be intact before; nothing below writes to it
+    "seedok || exit 1; echo ADAPTER-DEFAULT-ABSENT-BEFORE; "
     # 2. fresh exclusive root-only directory: plain mkdir (no -p) fails on ANY collision; owner and mode verified
     "mkdir -m 0700 $D || exit 1; [ \"$(stat -c '%u %a' $D)\" = \"$(id -u) 700\" ] || exit 1; "
     # 2b. stage ONE disposable PUBLIC test key (no private counterpart exists) as the only seed entry, only inside this exclusive scratch;
     #     its digest is recorded so the same input can be proven unchanged. Never staged in the default state.
     "SK=$S/seed/adaptertest/authorized_keys; mkdir -m 0700 $S $S/seed $S/seed/adaptertest || exit 1; "
-    "printf '%s\\n' '@SEEDKEY@' > $SK && chmod 0600 $SK || exit 1; K0=$(sha256sum < $SK | cut -c1-64); "
-    "[[ $K0 =~ ^[0-9a-f]{64}$ ]] || exit 1; echo ADAPTER-FRESH-DIR; "
+    "cat -- $KS > $SK && chmod 0600 $SK || exit 1; K0=$(sha256sum < $SK | cut -c1-64); "
+    "[ \"$K0\" = @SEEDDIGEST@ ] || exit 1; echo ADAPTER-FRESH-DIR; "
     # 3. the one run: clean environment (no HOSS_TOPO_MGR_TIMEOUT/LOCK_WAIT override => defaults), source-only, no command dispatch,
     #    only topo_locked topo_mgr_op; all output kept inside $D. No retry. Outer timeout is bounded; nothing is ever stopped by name.
     "timeout -k 5 @RUNLIM@ env -i PATH=\"$PATH\" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S "
@@ -869,20 +951,22 @@ _AD_TEMPLATE = (
     "[ -n \"$ok\" ] || exit 1; echo ADAPTER-UNIT-ABSENT; "
     # 7. cleanup of the owned scratch only (mkdir succeeded above), verified; any failure above leaves $D as refusal evidence
     "rm -rf $D; absent $D || exit 1; echo ADAPTER-CLEANED; "
-    "absent $DS || exit 1; echo ADAPTER-DEFAULT-ABSENT; echo ADAPTER-DONE)")
+    "seedok || exit 1; echo ADAPTER-DEFAULT-ABSENT; echo ADAPTER-DONE)")
 
 
-def adapter_rehearsal_cmd(hexid, run="/run", topo=PF_TOPO, defstate="/var/lib/hoss/topology", runlim=AD_RUN, polls=AD_POLLS):
+def adapter_rehearsal_cmd(hexid, run="/run", topo=PF_TOPO, defstate="/var/lib/hoss/topology", runlim=AD_RUN, polls=AD_POLLS, owner="0 0"):
     if not MP_HEX_RX.fullmatch(hexid):
         raise ValueError("id must be 12 lowercase hex characters")
     for v in (run, topo, defstate):
         if not re.fullmatch(r"/[A-Za-z0-9._/-]+", v):
             raise ValueError("unsafe path")
+    if not isinstance(owner, str) or not re.fullmatch(r"[0-9]+ [0-9]+", owner):
+        raise ValueError("owner must be 'uid gid'")
     for v in (runlim, polls):
         if type(v) is not int or v < 1:
             raise ValueError("bounds must be positive integers")
     c = _AD_TEMPLATE
-    for k, v in (("@SEEDKEY@", AD_SEED_KEY), ("@HEX@", hexid), ("@RUN@", run), ("@TOPO@", topo), ("@DEFSTATE@", defstate), ("@RUNLIM@", str(runlim)), ("@POLLS@", str(polls))):
+    for k, v in (("@OWNER@", owner), ("@SEEDDIGEST@", AD_SEED_DIGEST), ("@HEX@", hexid), ("@RUN@", run), ("@TOPO@", topo), ("@DEFSTATE@", defstate), ("@RUNLIM@", str(runlim)), ("@POLLS@", str(polls))):
         c = c.replace(k, v)
     return c
 
@@ -1026,9 +1110,11 @@ def execute(lab, a):
         facts.append(installed_facts(lab, vm, tag, dser))
         no_activation(lab, vm, tag)
         check_installed_payload(lab, vm, tag, expected_assets)
+        check_topology_seed(lab, vm, tag, "before")
         check_controller_preflight(lab, vm, tag)
         check_manager_timeout_probe(lab, vm, tag)
         check_manager_adapter_rehearsal(lab, vm, tag)
+        check_topology_seed(lab, vm, tag, "after")
         if i == 0:
             rc, _ = vm.run("echo marker-$RANDOM > /var/lib/hoss/marker; cat /var/lib/hoss/marker > /var/lib/hoss/marker.ref; "
                            "/var/lib/hoss/bin/k3s kubectl create configmap hoss-marker --from-literal=a=b && sync", 120)

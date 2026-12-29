@@ -169,6 +169,8 @@ DISK=""; MEDIADEV=""; CLEAN_BAD=0
 # Cleanup eligibility is OWNERSHIP, not a fixed path. Each flag is raised only by this run's own EXCLUSIVE creation (mkdir without -p, which
 # fails if the path already exists), so a refusal before acquisition, or a pre-existing WORK/MEDIA, leaves every such path untouched.
 OWN_WORK=0; OWN_MEDIA=0
+# Raised only after this run's own EXCLUSIVE mkdir of the persistent seed directory on the mounted state volume (never for a pre-existing path).
+OWN_TOPO=0; RH_TOPO='topology'
 RH_STEPS=(@STEPLIST@)
 RH_DONE=0; RH_LAST=none
 # Serial output that can never abort the caller: the inherited stdout first, then a fresh open of the console; a failure of both is ignored.
@@ -204,7 +206,8 @@ rh_cleanup() {
   if [ "$OWN_WORK" = 1 ]; then
     st=0; rh_mnt_state "$WORK/state" || st=$?
     case $st in
-      0) sync || { rc=1; say "state sync failed"; }
+      0) if [ "${OWN_TOPO:-0}" = 1 ]; then rh_rollback_topo_seed || { rc=1; say "persistent seed staging rollback incomplete; left in place"; }; fi
+         sync || { rc=1; say "state sync failed"; }
          if umount "$WORK/state"; then
            st=0; rh_mnt_state "$WORK/state" || st=$?
            [ "$st" -eq 1 ] || { rc=1; say "state still mounted or uncertain after unmount"; }
@@ -387,6 +390,46 @@ rh_verify_staged_tree() {   # SEED_DIR: exactly one entry per parsed name, one p
     for k in "${KEYS[@]}"; do rh_nomatch -qF -- "$k" "$f" || return 1; done
   done
 }
+# Persistent public-only seed tree on the mounted state volume (consumed later only as an input to an isolated scratch render).
+# Verifier: the directory holds exactly `seed`; the seed tree passes the real verifier above; every key file has exactly one link.
+rh_verify_topo_seed() {   # DIR
+  local t=$1 me out n
+  me=$(id -u) || return 1
+  { [ -d "$t" ] && [ ! -L "$t" ] && [ "$(stat -c '%u %a' -- "$t")" = "$me 700" ]; } || return 1
+  out=$(find "$t" -mindepth 1 -maxdepth 1) || return 1
+  [ "$out" = "$t/seed" ] || return 1
+  rh_verify_staged_tree "$t/seed" || return 1
+  for n in "${OPNAMES[@]}"; do [ "$(stat -c %h -- "$t/seed/$n/$RH_AK")" = 1 ] || return 1; done
+}
+# Stage on the SAME verified state volume: exclusive private directory (mkdir without -p fails on any collision, leaving prior state alone).
+rh_stage_topo_seed() {
+  local s=$WORK/state t
+  t=$s/$RH_TOPO
+  rh_mnt_state "$s" || return 1
+  [ "$(findmnt -n -o SOURCE --mountpoint "$s")" = "$PART" ] || return 1
+  [ "$(blkid -s PARTUUID -o value "$PART" | tr 'A-F' 'a-f')" = "$STATE_GUID" ] || return 1
+  mkdir -m 0700 -- "$t" || return 1
+  OWN_TOPO=1
+  stage_operator_seed_tree "$t" || return 1
+  rh_verify_topo_seed "$t" || return 1
+}
+# Rollback of ONLY what this run positively owns: named files and directories one by one (no recursion, no glob). Anything unexpected
+# makes rmdir fail, which is reported as incomplete cleanup and left in place.
+rh_rollback_topo_seed() {
+  local t=$WORK/state/$RH_TOPO rc=0 n f d
+  [ "${OWN_TOPO:-0}" = 1 ] || return 0
+  if [ -e "$t" ] || [ -L "$t" ]; then
+    for n in "${OPNAMES[@]}"; do
+      f=$t/seed/$n/$RH_AK; d=$t/seed/$n
+      if [ -f "$f" ] && [ ! -L "$f" ]; then rm -f -- "$f" || rc=1; fi
+      if [ -d "$d" ] && [ ! -L "$d" ]; then rmdir -- "$d" || rc=1; fi
+    done
+    if [ -d "$t/seed" ] && [ ! -L "$t/seed" ]; then rmdir -- "$t/seed" || rc=1; fi
+    rmdir -- "$t" || rc=1
+  fi
+  [ "$rc" -ne 0 ] || OWN_TOPO=0
+  return "$rc"
+}
 { [ "${#OPNAMES[@]}" -ge 1 ] && [ "${#KEYS[@]}" -ge 1 ]; } || fail "seed parse produced no operator or admin data"
 mkdir -m 0700 "$OPS_SCR" || fail "private seed scratch already exists or cannot be created"
 stage_operator_seed_tree "$OPS_SCR" || fail "seed tree staging refused"
@@ -420,6 +463,9 @@ JB_DIGEST=$(jq -r '.artifacts[] | select(.name=="jumpbox-image") | .sha256' "$TR
 ARC=$WORK/pi-layout/hoss-jumpbox-image.tar
 { [ -f "$ARC" ] && [ ! -L "$ARC" ] && [ "$(sha256sum <"$ARC" | cut -d' ' -f1)" = "$JB_DIGEST" ]; } || fail "composed archive does not match the trusted digest"
 prepare_mounted_state_for_rehearsal "$WORK/state" "$ARC" "$JB_DIGEST" "$STATE_GUID" "$HOME_MIB" "$HOME_INODES" || fail "mounted-state preparation refused"
+rh_stage_topo_seed || fail "persistent seed staging refused"
+sync || fail "cannot sync the staged persistent seed"
+rh_verify_topo_seed "$WORK/state/$RH_TOPO" || fail "persistent seed tree differs before unmount"
 ok STATE_PREPARED
 
 sync; umount "$WORK/state" || fail "cannot unmount the state"
@@ -439,6 +485,7 @@ read -r blocks bsz < <(stat -c '%b %B' "$H/home.img")
 [ $((blocks * bsz)) -ge $((HOME_MIB * 1048576)) ] || fail "home.img is not fully allocated after remount"
 [ "$(cat "$M/instance-id")" = "$INSTANCE_ID" ] || fail "instance-id differs"
 echo "$K3S_SHA  $M/bin/k3s" | sha256sum --check --status || fail "persisted k3s differs"
+rh_verify_topo_seed "$M/$RH_TOPO" || fail "persistent seed tree differs after remount"
 ok STATE_VERIFIED
 sync; umount "$WORK/state" || fail "cannot unmount at the end"
 rh_confirm_unmounted "$WORK/state" || fail "state not confirmed unmounted at the end"
