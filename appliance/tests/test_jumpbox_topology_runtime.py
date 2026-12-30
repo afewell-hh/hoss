@@ -4354,22 +4354,41 @@ class ExecCancellationProbeTests(unittest.TestCase):
         self.assertEqual(self.go(g, _FakeRuns("timeout"), clk)["observed"], True)
 
     def test_query_timeout_and_pause_are_capped_by_remaining_budget(self):
-        clk = self.Clock()
-        state = {"n": 0}
-        def top():
-            state["n"] += 1
-            if state["n"] == 1:
-                clk.advance(PROBE_OBSERVE_SECS - 0.1)
-            return self.NOTSEEN
-        g, d = self.mk(top=top)
-        with self.assertRaises(CancelProbeFailed):
-            self.go(g, _FakeRuns("timeout"), clk)
-        tops = [t for a, t in d.calls if len(a) > 1 and a[1] == "top"]
-        self.assertIn(len(tops), (2, 3))                               # float rounding may allow one more sliver query
-        self.assertLessEqual(tops[0], PROBE_OBSERVE_SECS + 1e-9)
-        self.assertTrue(all(t <= 0.1 + 1e-9 for t in tops[1:]))
-        self.assertTrue(all(s <= 0.1 + 1e-9 for s in clk.sleeps[-1:]))
-        self.assertLessEqual(clk.t, PROBE_OBSERVE_SECS + 1e-9)
+        def run_case(first_query_secs):
+            # fresh clock, guard and docker double per case; the FIRST top query consumes first_query_secs, later ones consume nothing
+            clk = self.Clock()
+            state = {"n": 0}
+            def top():
+                state["n"] += 1
+                if state["n"] == 1:
+                    clk.advance(first_query_secs)
+                return self.NOTSEEN
+            g, d = self.mk(top=top)
+            with self.assertRaises(CancelProbeFailed) as cm:
+                self.go(g, _FakeRuns("timeout"), clk)
+            self.assertEqual(str(cm.exception), "sleep_not_observed")
+            tops = [t for a, t in d.calls if len(a) > 1 and a[1] == "top"]
+            self.assertTrue(g.blocked and g.teardown_allowed())
+            self.assertFalse(d.c[self.CID]["running"])                 # verified fail-stop
+            self.assertAlmostEqual(clk.t, PROBE_OBSERVE_SECS, places=6)   # expired exactly at the budget, never past it
+            self.assertLessEqual(clk.t, PROBE_OBSERVE_SECS + 1e-9)
+            return tops, clk.sleeps
+
+        # A: first query leaves 0.1s; the capped last pause consumes it; expiry must NOT be followed by any query
+        tops, pauses = run_case(PROBE_OBSERVE_SECS - 0.1)
+        self.assertEqual(len(tops), 1, tops)
+        self.assertAlmostEqual(tops[0], PROBE_OBSERVE_SECS, places=6)
+        self.assertEqual(len(pauses), 1, pauses)
+        self.assertAlmostEqual(pauses[0], 0.1, places=6)
+
+        # B: first query leaves 0.5s; the polling pause leaves 0.25s for exactly one further query (timeout capped to 0.25), then expiry
+        tops, pauses = run_case(PROBE_OBSERVE_SECS - 0.5)
+        self.assertEqual(len(tops), 2, tops)
+        self.assertAlmostEqual(tops[0], PROBE_OBSERVE_SECS, places=6)
+        self.assertAlmostEqual(tops[1], 0.25, places=6)
+        self.assertEqual(len(pauses), 2, pauses)
+        self.assertAlmostEqual(pauses[0], 0.25, places=6)
+        self.assertAlmostEqual(pauses[1], 0.25, places=6)
 
     def test_positive_control_observed_timeout_stops_same_container_reaped_reuse_refused(self):
         g, d = self.mk()
