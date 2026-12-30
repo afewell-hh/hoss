@@ -13,11 +13,11 @@ on:
   workflow_dispatch:
     inputs:
       topology_runtime:
-        description: Stage controller tools only (toolset) or run full Kubernetes diagnostic (true)
+        description: Cancellation only (cancel), stage tools (toolset) or full Kubernetes diagnostic (true)
         required: false
         default: 'false'
         type: choice
-        options: ['false', 'true', toolset]
+        options: ['false', 'true', toolset, cancel]
       backend_runtime:
         description: Run bounded real backend SSH and k3s component diagnostic
         required: false
@@ -74,6 +74,95 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  jumpbox-cancellation:
+    name: Verify remote cancellation in one disposable container
+    needs: appliance-tests
+    if: github.event_name == 'workflow_dispatch' && inputs.topology_runtime == 'cancel'
+    runs-on: ubuntu-latest
+    timeout-minutes: 13
+    defaults:
+      run:
+        working-directory: appliance/tests
+        shell: python
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify checkout and reserve an unused label
+        timeout-minutes: 6
+        run: |
+          import os, sys
+          sys.path.insert(0, os.getcwd())
+          import test_jumpbox_topology_runtime as fx
+          if fx.source_identity() != (os.environ["GITHUB_SHA"], "matched"):
+              raise SystemExit("source mismatch")
+          print(os.environ["GITHUB_SHA"], fx.BASE, flush=True)
+          fx.sh("docker", "pull", "-q", fx.BASE, check=True, timeout=300)
+          run = fx.resolve_run_id({})
+          fx.preflight_label_clear(fx.Reaper(run))
+          with open(os.environ["GITHUB_ENV"], "a") as out:
+              print("HOSS_TOPO_RUN_ID=" + run, file=out)
+      - name: Observe remote sleep and require verified stop after client timeout
+        timeout-minutes: 3
+        run: |
+          import os, sys
+          sys.path.insert(0, os.getcwd())
+          import test_jumpbox_topology_runtime as fx
+          run = os.environ["HOSS_TOPO_RUN_ID"]
+          guard = fx.ContainerCancelGuard(run, query_secs=5)
+          runs = fx.OwnedRuns()
+          label = f"{fx.LABEL_KEY}={run}"
+          cid = fx.sh("docker", "create", "--pull=never", "--label", label, "--network=none",
+                      "--read-only", "--user=65534:65534", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                      "--pids-limit=8", "--memory=32m", "--restart=no", fx.BASE, "sleep", "180",
+                      check=True, timeout=20).stdout.decode("ascii").strip()
+          guard.register(cid)
+          with open(os.environ["GITHUB_ENV"], "a") as out:
+              print("HOSS_CANCEL_CID=" + cid, file=out)
+          print(run, cid, flush=True)
+          try:
+              fx.sh("docker", "start", cid, check=True, timeout=20)
+              result = fx.probe_exec_cancellation(guard, runs)
+              if guard.errors or result != dict(observed=True, stopped=True, client_reaped=True, reuse_refused=True):
+                  raise SystemExit("incomplete cancellation")
+              print(result, flush=True)
+          finally:
+              try:
+                  if not runs.close():
+                      raise SystemExit("client cleanup failed")
+              finally:
+                  if not guard.blocked and not guard.fail_stop():
+                      raise SystemExit("stop failed")
+      - name: Check ownership and remove only the stopped disposable container
+        if: always() && env.HOSS_TOPO_RUN_ID != ''
+        timeout-minutes: 3
+        run: |
+          import os, sys
+          sys.path.insert(0, os.getcwd())
+          import test_jumpbox_topology_runtime as fx
+          run = os.environ["HOSS_TOPO_RUN_ID"]
+          guard = fx.ContainerCancelGuard(run, query_secs=5)
+          def owned():
+              return fx.sh("docker", "container", "ls", "-aq", "--no-trunc", "--filter",
+                           f"label={fx.LABEL_KEY}={run}", check=True, timeout=10).stdout.decode("ascii").split()
+          ids = owned()
+          if len(ids) != 1:
+              raise SystemExit("unexpected container count")
+          expected = os.environ.get("HOSS_CANCEL_CID")
+          if expected and ids != [expected]:
+              raise SystemExit("container identity changed")
+          guard.register(ids[0])
+          fmt = "{{.State.Status}}"
+          state = fx.sh("docker", "inspect", "--format", fmt, ids[0], check=True, timeout=10).stdout.strip()
+          if not guard.fail_stop() or not guard.teardown_allowed():
+              raise SystemExit("unverified stop")
+          fx.sh("docker", "rm", ids[0], check=True, timeout=15)
+          if owned():
+              raise SystemExit("container remains")
+          print(run, ids[0], "removed, label empty")
+          if not expected or state != b"exited" or guard.errors:
+              raise SystemExit("unexpected state before cleanup or cleanup error")
+
   jumpbox-toolset:
     name: Stage private home controller tools without launching k3s
     needs: appliance-tests
