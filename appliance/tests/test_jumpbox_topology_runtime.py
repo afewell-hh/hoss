@@ -2710,6 +2710,38 @@ class TopologyFixtureWiring(unittest.TestCase):
         self.assertIsNone(re.fullmatch(rb"[A-Za-z0-9._~+/=-]+", INVALID_TOKEN.strip()))
         self.assertTrue(len(INVALID_TOKEN.strip()) >= 20 and INVALID_TOKEN.strip())
 
+    def test_mount_slot_refuses_non_fixture_pairs_before_any_effect(self):
+        """Inert: sh is replaced, so no docker/mount can run. Producer, seed and any wrong pair are refused before the command."""
+        import unittest.mock as um
+        calls = []
+        class R:
+            returncode = 0
+        with um.patch(__name__ + ".sh", lambda *a, **k: calls.append(a) or R()), um.patch.object(TopologyRuntime, "k3s", "k3s-inert", create=True):
+            for pair in ((PRODUCER_NAME, 20003), (SEED_NAME, 20004), ("alice", 20002), ("bob", 20001), ("alice", 29999),
+                         (INVALID_IDENTITY[0], 20001), ("alice", INVALID_IDENTITY[1])):
+                with self.subTest(pair=pair), self.assertRaises(AssertionError):
+                    TopologyRuntime._mount_slot(*pair)
+            self.assertEqual(calls, [], "a refused pair reached the mount command")
+            for pair in tuple(IDENTITIES) + (INVALID_IDENTITY,):          # allowed pairs are unchanged: still reach the same one command
+                n0 = len(calls)
+                TopologyRuntime._mount_slot(*pair)
+                self.assertEqual(len(calls) - n0, 1, pair)
+                joined = " ".join(map(str, calls[-1]))
+                self.assertIn(f"{SLOT_ROOT}/{pair[0]}.{pair[1]}", joined)
+                self.assertIn("/.tmp", joined)
+
+    def test_producer_and_seed_cases_never_premount_homes(self):
+        import inspect
+        for fn in (TopologyRuntime.test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete,
+                   TopologyRuntime.test_06c_seed_lifecycle_and_replay_real_cluster):
+            code = "\n".join(l for l in inspect.getsource(fn).splitlines() if not l.lstrip().startswith(("#", '"""')))
+            self.assertNotIn("_mount_slot", code, fn.__name__)
+            self.assertNotIn("mount -t tmpfs", code, fn.__name__)
+        # fixture-seam callers remain: bootstrap pairs and the invalid credential case
+        self.assertIn("_mount_slot(n, u)", inspect.getsource(TopologyRuntime._bootstrap))
+        self.assertIn("_mount_slot(n, u)", inspect.getsource(TopologyRuntime.test_07_invalid_credential_never_ready_nothing_published))
+        self.assertNotIn("mounted by the test", inspect.getsource(TopologyRuntime.test_06c_seed_lifecycle_and_replay_real_cluster))
+
     def test_ssh_failure_classifier_is_allowlisted_and_never_echoes_stderr(self):
         secret = "SECRET-TOKEN-ABC"
         cases = ((0, "", "ok"), (124, "", "client_timeout"),
@@ -4649,7 +4681,11 @@ class TopologyRuntime(unittest.TestCase):
 
     @classmethod
     def _mount_slot(cls, n, u):
-        """Bounded tmpfs home slot at the shipped local-PV path inside the owned k3s container, `.tmp` present before any pod uses it."""
+        """Bounded tmpfs home slot at the shipped local-PV path inside the owned k3s container, `.tmp` present before any pod uses it.
+        Fixture-seam identities ONLY (IDENTITIES bootstrap pairs and INVALID_IDENTITY). Producer and seed homes are created solely by
+        production onboarding; any other (name, uid) pair is refused BEFORE any effect (no docker call)."""
+        if (n, u) not in IDENTITIES and (n, u) != INVALID_IDENTITY:
+            raise AssertionError("refusing to pre-create a home for a production-onboarded identity")
         p = f"{SLOT_ROOT}/{n}.{u}"
         r = sh("docker", "exec", cls.k3s, "sh", "-ec", f"mkdir -p {p} && mount -t tmpfs -o {SLOT_MOUNT_OPTS} tmpfs {p} && mkdir -p {p}/.tmp", timeout=60)
         assert r.returncode == 0, f"slot mount failed for {n}"
@@ -5077,10 +5113,9 @@ class TopologyRuntime(unittest.TestCase):
         state = os.path.join(cls.fx, "state")
         uid = int(open(os.path.join(state, "next-uid")).read().strip())
         self.assertGreaterEqual(uid, 20003)
-        cls._mount_slot(n, uid)
         kp = os.path.join(cls.fx, "keys", n)
         sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hossjb-topo", "-f", kp, check=True)
-        ak = os.path.join(cls.fx, "creds", f"{n}.ak")
+        ak =os.path.join(cls.fx, "creds", f"{n}.ak")
         shutil.copy(kp + ".pub", ak)
         pr = {}
         r = self.topo("add", n, ak)
@@ -5301,8 +5336,8 @@ class TopologyRuntime(unittest.TestCase):
         """SEED lifecycle + replay (component level on the disposable fixture cluster; NOT installed/offline acceptance). Prerequisites: 01-06b.
         Only public commands: the test stages ONE fresh identity's generated PUBLIC authorized_keys in the root-private seed directory
         (state/seed/<name>/authorized_keys, what the future installer will do) and runs the public locked `reconcile`; the controller allocates
-        the UID and creates the owned identity/credential. Fixture-only: the bounded home slot is mounted by the test (installed home
-        provisioning remains unproven). Then: unchanged reconcile (measured no-op), plain `remove` (production bound receipt), and a replay of
+        the UID and creates the owned identity/credential. The test creates NO home slot: production onboarding alone creates the seed
+        home (installed home provisioning and same-home/.tmp placement remain unproven). Then: unchanged reconcile (measured no-op), plain `remove` (production bound receipt), and a replay of
         the consumed seed with a DIFFERENT valid key (must create nothing). No token, private key, kubeconfig or log is read or recorded;
         every recorded value is a fixed boolean/label or a numeric nonsecret fact derived from a real observation."""
         cls = type(self)
@@ -5321,7 +5356,6 @@ class TopologyRuntime(unittest.TestCase):
         uid = int(open(os.path.join(state, "next-uid")).read().strip())
         self.assertGreaterEqual(uid, 20003)
         self.assertNotIn(uid, [u for _n, u in IDENTITIES] + [INVALID_IDENTITY[1]])
-        cls._mount_slot(n, uid)
         kp = os.path.join(cls.fx, "keys", n)
         sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hossjb-topo", "-f", kp, check=True)
         keys_text = open(kp + ".pub").read()
