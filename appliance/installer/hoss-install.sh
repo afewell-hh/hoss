@@ -640,14 +640,17 @@ pps_cleanup() {   # removes only entries this call created; reports (and fails) 
   fi
   if [ -n "$PPS_HOME" ]; then
     if pps_own_dir "$PPS_HOME" "$PPS_HFD" "$PPS_HID" && pps_file_ok "$PPS_HFD" home.img "$PPS_HIMG" && pps_file_ok "$PPS_HFD" size-bytes "$PPS_HSZ" \
-       && pps_rm_file "$PPS_HFD" home.img && pps_rm_file "$PPS_HFD" size-bytes && rmdir -- "$PPS_HOME"; then
+       && pps_file_ok "$PPS_HFD" limits "$PPS_LIM" \
+       && pps_rm_file "$PPS_HFD" home.img && pps_rm_file "$PPS_HFD" size-bytes && pps_rm_file "$PPS_HFD" limits && rmdir -- "$PPS_HOME"; then
       PPS_HOME=""; PPS_HID=""; pps_close_files
     else pps_msg "cannot remove owned entry ${PPS_HOME##*/}" || :; rc=1; fi
   fi
   return $rc
 }
 # Retained identities of the two directories this call created (open descriptors + dev:ino) and of the two files inside the home.
-PPS_AFD=""; PPS_HFD=""; PPS_ADIR=""; PPS_HDIR=""; PPS_AID=""; PPS_HID=""; PPS_HIMG=""; PPS_HSZ=""
+PPS_AFD=""; PPS_HFD=""; PPS_ADIR=""; PPS_HDIR=""; PPS_AID=""; PPS_HID=""; PPS_HIMG=""; PPS_HSZ=""; PPS_LIM=""
+# Fixed legacy per-operator slot limits record (MIB INODES MAX_HOMES) + one LF; no environment or parameter can change it.
+PPS_LIMITS_BYTES='128 4096 8'
 pps_id() { stat -c '%d:%i' -- "$1"; }
 pps_own_dir() {   # PATH FD ID : the pathname must still be a plain directory with exactly the retained identity
   local a b
@@ -690,6 +693,14 @@ pps_final_owned() {
   pps_own_dir "$PPS_HOME" "$PPS_HFD" "$PPS_HID" || { pps_msg "home directory missing or replaced before completion"; return 1; }
   pps_file_present "$PPS_HFD" home.img "$PPS_HIMG" || { pps_msg "home filesystem file missing or replaced before completion"; return 1; }
   pps_file_present "$PPS_HFD" size-bytes "$PPS_HSZ" || { pps_msg "home size record missing or replaced before completion"; return 1; }
+  pps_limits_present || return 1
+}
+# STRICT handoff check of the limits record: live identity of the held descriptor, root-owned 0600 regular single link, exact bytes.
+pps_limits_present() {
+  local f=/proc/$$/fd/$PPS_HFD/limits
+  pps_file_present "$PPS_HFD" limits "$PPS_LIM" || { pps_msg "limits record missing or replaced before completion"; return 1; }
+  [ "$(stat -c '%u:%a:%s' -- "$f")" = "0:600:$(( ${#PPS_LIMITS_BYTES} + 1 ))" ] || { pps_msg "limits record owner, mode or size is wrong"; return 1; }
+  cmp -s -- "$f" <(printf '%s\n' "$PPS_LIMITS_BYTES") || { pps_msg "limits record bytes are not the fixed defaults"; return 1; }
 }
 pps_rm_file() {   # DIRFD NAME : already verified by pps_file_ok
   local f=/proc/$$/fd/$1/$2
@@ -708,6 +719,7 @@ pps_open_new() {   # VARNAME PATH : exclusive create (noclobber => O_EXCL) in TH
 pps_close_files() {
   if [ -n "$PPS_HIMG" ]; then exec {PPS_HIMG}>&-; fi; PPS_HIMG=""
   if [ -n "$PPS_HSZ" ]; then exec {PPS_HSZ}>&-; fi; PPS_HSZ=""
+  if [ -n "$PPS_LIM" ]; then exec {PPS_LIM}>&-; fi; PPS_LIM=""
   return 0
 }
 # Distinct status for "rollback incomplete: owned entries remain" (never 0/1/64).
@@ -896,6 +908,10 @@ pps_run() {
   [ $((blocks * bsz)) -ge $((mib * 1048576)) ] || { pps_msg "home filesystem is not fully allocated after formatting"; return 1; }
   pps_open_new PPS_HSZ "$PPS_HDIR/size-bytes" || { PPS_HSZ=""; pps_msg "cannot create the home filesystem size record"; return 1; }
   { printf '%s\n' $((mib * 1048576)) >&"$PPS_HSZ" && sync; } || { pps_msg "cannot record the home filesystem size"; return 1; }
+  # persistent slot limits record: exclusive create (O_EXCL, never overwrites a foreign entry), root 0600, fixed bytes, flushed; slots/ stays absent
+  pps_open_new PPS_LIM "$PPS_HDIR/limits" || { PPS_LIM=""; pps_msg "cannot create the limits record"; return 1; }
+  { chmod 0600 "/proc/$$/fd/$PPS_LIM" && printf '%s\n' "$PPS_LIMITS_BYTES" >&"$PPS_LIM" && sync; } || { pps_msg "cannot write the limits record"; return 1; }
+  pps_limits_present || return 1
   # final handoff observation (after the last home sync, before ownership is discarded): the retained directory must still be the one
   # at its expected location. Observation only: it does not bind ancestors or exclude concurrent changes.
   pps_dirsame "$images" || return 1

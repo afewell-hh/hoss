@@ -393,6 +393,19 @@ def slots_cmd(base):
             "echo " + SLOTS_OK + " )")
 
 
+LIMITS_OK = "LIMITSOK"
+LIMITS_RX = re.compile(LIMITS_OK)
+
+
+def limits_cmd(base):
+    """Guest probe of the persistent slot-limits record: a real non-symlink regular file, root-owned 0600, one link, exactly 11 bytes
+    equal to '128 4096 8' + LF. Prints LIMITSOK only on success; any failure exits non-zero with no output. Read-only; subshell."""
+    b = shlex.quote(base)
+    return ("( f=" + b + '/limits; [ -f "$f" ] && [ ! -L "$f" ] || exit 21; '
+            '[ "$(stat -c %u:%a:%h:%s "$f")" = 0:600:1:11 ] || exit 22; '
+            'cmp -s "$f" <(echo "128 4096 8") || exit 23; echo ' + LIMITS_OK + " )")
+
+
 # ---- read-only diagnosis of a FAILED hoss-jumpbox-home.service (runs after check_state_mount, before verify_node, on every boot).
 # Exactly the messages emitted by the installed /opt/bin/hoss-jumpbox-home.sh (shared-home path) via fail(); matched as WHOLE journal
 # lines of this boot/unit entirely inside the guest. Only counts leave the guest: never journal text, paths or user text.
@@ -556,6 +569,8 @@ def installed_facts(lab, vm, tag, diskser):
     lab.step(f"{tag}: home on its own ext4 loop filesystem (not the state filesystem)", bool(HOME_RX.fullmatch(probe(vm, "home", HOME_PROBE, HOME_RX))))
     slots = probe(vm, "home_slots", slots_cmd(HOME_BASE), SLOTS_RX)
     lab.step(f"{tag}: no operator home slots", slots == SLOTS_OK)
+    lim = probe(vm, "home_limits", limits_cmd(HOME_BASE), LIMITS_RX)
+    lab.step(f"{tag}: persistent slot limits record is exactly the fixed defaults (root 0600, one link)", lim == LIMITS_OK)
     unit = probe(vm, "k3s_unit", "systemctl cat hoss-k3s.service --no-pager | grep -cF -- "
                  f"'--kube-apiserver-arg=audit-log-path={AUDIT_LOG}'", re.compile(r"[0-9]+"))
     pol = probe(vm, "k3s_policy", "systemctl cat hoss-k3s.service --no-pager | grep -cF -- "

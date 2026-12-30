@@ -621,9 +621,95 @@ class MountedState(unittest.TestCase):
         a, h = os.path.join(self.mnt, "audit"), os.path.join(self.mnt, "jumpbox-home")
         r = self.final_sync_mutation(f'rm -f "{h}/home.img" "{h}/size-bytes" && rmdir "{h}"')
         self.assert_terminal_and_unchanged(r)
-        self.assertIn("home directory missing or replaced before completion", r.stderr)
+        # the limits record is now created after the size record, through the retained directory handle: a vanished directory is refused there
+        self.assertRegex(r.stderr, "cannot create the limits record|home directory missing or replaced before completion")
         self.assertFalse(os.path.exists(h))
         self.assertFalse(os.path.exists(a))
+
+    # --- persistent limits record (fixed legacy defaults '128 4096 8' + LF) --------------------------------------------------------------
+    def limits_mutation(self, snippet):
+        """The sync that flushes the limits record SUCCEEDS but first runs `snippet` (fixture only; one injection point)."""
+        h = os.path.join(self.mnt, "jumpbox-home")
+        flag = os.path.join(self.t, "limswap")
+        real_sync = shutil.which("sync")
+        self.shim("sync", f'#!/bin/bash\nif [ -e "{h}/limits" ] && [ ! -e "{flag}" ]; then : > "{flag}"\n{snippet}\nfi\nexec {real_sync} "$@"\n')
+        r = self.run_script(
+            'n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
+            'n2=$(ls /proc/$$/fd | wc -l)\necho "first=$rc"; echo "fds=$n1/$n2"; echo "afd=[$PPS_AFD] hfd=[$PPS_HFD] ifd=[$PPS_IFD]"\n'
+            'echo "pending=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n'
+            'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "second=$rc"\n')
+        self.assertTrue(os.path.exists(flag), "limits injection point was not reached: " + r.stdout + r.stderr)
+        return r
+
+    def test_success_creates_exact_limits_record_root_0600_single_link_and_no_slots(self):
+        r = self.run_fn()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        f = os.path.join(self.mnt, "jumpbox-home", "limits")
+        self.assertEqual(open(f, "rb").read(), b"128 4096 8\n")
+        st = os.lstat(f)
+        self.assertEqual((oct(st.st_mode & 0o777), st.st_nlink, st.st_uid), ("0o600", 1, os.getuid()))
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "jumpbox-home", "slots")))
+
+    def test_limits_ignore_environment_overrides(self):
+        for k, v in (("HOSS_JUMPBOX_OPHOME_MIB", "1"), ("HOSS_JUMPBOX_OPHOME_INODES", "9"), ("HOSS_JUMPBOX_MAX_HOMES", "2")):
+            os.environ[k] = v
+            self.addCleanup(os.environ.pop, k, None)
+        r = self.run_fn()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(open(os.path.join(self.mnt, "jumpbox-home", "limits"), "rb").read(), b"128 4096 8\n")
+
+    def test_limits_collision_is_refused_foreign_entry_kept_and_rollback_is_terminal(self):
+        h = os.path.join(self.mnt, "jumpbox-home")
+        real_rm = shutil.which("rm")
+        r = self.limits_mutation(f'{real_rm} -f "{h}/limits" && echo foreign > "{h}/limits"')
+        self.assertIn("limits record missing or replaced before completion", r.stderr)
+        self.assertEqual(open(os.path.join(h, "limits")).read(), "foreign\n")      # never removed
+        self.assertEqual(self.lineval(r.stdout, "first"), "75", r.stdout + r.stderr)
+        self.assertEqual(self.lineval(r.stdout, "second"), "75")
+        self.assertTrue(os.path.exists(os.path.join(h, "home.img")))
+
+    def test_limits_trailing_bytes_refused(self):
+        h = os.path.join(self.mnt, "jumpbox-home")
+        r = self.limits_mutation(f'printf "x" >> "{h}/limits"')
+        self.assertIn("limits record", r.stderr)
+        self.assertEqual(self.lineval(r.stdout, "first"), "1", r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(h))                                          # our own (same inode) entries rolled back
+
+    def test_limits_malformed_bytes_refused(self):
+        h = os.path.join(self.mnt, "jumpbox-home")
+        r = self.limits_mutation(f'printf "128 4096 9\\n" > "{h}/limits"')
+        self.assertIn("bytes are not the fixed defaults", r.stderr)
+        self.assertEqual(self.lineval(r.stdout, "first"), "1", r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(h))
+
+    def test_limits_wrong_mode_refused(self):
+        h = os.path.join(self.mnt, "jumpbox-home")
+        r = self.limits_mutation(f'chmod 0644 "{h}/limits"')
+        self.assertIn("owner, mode or size is wrong", r.stderr)
+        self.assertEqual(self.lineval(r.stdout, "first"), "1", r.stdout + r.stderr)
+
+    def test_limits_second_link_refused(self):
+        h = os.path.join(self.mnt, "jumpbox-home")
+        r = self.limits_mutation(f'ln "{h}/limits" "{self.t}/limits.alias"')
+        self.assertIn("limits record missing or replaced before completion", r.stderr)
+        self.assertNotEqual(self.lineval(r.stdout, "first"), "0")
+
+    def test_limits_cleanup_failure_is_terminal_and_keeps_foreign_entries(self):
+        h = os.path.join(self.mnt, "jumpbox-home")
+        real_rm = shutil.which("rm")
+        # limits replaced by a foreign entry, then rollback: replacement and home.img must survive untouched, status 75, later calls refuse
+        r = self.limits_mutation(f'{real_rm} -f "{h}/limits" && echo foreign > "{h}/limits"')
+        self.assertEqual(self.lineval(r.stdout, "first"), "75")
+        self.assertIn("ROLLBACK INCOMPLETE", r.stderr)
+        self.assertEqual(open(os.path.join(h, "limits")).read(), "foreign\n")
+
+    def test_limits_symlink_replacement_is_not_followed(self):
+        h = os.path.join(self.mnt, "jumpbox-home")
+        victim = os.path.join(self.t, "victim")
+        open(victim, "w").write("victim\n")
+        real_rm = shutil.which("rm")
+        self.limits_mutation(f'{real_rm} -f "{h}/limits" && ln -s "{victim}" "{h}/limits"')
+        self.assertEqual(open(victim).read(), "victim\n")
 
     def test_final_sync_success_with_replaced_audit_directory_keeps_the_replacement(self):
         a, h = os.path.join(self.mnt, "audit"), os.path.join(self.mnt, "jumpbox-home")
@@ -737,7 +823,7 @@ class MountedState(unittest.TestCase):
         r = self.run_fn()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(os.listdir(os.path.join(self.mnt, "audit")), [])
-        self.assertEqual(sorted(os.listdir(os.path.join(self.mnt, "jumpbox-home"))), ["home.img", "size-bytes"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.mnt, "jumpbox-home"))), ["home.img", "limits", "size-bytes"])
 
     def test_installer_has_no_recursive_removal_in_the_mounted_state_helper(self):
         text = open(INSTALLER).read()

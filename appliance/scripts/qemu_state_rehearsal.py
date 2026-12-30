@@ -191,11 +191,15 @@ read -r blocks bsz < <(stat -c '%b %B' "$H/home.img")
 [ $((blocks * bsz)) -ge $((MIB * 1048576)) ] || die "home.img is not fully allocated after remount"
 [ "$(cat "$H/size-bytes")" = $((MIB * 1048576)) ] || die "size-bytes record mismatch"
 ok HOME_ALLOCATED
+[ -f "$H/limits" ] && [ ! -L "$H/limits" ] && [ "$(stat -c '%u:%a:%h:%s' "$H/limits")" = "0:600:1:11" ] || die "limits record missing or has wrong owner, mode, links or size"
+cmp -s "$H/limits" <(echo "128 4096 8") || die "limits record bytes are not the fixed defaults"
+[ ! -e "$H/slots" ] && [ ! -L "$H/slots" ] || die "slots must be absent"
+ok HOME_LIMITS
 [ "$(blkid -p -s LABEL -o value "$H/home.img")" = HOSS-HOME ] || die "home.img ext4 label mismatch"
 ok HOME_LABEL
 [ "$(ls -A "$M" | sort | tr '\n' ' ')" = "audit jumpbox-home k3s lost+found " ] || die "unexpected entries at the mount root"
 [ "$(ls -A "$M/k3s/agent/images" | tr '\n' ' ')" = "hoss-jumpbox-image.tar " ] || die "unexpected entries in the images directory"
-[ "$(ls -A "$H" | sort | tr '\n' ' ')" = "home.img size-bytes " ] || die "unexpected entries in jumpbox-home"
+[ "$(ls -A "$H" | sort | tr '\n' ' ')" = "home.img limits size-bytes " ] || die "unexpected entries in jumpbox-home"
 ok TREE_EXACT
 umount "$M" || die "cannot unmount at the end"
 ! mountpoint -q "$M" || die "still mounted at the end"
