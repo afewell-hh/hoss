@@ -1010,6 +1010,42 @@ def check_manager_adapter_rehearsal(lab, vm, tag):
              "scratch removed, default state still holds exactly the verified seed-only tree (before and after)", True)
 
 
+CRI_ID_RX = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def jumpbox_archive_imported(lab, vm, tag, archive_sha):
+    rc, out = vm.run(O.CRICTL_CMD, 120)
+    O.check_images(rc, out)
+    seen = {}   # normalized tag -> list of CRI image ids carrying it (one entry per occurrence)
+    for i in json.loads(out)["images"]:
+        for t in i.get("repoTags", []):
+            seen.setdefault(O._norm_image(t), []).append(i.get("id"))
+    ids = {}
+    for name, want in (("jumpbox backend", JB_TAG), ("front", FRONT_TAG)):   # BOTH images of the one digest-bound archive
+        occ = seen.get(want, [])
+        iid = occ[0] if len(occ) == 1 else None
+        ok = len(occ) == 1 and isinstance(iid, str) and CRI_ID_RX.fullmatch(iid) is not None
+        ids[want] = iid if ok else None
+        # observed tag + CRI id are recorded for lead comparison with build-manifest.json archive_config_ids (not a source/operator proof)
+        lab.step(f"{tag}: {name} image ({want}) imported by k3s exactly once with a full sha256 CRI id", ok,
+                 observed_tag=want, observed_cri_id=ids[want], occurrences=len(occ))
+    lab.step(f"{tag}: the two imported images have distinct CRI ids",
+             ids[JB_TAG] is not None and ids[FRONT_TAG] is not None and ids[JB_TAG] != ids[FRONT_TAG],
+             backend_cri_id=ids[JB_TAG], front_cri_id=ids[FRONT_TAG])
+    rc, out = vm.run("sha256sum /var/lib/hoss/k3s/agent/images/hoss-jumpbox-image.tar", 120)
+    lab.step(f"{tag}: persisted archive digest is the trusted one", rc == 0 and out.split()[:1] == [archive_sha])
+
+
+def compare_boots(lab, a, b):
+    lab.step("boot ids differ between the two boots", a["boot_id"] != b["boot_id"])
+    for k in ("instance_id", "state_partuuid", "state_label", "state_disk_serial"):
+        lab.step(f"same {k} across both boots", a[k] == b[k])
+    for k in K8S_IDENTITY_KEYS:
+        if not a.get(k) or not b.get(k):
+            raise O.InstrumentationError(f"{k} missing; cannot compare")
+        lab.step(f"same Kubernetes {k} across both boots", a[k] == b[k])   # full values compared in memory; none is recorded
+
+
 # --- guest-only A2 home-preparation proof (#83 §3.1; boot2 only, once, after BOTH no-slot baselines, adapter, seed and persistence checks) ---
 # ONE synthetic identity (fixed non-reserved name, uid from a fresh scratch ledger) is driven through the REAL installed hoss-topology under
 # topo_locked in a fresh private /run scratch ledger: real ledger init, a valid synthetic production A0 intent, the real A1 counter advance,
@@ -1018,7 +1054,7 @@ def check_manager_adapter_rehearsal(lab, vm, tag):
 A2_NAME, A2_UID = "a2probe", 20001
 A2_ID = f"{A2_NAME}.{A2_UID}"
 A2_MIB, A2_BYTES = 128, 128 * 1048576
-A2_INODES, A2_INODES_MAX = 4096, 4352     # mke2fs -N 4096; one group's worth (256) of rounding slack is tolerated, nothing more
+A2_INODES = A2_INODES_MAX = 4096            # the installed fixed limit (mke2fs -N 4096; qemu_offline_boot_test.py allows <= 4096): no tolerance
 A2_RUN = 240                              # outer bound on the one worker (the home script itself is bounded at 120 s inside topo_home_run)
 A2_LINES = ("A2-NOSLOTS-BEFORE", "A2-FRESH-DIR", "A2-LEDGER-A0-A1-PREPARED", "A2-MOUNT-EXACT", "A2-BACKING-FULL", "A2-ISOLATED",
             "A2-ROOT-0700", "A2-INODES-BOUNDED", "A2-MARKER-READBACK", "A2-ONLY-THIS-SLOT", "A2-SCRATCH-LEDGER-ONLY", "A2-CLEANED",
@@ -1117,40 +1153,6 @@ def check_home_a2(lab, vm, tag):
              "advanced, scratch removed; nothing purged and nothing claimed about persistence across a reboot (the disposable disk is destroyed)", True)
 
 
-CRI_ID_RX = re.compile(r"sha256:[0-9a-f]{64}")
-
-
-def jumpbox_archive_imported(lab, vm, tag, archive_sha):
-    rc, out = vm.run(O.CRICTL_CMD, 120)
-    O.check_images(rc, out)
-    seen = {}   # normalized tag -> list of CRI image ids carrying it (one entry per occurrence)
-    for i in json.loads(out)["images"]:
-        for t in i.get("repoTags", []):
-            seen.setdefault(O._norm_image(t), []).append(i.get("id"))
-    ids = {}
-    for name, want in (("jumpbox backend", JB_TAG), ("front", FRONT_TAG)):   # BOTH images of the one digest-bound archive
-        occ = seen.get(want, [])
-        iid = occ[0] if len(occ) == 1 else None
-        ok = len(occ) == 1 and isinstance(iid, str) and CRI_ID_RX.fullmatch(iid) is not None
-        ids[want] = iid if ok else None
-        # observed tag + CRI id are recorded for lead comparison with build-manifest.json archive_config_ids (not a source/operator proof)
-        lab.step(f"{tag}: {name} image ({want}) imported by k3s exactly once with a full sha256 CRI id", ok,
-                 observed_tag=want, observed_cri_id=ids[want], occurrences=len(occ))
-    lab.step(f"{tag}: the two imported images have distinct CRI ids",
-             ids[JB_TAG] is not None and ids[FRONT_TAG] is not None and ids[JB_TAG] != ids[FRONT_TAG],
-             backend_cri_id=ids[JB_TAG], front_cri_id=ids[FRONT_TAG])
-    rc, out = vm.run("sha256sum /var/lib/hoss/k3s/agent/images/hoss-jumpbox-image.tar", 120)
-    lab.step(f"{tag}: persisted archive digest is the trusted one", rc == 0 and out.split()[:1] == [archive_sha])
-
-
-def compare_boots(lab, a, b):
-    lab.step("boot ids differ between the two boots", a["boot_id"] != b["boot_id"])
-    for k in ("instance_id", "state_partuuid", "state_label", "state_disk_serial"):
-        lab.step(f"same {k} across both boots", a[k] == b[k])
-    for k in K8S_IDENTITY_KEYS:
-        if not a.get(k) or not b.get(k):
-            raise O.InstrumentationError(f"{k} missing; cannot compare")
-        lab.step(f"same Kubernetes {k} across both boots", a[k] == b[k])   # full values compared in memory; none is recorded
 
 
 # ------------------------------------------------------------------------------------------------------------------ orchestration

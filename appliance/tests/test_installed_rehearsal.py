@@ -3979,7 +3979,8 @@ class GuestA2HomeProof(unittest.TestCase):
         self.assertEqual((RUN.A2_MIB, RUN.A2_BYTES), (128, 134217728))
         self.assertEqual(RUN.A2_ID, self.ID)
         self.assertIn("128 4096 8", inspect.getsource(RUN.limits_cmd))            # the persistent record this proof is bound to
-        self.assertEqual(RUN.A2_INODES, 4096)
+        self.assertEqual((RUN.A2_INODES, RUN.A2_INODES_MAX), (4096, 4096))     # the real ceiling (qemu_offline_boot_test.py: <= 4096), no tolerance
+        self.assertNotIn("4352", RUN_TEXT)
         topo = Path(REAL_TOPO).read_text()
         reserved = re.search(r"^RESERVED_RE='\^\((.*)\)\$'", topo, re.M).group(1).split("|")
         self.assertNotIn(RUN.A2_NAME, reserved)
@@ -4089,8 +4090,16 @@ class GuestA2HomeProof(unittest.TestCase):
         self.assertIn("slots_cmd(HOME_BASE)", facts)
         self.assertIn("limits_cmd(HOME_BASE)", facts)
         body = inspect.getsource(RUN.check_home_a2)
-        for bad in ("open(", "subprocess", "retry", "for ", "while "):
-            self.assertNotIn(bad, body)
+        fn = ast.parse(textwrap_dedent(body)).body[0]
+        # structural, not textual: no loop/comprehension/retry construct, one VM run, no host effect (descriptive prose may contain "for ")
+        for n in ast.walk(fn):
+            self.assertNotIsInstance(n, (ast.For, ast.AsyncFor, ast.While, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
+                                         ast.Try, ast.With, ast.Import, ast.ImportFrom), type(n).__name__)
+        calls = [ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call)]
+        self.assertEqual(calls.count("vm.run"), 1)
+        for c in calls:
+            for bad in ("open", "subprocess", "os.", "shutil", "retry", "sleep", "system", "popen"):
+                self.assertNotIn(bad, c, c)
 
     # --- generated command against the REAL topology functions with only the privileged effects doubled -----------------------------------
     def setUp(self):
@@ -4238,6 +4247,19 @@ class GuestA2HomeProof(unittest.TestCase):
         self.need_tools()
         self.flag("inodes", "9999999\n")
         self.stops_after("A2-ROOT-0700")
+
+    def test_inode_ceiling_is_exactly_4096(self):
+        self.need_tools()
+        self.flag("inodes", "4097\n")                                           # one above the ceiling is refused
+        self.stops_after("A2-ROOT-0700")
+        shutil.rmtree(self.scratch())
+        shutil.rmtree(self.base + "/slots"); os.makedirs(self.base + "/slots")
+        shutil.rmtree(self.base + "/mnt"); os.makedirs(self.base + "/mnt")
+        self.write_mount(backing=self.img)
+        self.flag("inodes", "4096\n")                                           # exactly the ceiling passes
+        rc, out = self.run_gen()
+        self.assertEqual(rc, 0, out)
+        RUN.evaluate_home_a2(rc, out)
 
     def test_committed_identity_in_scratch_ledger_is_refused(self):
         self.need_tools()
