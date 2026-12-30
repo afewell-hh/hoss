@@ -687,6 +687,121 @@ class OwnedRuns:
             return [p.pid for p in self.procs if p.returncode is None]
 
 
+FULL_CID_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class CancelBlocked(AssertionError):
+    """The disposable container is fail-stopped or its state is uncertain: nothing may be launched in it, state teardown is not allowed."""
+
+
+class ContainerCancelGuard:
+    """Disconnected cancellation guard for a FUTURE in-container controller (not wired to TopologyRuntime or tool staging; launches nothing).
+
+    Reaping a host `docker exec` client cannot prove the remote command stopped, so on ANY exceptional exit, timeout or uncertain transport
+    the ENTIRE disposable owned container is fail-stopped and the fixture is never reused.
+    * Ownership: register() takes the exact 64-hex container ID returned at creation and requires `docker inspect` of THAT id to show this
+      run's label BEFORE it is ever trusted; before every stop the label is verified again. No name/PID/prefix lookups; no host signals.
+    * Fail closed: missing/mismatched label, failed or garbled query, failed or timed-out stop, or a container still running afterwards
+      => teardown stays forbidden (teardown_allowed() False) and the guard stays blocked. Only verified stopped/absent allows teardown.
+    * Blocked is permanent: guarded() and register() refuse after the first cancellation or uncertainty, even once stop is verified.
+    * The original failure always propagates; cleanup problems are recorded in .errors (category names only, never output)."""
+
+    def __init__(self, run_id, runner=sh, stop_secs=5, query_secs=30):
+        if not RUN_ID_RE.fullmatch(run_id or ""):
+            raise ValueError("invalid run id")
+        self.run_id, self.runner, self.stop_secs, self.query_secs = run_id, runner, stop_secs, query_secs
+        self.cid, self.blocked, self.verified, self.errors = None, False, False, []
+
+    def _q(self, *args, timeout):
+        try:
+            return self.runner("docker", *args, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def _label_state(self):
+        """'match' | 'absent' | 'mismatch' | 'unknown' for exactly self.cid."""
+        r = self._q("inspect", "--format", "{{index .Config.Labels \"%s\"}}" % LABEL_KEY, self.cid, timeout=self.query_secs)
+        if r is None:
+            return "unknown"
+        if r.returncode == 0:
+            return "match" if r.stdout.decode(errors="replace").strip() == self.run_id else "mismatch"
+        return "absent" if b"No such" in (r.stderr or b"") else "unknown"
+
+    def register(self, cid):
+        """Bind the creation-time full ID; refused when blocked, already registered, malformed or not carrying this run's label."""
+        if self.blocked:
+            raise CancelBlocked("guard is blocked: no launch")
+        if self.cid is not None:
+            raise CancelBlocked("a container is already registered")
+        if not isinstance(cid, str) or not FULL_CID_RE.fullmatch(cid):
+            raise CancelBlocked("container id is not an exact full id")
+        self.cid = cid
+        if self._label_state() != "match":
+            self.blocked = True
+            self.errors.append("ownership_unverified_at_register")
+            raise CancelBlocked("ownership not verified")
+
+    def fail_stop(self):
+        """Idempotent. Blocks permanently, then stops the registered container (bounded) and verifies stopped/absent. Returns self.verified."""
+        self.blocked = True
+        if self.verified:
+            return True
+        if self.cid is None:
+            self.errors.append("no_registered_container")
+            return False
+        st = self._label_state()
+        if st == "absent":
+            self.verified = True
+            return True
+        if st != "match":
+            self.errors.append("ownership_" + st)              # never stop something that is not provably ours
+            return False
+        r = self._q("stop", "--time", str(self.stop_secs), self.cid, timeout=self.stop_secs + 25)
+        if r is None or r.returncode != 0:
+            self.errors.append("stop_failed")                  # still verify below: a failed stop may nevertheless have stopped it
+        v = self._q("inspect", "--format", "{{.State.Running}}", self.cid, timeout=self.query_secs)
+        if v is None:
+            self.errors.append("verify_failed")
+            return False
+        if v.returncode != 0:
+            if b"No such" in (v.stderr or b""):
+                self.verified = True
+                return True
+            self.errors.append("verify_failed")
+            return False
+        if v.stdout.decode(errors="replace").strip() == "false":
+            self.verified = True
+            return True
+        self.errors.append("survivor" if v.stdout.decode(errors="replace").strip() == "true" else "verify_garbled")
+        return False
+
+    def teardown_allowed(self):
+        """State teardown may proceed only when the container is registered (or never was) and verified stopped/absent."""
+        if self.cid is None:
+            return not self.blocked
+        return self.verified
+
+    def guarded(self, attempt, uncertain=lambda result: False):
+        """Runs attempt() against the registered container. Any exception (incl. BaseException from deadlines/signals), or a result judged
+        `uncertain` (timeout / lost transport), fail-stops the container and propagates the ORIGINAL failure (CancelBlocked for a result)."""
+        if self.blocked:
+            raise CancelBlocked("guard is blocked: no launch")
+        if self.cid is None:
+            raise CancelBlocked("no registered owned container")
+        try:
+            result = attempt()
+        except BaseException:
+            try:
+                self.fail_stop()
+            except BaseException:
+                self.errors.append("fail_stop_raised")
+            raise
+        if uncertain(result):
+            self.fail_stop()
+            raise CancelBlocked("uncertain transport or timeout: container fail-stopped")
+        return result
+
+
 def observe_removal(procs, remove_fn, secs, clock=time.monotonic, sleep=time.sleep):
     """Runs remove_fn(start_observer) SYNCHRONOUSLY in the calling thread (the real helper subprocess is owned and bounded by OwnedRuns.run,
     which also stops+reaps it on any exception, e.g. the outer deadline). A small observation-only thread polls the sessions concurrently
@@ -3661,6 +3776,194 @@ class TopologyFixtureWiring(unittest.TestCase):
         order = [src.index(x) for x in ("resolve_run_id()", "preflight_label_clear(", "cls.owned = True", "tempfile.mkdtemp", "cls._bootstrap()")]
         self.assertEqual(order, sorted(order))
         self.assertIn("setup_with_evidence(", src)
+
+
+class _FakeDocker:
+    """Docker-free runner: containers {cid: {"label": str, "running": bool}}; records every call; faults by flag."""
+    class R:
+        def __init__(self, rc=0, out=b"", err=b""):
+            self.returncode, self.stdout, self.stderr = rc, out, err
+
+    def __init__(self, containers, **faults):
+        self.c, self.calls, self.f = containers, [], faults
+
+    def __call__(self, *a, timeout=60, **kw):
+        self.calls.append((a, timeout))
+        R = self.R
+        if self.f.get("raise"):
+            raise subprocess.TimeoutExpired(a, timeout)
+        verb, args = a[1], a[2:]
+        cid = args[-1]
+        c = self.c.get(cid)
+        if verb == "inspect":
+            if self.f.get("inspect_fails"):
+                return R(1, b"", b"daemon down")
+            if c is None:
+                return R(1, b"", b"Error: No such object: x")
+            fmt = args[1]
+            if "State.Running" in fmt:
+                if self.f.get("verify_garbled"):
+                    return R(0, b"maybe\n")
+                return R(0, b"true\n" if c["running"] else b"false\n")
+            return R(0, c["label"].encode() + b"\n")
+        if verb == "stop":
+            if self.f.get("stop_fails"):
+                return R(1, b"", b"boom")
+            if not self.f.get("survivor") and c is not None:
+                c["running"] = False
+            return R(0)
+        raise AssertionError("unexpected docker verb " + verb)
+
+    def verbs(self):
+        return [c[0][1] for c in self.calls]
+
+
+class ContainerCancelGuardTests(unittest.TestCase):
+    RID, CID, OTHER = "0123456789", "a" * 64, "b" * 64
+
+    def mk(self, **faults):
+        d = _FakeDocker({self.CID: {"label": self.RID, "running": True}, self.OTHER: {"label": "ffffffffff", "running": True}}, **faults)
+        return ContainerCancelGuard(self.RID, runner=d), d
+
+    def reg(self, **faults):
+        g, d = self.mk(**faults)
+        g.register(self.CID)
+        d.calls.clear()
+        return g, d
+
+    def test_invalid_run_id_and_ids_refused_without_any_query(self):
+        for bad in ("", None, "XYZ", "0123456789a"):
+            with self.assertRaises(ValueError):
+                ContainerCancelGuard(bad, runner=_FakeDocker({}))
+        g, d = self.mk()
+        for bad in ("abc", "a" * 12, "A" * 64, "a" * 65, None, "a" * 63 + "g"):
+            with self.assertRaises(CancelBlocked):
+                g.register(bad)
+        self.assertEqual(d.calls, [])
+
+    def test_register_requires_matching_label_wrong_label_and_absent_block(self):
+        g, d = self.mk()
+        with self.assertRaises(CancelBlocked):
+            g.register(self.OTHER)
+        self.assertTrue(g.blocked)
+        g2, _ = self.mk()
+        with self.assertRaises(CancelBlocked):
+            g2.register("c" * 64)          # not present
+        g3, _ = self.mk(inspect_fails=True)
+        with self.assertRaises(CancelBlocked):
+            g3.register(self.CID)
+        self.assertTrue(g3.blocked and not g3.teardown_allowed())
+
+    def test_success_path_leaves_container_alone_and_teardown_not_yet_proven(self):
+        g, d = self.reg()
+        self.assertEqual(g.guarded(lambda: 7), 7)
+        self.assertEqual(d.calls, [])
+        self.assertFalse(g.blocked)
+        self.assertFalse(g.teardown_allowed())      # a registered live container is never teardown-ready without a verified stop
+
+    def test_interruption_fail_stops_verifies_preserves_original_and_blocks_reuse(self):
+        for exc in (_Deadline("outer"), KeyboardInterrupt(), RuntimeError("boom")):
+            g, d = self.reg()
+            def attempt(e=exc):
+                raise e
+            with self.assertRaises(type(exc)) as cm:
+                g.guarded(attempt)
+            self.assertIs(cm.exception, exc)
+            self.assertEqual(d.verbs(), ["inspect", "stop", "inspect"])
+            self.assertTrue(g.teardown_allowed() and g.blocked and g.errors == [])
+            self.assertFalse(d.c[self.CID]["running"])
+            self.assertTrue(d.c[self.OTHER]["running"])                       # only the owned id was touched
+            self.assertTrue(all(c[0][-1] == self.CID for c in d.calls))
+            self.assertTrue(all(c[1] <= 40 for c in d.calls))                 # every call bounded
+            with self.assertRaises(CancelBlocked):
+                g.guarded(lambda: 1)                                          # refuses relaunch/reuse
+            with self.assertRaises(CancelBlocked):
+                g.register(self.CID)
+
+    def test_timeout_or_lost_transport_result_is_uncertain_and_fail_stops(self):
+        g, d = self.reg()
+        with self.assertRaises(CancelBlocked):
+            g.guarded(lambda: 124, uncertain=lambda rc: rc in (124, 255))
+        self.assertTrue(g.teardown_allowed() and g.blocked)
+        self.assertFalse(d.c[self.CID]["running"])
+
+    def test_mismatched_label_never_stops_and_forbids_teardown(self):
+        g, d = self.reg()
+        d.c[self.CID]["label"] = "ffffffffff"
+        with self.assertRaises(RuntimeError):
+            g.guarded(lambda: (_ for _ in ()).throw(RuntimeError("x")))
+        self.assertNotIn("stop", d.verbs())
+        self.assertFalse(g.teardown_allowed())
+        self.assertIn("ownership_mismatch", g.errors)
+        self.assertTrue(d.c[self.CID]["running"])
+
+    def test_failed_query_never_stops_and_forbids_teardown(self):
+        g, d = self.reg()
+        d.f["inspect_fails"] = True
+        with self.assertRaises(RuntimeError):
+            g.guarded(lambda: (_ for _ in ()).throw(RuntimeError("x")))
+        self.assertNotIn("stop", d.verbs())
+        self.assertFalse(g.teardown_allowed())
+        self.assertIn("ownership_unknown", g.errors)
+
+    def test_failed_stop_survivor_garbled_and_runner_exception_fail_closed(self):
+        for fault, cat in (("stop_fails", "stop_failed"), ("survivor", "survivor"), ("verify_garbled", "verify_garbled")):
+            g, d = self.reg(**{fault: True})
+            with self.assertRaises(RuntimeError):
+                g.guarded(lambda: (_ for _ in ()).throw(RuntimeError("x")))
+            self.assertFalse(g.teardown_allowed(), fault)
+            self.assertIn(cat, g.errors)
+            with self.assertRaises(CancelBlocked):
+                g.guarded(lambda: 1)
+        g, d = self.reg()
+        d.f["raise"] = True
+        with self.assertRaises(RuntimeError) as cm:
+            g.guarded(lambda: (_ for _ in ()).throw(RuntimeError("orig")))
+        self.assertEqual(str(cm.exception), "orig")                         # the runner's own TimeoutExpired never masks the original
+        self.assertFalse(g.teardown_allowed())
+
+    def test_failed_stop_that_nevertheless_stopped_is_verified_independently(self):
+        g, d = self.reg()
+        real = d.__call__
+        def flaky(*a, **kw):
+            r = real(*a, **kw)
+            if a[1] == "stop":
+                return _FakeDocker.R(1, b"", b"error but stopped")
+            return r
+        g.runner = flaky
+        with self.assertRaises(RuntimeError):
+            g.guarded(lambda: (_ for _ in ()).throw(RuntimeError("x")))
+        self.assertTrue(g.teardown_allowed())
+        self.assertIn("stop_failed", g.errors)                              # recorded, yet verification (not the stop status) decides
+
+    def test_repeat_cleanup_is_idempotent_and_container_already_absent_is_verified(self):
+        g, d = self.reg()
+        self.assertTrue(g.fail_stop())
+        n = len(d.calls)
+        self.assertTrue(g.fail_stop())
+        self.assertEqual(len(d.calls), n)                                   # no second stop
+        g2, d2 = self.reg()
+        del d2.c[self.CID]
+        self.assertTrue(g2.fail_stop())
+        self.assertNotIn("stop", d2.verbs())
+        self.assertTrue(g2.teardown_allowed())
+
+    def test_retry_after_failed_verification_can_succeed_but_guard_stays_blocked(self):
+        g, d = self.reg(survivor=True)
+        self.assertFalse(g.fail_stop())
+        d.f["survivor"] = False
+        self.assertTrue(g.fail_stop())
+        self.assertTrue(g.teardown_allowed())
+        with self.assertRaises(CancelBlocked):
+            g.guarded(lambda: 1)
+
+    def test_guard_is_disconnected_and_never_logs_or_launches(self):
+        import inspect
+        src = inspect.getsource(ContainerCancelGuard)
+        for banned in ("print(", "logging", "os.kill", "killpg", "subprocess.Popen", '"exec"', '"run"', '"rm"', '"kill"', "docker ps"):
+            self.assertNotIn(banned, src)
+        self.assertNotIn("ContainerCancelGuard", inspect.getsource(TopologyRuntime))
+        self.assertNotIn("ContainerCancelGuard", inspect.getsource(ControllerToolsetWiring))
 
 
 @unittest.skipUnless(ON, "set HOSS_TOPO_RUNTIME=1 (needs docker, ssh, ssh-keygen, jq, flock, verified kubectl + hhfctl)")
