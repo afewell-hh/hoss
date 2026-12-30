@@ -2134,12 +2134,15 @@ topo_mgr_payload() {
     # The document stays in a shell variable (never logged, never written to state); nothing is applied or contacted.
     # The uid is a local CANDIDATE from the normal ledger contracts, evaluated in a fresh private scratch ledger (never the default state);
     # it is not a reservation: nothing is reserved, persisted or published, and there is no CLI/env override.
-    local rn=${SEED_NAMES[0]} rg=$1 sc ru rc
+    local rn=${SEED_NAMES[0]} rg=$1 sc ru rc rc2=1
     sc=$(mktemp -d "$TOPO_STATE/.tmp-uidsel-XXXXXX") && [ -d "$sc" ] && [ ! -L "$sc" ] \
       || { tlog "manager payload: cannot create the isolated uid-selection scratch; refusing"; return 1; }
     ru=$(topo_mgr_uid_select "$sc" "$rn"); rc=$?
+    # A0 exclusion proof, in the SAME private scratch ledger only (the seed file is read, never modified or consumed)
+    if [ "$rc" -eq 0 ]; then topo_mgr_pend_exclude "$sc" "$rn" "$SEED_DIR/$rn/authorized_keys" "$ru" "$rg"; rc2=$?; fi
     rm -rf -- "$sc"; [ ! -e "$sc" ] && [ ! -L "$sc" ] || { tlog "manager payload: uid-selection scratch not removed; refusing"; return 1; }
     [ "$rc" -eq 0 ] || { tlog "manager payload: local uid selection refused; refusing"; return 1; }
+    [ "$rc2" -eq 0 ] || { tlog "manager payload: pending-add exclusion check refused; refusing"; return 1; }
     topo_mgr_render_check "$rn" "$ru" "$rg" || return 1
   fi
   printf '%s\n' "$1" >> "$TOPO_STATE/.mgr-payload-log"
@@ -2159,6 +2162,39 @@ topo_mgr_uid_select() {   # scratch_dir name
     [ "$res" -eq 0 ] || exit 1
     printf '%s\n' "$nx"
   ) 9>&-
+}
+# A0 pending add in the GIVEN private scratch ledger only (internal; supplied solely by topo_mgr_payload): proves that the real pending
+# record excludes the candidate uid BEFORE any counter advance. Writes the record with the real pend_write (scanned name, normalized seed
+# key digest, scratch ledger id, fresh op id, generation, seed provenance), reopens it and compares every field, then requires
+# topo_uid_reserved = occupied (1), a strictly higher valid topo_next_uid, and the counter file still untouched (absent). Prints nothing
+# (no key material, no record); return 0 only with all of it proven.
+topo_mgr_pend_exclude() {   # scratch_dir name keyfile uid gen
+  [ $# -eq 5 ] && [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$3" ] && [ ! -L "$3" ] || return 1
+  (
+    TOPO_STATE=$1
+    local n=$2 uid=$4 gen=$5 led op ksha f nx res pe extra want got k cnt
+    [ ! -e "$TOPO_STATE/next-uid" ] && [ ! -L "$TOPO_STATE/next-uid" ] || exit 1
+    [[ $gen =~ ^[0-9a-f]{24}$ ]] && valid_ident "$n" "$uid" || exit 1
+    topo_ledger_init && topo_ledger_validate || exit 1
+    led=$(topo_ledger_id) && [[ $led =~ ^[0-9a-f]{32}$ ]] || exit 1
+    op=$(rand_hex 12) && [[ $op =~ ^[0-9a-f]{24}$ ]] || exit 1
+    ksha=$(topo_norm_keys "$3" | sha256sum | cut -c1-64) && [[ $ksha =~ ^[0-9a-f]{64}$ ]] || exit 1
+    pe=$(printf 'mode=prod\nepoch=1\nsa=op-%s-e1\ncrb=hoss-op-%s-e1\nseed_src=%s' "$uid" "$uid" "$n")
+    PEND_EXTRA=$pe pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A0 || exit 1
+    f=$TOPO_STATE/pending/$n.add
+    { [ -f "$f" ] && [ ! -L "$f" ]; } || exit 1
+    declare -A exp=([ledger]=$led [op]=$op [name]=$n [uid]=$uid [gen]=$gen [keysha]=$ksha [phase]=A0 [mode]=prod [epoch]=1 \
+      [sa]="op-$uid-e1" [crb]="hoss-op-$uid-e1" [seed_src]=$n)
+    [ "${#exp[@]}" -eq 12 ] || exit 1
+    cnt=$(grep -c '' "$f") || exit 1
+    [ "$cnt" -eq 12 ] || exit 1
+    for k in "${!exp[@]}"; do got=$(pend_get "$f" "$k") && [ "$got" = "${exp[$k]}" ] || exit 1; done
+    topo_ledger_validate || exit 1
+    topo_uid_reserved "$uid"; res=$?
+    [ "$res" -eq 1 ] || exit 1
+    nx=$(topo_next_uid) && [[ $nx =~ ^[1-9][0-9]{4,9}$ ]] && [ "$nx" -gt "$uid" ] && valid_ident "$n" "$nx" || exit 1
+    [ ! -e "$TOPO_STATE/next-uid" ] && [ ! -L "$TOPO_STATE/next-uid" ] || exit 1
+  ) >/dev/null 2>&1 9>&-
 }
 topo_mgr_render_check() {   # name uid gen : render-only; the document stays in a shell variable
   local rn=$1 ru=$2 rg=$3 pod

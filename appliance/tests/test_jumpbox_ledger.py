@@ -4394,6 +4394,72 @@ class MgrAdapter(unittest.TestCase):
         self.assertIn("rc=1", r.stdout)
         self.assertIn("rc=1", self.select(os.path.join(self.t, "absent")).stdout)
 
+    # --- A0 pending-add exclusion proof in the scratch ledger (real pend_write + reopen/compare; nothing leaves the scratch) ---------------
+    GEN = "0123456789abcdef01234567"
+
+    def keyfile(self):
+        p = os.path.join(self.t, "seedkeys")
+        open(p, "w").write(self.SKEY + "\n")
+        return p
+
+    def exclude(self, d, pre="", uid="20001", name="adaptertest"):
+        return self.fn('%s\ntopo_mgr_pend_exclude "%s" %s "%s" %s %s; echo "rc=$?"' % (pre, d, name, self.keyfile(), uid, self.GEN))
+
+    def test_pend_exclude_positive_proves_record_and_leaves_counter_untouched(self):
+        d = self.scratch()
+        r = self.exclude(d)
+        self.assertEqual(r.stdout.split(), ["rc=0"], r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(d, "next-uid")))
+        rec = open(os.path.join(d, "pending", "adaptertest.add")).read()
+        self.assertIn("uid=20001\n", rec); self.assertIn("seed_src=adaptertest\n", rec); self.assertIn("phase=A0\n", rec)
+        self.assertNotIn(self.SKEY.split()[1], r.stdout + r.stderr)
+
+    def test_pend_exclude_refuses_write_failure_mismatch_ambiguity_reuse(self):
+        cases = {
+            "write-failure": 'pend_write() { return 1; }',
+            "mismatched-record": 'pend_write() { printf "ledger=x\\nop=y\\nname=n\\nuid=20002\\ngen=g\\nkeysha=k\\nphase=A0\\n" > "$TOPO_STATE/pending/$1.add"; }',
+            "wrong-phase": 'pend_write() { PEND_EXTRA=$PEND_EXTRA command pend_write "$1" "$2" "$3" "$4" "$5" "$6" A5; }',
+            "not-occupied": 'topo_uid_reserved() { return 0; }',
+            "ambiguous-status": 'topo_uid_reserved() { return 2; }',
+            "next-not-higher": 'topo_next_uid() { echo 20001; }',
+            "next-ambiguous": 'topo_next_uid() { printf "20002\\n20003\\n"; }',
+            "counter-touched": 'topo_next_uid() { echo 20002 > "$TOPO_STATE/next-uid"; echo 20002; }',
+        }
+        for label, pre in cases.items():
+            with self.subTest(label):
+                if label == "wrong-phase":
+                    pre = 'eval "$(declare -f pend_write | sed "1s/pend_write/real_pend_write/")"\n' + pre.replace("command pend_write", "real_pend_write")
+                r = self.exclude(self.scratch(), pre)
+                self.assertIn("rc=1", r.stdout, (label, r.stdout, r.stderr))
+        r = self.fn('topo_mgr_pend_exclude "%s" adaptertest "%s" 20001 %s; echo "rc=$?"' % (self.scratch(nextuid=20005), self.keyfile(), self.GEN))
+        self.assertIn("rc=1", r.stdout)     # a counter that already exists is never accepted as "untouched"
+
+    def test_payload_refuses_and_never_renders_or_succeeds_on_exclusion_failure(self):
+        for label, pre in (("write", "pend_write() { return 1; }"), ("status", "topo_uid_reserved() { return 2; }"),
+                           ("mismatch", "topo_mgr_pend_exclude() { return 1; }")):
+            with self.subTest(label):
+                shutil.rmtree(self.state, ignore_errors=True)
+                self.stage(content=self.SKEY + "\n")
+                before = self.snapshot()
+                script = ('source "%s"\n' % TOPO + MGR_FAKE.replace("@F@", self.f) + pre +
+                          '\ntopo_mgr_render_check() { echo RENDERED; return 0; }\ntopo_mgr_payload 0123456789abcdef01234567; echo "rc=$?"')
+                r = subprocess.run(["bash", "-c", script], env=self.env(), capture_output=True, text=True, timeout=120)
+                self.assertIn("rc=1", r.stdout, r.stdout + r.stderr)
+                self.assertNotIn("RENDERED", r.stdout)
+                self.assertEqual(self.payload(), [])
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual([x for x in os.listdir(self.state) if x.startswith(".tmp")], [])
+
+    def test_payload_cleanup_refusal_blocks_render_and_success(self):
+        self.stage(content=self.SKEY + "\n")
+        script = ('source "%s"\n' % TOPO + MGR_FAKE.replace("@F@", self.f) +
+                  '\nrm() { return 0; }\ntopo_mgr_render_check() { echo RENDERED; return 0; }\ntopo_mgr_payload 0123456789abcdef01234567; echo "rc=$?"')
+        r = subprocess.run(["bash", "-c", script], env=self.env(), capture_output=True, text=True, timeout=120)
+        self.assertIn("rc=1", r.stdout, r.stdout + r.stderr)
+        self.assertNotIn("RENDERED", r.stdout)
+        self.assertEqual(self.payload(), [])
+        shutil.rmtree(self.state, ignore_errors=True)
+
     def test_selection_has_no_override_and_never_touches_default_state(self):
         self.stage(content=self.SKEY + "\n")
         before = self.snapshot()
