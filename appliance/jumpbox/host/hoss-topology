@@ -2130,19 +2130,46 @@ topo_mgr_payload() {
   if [ -e "$SEED_DIR" ] || [ -L "$SEED_DIR" ]; then
     topo_seed_scan || return 1
     [ "${#SEED_NAMES[@]}" -eq 1 ] && [ "${#SEED_EMPTY[@]}" -eq 0 ] || { tlog "manager payload: a present seed must hold exactly one valid entry and no interrupted entry; refusing"; return 1; }
-    # Render-only: the scanned name, fixed rehearsal uid and THIS operation id (as generation) drive the installed canonical Pod renderer.
+    # Render-only: the scanned name, the locally selected candidate uid and THIS operation id (as generation) drive the installed canonical Pod renderer.
     # The document stays in a shell variable (never logged, never written to state); nothing is applied or contacted.
-    local rn=${SEED_NAMES[0]} ru=20001 rg=$1 pod
-    pod=$(topo_render_doc Pod "$rn" "$ru" "$rg" 2>/dev/null) && [ -n "$pod" ] \
-      && grep -qFx "  name: hjb-$rn-$ru" <<<"$pod" \
-      && grep -qFx "    hoss.dev/uid: \"$ru\"" <<<"$pod" \
-      && grep -qFx "    hoss.dev/generation: \"$rg\"" <<<"$pod" \
-      && grep -qFx "        - {name: HOSS_UID, value: \"$ru\"}" <<<"$pod" \
-      && grep -qFx "        - {name: HOSS_GEN, value: \"$rg\"}" <<<"$pod" \
-      && grep -qFx "        claimName: hjb-home-$ru" <<<"$pod" \
-      || { tlog "manager payload: canonical backend Pod render did not match the seed identity; refusing"; return 1; }
+    # The uid is a local CANDIDATE from the normal ledger contracts, evaluated in a fresh private scratch ledger (never the default state);
+    # it is not a reservation: nothing is reserved, persisted or published, and there is no CLI/env override.
+    local rn=${SEED_NAMES[0]} rg=$1 sc ru rc
+    sc=$(mktemp -d "$TOPO_STATE/.tmp-uidsel-XXXXXX") && [ -d "$sc" ] && [ ! -L "$sc" ] \
+      || { tlog "manager payload: cannot create the isolated uid-selection scratch; refusing"; return 1; }
+    ru=$(topo_mgr_uid_select "$sc" "$rn"); rc=$?
+    rm -rf -- "$sc"; [ ! -e "$sc" ] && [ ! -L "$sc" ] || { tlog "manager payload: uid-selection scratch not removed; refusing"; return 1; }
+    [ "$rc" -eq 0 ] || { tlog "manager payload: local uid selection refused; refusing"; return 1; }
+    topo_mgr_render_check "$rn" "$ru" "$rg" || return 1
   fi
   printf '%s\n' "$1" >> "$TOPO_STATE/.mgr-payload-log"
+}
+# Candidate selection only, in the GIVEN private scratch directory (an internal argument supplied solely by topo_mgr_payload; the state
+# paths are re-pointed in a subshell so the default state is never read or written). Prints the candidate uid, or fails closed on a
+# malformed ledger, an invalid identity, an ambiguous (non single-line) answer, or a uid that is reserved/unusable.
+topo_mgr_uid_select() {   # scratch_dir name
+  [ $# -eq 2 ] && [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  (
+    TOPO_STATE=$1
+    local nx res
+    topo_ledger_init && topo_ledger_validate || exit 1
+    nx=$(topo_next_uid) && [[ $nx =~ ^[1-9][0-9]{4,9}$ ]] || exit 1
+    valid_ident "$2" "$nx" || exit 1
+    topo_uid_reserved "$nx"; res=$?
+    [ "$res" -eq 0 ] || exit 1
+    printf '%s\n' "$nx"
+  ) 9>&-
+}
+topo_mgr_render_check() {   # name uid gen : render-only; the document stays in a shell variable
+  local rn=$1 ru=$2 rg=$3 pod
+  pod=$(topo_render_doc Pod "$rn" "$ru" "$rg" 2>/dev/null) && [ -n "$pod" ] \
+    && grep -qFx "  name: hjb-$rn-$ru" <<<"$pod" \
+    && grep -qFx "    hoss.dev/uid: \"$ru\"" <<<"$pod" \
+    && grep -qFx "    hoss.dev/generation: \"$rg\"" <<<"$pod" \
+    && grep -qFx "        - {name: HOSS_UID, value: \"$ru\"}" <<<"$pod" \
+    && grep -qFx "        - {name: HOSS_GEN, value: \"$rg\"}" <<<"$pod" \
+    && grep -qFx "        claimName: hjb-home-$ru" <<<"$pod" \
+    || { tlog "manager payload: canonical backend Pod render did not match the seed identity; refusing"; return 1; }
 }
 topo_mgr_put() {   # file content: durable atomic replace; any failure fails the caller
   [ ! -L "$1" ] && [ ! -L "$1.new" ] || return 1

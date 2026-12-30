@@ -4329,6 +4329,83 @@ class MgrAdapter(unittest.TestCase):
         self.assertEqual(len(self.payload()), 1)
         self.assertFalse(os.path.exists(self.p("seed")))
 
+    # --- local candidate uid selection in an isolated scratch ledger (candidate, never a reservation) ---------------------------------------
+    def fn(self, body):
+        script = 'source "%s"\n' % TOPO + MGR_FAKE.replace("@F@", self.f) + body
+        return subprocess.run(["bash", "-c", script], env=self.env(), capture_output=True, text=True, timeout=120)
+
+    def scratch(self, nextuid=None, raw=None):
+        d = os.path.join(self.t, "scr")
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d, mode=0o700)
+        if nextuid is not None or raw is not None:
+            r = self.fn('TOPO_STATE="%s"; topo_ledger_init' % d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            open(os.path.join(d, "next-uid"), "w").write(raw if raw is not None else "%s\n" % nextuid)
+        return d
+
+    def select(self, d, name="adaptertest"):
+        return self.fn('topo_mgr_uid_select "%s" %s; echo "rc=$?"' % (d, name))
+
+    def test_selection_fresh_ledger_gives_first_candidate_without_reserving(self):
+        d = self.scratch()
+        r = self.select(d)
+        self.assertEqual(r.stdout.split(), ["20001", "rc=0"], r.stdout + r.stderr)
+        self.assertEqual(os.listdir(os.path.join(d, "ident")), [])        # candidate only: no identity, pending or aborted record
+        self.assertEqual(os.listdir(os.path.join(d, "pending")) + os.listdir(os.path.join(d, "aborted")), [])
+
+    def test_valid_higher_next_uid_drives_pod_identity_and_home_claim(self):
+        d = self.scratch(nextuid=20457)
+        r = self.select(d)
+        self.assertEqual(r.stdout.split(), ["20457", "rc=0"], r.stdout + r.stderr)
+        g = "0123456789abcdef01234567"
+        r = self.fn('topo_mgr_render_check adaptertest 20457 %s; echo "rc=$?"' % g)
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        r = self.fn('topo_render_doc Pod adaptertest 20457 %s' % g)
+        self.assertIn("name: hjb-adaptertest-20457", r.stdout)
+        self.assertIn("claimName: hjb-home-20457", r.stdout)
+        self.assertNotIn("20001", r.stdout)
+        # a render that does not carry the selected identity is refused
+        r = self.fn('topo_render_doc() { echo "kind: Pod"; }; topo_mgr_render_check adaptertest 20457 %s; echo "rc=$?"' % g)
+        self.assertIn("rc=1", r.stdout)
+
+    def test_malformed_or_ambiguous_or_reserved_selection_refuses(self):
+        d = self.scratch()
+        open(os.path.join(d, "ledger.version"), "w").write("bogus\n")
+        self.assertIn("rc=1", self.select(d).stdout)
+        d = self.scratch(raw="not-a-number\n")             # corrupt counter is repaired upward from the ledger, never trusted
+        r = self.select(d)
+        self.assertEqual(r.stdout.split(), ["20001", "rc=0"], r.stdout + r.stderr)
+        d = self.scratch(nextuid=65534)                      # reserved uid is never a candidate
+        r = self.select(d)
+        self.assertNotIn("65534", r.stdout)
+        d = self.scratch(nextuid=20003)
+        os.makedirs(os.path.join(d, "ident", "stale"))       # unmarked record in the ledger => unusable ledger
+        open(os.path.join(d, "ident", "stale", "uid"), "w").write("20003\n")
+        self.assertIn("rc=1", self.select(d).stdout)
+        d = self.scratch(nextuid=20003)
+        r = self.fn('topo_next_uid() { printf "20003\\n20004\\n"; }; topo_mgr_uid_select "%s" adaptertest; echo "rc=$?"' % d)   # ambiguous answer
+        self.assertIn("rc=1", r.stdout)
+        r = self.fn('topo_uid_reserved() { return 1; }; topo_mgr_uid_select "%s" adaptertest; echo "rc=$?"' % self.scratch())   # reserved
+        self.assertIn("rc=1", r.stdout)
+        r = self.fn('topo_uid_reserved() { return 2; }; topo_mgr_uid_select "%s" adaptertest; echo "rc=$?"' % self.scratch())   # unusable
+        self.assertIn("rc=1", r.stdout)
+        r = self.select(self.scratch(), name="root")        # invalid/reserved identity name
+        self.assertIn("rc=1", r.stdout)
+        self.assertIn("rc=1", self.select(os.path.join(self.t, "absent")).stdout)
+
+    def test_selection_has_no_override_and_never_touches_default_state(self):
+        self.stage(content=self.SKEY + "\n")
+        before = self.snapshot()
+        env = dict(self.env(), HOSS_TOPO_UID="29999", HOSS_UID="29999", HOSS_TOPO_NEXT_UID="29999")
+        script = 'source "%s"\n' % TOPO + MGR_FAKE.replace("@F@", self.f) + 'LOCK_WAIT=0\nvup_read() { cat "%s/clock"; }\ntopo_locked topo_mgr_op; echo "rc=$?"' % self.f
+        r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=120)
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(sorted(os.listdir(self.state)), [".lock", ".mgr-payload-log", "seed"])   # no ledger in the default state; scratch gone
+        for n in ("ident", "pending", "aborted", "next-uid", "ledger.id", "ledger.version"):
+            self.assertFalse(os.path.exists(self.p(n)), n)
+
     def test_one_valid_seed_runs_once_unchanged_without_consumption_or_residue(self):
         self.stage(content=self.SKEY + "\n")
         before = self.snapshot()

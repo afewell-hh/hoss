@@ -984,7 +984,8 @@ def check_manager_adapter_rehearsal(lab, vm, tag):
     rc, out = vm.run(adapter_rehearsal_cmd(secrets.token_hex(6)), AD_RUN + 60)
     evaluate_adapter_rehearsal(rc, out)
     lab.step(f"{tag}: installed manager adapter (topo_locked topo_mgr_op, isolated state, default 30 s client) ran its fixed workload once: "
-             "the one scanned seed identity (fixed rehearsal uid, operation id as generation) rendered a matching canonical backend Pod "
+             "the one scanned seed identity (candidate uid selected locally by the normal ledger contracts in a fresh private scratch ledger, "
+             "removed afterwards; a candidate, not a reservation; operation id as generation) rendered a matching canonical backend Pod "
              "from the installed template (identity, uid, generation, home claim; render only, nothing applied or logged), "
              "one valid payload id, no barrier/operation/settlement residue, lock reacquirable, collected unit absent on a fresh read, "
              "scratch removed, default state still holds exactly the verified seed-only tree (before and after)", True)
