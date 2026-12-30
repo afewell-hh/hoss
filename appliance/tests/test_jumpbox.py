@@ -1746,8 +1746,16 @@ class PerIdentityComposition(unittest.TestCase):
         self.assertEqual(r2.stdout, r0.stdout.replace(old, new))
         # ordering and the sparse guard are preserved: format, then final allocation, then the allocation check
         for out in (r0.stdout, r2.stdout):
-            self.assertLess(out.index("mkfs.ext4"), out.index('&& fallocate -l "${mib}M" "$tmp" && sync'))
-            self.assertLess(out.index('&& fallocate -l "${mib}M" "$tmp" && sync'), out.index("is not fully allocated"))
+            start = out.index("mk_slot() {")
+            fn = out[start:out.index("\n}\n", start)]                                     # ordering is checked inside mk_slot only
+            fin = '&& fallocate -l "${mib}M" "$tmp" && sync'
+            guard = 'fail "home filesystem for $id is not fully allocated"'
+            publish = 'mv "$tmp" "$S/$id.img"'
+            for needle in ("mkfs.ext4", fin, guard, publish):
+                self.assertEqual(fn.count(needle), 1, needle)
+            self.assertLess(fn.index("mkfs.ext4"), fn.index(fin))
+            self.assertLess(fn.index(fin), fn.index(guard))
+            self.assertLess(fn.index(guard), fn.index(publish))
         self.assertEqual(self.run_script("emit_home_script bogus").returncode, 64)
         self.assertEqual(files["/opt/bin/hoss-jumpbox-home.sh"]["mode"], 493)
         self.assertIn('mountpoint -q /var/lib/hoss || fail "state is not mounted"', r2.stdout)
@@ -1775,6 +1783,16 @@ class PerIdentityComposition(unittest.TestCase):
         self.assertEqual([x["path"] for x in d["storage"]["directories"]], ["/var/lib/hoss"])
         self.assertEqual(sorted(os.listdir(self.wd)), ["pi-layout"])
         self.assertEqual(sorted(os.listdir(os.path.join(self.wd, "pi-layout"))), ["files.json", "hoss-jumpbox-image.tar"])
+
+    def test_hs_variant_propagates_a_failed_read_after_a_valid_prefix(self):
+        # extract the real hs_variant; a `cat` that emits a valid prefix (containing the target) and then fails must NOT yield output
+        body = ("eval \"$(sed -n '/^  hs_variant() {$/,/^  }$/p' \"$1\")\"\n"
+                "prefix='a -E nodiscard -L HOSS-OPHOME b'\n"
+                "printf '%s' \"$prefix\" | hs_variant private; echo \"ok_rc=$?\"\n"
+                "cat() { command cat; return 7; }\n"
+                "printf '%s' \"$prefix\" | hs_variant private; echo \"bad_rc=$?\"\n")
+        r = subprocess.run(["bash", "-c", body, "x", self.INSTALLER], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout, "a -E nodiscard,lazy_itable_init=0 -L HOSS-OPHOME bok_rc=0\nbad_rc=1\n", r.stderr)
 
     def test_home_unit_text_is_shared_with_the_legacy_path(self):
         s = open(self.INSTALLER).read()

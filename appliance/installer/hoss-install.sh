@@ -412,7 +412,7 @@ emit_home_script() {
   hs_variant() {
     local s old new rest
     [ "$1" = private ] || { cat; return; }
-    s=$(cat; printf x) || return 1; s=${s%x}
+    s=$(cat && printf x) || return 1; s=${s%x}
     old='-E nodiscard -L HOSS-OPHOME'; new='-E nodiscard,lazy_itable_init=0 -L HOSS-OPHOME'
     rest=${s#*"$old"}
     [ "$rest" != "$s" ] && [[ $rest != *"$old"* ]] || return 1
