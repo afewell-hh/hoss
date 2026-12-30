@@ -644,9 +644,20 @@ class MountedState(unittest.TestCase):
             'n1=$(ls /proc/$$/fd | wc -l)\nrc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?\n'
             'n2=$(ls /proc/$$/fd | wc -l)\necho "first=$rc"; echo "fds=$n1/$n2"; echo "afd=[$PPS_AFD] hfd=[$PPS_HFD] ifd=[$PPS_IFD]"\n'
             'echo "pending=[$PPS_TMP|$PPS_TAR|$PPS_AUDIT|$PPS_HOME]"\n'
-            'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "second=$rc"\n')
+            # filesystem state observed immediately after the FIRST refusal, before the second call (present = exists OR dangling link)
+            'for p in "%s" "%s" "%s"; do if [ -e "$p" ] || [ -L "$p" ]; then echo "obs=present:$p"; else echo "obs=absent:$p"; fi; done\n'
+            'rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "second=$rc"\n'
+            % (h, os.path.join(self.mnt, "audit"), self.tarpath()))
         self.assertTrue(os.path.exists(flag), "limits injection point was not reached: " + r.stdout + r.stderr)
         return r
+
+    def first_refusal_observed_absent(self, r):
+        """Home, audit and the published archive were all (really) absent right after the first refusal, before the second call."""
+        obs = [l.split("=", 1)[1] for l in r.stdout.splitlines() if l.startswith("obs=")]
+        self.assertEqual(sorted(obs), sorted([f"absent:{os.path.join(self.mnt, 'jumpbox-home')}", f"absent:{os.path.join(self.mnt, 'audit')}",
+                                              f"absent:{self.tarpath()}"]), r.stdout + r.stderr)
+        self.assertEqual(self.lineval(r.stdout, "pending"), "[|||]")                  # pending ownership cleared
+        self.assertNotIn("ROLLBACK INCOMPLETE", r.stderr)
 
     def test_success_creates_exact_limits_record_root_0600_single_link_and_no_slots(self):
         r = self.run_fn()
@@ -680,14 +691,18 @@ class MountedState(unittest.TestCase):
         r = self.limits_mutation(f'printf "x" >> "{h}/limits"')
         self.assertIn("limits record", r.stderr)
         self.assertEqual(self.lineval(r.stdout, "first"), "1", r.stdout + r.stderr)
-        self.assertFalse(os.path.exists(h))                                          # our own (same inode) entries rolled back
+        self.first_refusal_observed_absent(r)                                        # our own (same inode) entries rolled back, seen before call 2
+        self.assertEqual(self.lineval(r.stdout, "second"), "0", r.stdout + r.stderr)  # fresh run succeeds
+        self.assertEqual(open(os.path.join(h, "limits"), "rb").read(), b"128 4096 8\n")
 
     def test_limits_malformed_bytes_refused(self):
         h = os.path.join(self.mnt, "jumpbox-home")
         r = self.limits_mutation(f'printf "128 4096 9\\n" > "{h}/limits"')
         self.assertIn("bytes are not the fixed defaults", r.stderr)
         self.assertEqual(self.lineval(r.stdout, "first"), "1", r.stdout + r.stderr)
-        self.assertFalse(os.path.exists(h))
+        self.first_refusal_observed_absent(r)
+        self.assertEqual(self.lineval(r.stdout, "second"), "0", r.stdout + r.stderr)  # fresh run succeeds
+        self.assertEqual(open(os.path.join(h, "limits"), "rb").read(), b"128 4096 8\n")
 
     def test_limits_wrong_mode_refused(self):
         h = os.path.join(self.mnt, "jumpbox-home")
