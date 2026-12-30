@@ -1615,7 +1615,8 @@ def stage_controller_toolset(fx, run_id, base, k3s_image, installer=CTL_INSTALLE
             raise ToolsetError("validate_failed")
         image_files = judge_tool_report(r.stdout.decode(errors="replace"))
         judge_root_layout(image_files, hashes["sha256_private"])
-        r = _ctl_run(runner, "create", "docker", "create", "--label", lbl, "--network", "none", tag)
+        # The scratch image has no CMD. Docker requires a command even for a container used only by docker cp.
+        r = _ctl_run(runner, "create", "docker", "create", "--label", lbl, "--network", "none", tag, "/bin/bash", "-c", "exit 0")
         cid = r.stdout.decode().strip()
         if r.returncode != 0:
             raise ToolsetError("create_failed")
@@ -1917,6 +1918,7 @@ class ControllerToolsetWiring(unittest.TestCase):
         self.assertEqual(run[run.index("--label") + 1], lbl)
         create = [c for c in docker if c[1] == "create"][0]
         self.assertEqual((create[create.index("--label") + 1], create[create.index("--network") + 1]), (lbl, "none"))
+        self.assertEqual(tuple(create[-4:]), (ctl_image_tag(self.RUN), "/bin/bash", "-c", "exit 0"))
         cps = [c for c in docker if c[1] == "cp"]
         self.assertEqual([c[2] for c in cps], [f"{Fake_CID}:/{p}" for p in CTL_CP_PATHS])   # fixture-root paths only, never /etc, /dev, /proc
         self.assertNotIn(CTL_ROOT, " ".join(" ".join(c) for c in docker))                  # nothing targets the k3s-side destination
