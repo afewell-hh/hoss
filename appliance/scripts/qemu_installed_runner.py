@@ -1180,24 +1180,28 @@ _P_COMMON = (
     "[ \"$(stat -c %u:%a $MP)\" = @OWN@:700 ] || exit 1; echo @T@-ROOT-0700; "
     "ni=$(stat -f -c %c $MP) && [[ $ni =~ ^[1-9][0-9]{0,8}$ ]] && [ $ni -ge @INOMIN@ ] && [ $ni -le @INOMAX@ ] || exit 1; echo @T@-INODES-BOUNDED; "
     "l=$(LC_ALL=C ls -A $B/slots) || exit 1; [ \"$l\" = \"$(printf '%s\\n%s' $ID.img $ID.size)\" ] || exit 1; "
-    "l=$(ls -A $B/mnt) || exit 1; r=$(printf '%s\\n' \"$l\" | grep -vx lost+found); [ \"$r\" = \"$ID\" ] || exit 1; echo @T@-ONLY-SLOT; "
+    "r=$(ents $B/mnt) || exit 1; [ \"$r\" = \"$B/mnt/$ID\" ] || exit 1; echo @T@-ONLY-SLOT; "
     "o=$( @LIMITS@ ) && [ \"$o\" = LIMITSOK ] || exit 1; echo @T@-LIMITS; ")
 _P_IDENT = (
     "dev=$(findmnt -n -o SOURCE --mountpoint $MP) && u=$(blkid -s UUID -o value \"$dev\") && [[ $u =~ ^[0-9a-f-]{36}$ ]] && "
     "ino=$(stat -c %i $IMG) && sz=$(stat -c %s $IMG) && idg=$(printf '%s:%s:%s' \"$u\" \"$ino\" \"$sz\" | sha256sum) && idg=${idg%% *} && "
     "[[ $idg =~ ^[0-9a-f]{64}$ ]] || exit 1; echo @T@-IDENT $idg; ")
-_P_VARS = ("(set +e; B=@BASE@; SR=@STATEROOT@; ID=@ID@; IMG=$B/slots/$ID.img; MP=$B/mnt/$ID; WANT=@WANT@; M=$MP/@MARK@; ")
+_P_VARS = ("(set +e; export LC_ALL=C; B=@BASE@; SR=@STATEROOT@; ID=@ID@; IMG=$B/slots/$ID.img; MP=$B/mnt/$ID; WANT=@WANT@; M=$MP/@MARK@; "
+           # Fail-closed enumeration: FULL paths of every entry (hidden included) except a genuine lost+found DIRECTORY (ext4 creates one
+           # in a fresh filesystem; find without -L, so a symlink/file of that name is listed). find's status is checked on the
+           # assignment (never piped away); the path prefix survives command-substitution newline stripping, so newline names are caught.
+           "ents() { find \"$1\" -mindepth 1 -maxdepth 1 ! \\( -name lost+found -type d \\); }; ")
 _P_WRITE = (
     _P_VARS + _P_COMMON.replace("@T@", "P2") +
-    "[ ! -e $M ] && [ ! -L $M ] && l=$(ls -A $MP) && r=$(printf '%s\\n' \"$l\" | grep -vx lost+found) && [ -z \"$r\" ] || exit 1; "
+    "[ ! -e $M ] && [ ! -L $M ] && r=$(ents $MP) && [ -z \"$r\" ] || exit 1; "
     "tok=$(cat /proc/sys/kernel/random/uuid) && [ ${#tok} = 36 ] && { umask 077; printf %s \"$tok\" > $M; } && chmod 0600 $M && sync && "
-    "[ \"$(cat $M)\" = \"$tok\" ] && l=$(ls -A $MP) && r=$(printf '%s\\n' \"$l\" | grep -vx lost+found) && [ \"$r\" = @MARK@ ] || exit 1; echo P2-MARKER-FLUSHED; " +
+    "[ \"$(cat $M)\" = \"$tok\" ] && r=$(ents $MP) && [ \"$r\" = \"$M\" ] || exit 1; echo P2-MARKER-FLUSHED; " +
     _P_IDENT.replace("@T@", "P2") +
     "md=$(printf %s \"$tok\" | sha256sum) && md=${md%% *} && [[ $md =~ ^[0-9a-f]{64}$ ]] || exit 1; echo P2-MARK $md; echo P2-DONE)")
 _P_VERIFY = (
     _P_VARS + _P_SHOW + _P_COMMON.replace("@T@", "P3") +
-    "[ -f $M ] && [ ! -L $M ] && [ \"$(stat -c %u:%a:%h:%s $M)\" = @OWN@:600:1:36 ] && l=$(ls -A $MP) && "
-    "r=$(printf '%s\\n' \"$l\" | grep -vx lost+found) && [ \"$r\" = @MARK@ ] || exit 1; echo P3-MARKER-PRESENT; " +
+    "[ -f $M ] && [ ! -L $M ] && [ \"$(stat -c %u:%a:%h:%s $M)\" = @OWN@:600:1:36 ] && "
+    "r=$(ents $MP) && [ \"$r\" = \"$M\" ] || exit 1; echo P3-MARKER-PRESENT; " +
     _P_IDENT.replace("@T@", "P3") +
     "md=$(sha256sum < $M) && md=${md%% *} && [[ $md =~ ^[0-9a-f]{64}$ ]] || exit 1; echo P3-MARK $md; echo P3-DONE)")
 P2_TAGS = ("P2-MOUNT-EXACT", "P2-BACKING-FULL", "P2-ISOLATED", "P2-ROOT-0700", "P2-INODES-BOUNDED", "P2-ONLY-SLOT", "P2-LIMITS",

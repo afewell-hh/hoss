@@ -4519,6 +4519,108 @@ class PersistedA2Home(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertNotIn("P3-MOUNT-EXACT", out)
 
+    # --- fresh ext4 slot: genuine lost+found (found on the real appliance: the old pre-write guard broke on it) ---------------------------
+    def lf(self, parent):
+        os.makedirs(os.path.join(parent, "lost+found"))
+
+    def test_genuine_lost_and_found_in_slot_and_parent_passes_write_and_verify(self):
+        self.need()
+        self.lf(self.mp)                                              # ext4 creates lost+found in the slot filesystem root
+        self.lf(self.base + "/mnt")
+        rc, out = self.gen(RUN.persist_write_cmd)
+        self.assertEqual(rc, 0, out)
+        w = RUN.parse_persist(rc, out, RUN.P2_TAGS, ("P2-IDENT", "P2-MARK"))
+        before = self.tree()
+        rc, out = self.gen(RUN.persist_verify_cmd)
+        self.assertEqual(rc, 0, out)
+        v = RUN.parse_persist(rc, out, RUN.P3_TAGS, ("P3-IDENT", "P3-MARK"))
+        self.assertEqual((v["P3-IDENT"], v["P3-MARK"]), (w["P2-IDENT"], w["P2-MARK"]))
+        self.assertEqual(self.tree(), before)                         # verify is read-only, lost+found untouched
+        self.assertNotEqual(self.gen(RUN.persist_write_cmd)[0], 0)    # repeated write refused
+
+    def test_write_refused_before_any_write_for_bad_entries_with_and_without_lost_and_found(self):
+        self.need()
+        mk = os.path.join(self.mp, RUN.P_MARK)
+        cases = {
+            "extra": lambda: open(os.path.join(self.mp, "extra"), "w").close(),
+            "hidden": lambda: open(os.path.join(self.mp, ".hidden"), "w").close(),
+            "newline-name": lambda: open(os.path.join(self.mp, "a\nb"), "w").close(),
+            "newline-only-name": lambda: open(os.path.join(self.mp, "\n"), "w").close(),
+            "marker-name-plus-newline": lambda: open(mk + "\n", "w").close(),
+            "impostor-lost+found-file": lambda: open(os.path.join(self.mp, "lost+found"), "w").close(),
+            "impostor-lost+found-symlink": lambda: os.symlink("/", os.path.join(self.mp, "lost+found")),
+            "marker-symlink": lambda: os.symlink("/nonexistent", mk),
+            "marker-present": lambda: open(mk, "w").close(),
+        }
+        for label, mutate in cases.items():
+            for with_lf in (False, True):
+                if with_lf and label.startswith("impostor-lost"):
+                    continue
+                with self.subTest(label, lost_and_found=with_lf):
+                    shutil.rmtree(self.mp); os.makedirs(self.mp); os.chmod(self.mp, 0o700)
+                    if with_lf:
+                        self.lf(self.mp)
+                    mutate()
+                    before = self.tree()
+                    rc, out = self.gen(RUN.persist_write_cmd)
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertNotIn("P2-MARKER-FLUSHED", out)
+                    self.assertEqual(self.tree(), before)             # nothing was written
+
+    def test_verify_refuses_extra_hidden_newline_and_impostor_entries_beside_the_marker(self):
+        self.need()
+        self.lf(self.mp)
+        self.assertEqual(self.gen(RUN.persist_write_cmd)[0], 0)
+        self.assertEqual(self.gen(RUN.persist_verify_cmd)[0], 0)
+        for label, mk_ in (("extra", lambda p: open(p, "w").close()), ("newline-name", lambda p: open(p, "w").close())):
+            name = "extra" if label == "extra" else "x\ny"
+            p = os.path.join(self.mp, name)
+            mk_(p)
+            rc, out = self.gen(RUN.persist_verify_cmd)
+            self.assertNotEqual(rc, 0, label)
+            self.assertNotIn("P3-MARKER-PRESENT", out)
+            os.unlink(p)
+        for name in (".hidden", "\n", RUN.P_MARK + "\n"):
+            p = os.path.join(self.mp, name)
+            open(p, "w").close()
+            rc, out = self.gen(RUN.persist_verify_cmd)
+            self.assertNotEqual(rc, 0, repr(name))
+            self.assertNotIn("P3-MARKER-PRESENT", out)
+            os.unlink(p)
+        lf = os.path.join(self.mp, "lost+found")                      # genuine directory replaced by a symlink / file
+        os.rmdir(lf); os.symlink("/", lf)
+        self.assertNotEqual(self.gen(RUN.persist_verify_cmd)[0], 0)
+        os.unlink(lf); open(lf, "w").close()
+        self.assertNotEqual(self.gen(RUN.persist_verify_cmd)[0], 0)
+        os.unlink(lf); os.makedirs(lf)
+        self.assertEqual(self.gen(RUN.persist_verify_cmd)[0], 0)      # restored: passes again
+
+    def test_parent_mount_listing_requires_exactly_the_slot_with_optional_genuine_lost_and_found(self):
+        self.need()
+        mnt = self.base + "/mnt"
+        self.lf(mnt)
+        self.assertEqual(self.gen(RUN.persist_write_cmd)[0], 0)
+        for name in ("other", ".hid", "n\nl"):
+            p = os.path.join(mnt, name)
+            os.makedirs(p)
+            rc, out = self.gen(RUN.persist_verify_cmd)
+            self.assertNotEqual(rc, 0, repr(name))
+            self.assertNotIn("P3-ONLY-SLOT", out)
+            os.rmdir(p)
+        lf = os.path.join(mnt, "lost+found")
+        os.rmdir(lf); os.symlink("/", lf)
+        self.assertNotEqual(self.gen(RUN.persist_verify_cmd)[0], 0)
+        os.unlink(lf)
+
+    def test_enumeration_failure_is_fatal_not_swallowed(self):
+        self.need()
+        self.assertEqual(self.gen(RUN.persist_write_cmd)[0], 0)
+        os.symlink(os.path.realpath("/bin/false") if os.path.exists("/bin/false") else "/usr/bin/false", os.path.join(self.bin, "find"))
+        rc, out = self.gen(RUN.persist_verify_cmd)                    # find failing must fail the command, never read as "empty"/"ok"
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("P3-ONLY-SLOT", out)
+        self.assertNotIn("P3-MARKER-PRESENT", out)
+
     def test_unit_not_started_by_the_system_or_with_arguments_is_refused(self):
         self.need()
         self.gen(RUN.persist_write_cmd)
