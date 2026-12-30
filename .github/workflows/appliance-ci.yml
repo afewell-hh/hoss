@@ -13,10 +13,11 @@ on:
   workflow_dispatch:
     inputs:
       topology_runtime:
-        description: Run bounded real Kubernetes jumpbox topology diagnostic
+        description: Stage controller tools only (toolset) or run full Kubernetes diagnostic (true)
         required: false
-        default: false
-        type: boolean
+        default: 'false'
+        type: choice
+        options: ['false', 'true', toolset]
       backend_runtime:
         description: Run bounded real backend SSH and k3s component diagnostic
         required: false
@@ -73,10 +74,79 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  jumpbox-toolset:
+    name: Stage private home controller tools without launching k3s
+    needs: appliance-tests
+    if: github.event_name == 'workflow_dispatch' && inputs.topology_runtime == 'toolset'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: appliance/tests
+        shell: python
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify source, pull pinned inputs and reserve unused label
+        id: reserve
+        timeout-minutes: 12
+        run: |
+          import os, sys
+          sys.path.insert(0, os.getcwd())
+          import test_jumpbox_topology_runtime as fx
+          if fx.source_identity() != (os.environ["GITHUB_SHA"], "matched"):
+              raise SystemExit("source mismatch")
+          for ref in (fx.BASE, fx.K3S_IMAGE):
+              print("pull", ref, flush=True)
+              fx.sh("docker", "pull", "-q", ref, check=True, timeout=300)
+          run = fx.resolve_run_id()
+          fx.preflight_label_clear(fx.Reaper(run))
+          if not fx.absent("image", fx.ctl_image_tag(run)):
+              raise SystemExit("tag collision")
+          os.mkdir(os.path.join(os.environ["RUNNER_TEMP"], "ctl-" + run), 0o700)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("run=" + run, file=output)
+      - name: Build, validate and compare scratch image with extracted tree
+        timeout-minutes: 12
+        env:
+          HOSS_TOPO_RUN_ID: ${{ steps.reserve.outputs.run }}
+        run: |
+          import json, os, pathlib, sys
+          sys.path.insert(0, os.getcwd())
+          import test_jumpbox_topology_runtime as fx
+          run = fx.resolve_run_id()
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / ("ctl-" + run)
+          manifest = fx.stage_controller_toolset(str(root), run, fx.BASE, fx.K3S_IMAGE)
+          count = len(manifest.pop("tree"))
+          print(json.dumps(dict(manifest, files=count, source=os.environ["GITHUB_SHA"]), sort_keys=True))
+      - name: Reap owned objects and verify tag and fixture absence
+        if: always() && steps.reserve.outputs.run != ''
+        timeout-minutes: 5
+        env:
+          HOSS_TOPO_RUN_ID: ${{ steps.reserve.outputs.run }}
+        run: |
+          import json, os, pathlib, shutil, sys
+          sys.path.insert(0, os.getcwd())
+          import test_jumpbox_topology_runtime as fx
+          run = fx.resolve_run_id()
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / ("ctl-" + run)
+          try:
+              report = fx.Reaper(run).reap()
+              print(json.dumps(report, sort_keys=True))
+              if not report["verified_absent"] or not fx.absent("image", fx.ctl_image_tag(run)):
+                  raise SystemExit("unverified Docker cleanup")
+          finally:
+              if os.path.lexists(root):
+                  shutil.rmtree(root)
+              if os.path.lexists(root):
+                  raise SystemExit("fixture remains")
+              print("fixture absent", run)
+
   jumpbox-topology-runtime:
     name: jumpbox real Kubernetes topology diagnostic
     needs: appliance-tests
-    if: github.event_name == 'workflow_dispatch' && inputs.topology_runtime
+    if: github.event_name == 'workflow_dispatch' && inputs.topology_runtime == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
