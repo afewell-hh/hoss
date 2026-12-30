@@ -4847,5 +4847,204 @@ class MgrAdapter(unittest.TestCase):
         self.assertIn("rc=64", r.stdout, r.stdout + r.stderr)
 
 
+HOME_PRE = r'''
+source "@TOPO@"
+F=@F@
+HOME_BASE=@T@/jh; HOME_STATE_ROOT=@T@; HOME_SCRIPT=@T@/home.sh; HOME_TIMEOUT=5
+ev() { echo "$*" >> "$F/ev"; }
+topo_home_run() {
+  ev "run $1 $2"
+  case "$(cat "$F/runmode" 2>/dev/null)" in
+    fail) return 1;;
+    nobacking) mkdir -p "$HOME_BASE/mnt/$1.$2"; return 0;;
+    nomountdir) mkdir -p "$HOME_BASE/slots"; head -c 4096 /dev/zero > "$HOME_BASE/slots/$1.$2.img"; echo 4096 > "$HOME_BASE/slots/$1.$2.size"; return 0;;
+    badsize) mkdir -p "$HOME_BASE/slots" "$HOME_BASE/mnt/$1.$2"; head -c 4096 /dev/zero > "$HOME_BASE/slots/$1.$2.img"; echo 8192 > "$HOME_BASE/slots/$1.$2.size"; return 0;;
+  esac
+  mkdir -p "$HOME_BASE/slots" "$HOME_BASE/mnt/$1.$2"
+  head -c 4096 /dev/zero > "$HOME_BASE/slots/$1.$2.img"; echo 4096 > "$HOME_BASE/slots/$1.$2.size"
+}
+topo_home_owner() { ev "owner $(basename "$1")"; if [ -e "$F/owner_$(basename "$1")" ]; then cat "$F/owner_$(basename "$1")"; else echo 0; fi; }
+topo_home_mode() { cat "$F/curmode" 2>/dev/null || echo 755; }
+topo_home_chmod() { ev "chmod $(basename "$1")"; [ ! -e "$F/chmodfail" ] || return 1; [ -e "$F/chmodnoop" ] || echo 700 > "$F/curmode"; }
+topo_home_ismount() { [ ! -e "$F/nomount" ]; }
+topo_home_mountsrc() { if [ -e "$F/mountsrc" ]; then cat "$F/mountsrc"; else echo "$HOME_BASE/slots/$(basename "$1").img"; fi; }
+topo_home_dev() { case "$1" in */mnt/*) [ -e "$F/samedev" ] && echo 1 || echo 2;; *) echo 1;; esac; }
+mkident() {   # name uid : REAL ledger init + REAL A0 journal write + REAL counter advance
+  topo_ledger_init || return 1
+  led=$(topo_ledger_id)
+  PEND_EXTRA=$(printf 'mode=prod\nepoch=1\nsa=op-%s-e1\ncrb=hoss-op-%s-e1' "$2" "$2") pend_write "$1" "$led" @OP@ "$2" @GEN@ "$(printf %064d 0 | tr 0 a)" "${PHASE:-A0}" || return 1
+  [ -n "${NOCOUNTER:-}" ] || topo_counter_advance "$2"
+}
+'''
+OPID = "0123456789abcdef01234567"
+GENID = "76543210fedcba9876543210"
+
+
+class HomePrepare(unittest.TestCase):
+    """§3.1 A2 private home preparation. REAL ledger/journal/counter functions; only the privileged effects (home script, owner/mode/chmod,
+    mount probes) are doubled: no real mounts, slots or chmod. Dormant function, no CLI path. Written unrun by the agent."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-home-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.f, self.state = os.path.join(self.t, "f"), os.path.join(self.t, "state")
+        os.makedirs(self.f)
+        open(os.path.join(self.t, "home.sh"), "w").write("#!/bin/bash\nexit 0\n")
+        os.chmod(os.path.join(self.t, "home.sh"), 0o755)
+
+    def flag(self, name, v="1"):
+        open(os.path.join(self.f, name), "w").write(v + "\n")
+
+    def pre(self):
+        return HOME_PRE.replace("@TOPO@", TOPO).replace("@F@", self.f).replace("@T@", self.t).replace("@OP@", OPID).replace("@GEN@", GENID)
+
+    def run_h(self, pre="", name="alice", uid="20001", ident="alice 20001", op=OPID, gen=GENID, env=None):
+        script = self.pre()
+        if ident:
+            script += "mkident %s || { echo SETUPFAIL; exit 9; }\n" % ident
+        script += pre + 'topo_home_prepare %s %s "%s" "%s"; echo "rc=$?"\n' % (name, uid, op, gen)
+        e = dict(os.environ, HOSS_TOPO_STATE=self.state, HOSS_TOPO_SOURCE_ONLY="1", TMPDIR=self.t)
+        e.update(env or {})
+        r = subprocess.run(["bash", "-c", script], env=e, capture_output=True, text=True, timeout=120)
+        self.assertNotIn("SETUPFAIL", r.stdout, r.stdout + r.stderr)
+        return r
+
+    def reset(self):
+        shutil.rmtree(self.state, ignore_errors=True)
+        shutil.rmtree(os.path.join(self.t, "jh"), ignore_errors=True)
+        shutil.rmtree(os.path.join(self.t, "real"), ignore_errors=True)
+        for x in os.listdir(self.f):
+            os.unlink(os.path.join(self.f, x))
+
+    def ev(self):
+        p = os.path.join(self.f, "ev")
+        return open(p).read().splitlines() if os.path.exists(p) else []
+
+    def jh(self, *a):
+        return os.path.join(self.t, "jh", *a)
+
+    def effects(self):
+        return [e for e in self.ev() if e.startswith(("run", "chmod"))]
+
+    def assertRefusedNoEffect(self, r):
+        self.assertRegex(r.stdout, r"rc=[1-9]", r.stdout + r.stderr)
+        self.assertEqual(self.effects(), [], self.ev())
+
+    def test_success_is_ordered_and_only_chmods_after_verification(self):
+        r = self.run_h()
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        ev = self.ev()
+        self.assertEqual(self.effects(), ["run alice 20001", "chmod alice.20001"])
+        self.assertTrue(any(e == "owner alice.20001" for e in ev[ev.index("run alice 20001"):ev.index("chmod alice.20001")]),
+                        "mount root ownership must be verified before chmod")
+        self.assertEqual(open(os.path.join(self.f, "curmode")).read().strip(), "700")
+        # no credentials, objects, A3 or commit: the A0 record is untouched and nothing was committed
+        self.assertEqual(open(os.path.join(self.state, "pending", "alice.add")).read().count("phase=A0"), 1)
+        self.assertEqual(os.listdir(os.path.join(self.state, "ident")), [])
+        s = open(TOPO).read()
+        fn = s[s.index("topo_home_prepare() {"):]
+        fn = fn[:fn.index("\n}\n")]
+        self.assertNotIn("chown", fn)
+
+    def test_wrong_pending_record_refused_before_any_effect(self):
+        self.assertRefusedNoEffect(self.run_h(ident=None))                           # no ledger / record at all
+        self.reset()
+        self.assertRefusedNoEffect(self.run_h(env={"PHASE": "A3"}))                  # not the A1 boundary
+        self.reset()
+        self.assertRefusedNoEffect(self.run_h(name="bob"))                           # other name
+        self.reset()
+        self.assertRefusedNoEffect(self.run_h(uid="20002"))                          # other uid
+        for op, gen in (("f" * 24, GENID), (OPID, "f" * 24), ("zz", GENID), (OPID, "")):
+            with self.subTest(op=op, gen=gen):
+                self.reset()
+                self.assertRefusedNoEffect(self.run_h(op=op, gen=gen))
+
+    def test_counter_not_advanced_or_corrupt_refused(self):
+        for label, kw in (("nocounter", dict(env={"NOCOUNTER": "1"})),
+                          ("equal", dict(pre='printf "20001\\n" > "$TOPO_STATE/next-uid"\n')),
+                          ("garbage", dict(pre='printf "garbage\\n" > "$TOPO_STATE/next-uid"\n')),
+                          ("removed", dict(pre='rm -f "$TOPO_STATE/next-uid"\n')),
+                          ("symlink", dict(pre='rm -f "$TOPO_STATE/next-uid"; ln -s /dev/null "$TOPO_STATE/next-uid"\n'))):
+            with self.subTest(label):
+                self.reset()
+                self.assertRefusedNoEffect(self.run_h(**kw))
+
+    def test_committed_identity_or_foreign_ledger_refused(self):
+        self.assertRefusedNoEffect(self.run_h(pre='mkdir -p "$TOPO_STATE/ident/alice"\n'))
+        self.reset()
+        self.assertRefusedNoEffect(self.run_h(pre='printf "%032d\\n" 0 > "$TOPO_STATE/ledger.id"\n'))
+
+    def test_foreign_preexisting_artifacts_refused_without_adoption_or_purge(self):
+        cases = {
+            "img": ('mkdir -p "$HOME_BASE/slots"; echo x > "$HOME_BASE/slots/alice.20001.img"\n', "slots/alice.20001.img"),
+            "imgnew": ('mkdir -p "$HOME_BASE/slots"; echo x > "$HOME_BASE/slots/alice.20001.img.new"\n', "slots/alice.20001.img.new"),
+            "size": ('mkdir -p "$HOME_BASE/slots"; echo 1 > "$HOME_BASE/slots/alice.20001.size"\n', "slots/alice.20001.size"),
+            "mountdir": ('mkdir -p "$HOME_BASE/mnt/alice.20001"\n', "mnt/alice.20001"),
+            "dangling-mount": ('mkdir -p "$HOME_BASE/mnt"; ln -s /nonexistent/xx "$HOME_BASE/mnt/alice.20001"\n', "mnt/alice.20001"),
+            "dangling-img": ('mkdir -p "$HOME_BASE/slots"; ln -s /nonexistent/xx "$HOME_BASE/slots/alice.20001.img"\n', "slots/alice.20001.img"),
+            "slots-symlink": ('mkdir -p "$HOME_BASE" "%s/real"; ln -s "%s/real" "$HOME_BASE/slots"\n' % (self.t, self.t), "slots"),
+        }
+        for label, (pre, rel) in cases.items():
+            with self.subTest(label):
+                self.reset()
+                self.assertRefusedNoEffect(self.run_h(pre=pre))
+                self.assertTrue(os.path.lexists(self.jh(*rel.split("/"))), "pre-existing artifact must be left untouched (no purge)")
+
+    def test_command_failure_retains_intent_and_does_not_chmod_or_clean(self):
+        self.flag("runmode", "fail")
+        r = self.run_h()
+        self.assertRegex(r.stdout, r"rc=[1-9]")
+        self.assertEqual(self.effects(), ["run alice 20001"])                        # exactly one attempt, no retry, no chmod
+        self.assertTrue(os.path.exists(os.path.join(self.state, "pending", "alice.add")))
+        self.assertEqual(os.listdir(os.path.join(self.state, "aborted")), [])        # no rollback here
+
+    def test_wrong_backing_ownership_mount_or_binding_never_chmods(self):
+        cases = (("nobacking", ("runmode", "nobacking")), ("nomountdir", ("runmode", "nomountdir")), ("badsize", ("runmode", "badsize")),
+                 ("nomount", ("nomount", "1")), ("wrongbinding", ("mountsrc", "/elsewhere/other.img")), ("samedev", ("samedev", "1")),
+                 ("img-not-root", ("owner_alice.20001.img", "1000")), ("mount-not-root", ("owner_alice.20001", "20001")))
+        for label, (k, v) in cases:
+            with self.subTest(label):
+                self.reset()
+                self.flag(k, v)
+                r = self.run_h()
+                self.assertRegex(r.stdout, r"rc=[1-9]", r.stdout + r.stderr)
+                self.assertEqual(self.effects(), ["run alice 20001"], label)         # ran once, never chmod'ed an unverified target
+                self.assertTrue(os.path.exists(os.path.join(self.state, "pending", "alice.add")), label)
+
+    def test_mode_failure_returns_failure_and_keeps_intent(self):
+        for fl in ("chmodfail", "chmodnoop"):
+            with self.subTest(fl):
+                self.reset()
+                self.flag(fl)
+                r = self.run_h()
+                self.assertRegex(r.stdout, r"rc=[1-9]", r.stdout + r.stderr)
+                self.assertEqual(self.effects(), ["run alice 20001", "chmod alice.20001"])   # one attempt each, no retry
+                self.assertTrue(os.path.exists(os.path.join(self.state, "pending", "alice.add")))
+
+    def test_script_must_be_executable_and_root_owned(self):
+        self.assertRefusedNoEffect(self.run_h(pre='chmod 0644 "$HOME_SCRIPT"\n'))
+        self.reset()
+        self.flag("owner_home.sh", "1000")
+        self.assertRefusedNoEffect(self.run_h())
+
+    def test_no_user_or_environment_bypass(self):
+        s = open(TOPO).read()
+        body = s[s.index("HOME_SCRIPT=/opt/bin/hoss-jumpbox-home.sh"):s.index("# #83 slice 1C")]
+        self.assertIn("HOME_BASE=/var/lib/hoss/jumpbox-home", body)
+        self.assertNotRegex(body, r"\$\{HOSS_[A-Z_]*:-")                              # no environment-derived default
+        self.assertIn("env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin timeout -k 5", body)  # cleared environment, bounded
+        r = subprocess.run(["bash", "-c", 'source "%s"\necho "$HOME_SCRIPT $HOME_BASE"\n' % TOPO], capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, HOSS_TOPO_STATE=self.state, HOSS_TOPO_SOURCE_ONLY="1", HOME_SCRIPT="/tmp/evil", HOME_BASE="/tmp/evil"))
+        self.assertEqual(r.stdout.split(), ["/opt/bin/hoss-jumpbox-home.sh", "/var/lib/hoss/jumpbox-home"], r.stderr)
+
+    def test_function_is_private_and_disconnected(self):
+        s = open(TOPO).read()
+        self.assertEqual(s.count("topo_home_prepare"), 1)
+        self.assertNotIn("topo_home", s[s.index('case "${1:-}" in'):])
+        for name in ("topo_add_prod_run", "topo_seed_pass", "topo_mgr_worker", "topo_mgr_payload", "topo_locked"):
+            fn = s[s.index(name + "() {"):]
+            self.assertNotIn("topo_home", fn[:fn.index("\n}\n")], name)
+
+
 if __name__ == "__main__":
     unittest.main()

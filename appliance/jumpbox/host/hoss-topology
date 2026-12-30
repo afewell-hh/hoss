@@ -1305,6 +1305,74 @@ topo_add_prod_run() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------------------------
+# §3.1 A2 home preparation (PRIVATE, DORMANT: not called by any CLI path, seed pass, installed adapter or topo_add_prod_run yet).
+# Runs at the locked A1 boundary: the durable A0 production intent exists and the uid counter has advanced past its uid. It requires that
+# proof BEFORE any effect, refuses every pre-existing slot/mount artifact of the fresh id (no adoption, no purge), invokes ONLY the fixed
+# home script with bounded execution and a cleared environment, verifies the result, and fixes mode 0700 while the mount root is still
+# root-owned and verified. No ownership transfer, no retry, no cleanup: any uncertainty returns 1 and the pending intent stays for the
+# existing recovery. The paths below are constants (never read from the environment or arguments); fixtures re-assign them after sourcing.
+# The privileged effects are isolated in topo_home_* wrappers so tests can double them.
+# ---------------------------------------------------------------------------------------------------------------------------------
+HOME_SCRIPT=/opt/bin/hoss-jumpbox-home.sh
+HOME_BASE=/var/lib/hoss/jumpbox-home
+HOME_STATE_ROOT=/var/lib/hoss
+HOME_TIMEOUT=120
+topo_home_run() { env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin timeout -k 5 "$HOME_TIMEOUT" "$HOME_SCRIPT" ensure "$1" "$2" 9>&-; }
+topo_home_owner() { stat -c %u -- "$1"; }
+topo_home_mode() { stat -c %a -- "$1"; }
+topo_home_dev() { stat -c %d -- "$1"; }
+topo_home_chmod() { chmod 0700 -- "$1"; }
+topo_home_ismount() { mountpoint -q -- "$1"; }
+topo_home_mountsrc() {   # mountpoint -> backing file of the single loop mount there; any ambiguity prints nothing and fails
+  local mp=$1 mm n bf
+  n=$(awk -v mp="$mp" '$5 == mp {c++} END {print c+0}' /proc/self/mountinfo) && [ "$n" = 1 ] || return 1
+  mm=$(awk -v mp="$mp" '$5 == mp {print $3}' /proc/self/mountinfo) && [[ $mm =~ ^7:[0-9]+$ ]] || return 1
+  bf=$(cat "/sys/dev/block/$mm/loop/backing_file") && [ -n "$bf" ] || return 1
+  printf '%s\n' "$bf"
+}
+
+topo_home_prepare() {   # name uid op gen
+  local n=$1 uid=$2 op=$3 gen=$4 led f id img sz mp M S raw cd cs v
+  valid_ident "$n" "$uid" && [[ $op =~ ^[0-9a-f]{24}$ ]] && [[ $gen =~ ^[0-9a-f]{24}$ ]] || { tlog "home prepare: invalid arguments; refusing"; return 1; }
+  # 1. proof of the locked A1 boundary, before ANY effect
+  topo_reserved_max >/dev/null || { tlog "home prepare: ledger not valid; refusing"; return 1; }
+  led=$(topo_ledger_id) && [[ $led =~ ^[0-9a-f]{32}$ ]] || return 1
+  f=$TOPO_STATE/pending/$n.add
+  { [ -f "$f" ] && [ ! -L "$f" ]; } || { tlog "home prepare: no pending add record; refusing"; return 1; }
+  { [ "$(pend_get "$f" ledger)" = "$led" ] && [ "$(pend_get "$f" name)" = "$n" ] && [ "$(pend_get "$f" op)" = "$op" ] \
+    && [ "$(pend_get "$f" uid)" = "$uid" ] && [ "$(pend_get "$f" gen)" = "$gen" ] && [ "$(pend_get "$f" phase)" = A0 ] \
+    && [ "$(pend_get "$f" mode)" = prod ]; } 2>/dev/null || { tlog "home prepare: pending record does not match this production A0 operation; refusing"; return 1; }
+  [ ! -e "$TOPO_STATE/ident/$n" ] && [ ! -L "$TOPO_STATE/ident/$n" ] || { tlog "home prepare: identity already committed; refusing"; return 1; }
+  { [ -f "$TOPO_STATE/next-uid" ] && [ ! -L "$TOPO_STATE/next-uid" ]; } && raw=$(cat "$TOPO_STATE/next-uid") 2>/dev/null \
+    && [[ $raw =~ ^[1-9][0-9]{4,9}$ ]] && [ "$raw" -gt "$uid" ] || { tlog "home prepare: uid counter has not advanced past $uid; refusing"; return 1; }
+  # 2. a FRESH id: nothing of it may pre-exist (dangling links count); parents must not be links
+  id=$n.$uid; M=$HOME_BASE/mnt; S=$HOME_BASE/slots; img=$S/$id.img; mp=$M/$id
+  [[ $id =~ ^[a-z]([a-z0-9-]{0,29}[a-z0-9])?\.[0-9]+$ ]] || return 1
+  for v in "$HOME_BASE" "$M" "$S"; do
+    [ ! -L "$v" ] || { tlog "home prepare: a home directory is a symlink; refusing"; return 1; }
+  done
+  for v in "$img" "$img.new" "$S/$id.size" "$mp"; do
+    { [ ! -e "$v" ] && [ ! -L "$v" ]; } || { tlog "home prepare: $id already has slot/mount artifacts; refusing (no adoption)"; return 1; }
+  done
+  # 3. the fixed script itself, then one bounded invocation
+  { [ -f "$HOME_SCRIPT" ] && [ ! -L "$HOME_SCRIPT" ] && [ -x "$HOME_SCRIPT" ] && [ "$(topo_home_owner "$HOME_SCRIPT")" = 0 ]; } \
+    || { tlog "home prepare: home script missing or not root-owned; refusing"; return 1; }
+  topo_home_run "$n" "$uid" >/dev/null || { tlog "home prepare: home script failed or timed out; intent retained"; return 1; }
+  # 4. verify what exists now; nothing is chmod'ed until every check passed
+  { [ -f "$img" ] && [ ! -L "$img" ] && [ "$(topo_home_owner "$img")" = 0 ]; } || { tlog "home prepare: backing file missing or not a root-owned regular file; intent retained"; return 1; }
+  sz=$(cat "$S/$id.size" 2>/dev/null) && [[ $sz =~ ^[0-9]+$ ]] && [ "$(stat -c %s -- "$img")" = "$sz" ] \
+    && [ $(( $(stat -c %b -- "$img") * $(stat -c %B -- "$img") )) -ge "$sz" ] || { tlog "home prepare: backing file size/allocation wrong; intent retained"; return 1; }
+  { [ -d "$mp" ] && [ ! -L "$mp" ] && topo_home_ismount "$mp"; } || { tlog "home prepare: home is not a mounted directory; intent retained"; return 1; }
+  [ "$(topo_home_mountsrc "$mp")" = "$img" ] || { tlog "home prepare: mount is not bound to the expected backing file; intent retained"; return 1; }
+  cd=$(topo_home_dev "$mp") && cs=$(topo_home_dev "$M") && v=$(topo_home_dev "$HOME_STATE_ROOT") && [ -n "$cd" ] && [ "$cd" != "$cs" ] && [ "$cd" != "$v" ] \
+    || { tlog "home prepare: home is not a distinct dedicated filesystem; intent retained"; return 1; }
+  [ "$(topo_home_owner "$mp")" = 0 ] || { tlog "home prepare: mount root is not root-owned; not touching it; intent retained"; return 1; }
+  # 5. mode 0700 while still root-owned and verified (no ownership transfer here)
+  topo_home_chmod "$mp" && [ "$(topo_home_mode "$mp")" = 700 ] && [ "$(topo_home_owner "$mp")" = 0 ] \
+    || { tlog "home prepare: cannot establish mode 0700; intent retained"; return 1; }
+}
+
+# ---------------------------------------------------------------------------------------------------------------------------------
 # #83 slice 1C: explicit `rotate NAME` + resumable durable credential-epoch transaction (plan §4.4 R0-R7). The identity's uid, home, gen and
 # SSH keys never change; only the ServiceAccount/binding/token epoch does, and an epoch identity (op-<uid>-e<N>) is never reused.
 #   pending/<name>.rot  nonsecret key=value record (atomic rewrites): ledger op rop name uid gen from to phase from_sa_uid from_crb_uid
