@@ -4509,10 +4509,10 @@ class ExecCancellationProbeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             b = os.path.join(td, "docker")
             with open(b, "w") as f:
-                f.write('#!/bin/sh\n[ "$1" = exec ] && exec sleep 30\nexit 1\n')
+                f.write('#!/bin/sh\n[ "$1" = exec ] && exec /bin/sleep 30\nexit 1\n')
             os.chmod(b, 0o700)
             old = os.environ.get("PATH", "")
-            os.environ["PATH"] = td + os.pathsep + old
+            os.environ["PATH"] = td   # private dir only: no fall-through to a real docker on the ambient PATH
             self.addCleanup(os.environ.__setitem__, "PATH", old)
             g, d = self.mk()
             runs = OwnedRuns()

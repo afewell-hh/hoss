@@ -22,6 +22,9 @@ test-build:
 
 test-jumpbox:
 	cd tests && $(PY) -m unittest test_jumpbox test_jumpbox_host test_jumpbox_broker test_jumpbox_image_build test_jumpbox_topology test_jumpbox_ledger test_jumpbox_connection_slots test_jumpbox_connection_lifetime test_jumpbox_two_workers test_jumpbox_front_stage test_jumpbox_backend test_jumpbox_backend_runtime.BackendFixtureWiring test_jumpbox_topology_runtime.TopologyFixtureWiring test_jumpbox_mux_runtime.MuxLogic
+	@if [ "$$(uname -s)" = Linux ] && command -v timeout >/dev/null 2>&1; then \
+	  cd tests && timeout --kill-after=15s 120s $(PY) -m unittest -v test_jumpbox_topology_runtime.ExecCancellationProbeTests; \
+	else echo "NOTE: not Linux/GNU timeout; ExecCancellationProbeTests NOT run"; fi
 	bash -n jumpbox/host/hoss-topology jumpbox/host/hoss-jumpbox jumpbox/image/entrypoint.sh jumpbox/image/build-image.sh jumpbox/image/hoss-backend-entry
 	@if command -v shellcheck >/dev/null 2>&1; then shellcheck -S warning jumpbox/host/hoss-topology jumpbox/host/hoss-jumpbox jumpbox/image/entrypoint.sh jumpbox/image/build-image.sh jumpbox/image/hoss-backend-entry; \
 	else echo "NOTE: shellcheck is not installed; jumpbox shell lint NOT run"; fi
