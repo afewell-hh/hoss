@@ -1249,6 +1249,11 @@ topo_add_prod_run() {
   PEND_EXTRA=$pex pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A0 \
     || { tlog "cannot persist add intent; nothing created"; return 1; }
   topo_counter_advance "$uid" || { tlog "cannot advance uid counter; intent retained"; return 1; }
+  # A2: home preparation, exactly once, at the locked A1 boundary (A0 intent durable, counter advanced), BEFORE any key staging, A3 or
+  # publication. Any refusal retains the intent (and the seed) for the existing recovery: no retry, adoption, purge or continuation.
+  topo_home_budget pre || { tlog "insufficient post-lock budget for home preparation; intent retained"; return 1; }
+  topo_home_prepare "$n" "$uid" "$op" "$gen" || { tlog "home preparation refused; intent retained for recovery"; return 1; }
+  topo_home_budget post || { tlog "post-lock budget exhausted after home preparation; intent retained"; return 1; }
   t=$(mktemp -d "$TOPO_STATE/ident/.new-XXXXXX") || return 1
   # the operation id is written FIRST so rollback can always recognise (and remove) this staging directory, even after a partial write
   { printf '%s\n' "$op" > "$t/op" && ssh-keygen -q -t ed25519 -N '' -C "hoss-relay-$uid" -f "$t/relay" && ssh-keygen -q -t ed25519 -N '' -C "hoss-backend-$uid" -f "$t/hostkey" \
@@ -1305,7 +1310,7 @@ topo_add_prod_run() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------------------------
-# §3.1 A2 home preparation (PRIVATE, DORMANT: not called by any CLI path, seed pass, installed adapter or topo_add_prod_run yet).
+# §3.1 A2 home preparation (PRIVATE: called exactly once, from topo_add_prod_run; no CLI, seed or installed-adapter entry of its own).
 # Runs at the locked A1 boundary: the durable A0 production intent exists and the uid counter has advanced past its uid. It requires that
 # proof BEFORE any effect, refuses every pre-existing slot/mount artifact of the fresh id (no adoption, no purge), invokes ONLY the fixed
 # home script with bounded execution and a cleared environment, verifies the result, and fixes mode 0700 while the mount root is still
@@ -1329,6 +1334,18 @@ topo_home_mountsrc() {   # mountpoint -> backing file of the single loop mount t
   mm=$(awk -v mp="$mp" '$5 == mp {print $3}' /proc/self/mountinfo) && [[ $mm =~ ^7:[0-9]+$ ]] || return 1
   bf=$(cat "/sys/dev/block/$mm/loop/backing_file") && [ -n "$bf" ] || return 1
   printf '%s\n' "$bf"
+}
+
+# Remaining shared post-lock budget around the bounded home work. pre: the usable window must still hold the home script's timeout plus kill
+# grace; post: the usable end must not have passed. Ungoverned use (no G_DIR: sourced fixtures) is unchanged. Unreadable clock => refuse.
+topo_home_budget() {   # pre|post
+  local now u need=0
+  [ -n "${G_DIR:-}" ] || return 0
+  gdl_open || return 1
+  now=$(gdl_now) || { gdl_trip; return 1; }
+  u=$((G_END - GRESERVE * 1000))
+  [ "$1" != pre ] || need=$(( (HOME_TIMEOUT + 5 + GKILL) * 1000 ))
+  [ $((u - now)) -gt "$need" ] || { gdl_trip; return 1; }
 }
 
 topo_home_prepare() {   # name uid op gen

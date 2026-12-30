@@ -696,6 +696,16 @@ esac
 exec "$BASE_K" "$@"
 '''
 PRE = r'''
+# Test double for the A2 home step (privileged effects: loop mounts, /opt/bin script, chmod of a mount root). Never touches live state: it only
+# records what was visible at the call (matching pending A0 record, advanced counter, no staging, no API writes) and obeys $FAKE/home_fail.
+# The real helper is covered by the dedicated HomePrepare tests.
+topo_home_prepare() {
+  local f=$TOPO_STATE/pending/$1.add st w
+  st=$(ls -A "$TOPO_STATE/ident" 2>/dev/null | grep -c '^\.new-' || true)
+  w=$(grep -cE '(^| )(create|apply|delete) ' "$FAKE/calls" 2>/dev/null || true)
+  echo "n=$1 uid=$2 op=$3 gen=$4 phase=$(pend_get "$f" phase) rop=$(pend_get "$f" op) rgen=$(pend_get "$f" gen) ruid=$(pend_get "$f" uid) rmode=$(pend_get "$f" mode) ctr=$(cat "$TOPO_STATE/next-uid" 2>/dev/null) staged=${st:-0} writes=${w:-0}" >> "$FAKE/home_calls"
+  [ ! -e "$FAKE/home_fail" ] || return 1
+}
 topo_now() { echo $(( $(date +%s) + $(cat "$FAKE/clock_off" 2>/dev/null || echo 0) )); }
 uc() { local tf tok f sa=""
   tf=$(awk '/tokenFile:/{print $2}' "$UKC"); tok=$(cat "$tf") || return 1; echo "uc $*" >> "$FAKE/uc_calls"
@@ -805,6 +815,78 @@ class Producer(unittest.TestCase):
         uc = open(os.path.join(self.fake, "uc_calls")).read()
         self.assertIn("auth whoami", uc)
         self.assertIn("get nodes", uc)
+
+    # -- A2 home preparation wiring (test double; the real helper has its own HomePrepare tests) -----------------------------------
+    def home_calls(self):
+        p = os.path.join(self.fake, "home_calls")
+        return [dict(kv.split("=", 1) for kv in l.split()) for l in open(p).read().splitlines()] if os.path.exists(p) else []
+
+    def test_home_prepare_has_one_strict_call_site_and_ordering(self):
+        s = open(TOPO).read()
+        self.assertEqual(s.count("topo_home_prepare"), 2)                       # the definition and exactly one call
+        body = s[s.index("topo_add_prod_run() {"):s.index("topo_add() {   #")]
+        self.assertEqual(body.count("topo_home_prepare "), 1)
+        order = [body.index(x) for x in ('topo_counter_advance "$uid"', "topo_home_budget pre", 'topo_home_prepare "$n" "$uid" "$op" "$gen"',
+                                         "topo_home_budget post", 'mktemp -d "$TOPO_STATE/ident/.new-', "ssh-keygen", 'kc create -f "$SCR/sa.yaml"',
+                                         'pend_write "$n" "$led" "$op" "$uid" "$gen" "$ksha" A3')]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("|| { tlog", body[body.index('topo_home_prepare "$n"'):body.index("topo_home_budget post")])   # failure returns, never continues
+        self.assertNotIn("topo_home", s[s.index('case "${1:-}" in'):])             # no CLI path
+
+    def test_producer_calls_home_once_with_matching_pending_and_advanced_counter(self):
+        r = self.run_topo(self.add("alice"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        hc = self.home_calls()
+        self.assertEqual(len(hc), 1, hc)
+        h = hc[0]
+        self.assertEqual((h["n"], h["uid"], h["phase"], h["rmode"], h["ruid"]), ("alice", "20001", "A0", "prod", "20001"))
+        self.assertEqual((h["op"], h["gen"]), (h["rop"], h["rgen"]))             # exactly the pending operation's op/gen
+        self.assertEqual(h["ctr"], "20002")                                       # the counter had advanced past the uid at A2
+        self.assertEqual((h["staged"], h["writes"]), ("0", "0"))                  # no key staging, no API write before A2
+        self.assertEqual(self.rd("ident", "alice", "op"), h["op"])
+        self.assertEqual(self.rd("ident", "alice", "gen"), h["gen"])
+
+    def test_failed_home_leaves_no_staging_or_api_writes_and_retains_intent(self):
+        self.flag("home_fail")
+        r = self.run_topo(self.add("alice"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.home_calls()), 1)                               # no retry
+        self.assertEqual(self.ls(self.state, "ident"), [])                         # no staging dir, no identity
+        c = self.calls()
+        for w in ("create -f", "create token", "create secret", "apply -f"):
+            self.assertNotIn(w, c, w)
+        self.assertEqual(self.objs(), ([], []))
+        self.assertEqual(self.cred(), [])
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.ls(self.state, "pending"), ["alice.add"])           # intent retained for the existing recovery
+        self.assertIn("phase=A0", open(self.sp("pending", "alice.add")).read())
+        self.assertEqual(self.rd("next-uid"), "20002")
+
+    def test_a0_or_a1_failure_never_reaches_home(self):
+        r = self.run_topo(self.add("alice"), pre="pend_write() { return 1; }\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.home_calls(), [])
+        r = self.run_topo(self.add("bob"), pre="topo_counter_advance() { return 1; }\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.home_calls(), [])
+
+    def test_exhausted_budget_refuses_before_and_after_home(self):
+        # governed (G_DIR set): usable window smaller than the home script's bound => refused BEFORE the home step is invoked
+        pre = 'gdl_begin\nG_END=$(( $(vnow_ms) + 20000 ))\n'
+        r = self.run_topo(self.add("alice"), pre=pre)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.home_calls(), [])
+        self.assertEqual(self.ls(self.state, "ident"), [])
+        self.assertEqual(self.ls(self.state, "pending"), ["alice.add"])
+        # budget consumed BY the home step => refused AFTER it, before any staging
+        self.setUp()
+        pre = ('gdl_begin\nG_END=$(( $(vnow_ms) + 400000 ))\n'
+               'eval "orig_$(declare -f topo_home_prepare)"\ntopo_home_prepare() { orig_topo_home_prepare "$@"; G_END=$(( $(vnow_ms) + 1000 )); }\n')
+        r = self.run_topo(self.add("alice"), pre=pre)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.home_calls()), 1)
+        self.assertEqual(self.ls(self.state, "ident"), [])
+        self.assertNotIn("create -f", self.calls())
 
     def test_no_caller_supplied_token_ca_or_uid_in_production_entry(self):
         s = open(TOPO).read()
@@ -2183,6 +2265,39 @@ class SeedOnboarding(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls().count("create token"), calls.count("create token"))    # no second mint
         self.assertEqual(self.recycles(), rc)                                                 # unchanged => no teardown
+
+    def home_calls(self):
+        p = os.path.join(self.fake, "home_calls")
+        return [dict(kv.split("=", 1) for kv in l.split()) for l in open(p).read().splitlines()] if os.path.exists(p) else []
+
+    def test_seed_pass_reaches_home_once_per_identity_with_matching_pending(self):
+        self.seed("alice")
+        r = self.rec()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        hc = self.home_calls()
+        self.assertEqual(len(hc), 1, hc)
+        h = hc[0]
+        self.assertEqual((h["n"], h["uid"], h["phase"], h["rmode"]), ("alice", "20001", "A0", "prod"))
+        self.assertEqual((h["op"], h["gen"]), (h["rop"], h["rgen"]))
+        self.assertEqual((h["ctr"], h["staged"], h["writes"]), ("20002", "0", "0"))
+        self.assertEqual(self.idents(), ["alice"])                                  # success reaches the existing next phase
+        self.assertEqual(self.seeds(), [])
+
+    def test_seed_home_refusal_keeps_seed_and_intent_and_publishes_nothing(self):
+        self.seed("alice")
+        self.flag("home_fail")
+        r = self.rec()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.home_calls()), 1)                                 # no retry within the pass
+        self.assertEqual(self.seeds(), ["alice"])                                   # seed NOT consumed
+        self.assertFalse(os.path.exists(self.sp("seed.consumed", "alice")))
+        self.assertEqual(self.idents(), [])
+        self.assertEqual([d for d in self.ls(self.state, "ident") if d.startswith(".new-")], [])   # no key staging
+        self.assertIn("alice.add", self.pend_files())                               # intent retained for recovery
+        c = self.calls()
+        for w in ("create -f", "create token", "create secret", "apply -f"):
+            self.assertNotIn(w, c, w)
+        self.assertEqual(self.ls(self.fake, "secrets", "hoss-front"), [])
 
     def test_seed_provenance_is_in_the_a0_journal_and_survives_phase_rewrites(self):
         self.seed("alice")
@@ -5037,11 +5152,12 @@ class HomePrepare(unittest.TestCase):
                            env=dict(os.environ, HOSS_TOPO_STATE=self.state, HOSS_TOPO_SOURCE_ONLY="1", HOME_SCRIPT="/tmp/evil", HOME_BASE="/tmp/evil"))
         self.assertEqual(r.stdout.split(), ["/opt/bin/hoss-jumpbox-home.sh", "/var/lib/hoss/jumpbox-home"], r.stderr)
 
-    def test_function_is_private_and_disconnected(self):
+    def test_function_is_private_with_exactly_one_producer_call_site(self):
         s = open(TOPO).read()
-        self.assertEqual(s.count("topo_home_prepare"), 1)
+        self.assertEqual(s.count("topo_home_prepare"), 2)                            # definition + the single call in topo_add_prod_run
+        self.assertEqual(s[s.index("topo_add_prod_run() {"):].split("\n}\n")[0].count("topo_home_prepare"), 1)
         self.assertNotIn("topo_home", s[s.index('case "${1:-}" in'):])
-        for name in ("topo_add_prod_run", "topo_seed_pass", "topo_mgr_worker", "topo_mgr_payload", "topo_locked"):
+        for name in ("topo_seed_pass", "topo_mgr_worker", "topo_mgr_payload", "topo_locked"):
             fn = s[s.index(name + "() {"):]
             self.assertNotIn("topo_home", fn[:fn.index("\n}\n")], name)
 
