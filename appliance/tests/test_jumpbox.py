@@ -1733,8 +1733,22 @@ class PerIdentityComposition(unittest.TestCase):
             self.assertIn("--kube-apiserver-arg=audit-log-" + kv, k3s)
         self.assertIn(self.AUD, files)                                                   # the policy file the flag names is really rendered
         # the home script is the ONE shared source
-        r2 = self.run_script("emit_home_script")
+        r2 = self.run_script("emit_home_script private")
         self.assertEqual(self.dec(files["/opt/bin/hoss-jumpbox-home.sh"]), r2.stdout)
+        # private output differs from the legacy/default bytes ONLY by the one exact option; everything else is identical
+        r0 = self.run_script("emit_home_script")
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        self.assertEqual(r0.stdout, self.run_script("emit_home_script default").stdout)
+        old, new = "-E nodiscard -L HOSS-OPHOME", "-E nodiscard,lazy_itable_init=0 -L HOSS-OPHOME"
+        self.assertEqual(r0.stdout.count(old), 1)
+        self.assertNotIn("lazy_itable_init", r0.stdout)                                   # legacy/default bytes keep no eager init
+        self.assertEqual(r2.stdout.count(new), 1)
+        self.assertEqual(r2.stdout, r0.stdout.replace(old, new))
+        # ordering and the sparse guard are preserved: format, then final allocation, then the allocation check
+        for out in (r0.stdout, r2.stdout):
+            self.assertLess(out.index("mkfs.ext4"), out.index('&& fallocate -l "${mib}M" "$tmp" && sync'))
+            self.assertLess(out.index('&& fallocate -l "${mib}M" "$tmp" && sync'), out.index("is not fully allocated"))
+        self.assertEqual(self.run_script("emit_home_script bogus").returncode, 64)
         self.assertEqual(files["/opt/bin/hoss-jumpbox-home.sh"]["mode"], 493)
         self.assertIn('mountpoint -q /var/lib/hoss || fail "state is not mounted"', r2.stdout)
         # unit set: baseline three + the home unit ONLY (no listener, sshd change, reconcile service/timer)

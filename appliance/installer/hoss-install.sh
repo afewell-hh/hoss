@@ -407,7 +407,19 @@ SCRUB_SRC="data:,$(jq -rn --rawfile s "$WORK/scrub.sh" '$s|@uri')"
 # This script mounts it before k3s and FAILS CLOSED (k3s will not start) if anything is off: there is no fallback to storing homes
 # on the shared state filesystem.
 emit_home_script() {
-cat <<'JBHOMEEOF'
+  # Variants: no argument / "default" = the legacy bytes, unchanged. "private" (per-identity composition only) differs by EXACTLY one
+  # option in the mk_slot format: eager inode-table init before the final allocation. Exactly one match is required, else it refuses.
+  hs_variant() {
+    local s old new rest
+    [ "$1" = private ] || { cat; return; }
+    s=$(cat; printf x) || return 1; s=${s%x}
+    old='-E nodiscard -L HOSS-OPHOME'; new='-E nodiscard,lazy_itable_init=0 -L HOSS-OPHOME'
+    rest=${s#*"$old"}
+    [ "$rest" != "$s" ] && [[ $rest != *"$old"* ]] || return 1
+    printf '%s' "${s%%"$old"*}$new$rest"
+  }
+  case "${1:-default}" in default|private) ;; *) return 64;; esac
+cat <<'JBHOMEEOF' | hs_variant "${1:-default}"
 #!/bin/bash
 # hoss-jumpbox-home.sh [mount-all|ensure NAME UID|purge NAME.UID]
 # Shared home parent filesystem (home.img, mounted at mnt) + ONE fixed-size, fully allocated, inode-limited ext4 loop filesystem
@@ -581,7 +593,7 @@ compose_per_identity_node_config() {
   stage_per_identity_layout "$1" "$2" "$PIC_LAYOUT"
   jq -e --arg p "$PIC_AUDIT_POLICY" '[.files[] | select(.path==$p and .mode==292)] | length==1' "$PIC_LAYOUT/files.json" >/dev/null 2>&1 \
     || pic_refuse "staged audit policy entry missing"
-  emit_home_script >"$PIC_HOME" && [ -s "$PIC_HOME" ] || pic_refuse "cannot render the home mount script"
+  emit_home_script private >"$PIC_HOME" &&[ -s "$PIC_HOME" ] || pic_refuse "cannot render the home mount script"
   home_src="data:,$(jq -rn --rawfile s "$PIC_HOME" '$s|@uri')" || pic_refuse "cannot encode the home mount script"
   # the home unit additionally refuses to run unless the state filesystem is a real mount (the script itself checks it again)
   g=$'[Service]\n'

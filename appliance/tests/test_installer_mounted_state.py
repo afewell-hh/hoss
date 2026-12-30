@@ -939,7 +939,11 @@ class MountedState(unittest.TestCase):
         legacy = [l for l in text.splitlines() if "mkfs.ext4" in l and "HOSS-HOME" in l and "-E nodiscard" in l]
         self.assertEqual(len(legacy), 1)
         self.assertNotIn("lazy_itable_init", legacy[0])
-        self.assertEqual(text.count("lazy_itable_init=0"), 1)
+        # whole-file count: the private mounted-state format (1) + the single exact private-only variant literal in the home script source (1)
+        self.assertEqual(text.count("lazy_itable_init=0"), 2)
+        variant = [l for l in text.splitlines() if "new='-E nodiscard,lazy_itable_init=0 -L HOSS-OPHOME'" in l]
+        self.assertEqual(len(variant), 1)
+        self.assertNotIn("mkfs.ext4", variant[0])
 
     def test_real_format_with_the_flag_keeps_allocation_and_sparse_guard_rejects_loss(self):
         d = os.path.join(self.t, "real")
