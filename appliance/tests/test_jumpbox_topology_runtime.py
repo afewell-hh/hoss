@@ -2611,7 +2611,7 @@ class TopologyFixtureWiring(unittest.TestCase):
             self._place(nrc=1)
         with self.assertRaises(AssertionError):
             self._place(brc=1)
-        for bad in ("", "20:100\n", "x:y\n", "0:5\n", "20:0\n", "20:100:7\n", " 20:100\n", "20:100 \n", "-1:5\n"):
+        for bad in ("", "20:\n", "x:y\n", "0:5\n", "20:0\n", "20:100:7\n", " 20:100\n", "20:100 \n", "-1:5\n"):
             with self.subTest(bad):
                 with self.assertRaises(AssertionError):
                     self._place(be=("30:2\n", bad, "20:200\n", "20:200\n"))
