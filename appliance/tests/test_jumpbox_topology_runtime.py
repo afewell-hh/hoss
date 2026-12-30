@@ -2875,7 +2875,8 @@ class NodePreflightWiring(unittest.TestCase):
         self.addCleanup(__import__("shutil").rmtree, b, True)
         path = b + os.pathsep + os.environ["PATH"]
         def shim(body):
-            open(b + "/ls", "w").write("#!/bin/sh\n" + body + "\n")
+            with open(b + "/ls", "w") as script:
+                script.write("#!/bin/sh\n" + body + "\n")
             os.chmod(b + "/ls", 0o755)
         shim('echo "SECRET-MARKER ."; echo SECRET-MARKER-2 >&2; exit 2')       # utility failure after partial output
         self.assertEqual(self.probe(t, "/opt/hoss-ctl", path), "error")
