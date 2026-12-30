@@ -178,6 +178,8 @@ def loop_release_check(tracked, observe):
         return "loop_observation_malformed"
     if obs["complete"] is not True:
         return "loop_observation_incomplete"
+    if len(set(seen)) != len(seen):
+        return "loop_observation_duplicate"
     if set(ids) & set(seen):
         return "loop_backing_still_attached"
     return None
@@ -191,6 +193,13 @@ def cleanup_report(owned, reaper, fx, tracked_backing=None, observe_loops=None):
         return {"skipped": True, "nothing_owned": True, "removed": {}, "errors": [], "remaining": {}, "verified_absent": False}
     rep = reaper.reap()
     if tracked_backing is not None:
+        # A surviving worker could attach an image after the snapshot.
+        if rep.get("verified_absent") is not True or rep.get("errors"):
+            rep.setdefault("errors", []).append("loop_reaper_unverified")
+            rep["verified_absent"] = rep["loop_release_verified"] = False
+            if fx:
+                rep["private_dir_removed"] = False
+            return rep
         try:
             code = loop_release_check(tracked_backing, observe_loops)
         except BaseException:           # cancellation: never delete, then let it propagate
@@ -3818,7 +3827,8 @@ class TopologyFixtureWiring(unittest.TestCase):
         import tempfile
         fx = tempfile.mkdtemp(prefix="hossjb-cleanup-")
         self.addCleanup(shutil.rmtree, fx, True)
-        open(os.path.join(fx, "home.img"), "w").write("x")
+        with open(os.path.join(fx, "home.img"), "w") as image:
+            image.write("x")
         calls = []
 
         def obs():
@@ -3850,6 +3860,7 @@ class TopologyFixtureWiring(unittest.TestCase):
     def test_loop_bad_evidence_fails_closed_with_fixed_codes(self):
         t = [(7, 0, 11)]
         cases = {
+            "loop_observation_duplicate": lambda: {"complete": True, "entries": [(8, 0, 42), [8, 0, 42]]},
             "loop_observation_incomplete": lambda: {"complete": False, "entries": []},
             "loop_observation_malformed": [lambda: None, lambda: [], lambda: {"complete": True},
                                            lambda: {"complete": True, "entries": [(7, 0)]},
@@ -3897,7 +3908,11 @@ class TopologyFixtureWiring(unittest.TestCase):
 
     def test_loop_check_preserves_reaper_failures_no_ownership_and_non_loop_callers(self):
         bad = {"removed": {}, "errors": ["remove_container"], "remaining": {}, "verified_absent": False}
-        r, fx, _, _ = self._cleanup_case([(7, 0, 11)], lambda: {"complete": True, "entries": []}, rep=bad)
+        r, fx, calls, _ = self._cleanup_case([(7, 0, 11)], lambda: {"complete": True, "entries": []}, rep=bad)
+        self.assertEqual(calls, 0)
+        self.assertIn("loop_reaper_unverified", r["errors"])
+        self.assertFalse(r["loop_release_verified"] or r["private_dir_removed"])
+        self.assertTrue(os.path.isfile(os.path.join(fx, "home.img")))
         self.assertIn("remove_container", r["errors"])
         self.assertFalse(r["verified_absent"])
         # not owned: refused before any observation or deletion
