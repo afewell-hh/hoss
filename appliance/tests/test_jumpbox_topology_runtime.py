@@ -279,8 +279,10 @@ class LinuxLoopObserver:
     and a second enumeration shows no attached device that was not successfully read (no omitted or newly attached rows).
     An empty result is therefore only ever credited when the driver and a successful enumeration are positively visible."""
 
-    def __init__(self, sysfs="/sys", dev_root="/dev", query=None, deadline=OBSERVE_DEADLINE, clock=time.monotonic, stat_fn=os.stat):
+    def __init__(self, sysfs="/sys", dev_root="/dev", query=None, deadline=OBSERVE_DEADLINE, clock=time.monotonic, stat_fn=os.stat,
+                 listdir_fn=os.listdir):
         self.sysfs, self.dev_root, self.deadline, self.clock, self.stat_fn = sysfs, dev_root, deadline, clock, stat_fn
+        self.listdir_fn = listdir_fn
         self.query = query or (lambda name, number: _query_status64(self.dev_root, name, number))
         self.last_missing = None
 
@@ -308,6 +310,15 @@ class LinuxLoopObserver:
             try:
                 st = self.stat_fn(os.path.join(blk, n, "loop"))
             except (FileNotFoundError, NotADirectoryError):
+                # ENOENT/ENOTDIR on the nested path cannot tell an absent child from a failed parent (regular file or dangling link at
+                # the device name). 'Not attached' is credited only if the resolved device directory itself enumerates successfully
+                # and does not list `loop`.
+                try:
+                    listing = self.listdir_fn(os.path.join(blk, n))
+                except OSError:
+                    raise _Coverage("entry_unreadable")
+                if "loop" in listing:
+                    raise _Coverage("entry_unreadable")  # raced into existence: not a clean absence
                 continue                                 # positively not attached
             except OSError:
                 raise _Coverage("entry_unreadable")
@@ -4191,8 +4202,69 @@ class TopologyFixtureWiring(unittest.TestCase):
         r, fx = self._real_cleanup([(8, 1, 11)], LinuxLoopObserver(sysfs=root, query=q))
         self.assertTrue(r["verified_absent"] and r["loop_release_verified"] and not os.path.exists(fx), r)
         # a loop device's own 7:N numbers are never the backing domain: tracked (7,0,11) must not match backing (8,1,11)
-        r, fx = self._real_cleanup([(7, 0, 11)], LinuxLoopObserver(sysfs=root, query=lambda n, k: (8, 1, 11)))
-        self.assertTrue(r["verified_absent"])
+        # (one attached device only: two identical answers would be duplicate evidence, which is refused)
+        root1 = self._sys(attached=(0,), plain=(2,))
+        r, fx = self._real_cleanup([(7, 0, 11)], LinuxLoopObserver(sysfs=root1, query=lambda n, k: (8, 1, 11)))
+        self.assertTrue(r["verified_absent"], r)
+
+    def test_missing_child_needs_successful_enumeration_of_the_resolved_device_directory(self):
+        import tempfile
+        elsewhere = tempfile.mkdtemp(prefix="hossjb-moved-")
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        q = lambda n, k: (8, 1, 99)
+
+        def retained(root):
+            r, fx = self._real_cleanup([(8, 1, 11)], LinuxLoopObserver(sysfs=root, query=q))
+            self.assertIn("loop_observation_incomplete", r["errors"], r)
+            self.assertIn("loop_missing:entry_unreadable", r["errors"], r)
+            self.assertFalse(r["verified_absent"] or r["private_dir_removed"] or r["loop_release_verified"])
+            self.assertTrue(os.path.isfile(os.path.join(fx, "home.img")))
+        for victim, kw in (("loop0", dict(attached=(0,), plain=(1,))), ("loop1", dict(attached=(0,), plain=(1,)))):
+            for kind in ("regular", "dangling"):
+                with self.subTest(victim=victim, kind=kind):
+                    root = self._sys(**kw)
+                    p = os.path.join(root, "block", victim)
+                    moved = os.path.join(elsewhere, f"{victim}-{kind}")
+                    os.rename(p, moved)                                    # the real device dir now lives elsewhere
+                    if kind == "regular":
+                        open(p, "w").close()
+                    else:
+                        os.symlink(os.path.join(elsewhere, "nonexistent"), p)
+                    retained(root)
+        # a parent whose enumeration fails (injected: root bypasses modes) with a definite-absent child is not credited
+        root = self._sys(attached=(0,), plain=(1,))
+        def failing_listdir(path):
+            if os.path.basename(path) == "loop1":
+                raise PermissionError(errno.EACCES, "SECRET /sys")
+            return os.listdir(path)
+        r, fx = self._real_cleanup([(8, 1, 11)], LinuxLoopObserver(sysfs=root, query=q, listdir_fn=failing_listdir))
+        self.assertIn("loop_missing:entry_unreadable", r["errors"])
+        self.assertNotIn("SECRET", repr(r))
+        self.assertTrue(os.path.isfile(os.path.join(fx, "home.img")))
+        # a child that appears between the failed stat and the listing is not a clean absence
+        raced = LinuxLoopObserver(sysfs=root, query=q, listdir_fn=lambda p: ["loop"] if p.endswith("loop1") else os.listdir(p))
+        self.assertFalse(raced()["complete"])
+        # controls: valid sysfs-style link to a moved real directory (attached, tracked match) is retained; plain device still released
+        root = self._sys(attached=(0,), plain=(1,))
+        p0 = os.path.join(root, "block", "loop0")
+        moved = os.path.join(elsewhere, "loop0-link")
+        os.rename(p0, moved)
+        os.symlink(moved, p0)
+        r, fx = self._real_cleanup([(8, 1, 11)], LinuxLoopObserver(sysfs=root, query=lambda n, k: (8, 1, 11)))
+        self.assertIn("loop_backing_still_attached", r["errors"], r)
+        self.assertTrue(os.path.isfile(os.path.join(fx, "home.img")))
+        os.unlink(p0)
+        os.rename(moved, p0)
+        r, fx = self._real_cleanup([(8, 1, 11)], LinuxLoopObserver(sysfs=root, query=q))
+        self.assertTrue(r["verified_absent"] and not os.path.exists(fx), r)
+        # plain control: a plain unattached device behind a valid link is credited as absent
+        root = self._sys(attached=(0,), plain=(1,))
+        p1 = os.path.join(root, "block", "loop1")
+        moved1 = os.path.join(elsewhere, "loop1-link")
+        os.rename(p1, moved1)
+        os.symlink(moved1, p1)
+        r, fx = self._real_cleanup([(8, 1, 11)], LinuxLoopObserver(sysfs=root, query=q))
+        self.assertTrue(r["verified_absent"] and not os.path.exists(fx), r)
 
     def test_observer_empty_listing_is_credited_only_with_visible_driver_and_successful_enumeration(self):
         r, fx = self._real_cleanup([(8, 1, 11)], LinuxLoopObserver(sysfs=self._sys(attached=(), plain=(0,)), query=lambda n, k: 1 / 0))
