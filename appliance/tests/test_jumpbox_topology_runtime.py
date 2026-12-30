@@ -2062,15 +2062,44 @@ class NodePreflightError(AssertionError):
 NODE_PREFLIGHT_DESTS = (CTL_ROOT, "/var/lib/hoss")
 NODE_PREFLIGHT_TIMEOUT = 30
 NODE_PREFLIGHT_MAX_OUT = 4096
-# Read-only probe. `ls -d` lstat()s, so a dangling link counts as present; any error other than the exact ENOENT text is "error".
+# Read-only probe. Absence is never inferred from error text: each path is walked component by component from / and a component is
+# "absent" only when a SUCCESSFUL, complete `LC_ALL=C ls -1a` of its (existing, real, searchable) parent lists the dot entries but not
+# the component as an entire line. A listed leaf (even a dangling link) is present. Any existing symlink/non-directory ancestor,
+# unreadable/unsearchable parent, listing failure or inconsistent evidence is "error". Listing output is never echoed.
+# dest_state ROOT PATH: ROOT is "" in production (the real /); tests pass a temporary tree root.
+NODE_DEST_FN = r'''dest_state() {
+R=$1; D=$2; cur=/; rest=${D#/}
+nl='
+'
+while :; do
+comp=${rest%%/*}
+if [ "$comp" = "$rest" ]; then leaf=1; else leaf=0; rest=${rest#*/}; fi
+if [ "$cur" = / ]; then dir=$R/; p=$R/$comp; nxt=/$comp; else dir=$R$cur; p=$R$cur/$comp; nxt=$cur/$comp; fi
+[ -n "$comp" ] || { echo error; return; }
+[ -d "$dir" ] && { [ "$cur" = / ] || [ ! -L "$dir" ]; } && [ -r "$dir" ] && [ -x "$dir" ] || { echo error; return; }
+l=$(LC_ALL=C ls -1a -- "$dir" 2>/dev/null) || { echo error; return; }
+l=$nl$l$nl
+case $l in *"$nl.$nl"*) ;; *) echo error; return;; esac
+case $l in *"$nl..$nl"*) ;; *) echo error; return;; esac
+case $l in *"$nl$comp$nl"*) f=1;; *) f=0;; esac
+if [ "$f" = 0 ]; then
+if [ -e "$p" ] || [ -L "$p" ]; then echo error; return; fi
+echo absent; return
+fi
+{ [ -e "$p" ] || [ -L "$p" ]; } || { echo error; return; }
+if [ "$leaf" = 1 ]; then echo present; return; fi
+[ ! -L "$p" ] && [ -d "$p" ] || { echo error; return; }
+cur=$nxt
+done
+}
+'''
 NODE_PREFLIGHT_SCRIPT = (
     'command -v sh >/dev/null && echo "BIN sh ok" || echo "BIN sh missing"; '
     '[ -c /dev/loop-control ] && echo "LOOP control ok" || echo "LOOP control missing"; '
     'grep -qw loop /proc/devices && echo "LOOP driver ok" || echo "LOOP driver missing"; '
-    'for d in ' + " ".join(NODE_PREFLIGHT_DESTS) + '; do o=$(ls -d -- "$d" 2>&1); rc=$?; '
-    'if [ "$rc" -eq 0 ]; then echo "DEST $d present"; '
-    'elif [ "$o" = "ls: $d: No such file or directory" ]; then echo "DEST $d absent"; '
-    'else echo "DEST $d error"; fi; done')
+    + NODE_DEST_FN +
+    'for d in ' + " ".join(NODE_PREFLIGHT_DESTS) + '; do s=$(dest_state "" "$d") || s=error; '
+    'case $s in absent|present|error) ;; *) s=error;; esac; echo "DEST $d $s"; done')
 
 
 def node_preflight_argv(cid):
@@ -2755,11 +2784,117 @@ class NodePreflightWiring(unittest.TestCase):
         s = NODE_PREFLIGHT_SCRIPT
         for w in ("mkdir", "mount", "rm ", "touch", ">>", "chmod", "chown", "ln "):
             self.assertNotIn(w, s)
-        self.assertIn("ls -d --", s)                                           # lstat: a dangling link is present
-        self.assertIn("No such file or directory", s)
+        self.assertIn("LC_ALL=C ls -1a --", s)                                 # successful complete parent listing is the only absence evidence
+        self.assertNotIn("No such file or directory", s)                       # never parse error text
+        self.assertNotIn("2>&1", s)
         self.assertIn("error", s)                                              # any other query failure is a distinct, failing value
         for d in ("/opt/hoss-ctl", "/var/lib/hoss"):
             self.assertIn(d, s)
+
+    # --- Docker-free: the ACTUAL shell fragment against temporary trees --------------------------------------------------------------
+    def probe(self, root, dest, path=None):
+        import os
+        env = dict(os.environ)
+        if path:
+            env["PATH"] = path
+        r = subprocess.run(["sh", "-c", NODE_DEST_FN + 'dest_state "$1" "$2"', "x", root, dest], capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertIn(r.stdout, ("absent\n", "present\n", "error\n"))          # raw listing/paths never reach the output
+        return r.stdout.strip()
+
+    def tree(self):
+        import os
+        import shutil
+        import tempfile
+        t = tempfile.mkdtemp(prefix="hossjb-pf-")
+        self.addCleanup(shutil.rmtree, t, True)
+        return t
+
+    def test_dest_probe_missing_ancestor_leaf_and_present(self):
+        import os
+        t = self.tree()
+        self.assertEqual(self.probe(t, "/opt/hoss-ctl"), "absent")             # /opt itself missing
+        os.makedirs(t + "/opt")
+        self.assertEqual(self.probe(t, "/opt/hoss-ctl"), "absent")             # parent exists, leaf missing
+        os.makedirs(t + "/opt/hoss-ctl")
+        self.assertEqual(self.probe(t, "/opt/hoss-ctl"), "present")
+        os.makedirs(t + "/var/lib")
+        self.assertEqual(self.probe(t, "/var/lib/hoss"), "absent")
+        open(t + "/var/lib/hoss", "w").close()                                 # a regular-file leaf exists too
+        self.assertEqual(self.probe(t, "/var/lib/hoss"), "present")
+
+    def test_dest_probe_whole_line_literal_match(self):
+        import os
+        t = self.tree()
+        os.makedirs(t + "/opt/hoss-ctl-old")
+        os.makedirs(t + "/opt/x hoss-ctl")
+        os.makedirs(t + "/opt/hoss-c*")
+        self.assertEqual(self.probe(t, "/opt/hoss-ctl"), "absent")             # prefixes, suffixes and globs are not matches
+        os.makedirs(t + "/opt/hoss-ctl")
+        self.assertEqual(self.probe(t, "/opt/hoss-ctl"), "present")
+
+    def test_dest_probe_dangling_leaf_is_present(self):
+        import os
+        t = self.tree()
+        os.makedirs(t + "/opt")
+        os.symlink("/nonexistent-target", t + "/opt/hoss-ctl")
+        self.assertEqual(self.probe(t, "/opt/hoss-ctl"), "present")
+
+    def test_dest_probe_symlink_or_non_directory_ancestor_is_error(self):
+        import os
+        t = self.tree()
+        os.makedirs(t + "/real/hoss-ctl")
+        os.symlink("real", t + "/opt")                                         # existing symlink ancestor, even to a directory
+        self.assertEqual(self.probe(t, "/opt/hoss-ctl"), "error")
+        os.makedirs(t + "/var")
+        open(t + "/var/lib", "w").close()                                      # non-directory ancestor
+        self.assertEqual(self.probe(t, "/var/lib/hoss"), "error")
+        os.symlink("/nonexistent-target", t + "/var2")                         # dangling ancestor
+        self.assertEqual(self.probe(t, "/var2/lib"), "error")
+
+    def test_dest_probe_inaccessible_parent_is_error(self):
+        import os
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses directory permissions")
+        t = self.tree()
+        os.makedirs(t + "/opt/hoss-ctl")
+        for mode in (0o000, 0o600, 0o500 & ~0o100, 0o044):
+            os.chmod(t + "/opt", mode)
+            self.addCleanup(os.chmod, t + "/opt", 0o700)
+            self.assertEqual(self.probe(t, "/opt/hoss-ctl"), "error", oct(mode))
+        os.chmod(t + "/opt", 0o700)
+        self.assertEqual(self.probe(t, "/opt/hoss-ctl"), "present")
+
+    def test_dest_probe_failed_or_incomplete_listing_is_error_without_raw_output(self):
+        import os
+        t = self.tree()
+        os.makedirs(t + "/opt")
+        b = t + "-bin"
+        os.makedirs(b)
+        self.addCleanup(__import__("shutil").rmtree, b, True)
+        path = b + os.pathsep + os.environ["PATH"]
+        def shim(body):
+            open(b + "/ls", "w").write("#!/bin/sh\n" + body + "\n")
+            os.chmod(b + "/ls", 0o755)
+        shim('echo "SECRET-MARKER ."; echo SECRET-MARKER-2 >&2; exit 2')       # utility failure after partial output
+        self.assertEqual(self.probe(t, "/opt/hoss-ctl", path), "error")
+        shim('printf "hoss-ctl\\n"; exit 0')                                   # success but dot entries missing: inconsistent
+        self.assertEqual(self.probe(t, "/opt/hoss-ctl", path), "error")
+        shim('printf ".\\n..\\n"; exit 0')                                     # claims absent but the leaf really exists
+        os.makedirs(t + "/opt/hoss-ctl")
+        self.assertEqual(self.probe(t, "/opt/hoss-ctl", path), "error")
+        shim('printf ".\\n..\\nhoss-ctl\\n"; exit 0')                          # claims present but it does not exist
+        os.rmdir(t + "/opt/hoss-ctl")
+        self.assertEqual(self.probe(t, "/opt/hoss-ctl", path), "error")
+
+    def test_dest_probe_uses_no_pipeline_and_full_script_shape(self):
+        s = NODE_DEST_FN
+        self.assertNotIn("|", s.replace("||", ""))                             # no pipeline can mask a failing listing
+        self.assertIn("-r \"$dir\"", s)
+        self.assertIn("-x \"$dir\"", s)
+        self.assertEqual(NODE_PREFLIGHT_SCRIPT.count("dest_state \"\" "), 1)
+        self.assertEqual(NODE_PREFLIGHT_SCRIPT.count("DEST $d $s"), 1)
 
     def test_bootstrap_calls_preflight_once_after_k3s_run_and_before_any_slot(self):
         import ast
