@@ -202,7 +202,9 @@ OBSERVE_DEADLINE = 5.0
 BACKING_FS_TYPES = frozenset({"ext2", "ext3", "ext4", "xfs", "tmpfs"})   # st_dev == superblock dev; anything else is an uncertain domain
 MISSING_CODES = frozenset({
     "loop_driver_not_visible", "sysfs_unreadable", "too_many_devices", "device_node_invalid", "status_query_failed",
-    "status_domain_mismatch", "attached_set_changed", "device_reattached", "identity_unencodable", "unsupported_backing_fs"})
+    "status_domain_mismatch", "attached_set_changed", "device_reattached", "identity_unencodable", "unsupported_backing_fs",
+    "loop_inventory_empty", "loop_name_invalid", "entry_unreadable"})
+MAX_LOOP_NUMBER = (1 << 20) - 1                          # kernel minor space for loop devices
 
 
 def _new_decode_dev(dev):
@@ -265,6 +267,10 @@ def _query_status64(dev_root, name, number):
     return ident
 
 
+class _Coverage(Exception):
+    """Observation lacks positive coverage; .args[0] is a fixed code (never a path)."""
+
+
 class LinuxLoopObserver:
     """Bounded, read-only observer for cleanup_report. One call = one observation (no retries). Returns
     {"complete": bool, "entries": [(backing_major, backing_minor, backing_inode), ...]} and sets .last_missing to a fixed code when
@@ -273,8 +279,8 @@ class LinuxLoopObserver:
     and a second enumeration shows no attached device that was not successfully read (no omitted or newly attached rows).
     An empty result is therefore only ever credited when the driver and a successful enumeration are positively visible."""
 
-    def __init__(self, sysfs="/sys", dev_root="/dev", query=None, deadline=OBSERVE_DEADLINE, clock=time.monotonic):
-        self.sysfs, self.dev_root, self.deadline, self.clock = sysfs, dev_root, deadline, clock
+    def __init__(self, sysfs="/sys", dev_root="/dev", query=None, deadline=OBSERVE_DEADLINE, clock=time.monotonic, stat_fn=os.stat):
+        self.sysfs, self.dev_root, self.deadline, self.clock, self.stat_fn = sysfs, dev_root, deadline, clock, stat_fn
         self.query = query or (lambda name, number: _query_status64(self.dev_root, name, number))
         self.last_missing = None
 
@@ -283,12 +289,32 @@ class LinuxLoopObserver:
         return {"complete": False, "entries": []}
 
     def _attached(self):
-        """Sorted loop device names with an attached `loop/` sysfs dir; raises OSError if the listing cannot be read."""
+        """Sorted loop device names with an attached `loop/` sysfs dir. Every candidate is probed with an error-preserving stat: only a
+        definite ENOENT/ENOTDIR means 'not attached'; any other error makes coverage unknown. Raises OSError if the listing cannot be
+        read, _Coverage for an empty inventory, lookalike/out-of-domain names or unreadable entries."""
         blk = os.path.join(self.sysfs, "block")
-        names = [n for n in os.listdir(blk) if LOOP_NAME_RE.fullmatch(n)]
+        names = []
+        for n in os.listdir(blk):
+            if n.startswith("loop"):
+                if not LOOP_NAME_RE.fullmatch(n) or int(n[4:]) > MAX_LOOP_NUMBER:
+                    raise _Coverage("loop_name_invalid")
+                names.append(n)
+        if not names:
+            raise _Coverage("loop_inventory_empty")      # an empty inventory proves nothing about attachment
         if len(names) > MAX_LOOP_DEVICES:
             raise OverflowError("too_many_devices")
-        return sorted(n for n in names if os.path.isdir(os.path.join(blk, n, "loop")))
+        attached = []
+        for n in sorted(names):
+            try:
+                st = self.stat_fn(os.path.join(blk, n, "loop"))
+            except (FileNotFoundError, NotADirectoryError):
+                continue                                 # positively not attached
+            except OSError:
+                raise _Coverage("entry_unreadable")
+            if not stat.S_ISDIR(st.st_mode):
+                raise _Coverage("entry_unreadable")
+            attached.append(n)
+        return attached
 
     def __call__(self):
         self.last_missing = None
@@ -301,6 +327,8 @@ class LinuxLoopObserver:
             return self._incomplete("loop_driver_not_visible")
         try:
             first = self._attached()
+        except _Coverage as e:
+            return self._incomplete(e.args[0])
         except OverflowError:
             return self._incomplete("too_many_devices")
         except OSError:
@@ -326,6 +354,8 @@ class LinuxLoopObserver:
         tick()
         try:
             second = self._attached()
+        except _Coverage as e:
+            return self._incomplete(e.args[0])
         except OverflowError:
             return self._incomplete("too_many_devices")
         except OSError:
@@ -334,7 +364,7 @@ class LinuxLoopObserver:
             return self._incomplete("attached_set_changed")
         if not set(second) <= read:
             return self._incomplete("device_reattached")
-        return {"complete": True, "entries": sorted(set(entries))}
+        return {"complete": True, "entries": sorted(entries)}      # duplicates preserved: loop_release_check refuses ambiguity
 
 
 def cleanup_report(owned, reaper, fx, tracked_backing=None, observe_loops=None):
@@ -4220,9 +4250,52 @@ class TopologyFixtureWiring(unittest.TestCase):
         o = LinuxLoopObserver(sysfs=self._sys(attached=range(MAX_LOOP_DEVICES + 1)), query=lambda n, k: (8, 1, k))
         self.assertFalse(o()["complete"])
         self.assertEqual(o.last_missing, "too_many_devices")
-        # the same backing file attached twice is one identity (set semantics), still a match
+        # the same identity from two loops: duplicate evidence is preserved (never collapsed) and refused by loop_release_check
         root = self._sys(attached=(0, 1))
-        self.assertEqual(LinuxLoopObserver(sysfs=root, query=lambda n, k: (8, 1, 7))(), {"complete": True, "entries": [(8, 1, 7)]})
+        self.assertEqual(LinuxLoopObserver(sysfs=root, query=lambda n, k: (8, 1, 7))(), {"complete": True, "entries": [(8, 1, 7), (8, 1, 7)]})
+
+    def test_cleanup_retains_files_without_positive_coverage(self):
+        def denied(p):
+            if os.path.basename(os.path.dirname(p)) == "loop0":
+                raise PermissionError(errno.EACCES, "SECRET /sys")      # deterministic per-entry error, effective even as root
+            return os.stat(p)
+        calls = []
+        q = lambda n, k: calls.append(n) or (8, 1, 99)
+
+        def retained(root, code, miss, obs=None, tracked=((8, 1, 11),)):
+            r, fx = self._real_cleanup(list(tracked), obs or LinuxLoopObserver(sysfs=root, query=q))
+            self.assertIn(code, r["errors"], r)
+            if miss:
+                self.assertIn("loop_missing:" + miss, r["errors"])
+            self.assertFalse(r["verified_absent"] or r["private_dir_removed"] or r["loop_release_verified"])
+            self.assertTrue(os.path.isfile(os.path.join(fx, "home.img")))
+            return r
+        # (a) the tracked backing file is attached on loop0 but loop0's entry cannot be inspected: never released, never queried
+        root = self._sys(attached=(0,), plain=(1,))
+        r = retained(root, "loop_observation_incomplete", "entry_unreadable",
+                     LinuxLoopObserver(sysfs=root, query=lambda n, k: calls.append(n) or (8, 1, 11), stat_fn=denied))
+        self.assertEqual(calls, [])
+        self.assertNotIn("SECRET", repr(r))
+        # (b) empty inventory (no loop devices listed at all) and lookalike / out-of-domain loop names
+        retained(self._sys(), "loop_observation_incomplete", "loop_inventory_empty")
+        for bad in ("loop01", "loopX", "loop1048576", "loop0.bak"):
+            root = self._sys(plain=(0,))
+            os.makedirs(os.path.join(root, "block", bad))
+            retained(root, "loop_observation_incomplete", "loop_name_invalid")
+        # (c) duplicate unrelated identities are ambiguous, even though neither matches the tracked file
+        root = self._sys(attached=(0, 1))
+        retained(root, "loop_observation_duplicate", None)
+        # (d) a non-directory where `loop/` should be is not coverage
+        root = self._sys(plain=(0,))
+        open(os.path.join(root, "block", "loop0", "loop"), "w").close()
+        retained(root, "loop_observation_incomplete", "entry_unreadable")
+        # controls: a match is retained; positively covered unrelated identities release
+        root = self._sys(attached=(0, 1), plain=(2,))
+        ans = {"loop0": (8, 1, 11), "loop1": (8, 1, 12)}
+        retained(root, "loop_backing_still_attached", None, LinuxLoopObserver(sysfs=root, query=lambda n, k: ans[n]))
+        ans["loop0"] = (9, 1, 11)
+        r, fx = self._real_cleanup([(8, 1, 11)], LinuxLoopObserver(sysfs=root, query=lambda n, k: ans[n]))
+        self.assertTrue(r["verified_absent"] and r["loop_release_verified"] and not os.path.exists(fx), r)
 
     def test_observer_default_query_refuses_non_block_nodes_without_ioctl(self):
         import tempfile
