@@ -1201,8 +1201,8 @@ jobs:
     # The repository's pinned actionlint predates the ubuntu-24.04 label.
     # ubuntu-latest is supported by that linter; tool versions are logged below.
     runs-on: ubuntu-latest
-    # Run 51506337792 reached 25 minutes before the root and quota checks.
-    timeout-minutes: 35
+    # Run 52684901871 hit 35 minutes during root fixtures, before quota checks.
+    timeout-minutes: 50
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
