@@ -882,24 +882,34 @@ def count_probe_sleeps(text):
 
 def observe_probe_sleep(guard, secs=PROBE_OBSERVE_SECS, clock=time.monotonic, sleep=time.sleep):
     """Bounded independent positive observation (docker top of the guard's trusted id) that exactly ONE `sleep <PROBE_SLEEP>` is active.
-    Raises CancelProbeFailed on anything else: not seen in time, failed/garbled/raising query, or more than one (relaunch)."""
+    Raises CancelProbeFailed on anything else: not seen in time, failed/garbled/raising query, or more than one (relaunch).
+    The whole observation is bounded by ONE monotonic budget: the budget is checked before and after every query, each query timeout is
+    capped by the remaining budget, each pause is capped by the remaining budget, a failed/uncertain query is refused immediately (never
+    retried into a pass) and any result (even a positive one) obtained at or after expiry is refused as late."""
     end = clock() + secs
     while True:
+        remaining = end - clock()
+        if remaining <= 0:
+            raise CancelProbeFailed("sleep_not_observed")
         try:
-            r = guard.runner("docker", "top", guard.cid, "-eo", "pid,args", timeout=guard.query_secs)
+            r = guard.runner("docker", "top", guard.cid, "-eo", "pid,args", timeout=min(guard.query_secs, remaining))
         except (OSError, subprocess.SubprocessError):
             raise CancelProbeFailed("observation_unavailable")
-        if r is not None and r.returncode == 0:
-            n = count_probe_sleeps(r.stdout.decode(errors="replace"))
-            if n is None:
-                raise CancelProbeFailed("observation_garbled")
-            if n > 1:
-                raise CancelProbeFailed("unexpected_multiple_sleeps")
-            if n == 1:
-                return True
         if clock() >= end:
+            raise CancelProbeFailed("sleep_not_observed")      # late response: never counts, even if it shows the sleep
+        if r is None or r.returncode != 0:
+            raise CancelProbeFailed("observation_unavailable")
+        n = count_probe_sleeps(r.stdout.decode(errors="replace"))
+        if n is None:
+            raise CancelProbeFailed("observation_garbled")
+        if n > 1:
+            raise CancelProbeFailed("unexpected_multiple_sleeps")
+        if n == 1:
+            return True
+        pause = min(0.25, end - clock())
+        if pause <= 0:
             raise CancelProbeFailed("sleep_not_observed")
-        sleep(0.25)
+        sleep(pause)
 
 
 def probe_exec_cancellation(guard, runs, clock=time.monotonic, sleep=time.sleep):
@@ -4270,8 +4280,96 @@ class ExecCancellationProbeTests(unittest.TestCase):
         d.calls.clear()
         return g, d
 
-    def go(self, g, runs):
-        return probe_exec_cancellation(g, runs, clock=lambda: 0.0, sleep=lambda s: None)
+    class Clock:
+        """Deterministic monotonic clock: advances only via sleep()/advance(); finite call protection so a regression fails, never hangs."""
+        def __init__(self, limit=200):
+            self.t, self.calls, self.sleeps, self.limit = 0.0, 0, [], limit
+
+        def __call__(self):
+            self.calls += 1
+            if self.calls > self.limit:
+                raise AssertionError("clock called too often: unbounded observation loop")
+            return self.t
+
+        def sleep(self, s):
+            self.sleeps.append(s)
+            if len(self.sleeps) > self.limit:
+                raise AssertionError("too many pauses: unbounded observation loop")
+            self.t += s
+
+        def advance(self, s):
+            self.t += s
+
+    def go(self, g, runs, clk=None):
+        clk = clk or self.Clock()
+        return probe_exec_cancellation(g, runs, clock=clk, sleep=clk.sleep)
+
+    def test_failed_query_is_refused_immediately_and_cannot_be_followed_by_a_pass(self):
+        class Flaky(_TopDocker):
+            n = 0
+            def __call__(self, *a, timeout=60, **kw):
+                if len(a) > 1 and a[1] == "top":
+                    Flaky.n += 1
+                    if Flaky.n == 1:
+                        self.calls.append((a, timeout))
+                        return self.R(1, b"", b"x")
+                return super().__call__(*a, timeout=timeout, **kw)
+        d = Flaky({self.CID: {"label": self.RID, "running": True}}, top=self.SEEN)
+        g = ContainerCancelGuard(self.RID, runner=d)
+        g.register(self.CID)
+        d.calls.clear()
+        clk = self.Clock()
+        with self.assertRaises(CancelProbeFailed) as cm:
+            self.go(g, _FakeRuns("timeout"), clk)
+        self.assertEqual(str(cm.exception), "observation_unavailable")
+        self.assertEqual(Flaky.n, 1)                                  # no retry into a valid result
+        self.assertEqual(clk.sleeps, [])
+        self.assertTrue(g.blocked and g.teardown_allowed())
+
+    def test_absent_sleep_terminates_within_budget_and_fail_stops(self):
+        g, d = self.mk(top=self.NOTSEEN)
+        clk = self.Clock()
+        with self.assertRaises(CancelProbeFailed) as cm:
+            self.go(g, _FakeRuns("timeout"), clk)
+        self.assertEqual(str(cm.exception), "sleep_not_observed")
+        self.assertLessEqual(clk.t, PROBE_OBSERVE_SECS + 1e-9)
+        self.assertLessEqual(sum(clk.sleeps), PROBE_OBSERVE_SECS + 1e-9)
+        self.assertTrue(g.blocked and g.teardown_allowed())
+
+    def test_late_response_is_refused_even_when_it_shows_the_sleep(self):
+        clk = self.Clock()
+        for jump in (12.0, float(PROBE_OBSERVE_SECS)):                # far late, and EXACTLY at the boundary
+            clk = self.Clock()
+            g, d = self.mk(top=lambda: clk.advance(jump) or self.SEEN)
+            with self.assertRaises(CancelProbeFailed) as cm:
+                self.go(g, _FakeRuns("timeout"), clk)
+            self.assertEqual(str(cm.exception), "sleep_not_observed", jump)
+            self.assertTrue(g.blocked and g.teardown_allowed(), jump)
+            self.assertFalse(d.c[self.CID]["running"], jump)          # verified fail-stop
+            self.assertEqual(d.verbs().count("top"), 1)
+
+    def test_timely_positive_just_inside_the_budget_passes(self):
+        clk = self.Clock()
+        g, d = self.mk(top=lambda: clk.advance(PROBE_OBSERVE_SECS - 0.5) or self.SEEN)
+        self.assertEqual(self.go(g, _FakeRuns("timeout"), clk)["observed"], True)
+
+    def test_query_timeout_and_pause_are_capped_by_remaining_budget(self):
+        clk = self.Clock()
+        state = {"n": 0}
+        def top():
+            state["n"] += 1
+            if state["n"] == 1:
+                clk.advance(PROBE_OBSERVE_SECS - 0.1)
+            return self.NOTSEEN
+        g, d = self.mk(top=top)
+        with self.assertRaises(CancelProbeFailed):
+            self.go(g, _FakeRuns("timeout"), clk)
+        tops = [t for a, t in d.calls if len(a) > 1 and a[1] == "top"]
+        self.assertIn(len(tops), (2, 3))                               # float rounding may allow one more sliver query
+        self.assertLessEqual(tops[0], PROBE_OBSERVE_SECS + 1e-9)
+        self.assertTrue(all(t <= 0.1 + 1e-9 for t in tops[1:]))
+        self.assertTrue(all(s <= 0.1 + 1e-9 for s in clk.sleeps[-1:]))
+        self.assertLessEqual(clk.t, PROBE_OBSERVE_SECS + 1e-9)
 
     def test_positive_control_observed_timeout_stops_same_container_reaped_reuse_refused(self):
         g, d = self.mk()
