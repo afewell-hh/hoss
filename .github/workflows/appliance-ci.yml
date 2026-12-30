@@ -13,11 +13,11 @@ on:
   workflow_dispatch:
     inputs:
       topology_runtime:
-        description: Cancellation only (cancel), stage tools (toolset) or full Kubernetes diagnostic (true)
+        description: Verify cancellation (cancel), node preflight (node), tool staging (toolset) or full Kubernetes (true)
         required: false
         default: 'false'
         type: choice
-        options: ['false', 'true', toolset, cancel]
+        options: ['false', 'true', toolset, cancel, node]
       backend_runtime:
         description: Run bounded real backend SSH and k3s component diagnostic
         required: false
@@ -75,11 +75,13 @@ concurrency:
 
 jobs:
   jumpbox-cancellation:
-    name: Verify remote cancellation in one disposable container
+    name: Verify cancellation or node suitability in one disposable container
     needs: appliance-tests
-    if: github.event_name == 'workflow_dispatch' && inputs.topology_runtime == 'cancel'
+    if: github.event_name == 'workflow_dispatch' && (inputs.topology_runtime == 'cancel' || inputs.topology_runtime == 'node')
     runs-on: ubuntu-latest
     timeout-minutes: 13
+    env:
+      PROBE_MODE: ${{ inputs.topology_runtime }}
     defaults:
       run:
         working-directory: appliance/tests
@@ -96,13 +98,16 @@ jobs:
           import test_jumpbox_topology_runtime as fx
           if fx.source_identity() != (os.environ["GITHUB_SHA"], "matched"):
               raise SystemExit("source mismatch")
-          print(os.environ["GITHUB_SHA"], fx.BASE, flush=True)
-          fx.sh("docker", "pull", "-q", fx.BASE, check=True, timeout=300)
+          image = fx.K3S_IMAGE if os.environ["PROBE_MODE"] == "node" else fx.BASE
+          if "@sha256:" not in image:
+              raise SystemExit("unpinned probe image")
+          print(os.environ["GITHUB_SHA"], image, flush=True)
+          fx.sh("docker", "pull", "-q", image, check=True, timeout=300)
           run = fx.resolve_run_id({})
           fx.preflight_label_clear(fx.Reaper(run))
           with open(os.environ["GITHUB_ENV"], "a") as out:
               print("HOSS_TOPO_RUN_ID=" + run, file=out)
-      - name: Observe remote sleep and require verified stop after client timeout
+      - name: Run the selected bounded probe and verify stop
         timeout-minutes: 3
         run: |
           import os, sys
@@ -112,9 +117,12 @@ jobs:
           guard = fx.ContainerCancelGuard(run, query_secs=5)
           runs = fx.OwnedRuns()
           label = f"{fx.LABEL_KEY}={run}"
+          node = os.environ["PROBE_MODE"] == "node"
+          # Only the device type is inspected. Deny read/write access and drop CAP_MKNOD.
+          args = ["--device=/dev/loop-control:/dev/loop-control:m", "--entrypoint=sh", fx.K3S_IMAGE, "-c", "exec sleep 180"] if node else [fx.BASE, "sleep", "180"]
           cid = fx.sh("docker", "create", "--pull=never", "--label", label, "--network=none",
                       "--read-only", "--user=65534:65534", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                      "--pids-limit=8", "--memory=32m", "--restart=no", fx.BASE, "sleep", "180",
+                      "--pids-limit=8", "--memory=32m", "--restart=no", *args,
                       check=True, timeout=20).stdout.decode("ascii").strip()
           guard.register(cid)
           with open(os.environ["GITHUB_ENV"], "a") as out:
@@ -122,10 +130,14 @@ jobs:
           print(run, cid, flush=True)
           try:
               fx.sh("docker", "start", cid, check=True, timeout=20)
-              result = fx.probe_exec_cancellation(guard, runs)
-              if guard.errors or result != dict(observed=True, stopped=True, client_reaped=True, reuse_refused=True):
-                  raise SystemExit("incomplete cancellation")
-              print(result, flush=True)
+              if node:
+                  fx.node_suitability_preflight(cid, run)
+                  print("Verified owned node, shell, loop control node and driver, both destinations absent", flush=True)
+              else:
+                  result = fx.probe_exec_cancellation(guard, runs)
+                  if guard.errors or result != dict(observed=True, stopped=True, client_reaped=True, reuse_refused=True):
+                      raise SystemExit("incomplete cancellation")
+                  print(result, flush=True)
           finally:
               try:
                   if not runs.close():
@@ -156,7 +168,11 @@ jobs:
           state = fx.sh("docker", "inspect", "--format", fmt, ids[0], check=True, timeout=10).stdout.strip()
           if not guard.fail_stop() or not guard.teardown_allowed():
               raise SystemExit("unverified stop")
-          fx.sh("docker", "rm", ids[0], check=True, timeout=15)
+          fmt = '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}'
+          volumes = fx.sh("docker", "inspect", "--format", fmt, ids[0], check=True, timeout=10).stdout.split()
+          fx.sh("docker", "rm", "--volumes", ids[0], check=True, timeout=15)
+          if volumes and set(volumes).intersection(fx.sh("docker", "volume", "ls", "-q", check=True, timeout=10).stdout.split()):
+              raise SystemExit("anonymous probe volume remains")
           if owned():
               raise SystemExit("container remains")
           print(run, ids[0], "removed, label empty")
