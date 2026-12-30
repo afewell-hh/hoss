@@ -490,9 +490,99 @@ def parse_home_diag(text):
     return d
 
 
-def diagnose_home(lab, vm, tag):
+# ---- boot3-only read-only diagnosis of the ONE fixed synthetic A2 slot (mount_slot of the installed hoss-jumpbox-home.sh).
+# Same rules as the shared diagnosis: whole-line journal counts of the exact emitted messages, every measurement validated separately,
+# only finite codes leave the guest (never journal text, names, paths or raw numbers), anything missing/invalid/ambiguous is 'unknown'.
+SLOT_REASON_FMT = (   # (finite code, exact message emitted by mount_slot via fail(); {id} is the fixed synthetic slot id)
+    ("slot_backing_missing", "slot backing file missing: {id}"),
+    ("slot_size_record_missing", "slot size record missing: {id}"),
+    ("slot_size_record_corrupt", "slot size record corrupt: {id}"),
+    ("slot_size_changed", "slot backing file size changed: {id}"),
+    ("slot_not_fully_allocated", "slot backing file is not fully allocated: {id}"),
+    ("slot_mount_failed", "cannot mount slot {id}"),
+    ("slot_not_mounted", "slot {id} is not mounted"),
+    ("slot_shares_parent", "slot {id} shares the parent filesystem"))
+SLOT_MOUNT_REASONS = {"slot_mount_failed", "slot_not_mounted", "slot_shares_parent"}
+
+
+def slot_diag_cmd(base=None, sid=None, want=None):
+    """Read-only guest probe for the fixed A2 slot. Allocation, file size and the size record are each measured independently against
+    the expected size; parent and slot mount status via mountpoint (rc 0 yes, rc 32 no, anything else unknown). No stderr, no mutation."""
+    base = HOME_BASE if base is None else base
+    sid = A2_ID if sid is None else sid
+    want = A2_BYTES if want is None else want
+    msgs = " ".join(shlex.quote(m.format(id=sid)) for _, m in SLOT_REASON_FMT)
+    num = ('case "$%s" in [1-9]*) case "$%s" in *[!0-9]*) %s="";; esac; [ "${#%s}" -le %d ] || %s="";; *) %s="";; esac; ')
+
+    def v(name, limit):
+        return num % (name, name, name, name, limit, name, name)
+    return (f"( export LC_ALL=C; B={shlex.quote(base)}; I=$B/slots/{shlex.quote(sid)}.img; R=$B/slots/{shlex.quote(sid)}.size; "
+            f"M=$B/mnt; P=$M/{shlex.quote(sid)}; W={int(want)}; "
+            "mp() { if [ -d \"$1\" ] && [ ! -L \"$1\" ] && command -v mountpoint >/dev/null 2>&1; then mountpoint -q \"$1\" >/dev/null 2>&1; "
+            "case $? in 0) echo yes;; 32) echo no;; *) echo unknown;; esac; "
+            "elif [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; then echo no; else echo unknown; fi; }; "
+            f"j=$(journalctl -b -u {HOME_UNIT} -o cat --no-pager -n 300 2>/dev/null) && jr=ok || jr=unavailable; "
+            'c=""; for m in ' + msgs + '; do n=$(printf "%s\\n" "$j" | grep -cxF -- "hoss-jumpbox-home: $m" || true); '
+            'case "$n" in ""|*[!0-9]*) n=x;; esac; c="$c,$n"; done; c=${c#,}; '
+            'img=missing; fs=unknown; alloc=unknown; dfc=unknown; rec=missing; rx=unknown; '
+            'if [ -f "$I" ] && [ ! -L "$I" ]; then img=present; '
+            'sz=$(stat -c %s "$I" 2>/dev/null) || sz=""; ' + v("sz", 15) +
+            'if [ -n "$sz" ]; then if [ "$sz" = "$W" ]; then fs=match; else fs=mismatch; fi; fi; '
+            'bl=$(stat -c "%b %B" "$I" 2>/dev/null) || bl=""; nb=${bl%% *}; bs=${bl#* }; '
+            'case "$bl" in ""|*" "*" "*|*" ") nb=""; bs="";; *" "*) ;; *) nb=""; bs="";; esac; '
+            'case "$nb" in 0|[1-9]*) case "$nb" in *[!0-9]*) nb="";; esac; [ "${#nb}" -le 15 ] || nb="";; *) nb="";; esac; ' + v("bs", 9) +
+            'if [ -n "$nb" ] && [ -n "$bs" ]; then dv=$(( W - nb * bs )); '
+            'if [ "$dv" -le 0 ]; then alloc=full; dfc=zero; elif [ "$dv" -le 262144 ]; then alloc=sparse; dfc=le256k; '
+            'else alloc=sparse; dfc=gt256k; fi; fi; '
+            'elif [ -e "$I" ] || [ -L "$I" ]; then img=unknown; fi; '
+            'if [ -f "$R" ] && [ ! -L "$R" ]; then if rv=$(head -c 24 "$R" 2>/dev/null); then '
+            'case "$rv" in [1-9]*) case "$rv" in *[!0-9]*) rec=malformed;; *) if [ "${#rv}" -le 15 ]; then rec=numeric; '
+            'if [ "$rv" = "$W" ]; then rx=match; else rx=mismatch; fi; else rec=malformed; fi;; esac;; *) rec=malformed;; esac; '
+            'else rec=unknown; fi; elif [ -e "$R" ] || [ -L "$R" ]; then rec=unknown; fi; '
+            'pm=$(mp "$M"); sm=$(mp "$P"); '
+            'echo "SLOT jr=$jr c=$c img=$img rec=$rec recx=$rx fsz=$fs alloc=$alloc deficit=$dfc pm=$pm sm=$sm" )')
+
+
+SLOT_RX = re.compile(r"SLOT jr=(ok|unavailable) c=((?:[0-9]{1,6}|x)(?:,(?:[0-9]{1,6}|x))*) img=(present|missing|unknown) "
+                     r"rec=(numeric|missing|malformed|unknown) recx=(match|mismatch|unknown) fsz=(match|mismatch|unknown) "
+                     r"alloc=(full|sparse|unknown) deficit=(zero|le256k|gt256k|unknown) pm=(yes|no|unknown) sm=(yes|no|unknown)")
+
+
+def parse_slot_diag(text):
+    """Finite, validated slot summary; unparseable/hostile/ambiguous/conflicting input stays 'unknown'. Never echoes input text."""
+    d = {"slot_reason": "unknown", "slot_image": "unknown", "slot_record": "unknown", "slot_record_vs_expected": "unknown",
+         "slot_size_vs_expected": "unknown", "slot_alloc": "unknown", "slot_deficit": "unknown", "slot_parent_mounted": "unknown",
+         "slot_mounted": "unknown", "slot_sparse_explanation": "unknown"}
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    ms = [m for m in (SLOT_RX.fullmatch(l) for l in lines) if m]
+    if len(ms) != 1:
+        return d
+    jr, counts, img, rec, rx, fs, alloc, deficit, pm, sm = ms[0].groups()
+    if img != "present":
+        fs = alloc = deficit = "unknown"
+    if rec != "numeric":
+        rx = "unknown"
+    # allocation and its deficit come from one measurement: they must agree (full <-> zero, sparse <-> a positive bucket), else both unknown
+    if alloc == "unknown" or deficit == "unknown" or (alloc == "full") != (deficit == "zero"):
+        alloc = deficit = "unknown"
+    d.update(slot_image=img, slot_record=rec, slot_record_vs_expected=rx, slot_size_vs_expected=fs, slot_alloc=alloc,
+             slot_deficit=deficit, slot_parent_mounted=pm, slot_mounted=sm)
+    cs = counts.split(",")
+    if jr == "ok" and len(cs) == len(SLOT_REASON_FMT) and "x" not in cs:
+        hit = {c for (c, _), n in zip(SLOT_REASON_FMT, cs) if int(n) > 0}
+        d["slot_reason"] = next(iter(hit)) if len(hit) == 1 else ("ambiguous" if hit else "unknown")
+    r = d["slot_reason"]
+    if r == "slot_not_fully_allocated" and fs == "match" and alloc == "sparse":
+        d["slot_sparse_explanation"] = "supported"
+    elif r in SLOT_MOUNT_REASONS and fs == "match" and alloc == "full":
+        d["slot_sparse_explanation"] = "disproved"
+    return d
+
+
+def diagnose_home(lab, vm, tag, slot=False):
     """Read-only. Not failed (active/activating/unknown/unavailable query) -> no-op. ActiveState=failed confirmed -> bounded diagnosis,
-    evidence, and the run FAILS whether or not the diagnosis succeeded. No retry/repair/reallocation."""
+    evidence, and the run FAILS whether or not the diagnosis succeeded. No retry/repair/reallocation. slot=True (boot3 only) additionally
+    measures the fixed synthetic A2 slot before the failing step; its failure or ambiguity never masks the original failure."""
     try:
         rc, out = vm.run(SHOW_CMD, 30)
     except O.InstrumentationError:
@@ -511,6 +601,12 @@ def diagnose_home(lab, vm, tag):
         info.update(parse_home_diag(dout) if drc == 0 else parse_home_diag(""))
     except O.InstrumentationError:
         info.update(parse_home_diag(""))
+    if slot:
+        try:
+            src, sout = vm.run(slot_diag_cmd(), 60)
+            info.update(parse_slot_diag(sout if src == 0 else ""))
+        except O.InstrumentationError:
+            info.update(parse_slot_diag(""))
     lab.ev.setdefault("home_failure_diagnosis", {})[tag] = info
     lab.step(f"{tag}: {HOME_UNIT} did not fail (diagnosis recorded in evidence)", False, **info)
     return info
@@ -1387,7 +1483,7 @@ def execute(lab, a):
     tag = "boot3"
     lab.step(f"{tag}: disk-only UEFI boot, root console login", True, seconds_to_login=round(t_login, 1))
     O.check_state_mount(lab, vm, tag)
-    diagnose_home(lab, vm, tag)
+    diagnose_home(lab, vm, tag, slot=True)
     verify_persisted_home(lab, vm, tag, persisted, "before any other check")
     O.verify_node(lab, vm, tag)
     jumpbox_archive_imported(lab, vm, tag, a.sha256)

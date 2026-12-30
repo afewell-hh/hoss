@@ -2412,6 +2412,215 @@ class HomeFailureDiagnosis(unittest.TestCase):
             if not m.startswith("required tool missing"):
                 self.assertIn(f'fail "{m}"', inst, code)
 
+    # ---- boot3 slot diagnosis (fixture level: doubles + the REAL generated command in local bash) ----
+    SID = RUN.A2_ID
+    WANT = RUN.A2_BYTES
+
+    @classmethod
+    def sline(cls, hit=(), jr="ok", img="present", rec="numeric", recx="match", fsz="match", alloc="full", deficit=None, pm="yes", sm="yes"):
+        c = ",".join("1" if code in hit else "0" for code, _ in RUN.SLOT_REASON_FMT)
+        deficit = deficit or {"full": "zero", "sparse": "le256k"}.get(alloc, "unknown")
+        return (f"SLOT jr={jr} c={c} img={img} rec={rec} recx={recx} fsz={fsz} alloc={alloc} deficit={deficit} pm={pm} sm={sm}")
+
+    class VM3(VM):
+        def __init__(self, show, shared=(0, ""), slot=(0, ""), slot_exc=None):
+            super().__init__(show, shared)
+            self.slot, self.slot_exc = slot, slot_exc
+
+        def run(self, cmd, timeout=60):
+            if cmd.startswith("( export LC_ALL=C; B=") and "/slots/" in cmd:
+                self.cmds.append(cmd)
+                if self.slot_exc:
+                    raise self.slot_exc
+                return self.slot
+            return super().run(cmd, timeout)
+
+    def run_slot(self, vm):
+        lab = self.Lab()
+        with self.assertRaises(AssertionError):
+            RUN.diagnose_home(lab, vm, "boot3", slot=True)
+        self.assertFalse(lab.steps[-1][1])
+        return lab.ev["home_failure_diagnosis"]["boot3"], lab
+
+    def test_each_slot_reason_is_distinguished_and_original_failure_stands(self):
+        for code, _ in RUN.SLOT_REASON_FMT:
+            with self.subTest(code):
+                d, lab = self.run_slot(self.VM3(self.FAILED, slot=(0, self.sline({code}) + "\n")))
+                self.assertEqual(d["slot_reason"], code)
+                self.assertEqual((d["service_result"], d["exit_status"]), ("exit-code", 1))   # existing shared diagnosis preserved
+                self.assertEqual(lab.steps[-1][2]["slot_reason"], code)
+
+    def test_slot_probe_runs_only_when_requested_and_only_after_failure(self):
+        vm = self.VM3(self.FAILED, slot=(0, self.sline()))
+        lab = self.Lab()
+        with self.assertRaises(AssertionError):
+            RUN.diagnose_home(lab, vm, "boot2")
+        self.assertFalse([c for c in vm.cmds if "/slots/" in c])
+        self.assertNotIn("slot_reason", lab.ev["home_failure_diagnosis"]["boot2"])
+        for show in ((0, "ActiveState=active\nResult=success\n"), (1, ""), RUN.O.InstrumentationError("x")):
+            vm, lab = self.VM3(show), self.Lab()
+            self.assertIsNone(RUN.diagnose_home(lab, vm, "boot3", slot=True))
+            self.assertEqual((len(vm.cmds), lab.steps, lab.ev), (1, [], {}))
+
+    def test_slot_sparse_and_mount_explanations(self):
+        d, _ = self.run_slot(self.VM3(self.FAILED, slot=(0, self.sline({"slot_not_fully_allocated"}, alloc="sparse"))))
+        self.assertEqual((d["slot_alloc"], d["slot_deficit"], d["slot_sparse_explanation"]), ("sparse", "le256k", "supported"))
+        d, _ = self.run_slot(self.VM3(self.FAILED, slot=(0, self.sline({"slot_mount_failed"}, alloc="full", sm="no"))))
+        self.assertEqual((d["slot_sparse_explanation"], d["slot_mounted"], d["slot_parent_mounted"]), ("disproved", "no", "yes"))
+        d, _ = self.run_slot(self.VM3(self.FAILED, slot=(0, self.sline({"slot_size_changed"}, alloc="sparse", fsz="mismatch"))))
+        self.assertEqual(d["slot_sparse_explanation"], "unknown")
+
+    def test_slot_missing_conflicting_malformed_timeout_ambiguous_stay_unknown_and_never_mask(self):
+        hostile = "SLOT jr=ok c=1 img=present; rm -rf /\n\x1b]0;x\x07 /etc/shadow secret"
+        cases = {"garbage": "random text", "empty": "", "hostile": hostile, "two": self.sline() + "\n" + self.sline(),
+                 "bad-count": self.sline().replace("c=0", "c=x", 1), "journal-unavailable": self.sline({"slot_not_mounted"}, jr="unavailable"),
+                 "none-hit": self.sline(), "two-hit": self.sline({"slot_mount_failed", "slot_not_mounted"})}
+        for label, out in cases.items():
+            with self.subTest(label):
+                d, lab = self.run_slot(self.VM3(self.FAILED, slot=(0, out)))
+                self.assertIn(d["slot_reason"], ("unknown", "ambiguous"))
+                self.assertEqual(d["slot_sparse_explanation"], "unknown")
+                self.assertNotIn("secret", json.dumps(d))
+                self.assertEqual(d["exit_status"], 1)
+        for vm in (self.VM3(self.FAILED, slot=(1, self.sline({"slot_not_mounted"}))),
+                   self.VM3(self.FAILED, slot_exc=RUN.O.InstrumentationError("timeout"))):
+            d, lab = self.run_slot(vm)
+            self.assertEqual((d["slot_reason"], d["slot_mounted"], d["slot_alloc"]), ("unknown", "unknown", "unknown"))
+            self.assertFalse(lab.steps[-1][1])
+        # shared diagnosis failure does not suppress the slot diagnosis
+        d, _ = self.run_slot(self.VM3(self.FAILED, shared=(1, ""), slot=(0, self.sline({"slot_not_mounted"}, sm="no"))))
+        self.assertEqual((d["reason"], d["slot_reason"]), ("unknown", "slot_not_mounted"))
+
+    def test_slot_parser_cross_checks(self):
+        P = RUN.parse_slot_diag
+        self.assertEqual(P(self.sline(alloc="full", deficit="gt256k"))["slot_alloc"], "unknown")        # conflicting pair
+        self.assertEqual(P(self.sline(alloc="sparse", deficit="zero"))["slot_deficit"], "unknown")
+        d = P(self.sline(img="missing", fsz="match", alloc="full"))                                      # size/alloc without an image
+        self.assertEqual((d["slot_size_vs_expected"], d["slot_alloc"]), ("unknown", "unknown"))
+        self.assertEqual(P(self.sline(rec="missing", recx="match"))["slot_record_vs_expected"], "unknown")
+        for bad in (" extra", ";id", "\0"):
+            self.assertEqual(P(self.sline() + bad)["slot_reason"], "unknown")
+        self.assertEqual(set(RUN.parse_slot_diag("")), set(P(self.sline())))
+
+    @staticmethod
+    def _slot_bash(sid, want, *, img=True, size_file=None, record=None, stat_s="1", stat_b="1 1", fail="", journal="",
+                   mnt=True, slot_dir=True, mp=("0", "0"), tools=("journalctl", "stat", "mountpoint")):
+        with tempfile.TemporaryDirectory() as t:
+            base, b = os.path.join(t, "home"), os.path.join(t, "bin")
+            os.makedirs(os.path.join(base, "slots"))
+            os.makedirs(b)
+            if mnt:
+                os.makedirs(os.path.join(base, "mnt"))
+                if slot_dir:
+                    os.makedirs(os.path.join(base, "mnt", sid))
+            if img:
+                open(os.path.join(base, "slots", sid + ".img"), "wb").write(b"x")
+            if record is not None:
+                open(os.path.join(base, "slots", sid + ".size"), "w").write(record)
+            open(os.path.join(t, "journal"), "w").write(journal)
+            bodies = {"journalctl": f'#!/bin/bash\ncat "{t}/journal"\n',
+                      "stat": ('#!/bin/bash\ncase "$2" in\n'
+                               '  "%s") case "$SF" in *s*) exit 1;; esac; printf "%s\\n" "$SS";;\n'
+                               '  "%b %B") case "$SF" in *b*) exit 1;; esac; printf "%s\\n" "$SB";;\n'
+                               '  *) exec /usr/bin/stat "$@";;\nesac\n'),
+                      "mountpoint": '#!/bin/bash\nif [ "${@: -1}" = "$MPP" ]; then exit "$MP1"; else exit "$MP2"; fi\n'}
+            for n in tools:
+                open(os.path.join(b, n), "w").write(bodies[n])
+                os.chmod(os.path.join(b, n), 0o755)
+            for n in ("grep", "head"):   # PATH is ONLY this dir, so an omitted tool is truly absent (no real fallback)
+                os.symlink(shutil.which(n), os.path.join(b, n))
+            e = dict(os.environ, PATH=b, SS=stat_s, SB=stat_b, SF=fail, MPP=os.path.join(base, "mnt"),
+                     MP1=mp[0], MP2=mp[1])
+            cmd = RUN.slot_diag_cmd(base, sid, want)
+            r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=60, env=e)
+        return r
+
+    def slot_bash(self, **kw):
+        r = self._slot_bash(self.SID, self.WANT, **kw)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertEqual(len(r.stdout.strip().splitlines()), 1, r.stdout)
+        m = RUN.SLOT_RX.fullmatch(r.stdout.strip())
+        self.assertIsNotNone(m, r.stdout)
+        return RUN.parse_slot_diag(r.stdout) | dict(zip(("jr", "c", "img", "rec", "recx", "fsz", "alloc", "deficit", "pm", "sm"), m.groups()))
+
+    def test_bash_slot_full_and_sparse_independent_of_record(self):
+        W = self.WANT
+        d = self.slot_bash(record=str(W), stat_s=str(W), stat_b=f"{W // 512} 512")
+        self.assertEqual((d["img"], d["rec"], d["recx"], d["fsz"], d["alloc"], d["deficit"]), ("present", "numeric", "match", "match", "full", "zero"))
+        d = self.slot_bash(record=str(W), stat_s=str(W), stat_b=f"{(W - 4096) // 512} 512")
+        self.assertEqual((d["alloc"], d["deficit"]), ("sparse", "le256k"))
+        d = self.slot_bash(record=str(W), stat_s=str(W), stat_b="8 512")
+        self.assertEqual((d["alloc"], d["deficit"]), ("sparse", "gt256k"))
+        # allocation is measured even when the record is absent/wrong and the size differs (independent measurements)
+        d = self.slot_bash(record=None, stat_s="4096", stat_b="8 512")
+        self.assertEqual((d["rec"], d["recx"], d["fsz"], d["alloc"], d["deficit"]), ("missing", "unknown", "mismatch", "sparse", "gt256k"))
+        d = self.slot_bash(record="999", stat_s=str(W), stat_b=f"{W // 512} 512")
+        self.assertEqual((d["rec"], d["recx"], d["fsz"], d["alloc"]), ("numeric", "mismatch", "match", "full"))
+
+    def test_bash_slot_image_record_types_and_malformed_inputs(self):
+        d = self.slot_bash(img=False, record=str(self.WANT))
+        self.assertEqual((d["img"], d["fsz"], d["alloc"], d["deficit"], d["recx"]), ("missing", "unknown", "unknown", "unknown", "match"))
+        for rec in ("abc", "40x6", "04096", "-4096", "0", "", "1 2", "9" * 30, "4096\n4096\n", "4096;id"):
+            with self.subTest(record=rec):
+                d = self.slot_bash(record=rec)
+                self.assertEqual((d["rec"], d["recx"]), ("malformed", "unknown"))
+        d = self.slot_bash(record=str(self.WANT), fail="s")
+        self.assertEqual(d["fsz"], "unknown")
+        d = self.slot_bash(record=str(self.WANT), fail="b")
+        self.assertEqual((d["alloc"], d["deficit"]), ("unknown", "unknown"))
+        for b in ("garbage", "", "8", "8 512 1", "x 512", "8 0", "08 512", "-8 512", "8  512", "9" * 20 + " 512", "8 99999999999"):
+            with self.subTest(stat_b=b):
+                self.assertEqual(self.slot_bash(record=str(self.WANT), stat_b=b)["alloc"], "unknown")
+
+    def test_bash_slot_mount_status_and_missing_tools(self):
+        d = self.slot_bash(mp=("0", "0"))
+        self.assertEqual((d["pm"], d["sm"]), ("yes", "yes"))
+        d = self.slot_bash(mp=("0", "32"))
+        self.assertEqual((d["pm"], d["sm"]), ("yes", "no"))
+        d = self.slot_bash(mp=("1", "1"))                                     # mountpoint error is not "not mounted"
+        self.assertEqual((d["pm"], d["sm"]), ("unknown", "unknown"))
+        d = self.slot_bash(slot_dir=False)
+        self.assertEqual(d["sm"], "no")
+        d = self.slot_bash(mnt=False)
+        self.assertEqual((d["pm"], d["sm"]), ("no", "no"))
+        d = self.slot_bash(tools=("journalctl", "stat"))                      # mountpoint tool missing -> unknown (never "no")
+        self.assertEqual((d["pm"], d["sm"]), ("unknown", "unknown"))
+        d = self.slot_bash(tools=("stat", "mountpoint"))                      # journalctl missing -> reason unknown, measurements still taken
+        self.assertEqual((d["jr"], d["slot_reason"]), ("unavailable", "unknown"))
+
+    def test_bash_slot_journal_counts_feed_exact_reason_without_raw_text(self):
+        for code, m in RUN.SLOT_REASON_FMT:
+            with self.subTest(code):
+                d = self.slot_bash(journal=f"hoss-jumpbox-home: {m.format(id=self.SID)}\nsecret-token-xyz\n")
+                self.assertEqual(d["slot_reason"], code)
+                self.assertNotIn("secret", json.dumps(d))
+        # a different slot id, a prefix/suffix variant or the shared message never count
+        for line in ("hoss-jumpbox-home: slot backing file missing: other.20002", "x hoss-jumpbox-home: slot backing file missing: " + self.SID,
+                     "hoss-jumpbox-home: slot backing file missing: " + self.SID + " x", "hoss-jumpbox-home: home backing file missing"):
+            self.assertEqual(self.slot_bash(journal=line + "\n")["slot_reason"], "unknown", line)
+
+    def test_slot_guest_command_is_read_only_finite_and_secret_free(self):
+        c = RUN.slot_diag_cmd()
+        for bad in ("rm ", "mv ", "chmod", "chown", "fallocate", "mkfs", " mount ", "systemctl", "tee ", ">>", "umount", "losetup", "mkdir", "sync"):
+            self.assertNotIn(bad, c)
+        self.assertEqual(c.count('echo "SLOT'), 1)
+        self.assertIn("-o cat", c)
+        self.assertIn("2>/dev/null", c)
+        self.assertNotIn("journalctl -b -u " + RUN.HOME_UNIT + " -o cat --no-pager -n 300 |", c)
+        self.assertIn(RUN.A2_ID, c)                                           # fixed synthetic slot only
+        self.assertEqual(c.count("mountpoint -q"), 1)
+        inst = open(os.path.join(ROOT, "installer", "hoss-install.sh")).read()
+        for code, m in RUN.SLOT_REASON_FMT:
+            self.assertIn(f'fail "{m.format(id="$id")}"', inst, code)
+
+    def test_slot_diagnosis_wired_for_boot3_only(self):
+        self.assertEqual(RUN_TEXT.count("diagnose_home(lab, vm, tag, slot=True)"), 1)
+        self.assertEqual(RUN_TEXT.count("diagnose_home(lab, vm, tag)"), 1)
+        i = RUN_TEXT.index("rehearsal-boot3")
+        self.assertLess(i, RUN_TEXT.index("diagnose_home(lab, vm, tag, slot=True)"))
+        self.assertLess(RUN_TEXT.index("diagnose_home(lab, vm, tag, slot=True)"), RUN_TEXT.index("verify_persisted_home(lab, vm, tag, persisted, \"before"))
+
     def test_wired_between_state_mount_and_verify_node(self):
         i = RUN_TEXT.index("O.check_state_mount(lab, vm, tag)")
         j = RUN_TEXT.index("diagnose_home(lab, vm, tag)", i)
