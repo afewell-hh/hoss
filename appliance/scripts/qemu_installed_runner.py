@@ -21,7 +21,8 @@ live boot argv/teardown, qemu_offline_boot_test = Lab/guarded cleanup/serial/boo
      both boots: distinct boot ids, same instance, same state binding (PARTUUID/label/disk serial), persistent marker,
      home on its own loop filesystem, actual audit path/policy, hoss-state -> home -> k3s dependencies, NO operator activation.
 Bounded by --max-seconds (SIGALRM watchdog + per-phase deadlines), no retry. Every guest, helper process and scratch file is torn down and
-verified on success, failure and interruption. Not a product, activation, SSH, operator-slot, topology or two-instance acceptance.
+verified on success, failure and interruption. Boot2 only additionally proves ONE synthetic A2 home slot (guest-only, disposable, no purge, no persistence claim).
+Not a product, activation, SSH, operator, topology or two-instance acceptance.
 Exit: 0 pass, 1 failed, 2 refused (nothing created). Python 3 standard library plus the repo's own modules.
 """
 import argparse
@@ -1009,6 +1010,113 @@ def check_manager_adapter_rehearsal(lab, vm, tag):
              "scratch removed, default state still holds exactly the verified seed-only tree (before and after)", True)
 
 
+# --- guest-only A2 home-preparation proof (#83 §3.1; boot2 only, once, after BOTH no-slot baselines, adapter, seed and persistence checks) ---
+# ONE synthetic identity (fixed non-reserved name, uid from a fresh scratch ledger) is driven through the REAL installed hoss-topology under
+# topo_locked in a fresh private /run scratch ledger: real ledger init, a valid synthetic production A0 intent, the real A1 counter advance,
+# then topo_home_prepare exactly once (the real fixed home script creates the dedicated slot). No operator, no production add, no seed
+# consumption, no purge (the disposable disk/guest is destroyed and verified gone by the runner). NOT a persistence-across-reboot proof.
+A2_NAME, A2_UID = "a2probe", 20001
+A2_ID = f"{A2_NAME}.{A2_UID}"
+A2_MIB, A2_BYTES = 128, 128 * 1048576
+A2_INODES, A2_INODES_MAX = 4096, 4352     # mke2fs -N 4096; one group's worth (256) of rounding slack is tolerated, nothing more
+A2_RUN = 240                              # outer bound on the one worker (the home script itself is bounded at 120 s inside topo_home_run)
+A2_LINES = ("A2-NOSLOTS-BEFORE", "A2-FRESH-DIR", "A2-LEDGER-A0-A1-PREPARED", "A2-MOUNT-EXACT", "A2-BACKING-FULL", "A2-ISOLATED",
+            "A2-ROOT-0700", "A2-INODES-BOUNDED", "A2-MARKER-READBACK", "A2-ONLY-THIS-SLOT", "A2-SCRATCH-LEDGER-ONLY", "A2-CLEANED",
+            "A2-LIMITS-AFTER", "A2-DONE")
+_A2_WORKER = (
+    'source "$1" || exit 90; '
+    'a2() { topo_ledger_init || return 91; led=$(topo_ledger_id) && [[ $led =~ ^[0-9a-f]{32}$ ]] || return 92; '
+    'uid=$(topo_next_uid) && [ "$uid" = @UID@ ] || return 93; '
+    'op=$(rand_hex 12) && gen=$(rand_hex 12) && [[ $op =~ ^[0-9a-f]{24}$ ]] && [[ $gen =~ ^[0-9a-f]{24}$ ]] || return 94; '
+    'PEND_EXTRA=$(printf "mode=prod\\nepoch=1\\nsa=op-%s-e1\\ncrb=hoss-op-%s-e1" $uid $uid) '
+    'pend_write @NAME@ $led $op $uid $gen $(printf %064d 0 | tr 0 a) A0 || return 95; '
+    'topo_counter_advance $uid || return 96; '
+    'topo_home_prepare @NAME@ $uid $op $gen || return 97; }; '
+    'topo_locked a2')
+_A2_TEMPLATE = (
+    "(set +e; D=@RUN@/hoss-a2-@HEX@; S=$D/state; TOPO=@TOPO@; B=@BASE@; SR=@STATEROOT@; ID=@ID@; IMG=$B/slots/$ID.img; MP=$B/mnt/$ID; "
+    "WANT=@WANT@; absent() { [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; }; "
+    # 0. the unchanged no-slot baseline and the fixed limits record, re-read immediately before the one effect (no repair, no wildcard)
+    "o=$( @SLOTS@ ) && [ \"$o\" = NOSLOTS ] || exit 1; o=$( @LIMITS@ ) && [ \"$o\" = LIMITSOK ] || exit 1; echo A2-NOSLOTS-BEFORE; "
+    # 1. fresh exclusive root-only scratch: plain mkdir fails on ANY collision; the scratch ledger lives only here (never the default state)
+    "mkdir -m 0700 $D || exit 1; [ \"$(stat -c %u:%a $D)\" = @OWN@:700 ] || exit 1; echo A2-FRESH-DIR; "
+    # 2. the one run: clean environment, source-only, private ledger; worker output stays in $D (never shown). No retry.
+    "timeout -k 5 @RUNLIM@ env -i PATH=\"$PATH\" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S "
+    "bash -c '" + _A2_WORKER + "' x $TOPO >$D/out 2>&1 </dev/null; rc=$?; [ $rc = 0 ] || exit 1; echo A2-LEDGER-A0-A1-PREPARED; "
+    # 3. exactly one mount of the slot: ext4, loop-backed by exactly this id's image, that image backing exactly one loop device
+    "mi=$(awk -v mp=$MP '$5 == mp {c++; for (i = 1; i <= NF; i++) if ($i == \"-\") t = $(i + 1)} END {print c + 0, t}' @MINFO@) && "
+    "[ \"$mi\" = \"1 ext4\" ] || exit 1; "
+    "mm=$(awk -v mp=$MP '$5 == mp {print $3}' @MINFO@) && [[ $mm =~ ^7:[0-9]+$ ]] || exit 1; "
+    "bf=$(cat @SYS@/dev/block/$mm/loop/backing_file) && [ \"$bf\" = \"$IMG\" ] || exit 1; "
+    "n=0; for f in @SYS@/block/loop*/loop/backing_file; do [ -e \"$f\" ] || continue; v=$(cat \"$f\") || exit 1; [ \"$v\" = \"$IMG\" ] && n=$((n + 1)); done; "
+    "[ $n = 1 ] || exit 1; echo A2-MOUNT-EXACT; "
+    # 4. the backing file: root-owned 0600 single-link regular file, exactly the recorded size, fully allocated
+    "{ [ -f $IMG ] && [ ! -L $IMG ] && [ \"$(stat -c %u:%a:%h $IMG)\" = @OWN@:600:1 ] && [ \"$(stat -c %s $IMG)\" = $WANT ] && "
+    "[ \"$(cat $B/slots/$ID.size)\" = $WANT ] && bl=$(stat -c '%b %B' $IMG) && [ $(( ${bl% *} * ${bl#* } )) -ge $WANT ]; } || exit 1; echo A2-BACKING-FULL; "
+    # 5. a filesystem distinct from both the parent home mount and the control state
+    "cd=$(stat -c %d $MP) && cm=$(stat -c %d $B/mnt) && cs=$(stat -c %d $SR) && [ -n \"$cd\" ] && [ \"$cd\" != \"$cm\" ] && [ \"$cd\" != \"$cs\" ] && "
+    "[ \"$cm\" != \"$cs\" ] || exit 1; echo A2-ISOLATED; "
+    "[ \"$(stat -c %u:%a $MP)\" = @OWN@:700 ] || exit 1; echo A2-ROOT-0700; "
+    "ni=$(stat -f -c %c $MP) && [[ $ni =~ ^[1-9][0-9]{0,8}$ ]] && [ $ni -ge @INOMIN@ ] && [ $ni -le @INOMAX@ ] || exit 1; echo A2-INODES-BOUNDED; "
+    # 6. marker written, flushed, read back byte-exact (value never printed), removed again; the home holds nothing else
+    "tok=$(cat /proc/sys/kernel/random/uuid) && [ ${#tok} = 36 ] && M=$MP/.a2-marker && printf %s \"$tok\" > $M && sync && "
+    "[ \"$(cat $M)\" = \"$tok\" ] && rm -f $M && sync && absent $M || exit 1; "
+    "l=$(ls -A $MP) || exit 1; r=$(printf '%s\\n' \"$l\" | grep -vx lost+found); [ -z \"$r\" ] || exit 1; echo A2-MARKER-READBACK; "
+    # 7. exactly this one slot exists (image + size record; the parent mnt holds only it and an optional lost+found)
+    "l=$(LC_ALL=C ls -A $B/slots) || exit 1; [ \"$l\" = \"$(printf '%s\\n%s' $ID.img $ID.size)\" ] || exit 1; "
+    "l=$(ls -A $B/mnt) || exit 1; r=$(printf '%s\\n' \"$l\" | grep -vx lost+found); [ \"$r\" = \"$ID\" ] || exit 1; echo A2-ONLY-THIS-SLOT; "
+    # 8. the scratch ledger still holds exactly the A0 intent (nothing committed or admitted) and the advanced counter
+    "P=$S/pending/@NAME@.add; [ -f $P ] && [ ! -L $P ] && grep -qx phase=A0 $P && grep -qx mode=prod $P && grep -qx uid=@UID@ $P && "
+    "[ -z \"$(ls -A $S/ident)\" ] && [ \"$(cat $S/next-uid)\" = @NEXTUID@ ] || exit 1; echo A2-SCRATCH-LEDGER-ONLY; "
+    # 9. owned scratch removed and verified; slot, mount and image stay (no purge: the disposable disk is destroyed instead)
+    "rm -rf $D; absent $D || exit 1; echo A2-CLEANED; "
+    "o=$( @LIMITS@ ) && [ \"$o\" = LIMITSOK ] || exit 1; echo A2-LIMITS-AFTER; echo A2-DONE)")
+
+
+def home_a2_cmd(hexid, run="/run", topo=PF_TOPO, base=HOME_BASE, stateroot="/var/lib/hoss", runlim=A2_RUN, owner="0",
+                minfo="/proc/self/mountinfo", sysroot="/sys", want=A2_BYTES, inomin=A2_INODES, inomax=A2_INODES_MAX):
+    if not MP_HEX_RX.fullmatch(hexid):
+        raise ValueError("id must be 12 lowercase hex characters")
+    for v in (run, topo, base, stateroot, minfo, sysroot):
+        if not re.fullmatch(r"/[A-Za-z0-9._/-]+", v):
+            raise ValueError("unsafe path")
+    if not isinstance(owner, str) or not re.fullmatch(r"[0-9]+", owner):
+        raise ValueError("owner must be a numeric uid")
+    for v in (runlim, want, inomin, inomax):
+        if type(v) is not int or v < 1:
+            raise ValueError("bounds must be positive integers")
+    c = _A2_TEMPLATE
+    for k, v in (("@SLOTS@", slots_cmd(base)), ("@LIMITS@", limits_cmd(base)), ("@RUN@", run), ("@HEX@", hexid), ("@TOPO@", topo), ("@BASE@", base),
+                 ("@STATEROOT@", stateroot), ("@ID@", A2_ID), ("@NAME@", A2_NAME), ("@UID@", str(A2_UID)), ("@NEXTUID@", str(A2_UID + 1)),
+                 ("@OWN@", owner), ("@RUNLIM@", str(runlim)), ("@MINFO@", minfo), ("@SYS@", sysroot), ("@WANT@", str(want)),
+                 ("@INOMIN@", str(inomin)), ("@INOMAX@", str(inomax))):
+        c = c.replace(k, v)
+    return c
+
+
+def evaluate_home_a2(rc, out):
+    """Fail closed: exactly the fixed ordered markers and exit 0 (partial output or a nonzero status is a refusal); names no guest data."""
+    if rc != 0:
+        raise O.InstrumentationError(f"installed A2 home-preparation proof refused (exit {rc}); scratch and any slot retained for the disposable guest")
+    lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
+    if tuple(lines) != A2_LINES:
+        raise O.InstrumentationError("installed A2 home-preparation proof incomplete or malformed")
+
+
+def check_home_a2(lab, vm, tag):
+    rc, out = vm.run(home_a2_cmd(secrets.token_hex(6)), A2_RUN + 120)
+    evaluate_home_a2(rc, out)
+    lab.ev.setdefault("home_a2", {})[tag] = {"id": A2_ID, "backing_bytes": A2_BYTES, "inode_bounds": [A2_INODES, A2_INODES_MAX],
+                                             "scope": "guest-only, disposable boot2, one synthetic slot, no purge, no persistence claim"}
+    lab.step(f"{tag}: guest-only A2 proof on the disposable guest: after the unchanged no-slot baselines, the installed hoss-topology under "
+             "topo_locked in a fresh private /run scratch ledger (real ledger init, valid synthetic production A0, real A1) ran topo_home_prepare "
+             f"exactly once for the one fixed synthetic identity {A2_ID} (no operator, no production add, seed not consumed); that slot is mounted "
+             f"exactly once as ext4 on a loop device backed by its own image ({A2_MIB} MiB, root 0600, fully allocated, exact recorded size), "
+             "on a filesystem distinct from the parent home mount and the control state, mount root root-owned 0700, inode count bounded, "
+             "marker written and read back byte-exact then removed, exactly this one slot present, scratch ledger still at A0 with the counter "
+             "advanced, scratch removed; nothing purged and nothing claimed about persistence across a reboot (the disposable disk is destroyed)", True)
+
+
 CRI_ID_RX = re.compile(r"sha256:[0-9a-f]{64}")
 
 
@@ -1140,6 +1248,9 @@ def execute(lab, a):
             lab.step(f"{tag}: persistent marker written", rc == 0)
         else:
             O.check_persistence(lab, vm, tag)
+            check_home_a2(lab, vm, tag)                                    # boot2 only, once; boot1 is unchanged
+            check_topology_seed(lab, vm, tag, "after A2")
+            no_activation(lab, vm, f"{tag} after A2")
         O.check_no_failed_units(lab, vm, tag)
         O.check_no_secret_leaks(lab, vm, tag, seed)
         if i == 0:

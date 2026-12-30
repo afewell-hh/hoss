@@ -3943,7 +3943,311 @@ class TopologySeedEvidence(unittest.TestCase):
         d = src.index("check_manager_adapter_rehearsal(")
         e = src.index('check_topology_seed(lab, vm, tag, "after")')
         self.assertTrue(a < b < c < d < e)
-        self.assertEqual(src.count("check_topology_seed("), 2)
+        self.assertEqual(src.count('check_topology_seed(lab, vm, tag, "before")'), 1)
+        self.assertEqual(src.count('check_topology_seed(lab, vm, tag, "after")'), 1)
+        self.assertEqual(src.count("check_topology_seed("), 3)          # + the boot2-only recheck after the A2 proof (GuestA2HomeProof)
+
+
+REAL_TOPO = os.path.join(ROOT, "jumpbox", "host", "hoss-topology")
+
+
+class GuestA2HomeProof(unittest.TestCase):
+    """Guest-only A2 proof (boot2 only). Doubles only: the real installed hoss-topology functions (ledger init/next-uid/pend_write/counter/
+    topo_locked/topo_home_prepare) run in a tmpdir; ONLY the privileged effects (home script, mount probes, stat devices/inodes, mountinfo and
+    sysfs) are doubled. No VM, no mount, no loop device, no launch. Written UNRUN by the implementer (no interpreter permitted in the agent job)."""
+
+    HEX = "0123456789ab"
+    ID = "a2probe.20001"
+
+    def good(self):
+        return "\n".join(RUN.A2_LINES) + "\n"
+
+    # --- parsing -----------------------------------------------------------------------------------------------------------------
+    def test_evaluate_requires_exact_ordered_markers_and_exit_zero(self):
+        RUN.evaluate_home_a2(0, self.good())
+        RUN.evaluate_home_a2(0, self.good().replace("\n", "\r\n"))
+        L = list(RUN.A2_LINES)
+        bad = [(1, self.good()), (97, ""), (0, ""), (0, "\n".join(L[:-1]) + "\n"), (0, "\n".join(L[1:]) + "\n"), (0, "\n".join(L[::-1]) + "\n"),
+               (0, self.good() + "extra\n"), (0, "junk\n" + self.good()), (0, "\n".join(L + L[:1]) + "\n"),
+               (0, self.good().replace("A2-MOUNT-EXACT", "A2-MOUNT-EXACT failed")), (0, self.good().replace("A2-ISOLATED\n", "")),
+               (1, "\n".join(L[:5]) + "\n")]
+        for rc, text in bad:
+            with self.assertRaises(RUN.O.InstrumentationError, msg=repr(text)[:50]):
+                RUN.evaluate_home_a2(rc, text)
+
+    def test_constants_match_the_installed_fixed_limits_and_name_is_not_reserved(self):
+        self.assertEqual((RUN.A2_MIB, RUN.A2_BYTES), (128, 134217728))
+        self.assertEqual(RUN.A2_ID, self.ID)
+        self.assertIn("128 4096 8", inspect.getsource(RUN.limits_cmd))            # the persistent record this proof is bound to
+        self.assertEqual(RUN.A2_INODES, 4096)
+        topo = Path(REAL_TOPO).read_text()
+        reserved = re.search(r"^RESERVED_RE='\^\((.*)\)\$'", topo, re.M).group(1).split("|")
+        self.assertNotIn(RUN.A2_NAME, reserved)
+        self.assertRegex(RUN.A2_NAME, r"^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$")
+
+    # --- generated command: static contract -----------------------------------------------------------------------------------------
+    def test_command_is_fixed_ordered_and_has_exactly_one_effect(self):
+        c = RUN.home_a2_cmd(self.HEX)
+        self.assertEqual(tuple(re.findall(r"echo (A2-[A-Z0-9-]+)", c)), RUN.A2_LINES)
+        marks = [c.index("echo " + m) for m in RUN.A2_LINES]
+        self.assertEqual(marks, sorted(marks))
+        self.assertEqual(c.count("topo_home_prepare "), 1)
+        self.assertEqual(c.count("topo_counter_advance"), 1)
+        self.assertEqual(c.count("pend_write "), 1)
+        self.assertEqual(c.count("topo_locked a2"), 1)
+        # order inside the worker: ledger init -> A0 -> A1 -> prepare; and the whole worker precedes every verification
+        self.assertLess(c.index("topo_ledger_init"), c.index("pend_write"))
+        self.assertLess(c.index("pend_write"), c.index("topo_counter_advance"))
+        self.assertLess(c.index("topo_counter_advance"), c.index("topo_home_prepare"))
+        self.assertLess(c.index("echo A2-LEDGER-A0-A1-PREPARED"), c.index("echo A2-MOUNT-EXACT"))
+        self.assertLess(c.index("echo A2-NOSLOTS-BEFORE"), c.index("mkdir -m 0700 $D"))      # baseline first, before ANY effect
+        self.assertLess(c.index("mkdir -m 0700 $D"), c.index("topo_locked a2"))
+        self.assertLess(c.index("echo A2-CLEANED"), c.index("echo A2-LIMITS-AFTER"))
+        # synthetic prod A0 only; nothing that adds an operator, consumes the seed, purges, unmounts, transfers ownership or retries
+        for bad in ("topo_add", "topo_add_prod", "seed/", "purge", "umount", "chown", "reconcile", "topo_apply", "topo_publish", "systemctl",
+                    "while ", "until ", "sleep", "kubectl", "ssh"):
+            self.assertNotIn(bad, c, bad)
+        self.assertIn("mode=prod", c)
+        self.assertIn("HOSS_TOPO_STATE=$S", c)
+        self.assertEqual(c.count("HOSS_TOPO_STATE"), 1)          # only the scratch ledger; never the default /var/lib/hoss/topology
+        self.assertNotIn("/var/lib/hoss/topology", c)
+        self.assertIn("env -i", c)
+        self.assertIn("timeout -k 5 240", c)
+
+    def test_command_never_prints_raw_material(self):
+        c = RUN.home_a2_cmd(self.HEX)
+        self.assertNotIn("cat $M", c.replace('[ "$(cat $M)" = "$tok" ]', ""))                 # the marker is only compared, never printed
+        self.assertIn(">$D/out 2>&1", c)                                                       # worker output stays in the scratch
+
+    def test_command_is_valid_bash_and_validates_inputs(self):
+        if not shutil.which("bash"):
+            self.skipTest("bash unavailable")
+        for kw in ({}, {"owner": "1000", "want": 4096, "inomin": 1, "inomax": 99999}):
+            r = subprocess.run(["bash", "-n"], input=RUN.home_a2_cmd(self.HEX, **kw), capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        for bad in ("", "xyz", "0123456789AB", "0123456789a", "0123456789abc", "0123456789a;"):
+            with self.assertRaises(ValueError):
+                RUN.home_a2_cmd(bad)
+        for kw in ({"run": "/run;x"}, {"topo": "rel/path"}, {"base": "/a b"}, {"stateroot": "$HOME"}, {"owner": "0;id"}, {"owner": 0},
+                   {"runlim": 0}, {"want": -1}, {"inomin": "1"}, {"minfo": "/p`x`"}, {"sysroot": "/s\nx"}):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                RUN.home_a2_cmd(self.HEX, **kw)
+
+    # --- check_* with a VM double --------------------------------------------------------------------------------------------------
+    def test_check_runs_once_fresh_bounded_records_fixed_scope_and_fails_closed(self):
+        seen = []
+        class VM:
+            def __init__(s, rc, o): s.rc, s.o = rc, o
+            def run(s, cmd, timeout=60): seen.append((cmd, timeout)); return (s.rc, s.o)
+        lab = RUN.O.Lab("unused.iso", tempfile.mkdtemp(), kvm=False)
+        try:
+            RUN.check_home_a2(lab, VM(0, self.good()), "boot2")
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.check_home_a2(lab, VM(0, "SECRET-GUEST-TEXT\n"), "boot2")
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.check_home_a2(lab, VM(97, self.good()), "boot2")
+            blob = json.dumps(lab.ev, default=str)
+            self.assertNotIn("SECRET-GUEST-TEXT", blob)
+            self.assertEqual(len(seen), 3)
+            self.assertNotEqual(seen[0][0], seen[1][0])                    # fresh scratch name per call
+            self.assertTrue(all(t == RUN.A2_RUN + 120 for _, t in seen))
+            self.assertEqual(len(lab.ev["steps"]), 1)                          # only the success recorded a step
+            step = lab.ev["steps"][0]["step"]
+            for need in ("guest-only", "exactly once", "no operator", "seed not consumed", "nothing purged", "persistence across a reboot"):
+                self.assertIn(need, step)
+            self.assertNotIn("a reboot survived", step)
+            self.assertEqual(lab.ev["home_a2"]["boot2"]["id"], self.ID)
+        finally:
+            lab.finish()
+
+    # --- wiring: boot2 only, once, after every prior check, before teardown, rechecks after ------------------------------------------
+    def test_wired_boot2_only_once_after_baselines_adapter_seed_and_persistence(self):
+        import ast
+        src = inspect.getsource(RUN.execute)
+        calls = [n for n in ast.walk(ast.parse(RUN_TEXT)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "check_home_a2"]
+        self.assertEqual(len(calls), 1)
+        a = src.index("installed_facts(")                                   # both no-slot baselines live in installed_facts (per boot)
+        b = src.index("check_manager_adapter_rehearsal(")
+        c = src.index('check_topology_seed(lab, vm, tag, "after")')
+        d = src.index("O.check_persistence(")
+        e = src.index("check_home_a2(")
+        f = src.index('check_topology_seed(lab, vm, tag, "after A2")')
+        g = src.index('no_activation(lab, vm, f"{tag} after A2")')
+        h = src.index("O.check_no_failed_units(")
+        k = src.index("vm.kill()")
+        self.assertTrue(a < b < c < d < e < f < g < h < k)
+        # strictly inside the boot2 (else) branch: boot1's branch is the unchanged marker write and reboot
+        tree = ast.parse(textwrap_dedent(src))
+        loop = [n for n in ast.walk(tree) if isinstance(n, ast.For) and isinstance(n.target, ast.Tuple)][0]
+        ifs = [n for n in loop.body if isinstance(n, ast.If) and "i == 0" in ast.unparse(n.test)]
+        self.assertTrue(ifs)
+        first = ifs[0]
+        self.assertNotIn("check_home_a2", ast.unparse(ast.Module(body=first.body, type_ignores=[])))
+        self.assertIn("check_home_a2", ast.unparse(ast.Module(body=first.orelse, type_ignores=[])))
+        # slot baselines still precede it and are unchanged in installed_facts
+        facts = inspect.getsource(RUN.installed_facts)
+        self.assertIn("slots_cmd(HOME_BASE)", facts)
+        self.assertIn("limits_cmd(HOME_BASE)", facts)
+        body = inspect.getsource(RUN.check_home_a2)
+        for bad in ("open(", "subprocess", "retry", "for ", "while "):
+            self.assertNotIn(bad, body)
+
+    # --- generated command against the REAL topology functions with only the privileged effects doubled -----------------------------------
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-a2-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        T = self.t
+        self.run_dir, self.fake, self.bin, self.base, self.sroot = (os.path.join(T, d) for d in ("run", "fake", "bin", "jh", "stateroot"))
+        for d in (self.run_dir, self.fake, self.bin, self.sroot, self.base + "/slots", self.base + "/mnt"):
+            os.makedirs(d)
+        open(self.base + "/limits", "w").write("128 4096 8\n"); os.chmod(self.base + "/limits", 0o600)
+        self.img = f"{self.base}/slots/{self.ID}.img"
+        self.mp = f"{self.base}/mnt/{self.ID}"
+        self.minfo = os.path.join(T, "mountinfo")
+        self.sysr = os.path.join(T, "sys")
+        self.write_mount(backing=self.img)
+        F = self.fake
+        self.wrap = os.path.join(T, "wrap-topology")
+        open(self.wrap, "w").write(
+            f'. "{REAL_TOPO}"\n'
+            f'HOME_BASE={self.base}; HOME_STATE_ROOT={self.sroot}; HOME_SCRIPT={T}/home.sh; HOME_TIMEOUT=5\n'
+            f'printf "%s\\n" "$TOPO_STATE" > {F}/state.seen\n'
+            f'topo_home_run() {{ echo "run $1 $2" >> {F}/ev; [ ! -e {F}/runfail ] || return 1; mkdir -p "$HOME_BASE/slots" "$HOME_BASE/mnt/$1.$2"; '
+            f'head -c 4096 /dev/zero > "$HOME_BASE/slots/$1.$2.img"; echo 4096 > "$HOME_BASE/slots/$1.$2.size"; '
+            f'[ ! -e {F}/commit ] || mkdir -p "$TOPO_STATE/ident/x"; }}\n'
+            'topo_home_owner() { echo 0; }\n'
+            'topo_home_dev() { case "$1" in */mnt/*) echo 2;; *) echo 1;; esac; }\n'
+            'topo_home_ismount() { return 0; }\n'
+            'topo_home_mountsrc() { echo "$HOME_BASE/slots/$(basename "$1").img"; }\n')
+        open(os.path.join(T, "home.sh"), "w").write("#!/bin/bash\nexit 0\n"); os.chmod(os.path.join(T, "home.sh"), 0o755)
+        real = shutil.which("stat") or "/usr/bin/stat"
+        sh = os.path.join(self.bin, "stat")
+        open(sh, "w").write(
+            "#!/bin/bash\n"
+            f'REAL={real}\n'
+            f'if [ "$1" = -f ] && [ "$2" = -c ] && [ "$3" = %c ]; then cat {F}/inodes 2>/dev/null || echo 4096; exit 0; fi\n'
+            'if [ "$1" = -c ] && [ "$2" = %d ]; then\n'
+            f'  case "$3" in */mnt/{self.ID}) [ -e {F}/samedev ] && echo 20 || echo 30;; */mnt) echo 20;; *) echo 10;; esac; exit 0; fi\n'
+            f'if [ "$1" = -c ] && [ "$2" = %u:%a:%h:%s ]; then $REAL "$@" | sed "s/^$(id -u):/0:/"; exit 0; fi\n'
+            'exec $REAL "$@"\n')
+        os.chmod(sh, 0o755)
+
+    def write_mount(self, backing, extra_loop=None, fstype="ext4", count=1):
+        mp = self.mp
+        open(self.minfo, "w").write("".join(f"36 25 7:3 / {mp} rw - {fstype} /dev/loop3 rw\n" for _ in range(count)))
+        shutil.rmtree(self.sysr, ignore_errors=True)
+        for p in ("dev/block/7:3/loop", "block/loop3/loop"):
+            os.makedirs(os.path.join(self.sysr, p))
+            open(os.path.join(self.sysr, p, "backing_file"), "w").write(backing + "\n")
+        if extra_loop:
+            os.makedirs(os.path.join(self.sysr, "block/loop4/loop"))
+            open(os.path.join(self.sysr, "block/loop4/loop/backing_file"), "w").write(extra_loop + "\n")
+
+    def flag(self, name, content=""):
+        open(os.path.join(self.fake, name), "w").write(content)
+
+    def need_tools(self):
+        for t in ("flock", "stat", "timeout", "awk", "sed", "bash"):
+            if not shutil.which(t):
+                self.skipTest(t + " unavailable")
+
+    def scratch(self):
+        return os.path.join(self.run_dir, "hoss-a2-" + self.HEX)
+
+    def run_gen(self, **kw):
+        cmd = RUN.home_a2_cmd(self.HEX, run=self.run_dir, topo=self.wrap, base=self.base, stateroot=self.sroot, runlim=60, owner=str(os.getuid()),
+                              minfo=self.minfo, sysroot=self.sysr, want=4096, **kw)
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
+        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=120, env=env, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout
+
+    def effects(self):
+        p = os.path.join(self.fake, "ev")
+        return open(p).read().splitlines() if os.path.exists(p) else []
+
+    def stops_after(self, marker):
+        rc, out = self.run_gen()
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(out.split(), list(RUN.A2_LINES[:RUN.A2_LINES.index(marker) + 1]), out)
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.evaluate_home_a2(rc, out)
+        self.assertTrue(os.path.isdir(self.scratch()))                      # refusal evidence retained, nothing "cleaned"
+        return out
+
+    def test_pass_runs_the_real_ledger_once_and_cleans_only_its_scratch(self):
+        self.need_tools()
+        rc, out = self.run_gen()
+        self.assertEqual(rc, 0, out)
+        RUN.evaluate_home_a2(rc, out)
+        self.assertEqual(self.effects(), ["run a2probe 20001"])             # exactly one home-script effect, fixed identity
+        self.assertEqual(open(os.path.join(self.fake, "state.seen")).read().strip(), os.path.join(self.scratch(), "state"))
+        self.assertFalse(os.path.exists(self.scratch()))
+        self.assertTrue(os.path.isfile(self.img) and os.path.isdir(self.mp))   # no purge
+        self.assertEqual(os.listdir(self.mp), [])                           # marker removed again
+        self.assertEqual(oct(os.stat(self.mp).st_mode & 0o777), "0o700")
+
+    def test_preexisting_slot_or_missing_limits_refuse_before_any_effect(self):
+        self.need_tools()
+        open(self.base + "/slots/other.img", "w").close()
+        rc, out = self.run_gen()
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out.strip(), "")
+        self.assertEqual(self.effects(), [])
+        os.unlink(self.base + "/slots/other.img")
+        os.unlink(self.base + "/limits")
+        rc, out = self.run_gen()
+        self.assertNotEqual(rc, 0)
+        self.assertEqual((out.strip(), self.effects()), ("", []))
+        self.assertFalse(os.path.exists(self.scratch()))
+
+    def test_scratch_collision_is_refused_without_effect(self):
+        self.need_tools()
+        os.makedirs(self.scratch())
+        rc, out = self.run_gen()
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out.split(), ["A2-NOSLOTS-BEFORE"])
+        self.assertEqual(self.effects(), [])
+
+    def test_worker_failure_is_a_refusal_with_scratch_retained(self):
+        self.need_tools()
+        self.flag("runfail")
+        self.stops_after("A2-FRESH-DIR")
+        self.assertEqual(self.effects(), ["run a2probe 20001"])             # attempted once, never retried
+
+    def test_each_unproven_property_stops_the_run_at_its_own_marker(self):
+        self.need_tools()
+        self.write_mount(backing=self.base + "/slots/other.img")
+        self.stops_after("A2-LEDGER-A0-A1-PREPARED")                        # wrong backing file
+
+    def test_extra_mount_entry_second_loop_and_wrong_fstype_refused(self):
+        self.need_tools()
+        self.write_mount(backing=self.img, count=2)
+        self.stops_after("A2-LEDGER-A0-A1-PREPARED")
+        shutil.rmtree(self.scratch())
+        shutil.rmtree(self.base + "/slots"); os.makedirs(self.base + "/slots")
+        shutil.rmtree(self.base + "/mnt"); os.makedirs(self.base + "/mnt")
+        self.write_mount(backing=self.img, fstype="xfs")
+        self.stops_after("A2-LEDGER-A0-A1-PREPARED")
+
+    def test_shared_device_refused_before_isolation_marker(self):
+        self.need_tools()
+        self.flag("samedev")
+        self.stops_after("A2-BACKING-FULL")
+
+    def test_unbounded_inode_count_refused(self):
+        self.need_tools()
+        self.flag("inodes", "9999999\n")
+        self.stops_after("A2-ROOT-0700")
+
+    def test_committed_identity_in_scratch_ledger_is_refused(self):
+        self.need_tools()
+        self.flag("commit")
+        self.stops_after("A2-ONLY-THIS-SLOT")
+
+
+def textwrap_dedent(s):
+    import textwrap
+    return textwrap.dedent(s)
 
 
 if __name__ == "__main__":
