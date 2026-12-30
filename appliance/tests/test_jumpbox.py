@@ -1751,9 +1751,10 @@ class PerIdentityComposition(unittest.TestCase):
             fin = '&& fallocate -l "${mib}M" "$tmp" && sync'
             guard = 'fail "home filesystem for $id is not fully allocated"'
             publish = 'mv "$tmp" "$S/$id.img"'
-            for needle in ("mkfs.ext4", fin, guard, publish):
+            fmt = '&& mkfs.ext4 -q -F -m 0 -N "$inodes"'
+            for needle in (fmt, fin, guard, publish):
                 self.assertEqual(fn.count(needle), 1, needle)
-            self.assertLess(fn.index("mkfs.ext4"), fn.index(fin))
+            self.assertLess(fn.index(fmt), fn.index(fin))
             self.assertLess(fn.index(fin), fn.index(guard))
             self.assertLess(fn.index(guard), fn.index(publish))
         self.assertEqual(self.run_script("emit_home_script bogus").returncode, 64)
