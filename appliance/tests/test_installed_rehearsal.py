@@ -8,6 +8,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -2527,7 +2528,7 @@ class HomeFailureDiagnosis(unittest.TestCase):
             for n in tools:
                 open(os.path.join(b, n), "w").write(bodies[n])
                 os.chmod(os.path.join(b, n), 0o755)
-            for n in ("grep", "head"):   # PATH is ONLY this dir, so an omitted tool is truly absent (no real fallback)
+            for n in ("bash", "cat", "grep", "head"):   # PATH is ONLY this dir, so an omitted tool is truly absent (no real fallback)
                 os.symlink(shutil.which(n), os.path.join(b, n))
             e = dict(os.environ, PATH=b, SS=stat_s, SB=stat_b, SF=fail, MPP=os.path.join(base, "mnt"),
                      MP1=mp[0], MP2=mp[1])
@@ -2601,9 +2602,22 @@ class HomeFailureDiagnosis(unittest.TestCase):
             self.assertEqual(self.slot_bash(journal=line + "\n")["slot_reason"], "unknown", line)
 
     def test_slot_guest_command_is_read_only_finite_and_secret_free(self):
-        c = RUN.slot_diag_cmd()
-        for bad in ("rm ", "mv ", "chmod", "chown", "fallocate", "mkfs", " mount ", "systemctl", "tee ", ">>", "umount", "losetup", "mkdir", "sync"):
+        full = RUN.slot_diag_cmd()
+        # only the exact shell-quoted journal literals (diagnostic text, never executed) are excluded from command inspection
+        literals = [shlex.quote(m.format(id=RUN.A2_ID)) for _, m in RUN.SLOT_REASON_FMT]
+        def inspectable(text):
+            for lit in literals:
+                text = text.replace(lit, "")
+            return text
+        c = inspectable(full)
+        bans = ("rm ", "mv ", "chmod", "chown", "fallocate", "mkfs", " mount ", "systemctl", "tee ", ">>", "umount", "losetup", "mkdir", "sync")
+        for bad in bans:
             self.assertNotIn(bad, c)
+        # an injected executable mount command (even beside the literals) is still rejected
+        injected = inspectable(full + " ; mount /dev/loop0 /mnt ; ")
+        self.assertIn(" mount ", injected)
+        self.assertTrue(any(bad in injected for bad in bans))
+        c = full
         self.assertEqual(c.count('echo "SLOT'), 1)
         self.assertIn("-o cat", c)
         self.assertIn("2>/dev/null", c)
