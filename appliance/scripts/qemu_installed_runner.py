@@ -558,7 +558,7 @@ def k8s_identity_digests(f):
     return {k + "_digest": f[k] for k in K8S_IDENTITY_KEYS}
 
 
-def installed_facts(lab, vm, tag, diskser):
+def installed_facts(lab, vm, tag, diskser, baseline=True):
     """Exact-value probes of one installed boot. Raises on any instrumentation fault; returns the facts to compare across boots."""
     f = {"boot_id": probe(vm, "boot_id", "cat /proc/sys/kernel/random/boot_id", UUID_ANY).lower()}
     f["instance_id"] = probe(vm, "instance_id", "cat /var/lib/hoss/instance-id", UUID_ANY).lower()
@@ -568,8 +568,9 @@ def installed_facts(lab, vm, tag, diskser):
     lab.step(f"{tag}: state is the HOSS-STATE partition on the rehearsal disk (serial {diskser[:7]}...)",
              f["state_label"] == "HOSS-STATE" and f["state_disk_serial"] == diskser)
     lab.step(f"{tag}: home on its own ext4 loop filesystem (not the state filesystem)", bool(HOME_RX.fullmatch(probe(vm, "home", HOME_PROBE, HOME_RX))))
-    slots = probe(vm, "home_slots", slots_cmd(HOME_BASE), SLOTS_RX)
-    lab.step(f"{tag}: no operator home slots", slots == SLOTS_OK)
+    if baseline:   # boots 1 and 2 only; boot3 deliberately EXPECTS the one persisted A2 slot (verified by verify_persisted_home instead)
+        slots = probe(vm, "home_slots", slots_cmd(HOME_BASE), SLOTS_RX)
+        lab.step(f"{tag}: no operator home slots", slots == SLOTS_OK)
     lim = probe(vm, "home_limits", limits_cmd(HOME_BASE), LIMITS_RX)
     lab.step(f"{tag}: persistent slot limits record is exactly the fixed defaults (root 0600, one link)", lim == LIMITS_OK)
     unit = probe(vm, "k3s_unit", "systemctl cat hoss-k3s.service --no-pager | grep -cF -- "
@@ -1153,6 +1154,124 @@ def check_home_a2(lab, vm, tag):
              "advanced, scratch removed; nothing purged and nothing claimed about persistence across a reboot (the disposable disk is destroyed)", True)
 
 
+# --- reboot persistence of the SAME synthetic A2 home (boot2 writes a fresh marker; boot3 verifies it after the REAL startup mount) ---
+# Boot2 (after the A2 proof) creates ONE fresh random marker inside the verified slot, flushes it, and the guest emits only sha256 digests:
+# of the marker and of the filesystem identity (ext4 UUID + backing inode + size). The host keeps only those digests in memory. Boot3 is a
+# clean reboot of the same disk with no network; the guest re-derives both digests read-only and the host compares them. Nothing in the
+# boot3 verification runs ensure/prepare/purge or creates a slot; the unit must have been started by the system (arg-less ExecStart).
+P_MARK = ".persist-marker"
+P_RUN = 120
+_P_SHOW = ("o=$(systemctl show hoss-jumpbox-home.service -p ActiveState -p Result -p ActiveEnterTimestampMonotonic -p ExecStart --no-pager) && "
+           "printf '%s\\n' \"$o\" | grep -qx ActiveState=active && printf '%s\\n' \"$o\" | grep -qx Result=success && "
+           "printf '%s\\n' \"$o\" | grep -Eqx 'ActiveEnterTimestampMonotonic=[1-9][0-9]*' && "
+           "[ \"$(printf '%s\\n' \"$o\" | grep -cF 'argv[]=/opt/bin/hoss-jumpbox-home.sh ;')\" = 1 ] && "
+           "printf '%s\\n' \"$o\" | grep -q '^ExecStart={ path=/opt/bin/hoss-jumpbox-home.sh ;' || exit 1; echo P3-STARTUP-MOUNT; ")
+_P_COMMON = (
+    "mi=$(awk -v mp=$MP '$5 == mp {c++; for (i = 1; i <= NF; i++) if ($i == \"-\") t = $(i + 1)} END {print c + 0, t}' @MINFO@) && "
+    "[ \"$mi\" = \"1 ext4\" ] || exit 1; "
+    "mm=$(awk -v mp=$MP '$5 == mp {print $3}' @MINFO@) && [[ $mm =~ ^7:[0-9]+$ ]] || exit 1; "
+    "bf=$(cat @SYS@/dev/block/$mm/loop/backing_file) && [ \"$bf\" = \"$IMG\" ] || exit 1; "
+    "n=0; for f in @SYS@/block/loop*/loop/backing_file; do [ -e \"$f\" ] || continue; v=$(cat \"$f\") || exit 1; [ \"$v\" = \"$IMG\" ] && n=$((n + 1)); done; "
+    "[ $n = 1 ] || exit 1; echo @T@-MOUNT-EXACT; "
+    "{ [ -f $IMG ] && [ ! -L $IMG ] && [ \"$(stat -c %u:%a:%h $IMG)\" = @OWN@:600:1 ] && [ \"$(stat -c %s $IMG)\" = $WANT ] && "
+    "[ \"$(cat $B/slots/$ID.size)\" = $WANT ] && bl=$(stat -c '%b %B' $IMG) && [ $(( ${bl% *} * ${bl#* } )) -ge $WANT ]; } || exit 1; echo @T@-BACKING-FULL; "
+    "cd=$(stat -c %d $MP) && cm=$(stat -c %d $B/mnt) && cs=$(stat -c %d $SR) && [ -n \"$cd\" ] && [ \"$cd\" != \"$cm\" ] && [ \"$cd\" != \"$cs\" ] && "
+    "[ \"$cm\" != \"$cs\" ] || exit 1; echo @T@-ISOLATED; "
+    "[ \"$(stat -c %u:%a $MP)\" = @OWN@:700 ] || exit 1; echo @T@-ROOT-0700; "
+    "ni=$(stat -f -c %c $MP) && [[ $ni =~ ^[1-9][0-9]{0,8}$ ]] && [ $ni -ge @INOMIN@ ] && [ $ni -le @INOMAX@ ] || exit 1; echo @T@-INODES-BOUNDED; "
+    "l=$(LC_ALL=C ls -A $B/slots) || exit 1; [ \"$l\" = \"$(printf '%s\\n%s' $ID.img $ID.size)\" ] || exit 1; "
+    "l=$(ls -A $B/mnt) || exit 1; r=$(printf '%s\\n' \"$l\" | grep -vx lost+found); [ \"$r\" = \"$ID\" ] || exit 1; echo @T@-ONLY-SLOT; "
+    "o=$( @LIMITS@ ) && [ \"$o\" = LIMITSOK ] || exit 1; echo @T@-LIMITS; ")
+_P_IDENT = (
+    "dev=$(findmnt -n -o SOURCE --mountpoint $MP) && u=$(blkid -s UUID -o value \"$dev\") && [[ $u =~ ^[0-9a-f-]{36}$ ]] && "
+    "ino=$(stat -c %i $IMG) && sz=$(stat -c %s $IMG) && idg=$(printf '%s:%s:%s' \"$u\" \"$ino\" \"$sz\" | sha256sum) && idg=${idg%% *} && "
+    "[[ $idg =~ ^[0-9a-f]{64}$ ]] || exit 1; echo @T@-IDENT $idg; ")
+_P_VARS = ("(set +e; B=@BASE@; SR=@STATEROOT@; ID=@ID@; IMG=$B/slots/$ID.img; MP=$B/mnt/$ID; WANT=@WANT@; M=$MP/@MARK@; ")
+_P_WRITE = (
+    _P_VARS + _P_COMMON.replace("@T@", "P2") +
+    "[ ! -e $M ] && [ ! -L $M ] && l=$(ls -A $MP) && r=$(printf '%s\\n' \"$l\" | grep -vx lost+found) && [ -z \"$r\" ] || exit 1; "
+    "tok=$(cat /proc/sys/kernel/random/uuid) && [ ${#tok} = 36 ] && { umask 077; printf %s \"$tok\" > $M; } && chmod 0600 $M && sync && "
+    "[ \"$(cat $M)\" = \"$tok\" ] && l=$(ls -A $MP) && r=$(printf '%s\\n' \"$l\" | grep -vx lost+found) && [ \"$r\" = @MARK@ ] || exit 1; echo P2-MARKER-FLUSHED; " +
+    _P_IDENT.replace("@T@", "P2") +
+    "md=$(printf %s \"$tok\" | sha256sum) && md=${md%% *} && [[ $md =~ ^[0-9a-f]{64}$ ]] || exit 1; echo P2-MARK $md; echo P2-DONE)")
+_P_VERIFY = (
+    _P_VARS + _P_SHOW + _P_COMMON.replace("@T@", "P3") +
+    "[ -f $M ] && [ ! -L $M ] && [ \"$(stat -c %u:%a:%h:%s $M)\" = @OWN@:600:1:36 ] && l=$(ls -A $MP) && "
+    "r=$(printf '%s\\n' \"$l\" | grep -vx lost+found) && [ \"$r\" = @MARK@ ] || exit 1; echo P3-MARKER-PRESENT; " +
+    _P_IDENT.replace("@T@", "P3") +
+    "md=$(sha256sum < $M) && md=${md%% *} && [[ $md =~ ^[0-9a-f]{64}$ ]] || exit 1; echo P3-MARK $md; echo P3-DONE)")
+P2_TAGS = ("P2-MOUNT-EXACT", "P2-BACKING-FULL", "P2-ISOLATED", "P2-ROOT-0700", "P2-INODES-BOUNDED", "P2-ONLY-SLOT", "P2-LIMITS",
+           "P2-MARKER-FLUSHED", "P2-IDENT", "P2-MARK", "P2-DONE")
+P3_TAGS = ("P3-STARTUP-MOUNT", "P3-MOUNT-EXACT", "P3-BACKING-FULL", "P3-ISOLATED", "P3-ROOT-0700", "P3-INODES-BOUNDED", "P3-ONLY-SLOT",
+           "P3-LIMITS", "P3-MARKER-PRESENT", "P3-IDENT", "P3-MARK", "P3-DONE")
+
+
+def _persist_cmd(template, base, stateroot, minfo, sysroot, want, inomin, inomax, owner):
+    for v in (base, stateroot, minfo, sysroot):
+        if not re.fullmatch(r"/[A-Za-z0-9._/-]+", v):
+            raise ValueError("unsafe path")
+    if not isinstance(owner, str) or not re.fullmatch(r"[0-9]+", owner):
+        raise ValueError("owner must be a numeric uid")
+    for v in (want, inomin, inomax):
+        if type(v) is not int or v < 1:
+            raise ValueError("bounds must be positive integers")
+    c = template
+    for k, v in (("@LIMITS@", limits_cmd(base)), ("@BASE@", base), ("@STATEROOT@", stateroot), ("@ID@", A2_ID), ("@OWN@", owner),
+                 ("@MINFO@", minfo), ("@SYS@", sysroot), ("@WANT@", str(want)), ("@INOMIN@", str(inomin)), ("@INOMAX@", str(inomax)),
+                 ("@MARK@", P_MARK)):
+        c = c.replace(k, v)
+    return c
+
+
+def persist_write_cmd(base=HOME_BASE, stateroot="/var/lib/hoss", minfo="/proc/self/mountinfo", sysroot="/sys", want=A2_BYTES,
+                      inomin=A2_INODES, inomax=A2_INODES_MAX, owner="0"):
+    return _persist_cmd(_P_WRITE, base, stateroot, minfo, sysroot, want, inomin, inomax, owner)
+
+
+def persist_verify_cmd(base=HOME_BASE, stateroot="/var/lib/hoss", minfo="/proc/self/mountinfo", sysroot="/sys", want=A2_BYTES,
+                       inomin=A2_INODES, inomax=A2_INODES_MAX, owner="0"):
+    return _persist_cmd(_P_VERIFY, base, stateroot, minfo, sysroot, want, inomin, inomax, owner)
+
+
+def parse_persist(rc, out, tags, digest_tags):
+    """Fail closed: exit 0 and EXACTLY the ordered tags (digest tags carry one 64-hex digest). Returns {digest tag: digest}.
+    Duplicate, reordered, missing, extra or malformed lines are instrumentation faults; no guest text is echoed."""
+    if rc != 0:
+        raise O.InstrumentationError(f"persistence proof refused (exit {rc})")
+    lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
+    if len(lines) != len(tags):
+        raise O.InstrumentationError("persistence proof incomplete or malformed")
+    got = {}
+    for line, tag in zip(lines, tags):
+        if tag in digest_tags:
+            m = re.fullmatch(re.escape(tag) + r" ([0-9a-f]{64})", line)
+            if not m:
+                raise O.InstrumentationError("persistence proof incomplete or malformed")
+            got[tag] = m.group(1)
+        elif line != tag:
+            raise O.InstrumentationError("persistence proof incomplete or malformed")
+    return got
+
+
+def persist_marker(lab, vm, tag):
+    """Boot2 only, after the A2 proof: ONE fresh marker inside the verified home. Returns the two digests, kept in host memory only."""
+    rc, out = vm.run(persist_write_cmd(), P_RUN + 60)
+    d = parse_persist(rc, out, P2_TAGS, ("P2-IDENT", "P2-MARK"))
+    lab.step(f"{tag}: a separate fresh marker was written, flushed and read back inside the verified {A2_ID} home (only digests leave the guest; "
+             "the host keeps them in memory for the post-reboot comparison)", True)
+    return {"ident": d["P2-IDENT"], "mark": d["P2-MARK"]}
+
+
+def verify_persisted_home(lab, vm, tag, expect, when):
+    """Boot3, read-only: the unit's own startup mount (no ensure/prepare/purge, no new slot) brought back the SAME filesystem and marker."""
+    rc, out = vm.run(persist_verify_cmd(), P_RUN + 60)
+    d = parse_persist(rc, out, P3_TAGS, ("P3-IDENT", "P3-MARK"))
+    lab.step(f"{tag} ({when}): the {A2_ID} slot came back through the real startup mount only (system-started arg-less unit), exactly one ext4 loop mount "
+             "of its own fully allocated backing, isolated, root-owned 0700, inode-bounded, the only slot, limits unchanged", True)
+    lab.step(f"{tag} ({when}): same filesystem identity as before the reboot (not recreated)", d["P3-IDENT"] == expect["ident"])
+    lab.step(f"{tag} ({when}): the boot2 marker is present with the same digest and nothing else is in the home", d["P3-MARK"] == expect["mark"])
+
+
 
 
 # ------------------------------------------------------------------------------------------------------------------ orchestration
@@ -1253,15 +1372,31 @@ def execute(lab, a):
             check_home_a2(lab, vm, tag)                                    # boot2 only, once; boot1 is unchanged
             check_topology_seed(lab, vm, tag, "after A2")
             no_activation(lab, vm, f"{tag} after A2")
+            persisted = persist_marker(lab, vm, tag)                       # boot2 only, once, after the A2 proof; digests stay in memory
         O.check_no_failed_units(lab, vm, tag)
         O.check_no_secret_leaks(lab, vm, tag, seed)
-        if i == 0:
-            vm.send("reboot")
-            vm.wait_exit(180)
-        else:
-            vm.kill()
+        vm.send("reboot")                                                  # clean reboot of the same disk (boot1 -> boot2, boot2 -> boot3)
+        vm.wait_exit(180)
         lab.save_log(vm)
+    # boot3: the same disk, disk-only, no network. The persisted A2 home must return through the unit's own startup mount BEFORE anything else.
+    vm, t_login = boot_disk_only(lab, "rehearsal-boot3", disk, vars_fd, dser, seed["password"], a)
+    tag = "boot3"
+    lab.step(f"{tag}: disk-only UEFI boot, root console login", True, seconds_to_login=round(t_login, 1))
+    O.check_state_mount(lab, vm, tag)
+    diagnose_home(lab, vm, tag)
+    verify_persisted_home(lab, vm, tag, persisted, "before any other check")
+    O.verify_node(lab, vm, tag)
+    jumpbox_archive_imported(lab, vm, tag, a.sha256)
+    facts.append(installed_facts(lab, vm, tag, dser, baseline=False))
+    no_activation(lab, vm, tag)
+    check_topology_seed(lab, vm, tag, "after the reboot, with the seed intact, and after")
+    verify_persisted_home(lab, vm, tag, persisted, "after the other checks: still the same home, no recreation")
+    O.check_no_failed_units(lab, vm, tag)
+    O.check_no_secret_leaks(lab, vm, tag, seed)
+    vm.kill()
+    lab.save_log(vm)
     compare_boots(lab, facts[0], facts[1])
+    compare_boots(lab, facts[1], facts[2])
     lab.ev["facts_redacted"] = [{k: hashlib.sha256(v.encode()).hexdigest()[:12] for k, v in x.items() if k not in K8S_IDENTITY_KEYS} for x in facts]
     lab.ev["k8s_identity_digests"] = [k8s_identity_digests(x) for x in facts]
     lab.ev["elapsed_seconds"] = round(time.time() - t_start, 1)

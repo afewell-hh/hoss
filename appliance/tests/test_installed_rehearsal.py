@@ -3945,7 +3945,7 @@ class TopologySeedEvidence(unittest.TestCase):
         self.assertTrue(a < b < c < d < e)
         self.assertEqual(src.count('check_topology_seed(lab, vm, tag, "before")'), 1)
         self.assertEqual(src.count('check_topology_seed(lab, vm, tag, "after")'), 1)
-        self.assertEqual(src.count("check_topology_seed("), 3)          # + the boot2-only recheck after the A2 proof (GuestA2HomeProof)
+        self.assertEqual(src.count("check_topology_seed("), 4)          # + the boot2-only recheck after the A2 proof (GuestA2HomeProof) + boot3
 
 
 REAL_TOPO = os.path.join(ROOT, "jumpbox", "host", "hoss-topology")
@@ -4265,6 +4265,262 @@ class GuestA2HomeProof(unittest.TestCase):
         self.need_tools()
         self.flag("commit")
         self.stops_after("A2-ONLY-THIS-SLOT")
+
+
+class PersistedA2Home(unittest.TestCase):
+    """The SAME synthetic A2 home survives a clean reboot (boot2 marker -> boot3 startup-mount verification). Doubles only: VM/lab doubles for
+    the host logic, and the REAL generated guest commands run in a tmpdir with only the privileged probes (stat devices/inodes, findmnt, blkid,
+    systemctl, mountinfo, sysfs) doubled. No VM, mount, loop device or launch. Written UNRUN by the implementer (no interpreter in the agent job)."""
+
+    D1, D2 = "a" * 64, "b" * 64
+    ID = "a2probe.20001"
+
+    class Lab:
+        def __init__(s): s.steps = []
+        def step(s, name, ok, **k):
+            s.steps.append((name, ok))
+            if not ok:
+                raise AssertionError(name)
+
+    class VM:
+        def __init__(s, rc, out): s.rc, s.out, s.cmds = rc, out, []
+        def run(s, cmd, timeout=60): s.cmds.append((cmd, timeout)); return s.rc, s.out
+
+    def out3(self, ident=None, mark=None):
+        L = list(RUN.P3_TAGS)
+        return "\n".join(f"{t} {ident or self.D1}" if t == "P3-IDENT" else f"{t} {mark or self.D2}" if t == "P3-MARK" else t for t in L) + "\n"
+
+    def out2(self):
+        return "\n".join(f"{t} {self.D1}" if t == "P2-IDENT" else f"{t} {self.D2}" if t == "P2-MARK" else t for t in RUN.P2_TAGS) + "\n"
+
+    EXP = {"ident": "a" * 64, "mark": "b" * 64}
+
+    # --- parser ---------------------------------------------------------------------------------------------------------------------
+    def test_parse_requires_exact_ordered_tags_and_valid_digests(self):
+        d = RUN.parse_persist(0, self.out3(), RUN.P3_TAGS, ("P3-IDENT", "P3-MARK"))
+        self.assertEqual(d, {"P3-IDENT": self.D1, "P3-MARK": self.D2})
+        RUN.parse_persist(0, self.out3().replace("\n", "\r\n"), RUN.P3_TAGS, ("P3-IDENT", "P3-MARK"))
+        L = self.out3().splitlines()
+        bad = [(1, self.out3()), (0, ""), (0, "\n".join(L[:-1])), (0, "\n".join(L[1:])), (0, "\n".join(L[::-1])), (0, "\n".join(L + L[-1:])),
+               (0, "\n".join(L[:3] + L[2:3] + L[3:])), (0, "\n".join([L[1], L[0]] + L[2:])), (0, self.out3() + "extra"),
+               (0, self.out3().replace("P3-IDENT " + self.D1, "P3-IDENT " + "A" * 64)), (0, self.out3().replace("P3-IDENT " + self.D1, "P3-IDENT short")),
+               (0, self.out3().replace("P3-MARK " + self.D2, "P3-MARK")), (0, self.out3().replace("P3-ROOT-0700", "P3-ROOT-0700 x"))]
+        for rc, text in bad:
+            with self.assertRaises(RUN.O.InstrumentationError, msg=repr(text)[:60]):
+                RUN.parse_persist(rc, text, RUN.P3_TAGS, ("P3-IDENT", "P3-MARK"))
+
+    # --- host verification (identity drift, missing marker, wrong mount, duplicate/reordered evidence) -------------------------------------
+    def test_verify_passes_only_with_same_identity_and_marker(self):
+        lab, vm = self.Lab(), self.VM(0, self.out3())
+        RUN.verify_persisted_home(lab, vm, "boot3", self.EXP, "before")
+        self.assertEqual(len(lab.steps), 3)
+        self.assertEqual(len(vm.cmds), 1)
+        blob = json.dumps(lab.steps)
+        self.assertNotIn(self.D1, blob); self.assertNotIn(self.D2, blob)         # digests never recorded
+
+    def test_identity_drift_and_marker_mismatch_fail(self):
+        for out in (self.out3(ident="c" * 64), self.out3(mark="c" * 64)):
+            with self.assertRaises(AssertionError):
+                RUN.verify_persisted_home(self.Lab(), self.VM(0, out), "boot3", self.EXP, "x")
+
+    def test_missing_marker_wrong_mount_duplicate_or_reordered_evidence_fail_closed(self):
+        L = self.out3().splitlines()
+        cases = [(0, "\n".join(l for l in L if l != "P3-MARKER-PRESENT")),                        # marker not proven
+                 (1, ""), (21, self.out3()),                                                         # guest refusal (wrong mount etc.)
+                 (0, "\n".join(l for l in L if l != "P3-MOUNT-EXACT")),
+                 (0, "\n".join(l for l in L if l != "P3-STARTUP-MOUNT")),
+                 (0, "\n".join(L + [L[9]])), (0, "\n".join(L[:9] + [L[10], L[9]] + L[11:]))]
+        for rc, out in cases:
+            with self.assertRaises(RUN.O.InstrumentationError, msg=out[:40]):
+                RUN.verify_persisted_home(self.Lab(), self.VM(rc, out), "boot3", self.EXP, "x")
+
+    def test_persist_marker_returns_only_digests_and_records_no_raw_values(self):
+        lab, vm = self.Lab(), self.VM(0, self.out2())
+        r = RUN.persist_marker(lab, vm, "boot2")
+        self.assertEqual(r, {"ident": self.D1, "mark": self.D2})
+        for rc, out in ((1, self.out2()), (0, ""), (0, self.out2().replace("P2-MARKER-FLUSHED\n", "")), (0, self.out2() + "P2-DONE\n")):
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.persist_marker(self.Lab(), self.VM(rc, out), "boot2")
+
+    # --- generated commands: static contract ---------------------------------------------------------------------------------------------
+    def test_commands_are_ordered_valid_bash_and_never_create_or_mutate_slots(self):
+        w, v = RUN.persist_write_cmd(), RUN.persist_verify_cmd()
+        self.assertEqual(tuple(re.findall(r"echo (P2-[A-Z0-9-]+)", w)), RUN.P2_TAGS)
+        self.assertEqual(tuple(re.findall(r"echo (P3-[A-Z0-9-]+)", v)), RUN.P3_TAGS)
+        for c, tags in ((w, RUN.P2_TAGS), (v, RUN.P3_TAGS)):
+            pos = [c.index("echo " + t) for t in tags]
+            self.assertEqual(pos, sorted(pos))
+        self.assertLess(v.index("echo P3-STARTUP-MOUNT"), v.index("echo P3-MOUNT-EXACT"))
+        for bad in ("topo_", "ensure", "prepare", "purge", "mkfs", "fallocate", "mount -", "umount", "chown", "mkdir", "rm ", "kubectl", "ssh", "reconcile",
+                    "systemctl start", "systemctl restart", "retry", "sleep", "while ", "until "):
+            self.assertNotIn(bad, w if bad != "mount -" else "", bad)
+            self.assertNotIn(bad, v, bad)
+        self.assertEqual(v.count(">"), v.count(">&"))                     # the verification writes nothing (no redirection to files)
+        self.assertNotIn("cat $M", v.replace("sha256sum < $M", ""))
+        self.assertEqual(w.count("printf %s \"$tok\" > $M"), 1)           # exactly one marker write, in the boot2 command only
+        if shutil.which("bash"):
+            for c in (w, v, RUN.persist_verify_cmd(owner="1000", want=4096, inomin=1, inomax=99999)):
+                r = subprocess.run(["bash", "-n"], input=c, capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 0, r.stderr)
+        for kw in ({"base": "/a b"}, {"stateroot": "$HOME"}, {"owner": "0;id"}, {"owner": 0}, {"want": -1}, {"inomin": "1"}, {"minfo": "/p`x`"},
+                   {"sysroot": "/s\nx"}):
+            for f in (RUN.persist_write_cmd, RUN.persist_verify_cmd):
+                with self.assertRaises(ValueError, msg=str(kw)):
+                    f(**kw)
+
+    # --- wiring ---------------------------------------------------------------------------------------------------------------------------
+    def test_wiring_boot2_marker_then_clean_reboot_then_boot3_before_anything_else(self):
+        import ast
+        src = inspect.getsource(RUN.execute)
+        calls = [n for n in ast.walk(ast.parse(RUN_TEXT)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+        self.assertEqual(sum(1 for n in calls if n.func.id == "persist_marker"), 1)
+        self.assertEqual(sum(1 for n in calls if n.func.id == "verify_persisted_home"), 2)
+        a2 = src.index("check_home_a2("); aa = src.index('no_activation(lab, vm, f"{tag} after A2")'); pm = src.index("persist_marker(")
+        fail = src.index("O.check_no_failed_units(lab, vm, tag)"); leak = src.index("O.check_no_secret_leaks(lab, vm, tag, seed)")
+        rb = src.index('vm.send("reboot")'); b3 = src.index('"rehearsal-boot3"')
+        self.assertTrue(a2 < aa < pm < fail < leak < rb < b3)
+        self.assertEqual(src.count('vm.send("reboot")'), 1)                # both boot1 and boot2 reboot through the one loop path
+        self.assertEqual(src.count("vm.kill()"), 1)                        # only boot3 is killed
+        tail = src[b3:]
+        v1 = tail.index("verify_persisted_home("); node = tail.index("O.verify_node(")
+        self.assertLess(tail.index("O.check_state_mount("), v1)
+        self.assertLess(v1, node)                                          # before ANY other boot3 check (nothing can recreate it first)
+        self.assertLess(node, tail.index("installed_facts("))
+        v2 = tail.index("verify_persisted_home(", v1 + 1)
+        self.assertLess(tail.index("no_activation("), v2)
+        self.assertLess(v2, tail.index("O.check_no_failed_units("))
+        self.assertIn("baseline=False", tail)
+        self.assertLess(tail.index("vm.kill()"), tail.index("compare_boots(lab, facts[0], facts[1])"))
+        self.assertIn("compare_boots(lab, facts[1], facts[2])", tail)
+        for bad in ("check_home_a2", "persist_marker", "home_a2_cmd", "topo_", "ensure", "purge", "prepare"):
+            self.assertNotIn(bad, tail, bad)
+        # boot3 gets the disk-only (no network) launcher, same disk/vars
+        self.assertIn("boot_disk_only(lab, \"rehearsal-boot3\", disk, vars_fd, dser", tail)
+
+    def test_baseline_flag_only_skips_the_no_slot_probe(self):
+        facts = inspect.getsource(RUN.installed_facts)
+        self.assertIn("if baseline:", facts)
+        self.assertLess(facts.index("if baseline:"), facts.index("slots_cmd(HOME_BASE)"))
+        self.assertLess(facts.index("slots_cmd(HOME_BASE)"), facts.index("limits_cmd(HOME_BASE)"))
+        self.assertIn("baseline=True", inspect.signature(RUN.installed_facts).__str__().replace(" ", "").replace("baseline=True", "baseline=True"))
+        self.assertEqual(inspect.signature(RUN.installed_facts).parameters["baseline"].default, True)
+
+    # --- real generated commands in a tmpdir, only privileged probes doubled ------------------------------------------------------------
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-p3-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        T = self.t
+        self.fake, self.bin, self.base, self.sroot = (os.path.join(T, d) for d in ("fake", "bin", "jh", "sr"))
+        for d in (self.fake, self.bin, self.sroot, self.base + "/slots", self.base + "/mnt"):
+            os.makedirs(d)
+        self.img = f"{self.base}/slots/{self.ID}.img"
+        self.mp = f"{self.base}/mnt/{self.ID}"
+        os.makedirs(self.mp); os.chmod(self.mp, 0o700)
+        with open(self.img, "wb") as f:
+            f.write(b"\1" * 4096)
+        os.chmod(self.img, 0o600)
+        open(f"{self.base}/slots/{self.ID}.size", "w").write("4096\n")
+        open(self.base + "/limits", "w").write("128 4096 8\n"); os.chmod(self.base + "/limits", 0o600)
+        self.minfo, self.sysr = os.path.join(T, "mountinfo"), os.path.join(T, "sys")
+        open(self.minfo, "w").write(f"36 25 7:3 / {self.mp} rw - ext4 /dev/loop3 rw\n")
+        for p in ("dev/block/7:3/loop", "block/loop3/loop"):
+            os.makedirs(os.path.join(self.sysr, p))
+            open(os.path.join(self.sysr, p, "backing_file"), "w").write(self.img + "\n")
+        open(self.fake + "/uuid", "w").write("11111111-2222-3333-4444-555555555555\n")
+        self.show("")
+        F, real = self.fake, shutil.which("stat") or "/usr/bin/stat"
+        def tool(n, body):
+            p = os.path.join(self.bin, n); open(p, "w").write("#!/bin/bash\n" + body); os.chmod(p, 0o755)
+        tool("findmnt", "echo /dev/loop3\n")
+        tool("blkid", f"cat {F}/uuid\n")
+        tool("systemctl", f"cat {F}/show\n")
+        tool("stat", f'REAL={real}\n'
+             f'if [ "$1" = -f ] && [ "$2" = -c ] && [ "$3" = %c ]; then echo 4096; exit 0; fi\n'
+             f'if [ "$1" = -c ] && [ "$2" = %d ]; then case "$3" in */mnt/{self.ID}) echo 30;; */mnt) echo 20;; *) echo 10;; esac; exit 0; fi\n'
+             f'if [ "$1" = -c ] && [ "$2" = %u:%a:%h:%s ]; then case "$3" in */limits) $REAL "$@" | sed "s/^$(id -u):/0:/";; *) $REAL "$@";; esac; exit 0; fi\n'
+             'exec $REAL "$@"\n')
+
+    def show(self, args=""):
+        open(self.fake + "/show", "w").write(
+            "ActiveState=active\nResult=success\nActiveEnterTimestampMonotonic=12345\n"
+            f"ExecStart={{ path=/opt/bin/hoss-jumpbox-home.sh ; argv[]=/opt/bin/hoss-jumpbox-home.sh{args} ; ignore_errors=no ; status=0/0 }}\n")
+
+    def need(self):
+        for t in ("bash", "awk", "sha256sum", "sed", "stat", "grep"):
+            if not shutil.which(t):
+                self.skipTest(t + " unavailable")
+
+    def gen(self, fn):
+        cmd = fn(base=self.base, stateroot=self.sroot, minfo=self.minfo, sysroot=self.sysr, want=4096, owner=str(os.getuid()))
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
+        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout
+
+    def tree(self):
+        return sorted((os.path.relpath(os.path.join(d, n), self.t), os.stat(os.path.join(d, n)).st_mtime_ns if os.path.isfile(os.path.join(d, n)) else 0)
+                      for d, ds, fs in os.walk(self.base) for n in ds + fs)
+
+    def test_write_then_verify_pass_with_same_digests_and_verify_is_read_only(self):
+        self.need()
+        rc, out = self.gen(RUN.persist_write_cmd)
+        self.assertEqual(rc, 0, out)
+        w = RUN.parse_persist(rc, out, RUN.P2_TAGS, ("P2-IDENT", "P2-MARK"))
+        marker = open(os.path.join(self.mp, RUN.P_MARK)).read()
+        self.assertEqual(w["P2-MARK"], hashlib.sha256(marker.encode()).hexdigest())
+        self.assertNotIn(marker, out)                                        # raw marker never printed
+        self.assertEqual(oct(os.stat(os.path.join(self.mp, RUN.P_MARK)).st_mode & 0o777), "0o600")
+        before = self.tree()
+        rc, out = self.gen(RUN.persist_verify_cmd)
+        self.assertEqual(rc, 0, out)
+        v = RUN.parse_persist(rc, out, RUN.P3_TAGS, ("P3-IDENT", "P3-MARK"))
+        self.assertEqual((v["P3-IDENT"], v["P3-MARK"]), (w["P2-IDENT"], w["P2-MARK"]))
+        self.assertEqual(self.tree(), before)                                # no recreation, no mutation
+        rc, out = self.gen(RUN.persist_write_cmd)                            # a second marker write is refused (single fresh marker)
+        self.assertNotEqual(rc, 0)
+
+    def test_drift_missing_marker_extra_content_and_wrong_mount_are_refused(self):
+        self.need()
+        rc, out = self.gen(RUN.persist_write_cmd)
+        w = RUN.parse_persist(rc, out, RUN.P2_TAGS, ("P2-IDENT", "P2-MARK"))
+        open(self.fake + "/uuid", "w").write("99999999-2222-3333-4444-555555555555\n")           # filesystem recreated: different UUID
+        rc, out = self.gen(RUN.persist_verify_cmd)
+        self.assertEqual(rc, 0)
+        self.assertNotEqual(RUN.parse_persist(rc, out, RUN.P3_TAGS, ("P3-IDENT", "P3-MARK"))["P3-IDENT"], w["P2-IDENT"])
+        open(self.fake + "/uuid", "w").write("11111111-2222-3333-4444-555555555555\n")
+        mk = os.path.join(self.mp, RUN.P_MARK)
+        open(mk, "w").write("x" * 36); os.chmod(mk, 0o600)                                         # marker replaced by other content
+        rc, out = self.gen(RUN.persist_verify_cmd)
+        self.assertNotEqual(RUN.parse_persist(rc, out, RUN.P3_TAGS, ("P3-IDENT", "P3-MARK"))["P3-MARK"], w["P2-MARK"])
+        os.unlink(mk)                                                                              # marker missing
+        rc, out = self.gen(RUN.persist_verify_cmd)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out.split()[-1], "P3-LIMITS")
+        open(mk, "w").write("x" * 36); os.chmod(mk, 0o600)
+        open(os.path.join(self.mp, "extra"), "w").close()                                          # extra content in the home
+        self.assertNotEqual(self.gen(RUN.persist_verify_cmd)[0], 0)
+        os.unlink(os.path.join(self.mp, "extra"))
+        open(self.base + "/slots/other.img", "w").close()                                          # a second/new slot appeared
+        rc, out = self.gen(RUN.persist_verify_cmd)
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("P3-ONLY-SLOT", out)
+        os.unlink(self.base + "/slots/other.img")
+        open(self.minfo, "w").write(f"36 25 7:3 / {self.mp} rw - xfs /dev/loop3 rw\n")             # wrong mount type
+        rc, out = self.gen(RUN.persist_verify_cmd)
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("P3-MOUNT-EXACT", out)
+
+    def test_unit_not_started_by_the_system_or_with_arguments_is_refused(self):
+        self.need()
+        self.gen(RUN.persist_write_cmd)
+        self.show(" ensure a2probe 20001")                                                        # started with ensure/args: not the plain startup mount
+        rc, out = self.gen(RUN.persist_verify_cmd)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out.strip(), "")
+        self.show("")
+        open(self.fake + "/show", "a").write("")
+        t = open(self.fake + "/show").read().replace("ActiveEnterTimestampMonotonic=12345", "ActiveEnterTimestampMonotonic=0")
+        open(self.fake + "/show", "w").write(t)
+        self.assertNotEqual(self.gen(RUN.persist_verify_cmd)[0], 0)
 
 
 def textwrap_dedent(s):
