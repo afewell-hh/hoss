@@ -2053,9 +2053,10 @@ def judge_k3s_preflight(out, ctl="absent"):
 class NodePreflightError(AssertionError):
     """Category only; never carries raw container output."""
 
-    def __init__(self, category):
-        super().__init__(category)
+    def __init__(self, category, codes=()):
+        super().__init__(category + (": " + ",".join(codes) if codes else ""))
         self.category = category
+        self.codes = tuple(codes)
 
 
 NODE_PREFLIGHT_DESTS = (CTL_ROOT, "/var/lib/hoss")
@@ -2076,31 +2077,36 @@ def node_preflight_argv(cid):
     return ("docker", "exec", cid, "sh", "-c", NODE_PREFLIGHT_SCRIPT)
 
 
+# Fixed allowlist, deterministic report order. Codes are constants: never derived from container output.
+_PREFLIGHT_CODES = (
+    (("BIN", "sh"), "missing", "shell_missing"),
+    (("LOOP", "control"), "missing", "loop_control_missing"),
+    (("LOOP", "driver"), "missing", "loop_driver_missing"),
+    (("DEST", NODE_PREFLIGHT_DESTS[0]), "present", "ctl_dest_present"),
+    (("DEST", NODE_PREFLIGHT_DESTS[0]), "error", "ctl_dest_error"),
+    (("DEST", NODE_PREFLIGHT_DESTS[1]), "present", "state_dest_present"),
+    (("DEST", NODE_PREFLIGHT_DESTS[1]), "error", "state_dest_error"),
+)
+
+
 def judge_node_preflight(out):
-    """Exactly five distinct observations, each once. Known observation with a bad value -> failed; anything else -> malformed."""
-    want = {("BIN", "sh"): "ok", ("LOOP", "control"): "ok", ("LOOP", "driver"): "ok"}
-    want.update({("DEST", d): "absent" for d in NODE_PREFLIGHT_DESTS})
-    seen = set()
-    bad = False
+    """Exactly five distinct observations, each once. Valid status/key pairings only; a valid negative reports ALL failed codes."""
+    ok = {("BIN", "sh"): ("ok", "missing"), ("LOOP", "control"): ("ok", "missing"), ("LOOP", "driver"): ("ok", "missing")}
+    ok.update({("DEST", d): ("absent", "present", "error") for d in NODE_PREFLIGHT_DESTS})
+    seen = {}
     for line in out.splitlines():
         p = tuple(line.split(" "))
-        if len(p) == 3 and p[0] in ("BIN", "LOOP"):
-            key = (p[0], p[1])
-        elif len(p) == 3 and p[0] == "DEST":
-            key = (p[0], p[1])
-        else:
+        if len(p) != 3 or p[0] not in ("BIN", "LOOP", "DEST"):
             raise NodePreflightError("preflight_malformed")
-        if key not in want or key in seen:
+        key = (p[0], p[1])
+        if key not in ok or key in seen or p[2] not in ok[key]:
             raise NodePreflightError("preflight_malformed")
-        seen.add(key)
-        if p[2] != want[key]:
-            if p[2] not in ("missing", "present", "error"):
-                raise NodePreflightError("preflight_malformed")
-            bad = True
-    if seen != set(want):
+        seen[key] = p[2]
+    if set(seen) != set(ok):
         raise NodePreflightError("preflight_malformed")
-    if bad:
-        raise NodePreflightError("preflight_failed")
+    codes = tuple(c for key, val, c in _PREFLIGHT_CODES if seen[key] == val)
+    if codes:
+        raise NodePreflightError("preflight_failed", codes)
 
 
 def node_suitability_preflight(cid, run_id, runner=sh):
@@ -2689,6 +2695,47 @@ class NodePreflightWiring(unittest.TestCase):
         self.assertEqual(self.cat(exec_out=b"\xff\xfe")[0], "preflight_malformed")
         self.assertEqual(self.cat(exec_out=b"x" * (NODE_PREFLIGHT_MAX_OUT + 1))[0], "preflight_malformed")
         self.assertEqual(self.cat(exec_rc=1)[0], "preflight_failed")
+
+    def codes(self, text):
+        run, calls = self.runner(exec_out=text.encode())
+        with self.assertRaises(NodePreflightError) as e:
+            node_suitability_preflight(self.CID, self.RUN, runner=run)
+        self.assertEqual([c[0][1] for c in calls], ["inspect", "exec"])      # one attempt, no retry, no extra child
+        return e.exception
+
+    def test_each_negative_outcome_reports_its_code(self):
+        g = self.GOOD.decode()
+        for old, new, code in (("BIN sh ok", "BIN sh missing", "shell_missing"),
+                               ("LOOP control ok", "LOOP control missing", "loop_control_missing"),
+                               ("LOOP driver ok", "LOOP driver missing", "loop_driver_missing"),
+                               ("DEST /opt/hoss-ctl absent", "DEST /opt/hoss-ctl present", "ctl_dest_present"),
+                               ("DEST /opt/hoss-ctl absent", "DEST /opt/hoss-ctl error", "ctl_dest_error"),
+                               ("DEST /var/lib/hoss absent", "DEST /var/lib/hoss present", "state_dest_present"),
+                               ("DEST /var/lib/hoss absent", "DEST /var/lib/hoss error", "state_dest_error")):
+            e = self.codes(g.replace(old, new))
+            self.assertEqual((e.category, e.codes, str(e)), ("preflight_failed", (code,), "preflight_failed: " + code))
+
+    def test_simultaneous_failures_report_all_codes_in_fixed_order(self):
+        text = "DEST /var/lib/hoss error\nDEST /opt/hoss-ctl present\nLOOP driver missing\nLOOP control missing\nBIN sh missing\n"
+        e = self.codes(text)
+        self.assertEqual(e.codes, ("shell_missing", "loop_control_missing", "loop_driver_missing", "ctl_dest_present", "state_dest_error"))
+        self.assertEqual(str(e), "preflight_failed: " + ",".join(e.codes))
+        self.assertEqual(self.codes(self.GOOD.decode().replace("absent", "present")).codes, ("ctl_dest_present", "state_dest_present"))
+
+    def test_impossible_pairings_are_malformed_with_no_codes(self):
+        g = self.GOOD.decode()
+        for old, new in (("BIN sh ok", "BIN sh present"), ("BIN sh ok", "BIN sh error"), ("BIN sh ok", "BIN sh absent"),
+                         ("LOOP control ok", "LOOP control present"), ("LOOP driver ok", "LOOP driver error"),
+                         ("DEST /opt/hoss-ctl absent", "DEST /opt/hoss-ctl ok"), ("DEST /var/lib/hoss absent", "DEST /var/lib/hoss missing")):
+            e = self.codes(g.replace(old, new))
+            self.assertEqual((e.category, e.codes, str(e)), ("preflight_malformed", (), "preflight_malformed"), new)
+
+    def test_codes_never_reflect_raw_output_or_paths(self):
+        e = self.codes("BIN sh missing\nDEST /opt/hoss-ctl present\nSECRET-MARKER /x/y\n")
+        self.assertEqual((e.category, str(e)), ("preflight_malformed", "preflight_malformed"))
+        e = self.codes(self.GOOD.decode().replace("DEST /var/lib/hoss absent", "DEST /var/lib/hoss present"))
+        self.assertNotIn("/", str(e))
+        self.assertTrue(set(e.codes) <= {c for _k, _v, c in _PREFLIGHT_CODES})
 
     def test_timeouts_are_categorised_and_not_retried(self):
         cat, calls = self.cat(timeout_on="inspect")
