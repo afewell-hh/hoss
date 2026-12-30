@@ -1047,6 +1047,65 @@ def kv(text):
     return out
 
 
+HOME_STAT_FMT = "%d:%i"
+_STAT_SAMPLE = re.compile(r"^([1-9][0-9]{0,19}):([1-9][0-9]{0,19})$")
+
+
+def home_node_argv(k3s, n, u):
+    """Read-only stat of the node parent, the exact slot root and its .tmp, through the owned node container."""
+    p = f"{SLOT_ROOT}/{n}.{u}"
+    return ("docker", "exec", k3s, "stat", "-c", HOME_STAT_FMT, SLOT_ROOT, p, p + "/.tmp")
+
+
+def home_backend_argv(pod):
+    """Read-only stat of the backend root, /home/op, /home/op/.tmp and /tmp, through the owned cluster's exec path."""
+    return ("exec", "-n", "hoss-backend", pod, "--", "stat", "-c", HOME_STAT_FMT, "/", "/home/op", "/home/op/.tmp", "/tmp")
+
+
+def parse_stat_samples(rc, out, count):
+    """[(dev, inode)] * count. A failed command, wrong line count, malformed/zero/extra value is REFUSED (never partially accepted)."""
+    if rc != 0:
+        raise AssertionError("placement stat command failed")
+    text = out.decode() if isinstance(out, bytes) else out
+    lines = text.splitlines()
+    if len(lines) != count:
+        raise AssertionError("placement stat output has the wrong number of samples")
+    res = []
+    for ln in lines:
+        m = _STAT_SAMPLE.match(ln)
+        if not m:
+            raise AssertionError("placement stat sample is malformed")
+        res.append((int(m.group(1)), int(m.group(2))))
+    return res
+
+
+def judge_home_placement(node, be):
+    """node = [parent, slot, slot_tmp]; be = [root, home, home_tmp, tmp], each (device, inode). Returns sanitized booleans or raises.
+    Device AND inode must match the exact production slot; equal devices alone are never enough (the /tmp subPath is a different mapping)."""
+    parent, slot, stmp = node
+    root, home, htmp, tmp = be
+    checks = {
+        "home_is_exact_slot_root": home == slot,
+        "home_tmp_is_slot_tmp": htmp == stmp,
+        "tmp_is_slot_tmp": tmp == stmp,
+        "tmp_subdir_distinct_inside_slot": stmp[0] == slot[0] and stmp[1] != slot[1],
+        "tmp_not_home_root": tmp != home and htmp != home,
+        "dedicated_device_not_node_parent": slot[0] != parent[0],
+        "dedicated_device_not_backend_root": slot[0] != root[0] and home[0] != root[0],
+    }
+    bad = sorted(k for k, v in checks.items() if v is not True)
+    if bad:
+        raise AssertionError("wrong home placement: " + ",".join(bad))
+    return checks
+
+
+def observe_home_placement(run_node, run_backend):
+    """Exactly ONE node observation then ONE backend observation (no retries, no writes). Callables return (rc, stdout)."""
+    node = parse_stat_samples(*run_node(), 3)
+    be = parse_stat_samples(*run_backend(), 4)
+    return judge_home_placement(node, be)
+
+
 def query_names(rc, out):
     """Fail-closed list query: a failed query raises (it is NEVER an empty list / absence). out is the raw stdout."""
     if rc != 0:
@@ -2498,6 +2557,105 @@ class TopologyFixtureWiring(unittest.TestCase):
         C = dict(ckpt=True, ckpt_after=True)
         return [s(), s(), s(**P), s(**P, **C), s(private_dir=True, **C), s(private_dir=True, epoch_new=True, **C),
                 s(rot=False, epoch_new=True)]
+
+    # ---- home placement observation (inert: no docker, no cluster) ----
+    GOOD_NODE = ("5:1\n", "20:100\n", "20:200\n")          # parent, slot root, slot .tmp
+    GOOD_BE = ("30:2\n", "20:100\n", "20:200\n", "20:200\n")   # backend root, /home/op, /home/op/.tmp, /tmp
+
+    def _place(self, node=None, be=None, nrc=0, brc=0):
+        node = node or self.GOOD_NODE
+        be = be or self.GOOD_BE
+        calls = []
+
+        def rn():
+            calls.append("node")
+            return nrc, "".join(node).encode()
+
+        def rb():
+            calls.append("backend")
+            return brc, "".join(be).encode()
+        return observe_home_placement(rn, rb), calls
+
+    def test_placement_accepts_exact_slot_once_node_then_backend(self):
+        v, calls = self._place()
+        self.assertTrue(v and all(x is True for x in v.values()))
+        self.assertEqual(calls, ["node", "backend"])
+
+    def test_placement_rejects_same_device_wrong_inode_at_each_mapping(self):
+        for label, be in (("home", ("30:2\n", "20:101\n", "20:200\n", "20:200\n")),
+                          ("home_tmp", ("30:2\n", "20:100\n", "20:201\n", "20:200\n")),
+                          ("tmp", ("30:2\n", "20:100\n", "20:200\n", "20:201\n")),
+                          ("tmp_is_home_root", ("30:2\n", "20:100\n", "20:200\n", "20:100\n"))):
+            with self.subTest(label):
+                with self.assertRaises(AssertionError):
+                    self._place(be=be)
+
+    def test_placement_rejects_wrong_device_each_mapping(self):
+        for be in (("30:2\n", "21:100\n", "20:200\n", "20:200\n"), ("30:2\n", "20:100\n", "21:200\n", "20:200\n"),
+                   ("30:2\n", "20:100\n", "20:200\n", "21:200\n")):
+            with self.assertRaises(AssertionError):
+                self._place(be=be)
+
+    def test_placement_rejects_shared_device_and_non_distinct_tmp(self):
+        with self.assertRaises(AssertionError):
+            self._place(node=("20:1\n", "20:100\n", "20:200\n"))                  # slot on the node parent's device
+        with self.assertRaises(AssertionError):
+            self._place(be=("20:2\n", "20:100\n", "20:200\n", "20:200\n"))         # slot on the backend root's device
+        with self.assertRaises(AssertionError):
+            self._place(node=("5:1\n", "20:100\n", "20:100\n"), be=("30:2\n", "20:100\n", "20:100\n", "20:100\n"))   # .tmp == slot root
+        with self.assertRaises(AssertionError):
+            self._place(node=("5:1\n", "20:100\n", "21:200\n"))                   # .tmp on a different device than the slot
+
+    def test_placement_rejects_failed_missing_malformed_and_ambiguous_samples(self):
+        with self.assertRaises(AssertionError):
+            self._place(nrc=1)
+        with self.assertRaises(AssertionError):
+            self._place(brc=1)
+        for bad in ("", "20:100\n", "x:y\n", "0:5\n", "20:0\n", "20:100:7\n", " 20:100\n", "20:100 \n", "-1:5\n"):
+            with self.subTest(bad):
+                with self.assertRaises(AssertionError):
+                    self._place(be=("30:2\n", bad, "20:200\n", "20:200\n"))
+        with self.assertRaises(AssertionError):
+            self._place(be=self.GOOD_BE + ("20:200\n",))                           # extra sample
+        with self.assertRaises(AssertionError):
+            self._place(node=self.GOOD_NODE[:2])                                   # missing sample
+
+    def test_placement_backend_not_observed_after_node_failure(self):
+        calls = []
+        with self.assertRaises(AssertionError):
+            observe_home_placement(lambda: (calls.append("node"), (1, b""))[1], lambda: (calls.append("backend"), (0, b""))[1])
+        self.assertEqual(calls, ["node"])
+
+    def test_placement_commands_are_read_only_exact_paths(self):
+        a = home_node_argv("k3s-x", "alice", 20001)
+        self.assertEqual(a[:4], ("docker", "exec", "k3s-x", "stat"))
+        self.assertEqual(a[-3:], (SLOT_ROOT, f"{SLOT_ROOT}/alice.20001", f"{SLOT_ROOT}/alice.20001/.tmp"))
+        b = home_backend_argv("hjb-alice-20001")
+        self.assertEqual(b[-7:], ("stat", "-c", HOME_STAT_FMT, "/", "/home/op", "/home/op/.tmp", "/tmp"))
+        self.assertEqual(b[:5], ("exec", "-n", "hoss-backend", "hjb-alice-20001", "--"))
+        for argv in (a, b):
+            joined = " ".join(argv)
+            for banned in ("mkdir", "mount", "chmod", "chown", "touch", "rm ", ">", "sh -"):
+                self.assertNotIn(banned, joined)
+
+    def test_placement_wired_before_each_login_in_06b_and_06c(self):
+        import inspect
+        b = inspect.getsource(TopologyRuntime.test_06b_producer_add_real_tokenrequest_uid_receipts_and_uid_delete)
+        calls = [i for i in range(len(b)) if b.startswith("self.check_home_placement(n, uid)", i)]
+        logins = [i for i in range(len(b)) if b.startswith('poll_ssh(lambda: self.ssh(n, "true")', i)]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(logins), 2)
+        self.assertLess(calls[0], logins[0])
+        self.assertLess(b.index('self.topo("rotate"'), calls[1])
+        self.assertLess(calls[1], logins[1])
+        self.assertGreater(calls[1], logins[0])
+        c = inspect.getsource(TopologyRuntime.test_06c_seed_lifecycle_and_replay_real_cluster)
+        self.assertEqual(c.count("self.check_home_placement(n, uid)"), 1)
+        self.assertLess(c.index("self.check_home_placement(n, uid)"), c.index('poll_ssh(lambda: self.ssh(n, "true")'))
+        m = inspect.getsource(TopologyRuntime.check_home_placement)
+        self.assertLess(m.index("seed_pod_ready"), m.index("observe_home_placement"))
+        for banned in ("retry", "poll_ssh", "_mount_slot", "docker\", \"run"):
+            self.assertNotIn(banned, m)
 
     def test_rotation_judge_accepts_correct_order(self):
         v = judge_rotation_observations(self._good_rotation(), "dave", 20003, 1)
@@ -4794,6 +4952,22 @@ class TopologyRuntime(unittest.TestCase):
     def pods(self, ns, sel):
         return {p["metadata"]["name"]: p for p in self.kcj("get", "pods", "-n", ns, "-l", sel)["items"]}
 
+    def check_home_placement(self, n, u):
+        """Once the EXPECTED backend is ready and before any operator login: the backend's /home/op, /home/op/.tmp and /tmp are the exact
+        production slot root and its .tmp (device AND inode), on a dedicated device. Read-only, one attempt; failure stops the test."""
+        cls = type(self)
+        pod = f"hjb-{n}-{u}"
+        self.until(f"{pod} ready", lambda: seed_pod_ready(self.pods("hoss-backend", f"hoss.dev/uid={u}"), pod), 240)
+
+        def run_node():
+            r = sh(*home_node_argv(cls.k3s, n, u), timeout=30)
+            return r.returncode, r.stdout
+
+        def run_backend():
+            r = self.kc(*home_backend_argv(pod), timeout=30)
+            return r.returncode, r.stdout
+        return observe_home_placement(run_node, run_backend)
+
     # ---------------------------------------------------------------- tests (ordered; run with -f)
     def test_01_add_two_identities_publish_whole_bundle(self):
         cls = type(self)
@@ -5154,6 +5328,7 @@ class TopologyRuntime(unittest.TestCase):
         # 4. the delivered credential works end to end over the real front (own identity + node read)
         self.until("front Deployment ready", lambda: self.kc("get", "deployment", "hoss-front", "-n", "hoss-front", "-o",
                                                               "jsonpath={.status.readyReplicas}").stdout.strip() == b"1", 240)
+        pr["home_placement_after_add"] = self.check_home_placement(n, uid)
         ok, attempts, _rc, cat = poll_ssh(lambda: self.ssh(n, "true"), 180, 5)
         self.assertTrue(ok, f"producer identity could not log in (attempts={attempts}, last_category={cat})")
         rc, out, err = self.ssh(n, "echo who=$(kubectl --context hoss auth whoami -o jsonpath='{.status.userInfo.username}' 2>&1); "
@@ -5207,6 +5382,7 @@ class TopologyRuntime(unittest.TestCase):
         self.assertEqual(os.listdir(pp) if os.path.isdir(pp) else [], [])
         pr["rotation_intent_retired"] = True
         # new credential delivered through the real front: new own SA, node metadata read, stable host key (strict pin), home and relay
+        pr["home_placement_after_rotation"] = self.check_home_placement(n, uid)
         ok, attempts, _rc, cat = poll_ssh(lambda: self.ssh(n, "true"), 240, 5)
         self.assertTrue(ok, f"rotated identity could not log in (attempts={attempts}, last_category={cat})")
         rc, out, err = self.ssh(n, "echo who=$(kubectl --context hoss auth whoami -o jsonpath='{.status.userInfo.username}' 2>&1); "
@@ -5405,6 +5581,7 @@ class TopologyRuntime(unittest.TestCase):
         self.assertTrue(rd.stdout.startswith(b"Ready"), "identity's own node read did not succeed")
         seed["audit_attribution"] = observe_audit(lambda: read_audit_tail(lambda *c: sh("docker", "exec", cls.k3s, *c, timeout=60)),
                                                   sa_user, audit_since)
+        seed["home_placement"] = self.check_home_placement(n, uid)
         ok, attempts, _rc, cat = poll_ssh(lambda: self.ssh(n, "true"), 240, 5)
         obs["ssh_login"] = ok
         self.assertTrue(ok, f"seeded identity could not log in (attempts={attempts}, last_category={cat})")
