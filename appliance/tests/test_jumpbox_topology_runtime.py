@@ -34,6 +34,8 @@ import os
 import re
 import shutil
 import signal
+import shlex
+import stat
 import subprocess
 import tempfile
 import time
@@ -1310,6 +1312,675 @@ class RotationWatcher:
         except OSError:
             pass
         return False
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# Controller toolset + private home helper STAGING (P2 5097525366, part one). FIXTURE-ONLY and DISCONNECTED: nothing below is called by
+# TopologyRuntime (a Docker-free test pins that). Part two (not done here) would `docker cp` the staged tree into the SAME owned k3s
+# container under CTL_ROOT; nothing in this part touches that container, its image, its startup, its mounts, or its PATH.
+#
+# Design (no second privileged container, no mounted-image copy, no shared propagation, no credential export, no CLI override):
+#   * a disposable, label-owned image is built FROM the pinned BASE (build-time registry egress only, as the other fixture images);
+#   * it contains a self-contained tree under CTL_ROOT: the GNU tools the controller CLI and the private home helper need, each as a real
+#     musl binary plus its libraries and the musl loader, started through a tiny /bin/sh wrapper that names the bundled loader and library
+#     path. The tree never provides /bin, /usr or /etc entries, so it cannot shadow a k3s (busybox) tool; the helper's inherited PATH is
+#     exactly CTL_ROOT/bin and it is started with an explicit interpreter, so no `#!/bin/bash` shebang is relied upon;
+#   * the tree is validated INSIDE that image in a throw-away container (no network, read-only, no capabilities, never privileged), then a
+#     never-started labelled container is only `docker create`d so `docker cp` can copy the tree OUT into the private fixture dir (0700);
+#   * the extracted tree is re-digested on the host and must equal the digests measured in the image (drift => refuse);
+#   * the PRIVATE home helper is emitted by the unmodified installer function and the public CLI is copied; both stay byte-exact
+#     (digests recorded; the private variant must differ from the default by EXACTLY the one shipped option).
+# Every docker object carries the run label, so the existing Reaper enumerates and removes it; the created container is also removed by
+# the id this function itself received. Failures are finite categories only (tool NAMES from a fixed table; never command output).
+# ---------------------------------------------------------------------------------------------------------------------------------
+CTL_ROOT = "/opt/hoss-ctl"
+CTL_PLATFORM = "linux/amd64"
+CTL_LOADER = "ld-musl-x86_64.so.1"
+CTL_HELPER_NAME = "hoss-jumpbox-home.sh"
+CTL_HELPER_PATH = f"{CTL_ROOT}/{CTL_HELPER_NAME}"
+CTL_CLI_NAME = "hoss-topology"
+CTL_VALIDATE_IN_IMAGE = "/usr/local/share/hoss-ctl-validate.sh"
+CTL_STAGE_IN_IMAGE = "/usr/local/share/hoss-ctl-stage.sh"
+CTL_INSTALLER = os.path.join(ROOT, "installer", "hoss-install.sh")
+CTL_HELPER_END = "JBHOMEEOF\n}\n"
+CTL_HELPER_OLD = "-E nodiscard -L HOSS-OPHOME"
+CTL_HELPER_NEW = "-E nodiscard,lazy_itable_init=0 -L HOSS-OPHOME"
+CTL_APK = ("bash", "coreutils", "util-linux", "util-linux-misc", "e2fsprogs", "jq", "openssh-keygen", "findutils", "grep", "sed", "gawk")
+_GNU = "GNU coreutils"
+_UL = "util-linux"
+# (name, real binary, extra leading args baked into the wrapper, version argv, required version text; "" = presence only)
+CTL_TOOLS = tuple((n, n, "", ("--version",), _GNU) for n in
+                  ("stat", "cat", "ls", "chmod", "mkdir", "rmdir", "rm", "mv", "basename", "sort", "cut", "tr", "od", "wc", "mktemp",
+                   "timeout", "seq", "sync", "sha256sum")) + (
+    ("bash", "bash", "", ("--version",), "GNU bash"),
+    ("mount", "mount", "", ("--version",), _UL), ("umount", "umount", "", ("--version",), _UL),
+    ("mountpoint", "mountpoint", "", ("--version",), _UL), ("fallocate", "fallocate", "", ("--version",), _UL),
+    ("losetup", "losetup", "", ("--version",), _UL), ("flock", "flock", "", ("--version",), _UL),
+    ("mkfs.ext4", "mke2fs", "-t ext4", ("-V",), "mke2fs"),
+    ("jq", "jq", "", ("--version",), "jq-"), ("ssh-keygen", "ssh-keygen", "", (), ""),
+    ("find", "find", "", ("--version",), "GNU findutils"), ("grep", "grep", "", ("--version",), "GNU grep"),
+    ("sed", "sed", "", ("--version",), "GNU sed"), ("awk", "gawk", "", ("--version",), "GNU Awk"))
+CTL_TOOL_NAMES = tuple(t[0] for t in CTL_TOOLS)
+CTL_HELPER_TOOLS = ("bash", "mount", "umount", "mountpoint", "stat", "fallocate", "mkfs.ext4", "sync", "cat", "ls", "grep", "chmod", "mkdir",
+                    "rmdir", "rm", "mv", "basename", "losetup")     # what the emitted helper itself invokes (must be a subset of CTL_TOOLS)
+CTL_CATEGORIES = ("invalid_run_id", "fixture_dir_unsafe", "stage_path_exists", "image_tag_collision", "ownership_query_failed", "arch_query_failed",
+                  "platform_mismatch", "image_build_failed", "image_id_failed", "validate_failed", "report_malformed", "report_incomplete",
+                  "report_no_files", "create_failed", "create_id_malformed", "copy_failed", "tree_unsafe_symlink", "tree_unsafe_mode",
+                  "tree_unsafe_type", "tree_drift", "helper_emit_failed", "helper_drift", "helper_write_failed", "cli_missing", "cli_drift",
+                  "created_container_not_removed", "tools_not_usable", "preflight_malformed", "preflight_failed") + tuple(
+    c + s for c in ("arch_query", "image_build", "image_id", "validate", "create", "copy", "remove") for s in ("_timeout", "_unavailable"))
+
+
+class ToolsetError(AssertionError):
+    """Finite failure category (plus fixed tool names / counts). Never carries command output, paths or file content."""
+
+    def __init__(self, category):
+        super().__init__(category)
+        self.category = category
+
+
+def ctl_image_tag(run_id):
+    if not RUN_ID_RE.fullmatch(run_id or ""):
+        raise ToolsetError("invalid_run_id")
+    return f"localhost/hossjb-topo-ctl:{run_id}"
+
+
+def render_ctl_stage_script():
+    lines = ["set -eu", f"R={CTL_ROOT}", f"L={CTL_LOADER}", 'mkdir -p "$R/bin" "$R/real" "$R/lib"',
+             '[ -e "/lib/$L" ] || { echo "stage: musl loader missing" >&2; exit 1; }', 'cp -L "/lib/$L" "$R/lib/$L"',
+             "find_real() {", "  for d in /usr/bin /usr/sbin /bin /sbin; do", '    p=$d/$1', '    [ -e "$p" ] || continue',
+             '    t=$(readlink -f "$p")', '    case "$t" in */busybox*) continue;; esac', '    echo "$t"; return 0', "  done", "  return 1", "}",
+             "stage() {", '  n=$1; r=$2; x=${3:-}',
+             '  src=$(find_real "$r") || { echo "stage: no GNU (non-busybox) $r" >&2; exit 1; }',
+             '  cp -L "$src" "$R/real/$r"',
+             "  for lib in $(ldd \"$src\" 2>/dev/null | awk '/=>/ {print $3}'); do",
+             '    if [ -e "$lib" ]; then cp -L "$lib" "$R/lib/$(basename "$lib")"; fi', "  done",
+             "  printf '#!/bin/sh\\nexec %s/lib/%s --library-path %s/lib %s/real/%s %s\"$@\"\\n' \"$R\" \"$L\" \"$R\" \"$R\" \"$r\" \"${x:+$x }\" > \"$R/bin/$n\"",
+             '  chmod 0555 "$R/bin/$n"', "}"]
+    lines += [f"stage {shlex.quote(n)} {shlex.quote(real)} {shlex.quote(extra)}" for n, real, extra, _a, _m in CTL_TOOLS]
+    lines += ['chmod -R go-w,u-s,g-s,o-t "$R"', ""]
+    return "\n".join(lines)
+
+
+def render_ctl_validate_script():
+    lines = ["set -u", f"R={CTL_ROOT}", "chk() {", "  n=$1; m=$2; shift 2",
+             '  p=$(command -v "$n" 2>/dev/null) || { echo "TOOL $n missing"; return 0; }',
+             '  [ "$p" = "$R/bin/$n" ] || { echo "TOOL $n outside"; return 0; }',
+             '  if [ -z "$m" ]; then echo "TOOL $n ok"; return 0; fi',
+             '  o=$("$n" "$@" 2>&1 </dev/null) || true', '  case "$o" in *"$m"*) echo "TOOL $n ok";; *) echo "TOOL $n bad";; esac', "}"]
+    lines += ["chk " + " ".join(shlex.quote(x) for x in (n, m) + tuple(a)) for n, _r, _x, a, m in CTL_TOOLS]
+    lines += ['cd "$R" && find . -type f -exec sha256sum {} + | while read -r d p; do echo "FILE $d $p"; done', ""]
+    return "\n".join(lines)
+
+
+def render_ctl_dockerfile(run_id):
+    return "\n".join(["ARG BASE_IMAGE", "FROM ${BASE_IMAGE}", f"LABEL {LABEL_KEY}={run_id}", "RUN apk add --no-cache " + " ".join(CTL_APK),
+                      f"COPY stage.sh {CTL_STAGE_IN_IMAGE}", f"RUN sh {CTL_STAGE_IN_IMAGE} && rm -f {CTL_STAGE_IN_IMAGE}",
+                      f"COPY validate.sh {CTL_VALIDATE_IN_IMAGE}", ""])
+
+
+def write_ctl_context(ctxd, run_id):
+    os.makedirs(ctxd, 0o700)
+    for name, text in (("Dockerfile", render_ctl_dockerfile(run_id)), ("stage.sh", render_ctl_stage_script()), ("validate.sh", render_ctl_validate_script())):
+        with open(os.path.join(ctxd, name), "w") as f:
+            f.write(text)
+        os.chmod(os.path.join(ctxd, name), 0o600)
+
+
+def ctl_validate_argv(tag, lbl):
+    """Throw-away validation container: no network, read-only rootfs, no capabilities, no mounts, never privileged; PATH is the tree only."""
+    return ("docker", "run", "--rm", "--label", lbl, "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", "64", "--memory", "256m", "-e", f"PATH={CTL_ROOT}/bin", "--entrypoint", f"{CTL_ROOT}/bin/bash", tag, CTL_VALIDATE_IN_IMAGE)
+
+
+def ctl_helper_argv(*args):
+    """How a LATER step runs the helper inside the owned k3s container: explicit staged interpreter (no shebang), PATH = the tree only."""
+    return (f"{CTL_ROOT}/bin/bash", CTL_HELPER_PATH, *args), {"PATH": f"{CTL_ROOT}/bin"}
+
+
+def judge_tool_report(text, tools=CTL_TOOL_NAMES):
+    seen, files = {}, {}
+    for line in text.splitlines():
+        p = line.split()
+        if not p:
+            continue
+        if p[0] == "TOOL" and len(p) == 3 and p[1] in tools and p[1] not in seen and p[2] in ("ok", "bad", "outside", "missing"):
+            seen[p[1]] = p[2]
+        elif p[0] == "FILE" and len(p) == 3 and re.fullmatch(r"[0-9a-f]{64}", p[1]) and p[2] not in files:
+            files[p[2][2:] if p[2].startswith("./") else p[2]] = p[1]
+        else:
+            raise ToolsetError("report_malformed")
+    if set(seen) != set(tools):
+        raise ToolsetError("report_incomplete")
+    bad = sorted(n for n, v in seen.items() if v != "ok")
+    if bad:
+        raise ToolsetError("tools_not_usable:" + ",".join(bad))
+    if not files:
+        raise ToolsetError("report_no_files")
+    return files
+
+
+def read_ctl_tree(root):
+    """relative path -> sha256 of every regular file; refuses symlinks, special files and setuid/setgid/sticky/group- or world-writable entries."""
+    def check(p):
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            raise ToolsetError("tree_unsafe_symlink")
+        if st.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX | stat.S_IWGRP | stat.S_IWOTH):
+            raise ToolsetError("tree_unsafe_mode")
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            raise ToolsetError("tree_unsafe_type")
+        return st
+    check(root)
+    out = {}
+    for d, dirs, files in os.walk(root):
+        for n in dirs + files:
+            p = os.path.join(d, n)
+            if stat.S_ISREG(check(p).st_mode):
+                out[os.path.relpath(p, root)] = sha(p)
+    return out
+
+
+def compare_ctl_trees(image, host):
+    if image != host:
+        m, e = len(set(image) - set(host)), len(set(host) - set(image))
+        c = len([k for k in set(image) & set(host) if image[k] != host[k]])
+        raise ToolsetError(f"tree_drift:missing={m},extra={e},changed={c}")
+
+
+def emit_private_helper(installer=CTL_INSTALLER, runner=sh):
+    """(default_bytes, private_bytes) emitted by the UNMODIFIED installer function (sliced exactly like the existing helper tests)."""
+    text = open(installer).read()
+    a = text.index("emit_home_script() {")
+    b = text.index(CTL_HELPER_END, a) + len(CTL_HELPER_END)
+    out = []
+    for variant in ("default", "private"):
+        try:
+            r = runner("bash", "-c", "set -euo pipefail\n" + text[a:b] + f"\nemit_home_script {variant}\n", timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            raise ToolsetError("helper_emit_failed")
+        if r.returncode != 0 or not r.stdout:
+            raise ToolsetError("helper_emit_failed")
+        out.append(r.stdout)
+    return out[0], out[1]
+
+
+def judge_helper(default, private):
+    """The private helper must be the default helper with EXACTLY the one shipped option change, and a plain bash script."""
+    ok = (default.startswith(b"#!/bin/bash\n") and private.startswith(b"#!/bin/bash\n") and b"\0" not in default + private
+          and default.count(CTL_HELPER_OLD.encode()) == 1 and private.count(CTL_HELPER_NEW.encode()) == 1
+          and private.count(CTL_HELPER_OLD.encode()) == 0 and private == default.replace(CTL_HELPER_OLD.encode(), CTL_HELPER_NEW.encode()))
+    if not ok:
+        raise ToolsetError("helper_drift")
+    return {"sha256_default": hashlib.sha256(default).hexdigest(), "sha256_private": hashlib.sha256(private).hexdigest()}
+
+
+def _ctl_run(runner, cat, *argv, timeout=60):
+    try:
+        return runner(*argv, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ToolsetError(cat + "_timeout")
+    except OSError:
+        raise ToolsetError(cat + "_unavailable")
+
+
+def stage_controller_toolset(fx, run_id, base, k3s_image, installer=CTL_INSTALLER, cli=TOPO, runner=sh, absent_fn=absent):
+    """Prepare + validate the staged toolset under <fx>/ctl (tree/, helper, CLI). Returns a manifest of digests/ids only.
+    Raises ToolsetError(category). Touches NO k3s container. Owned docker objects: one labelled image tag, one never-started labelled
+    container (removed by the id received from `docker create`)."""
+    tag = ctl_image_tag(run_id)
+    lbl = f"{LABEL_KEY}={run_id}"
+    if os.path.islink(fx) or not os.path.isdir(fx) or os.stat(fx).st_mode & 0o077:
+        raise ToolsetError("fixture_dir_unsafe")
+    ctxd, stage = os.path.join(fx, "ctx", "ctl"), os.path.join(fx, "ctl")
+    if os.path.lexists(ctxd) or os.path.lexists(stage):
+        raise ToolsetError("stage_path_exists")
+    try:
+        if not absent_fn("image", tag, runner=runner):
+            raise ToolsetError("image_tag_collision")
+    except QueryFailed:
+        raise ToolsetError("ownership_query_failed")
+    try:
+        plat = {}
+        for ref in (base, k3s_image):
+            r = _ctl_run(runner, "arch_query", "docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", ref)
+            if r.returncode != 0:
+                raise ToolsetError("arch_query_failed")
+            plat[ref] = r.stdout.decode().strip()
+        if set(plat.values()) != {CTL_PLATFORM}:
+            raise ToolsetError("platform_mismatch")
+        os.makedirs(os.path.join(fx, "ctx"), 0o700, exist_ok=True)
+        write_ctl_context(ctxd, run_id)
+        r = _ctl_run(runner, "image_build", "docker", "build", "-q", "--label", lbl, "--build-arg", f"BASE_IMAGE={base}", "-t", tag, ctxd, timeout=500)
+        if r.returncode != 0:
+            raise ToolsetError("image_build_failed")
+        r = _ctl_run(runner, "image_id", "docker", "image", "inspect", "--format", "{{.Id}}", tag)
+        image_id = r.stdout.decode().strip()
+        if r.returncode != 0 or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            raise ToolsetError("image_id_failed")
+        r = _ctl_run(runner, "validate", *ctl_validate_argv(tag, lbl), timeout=120)
+        if r.returncode != 0:
+            raise ToolsetError("validate_failed")
+        image_files = judge_tool_report(r.stdout.decode(errors="replace"))
+        r = _ctl_run(runner, "create", "docker", "create", "--label", lbl, "--network", "none", tag)
+        cid = r.stdout.decode().strip()
+        if r.returncode != 0:
+            raise ToolsetError("create_failed")
+        if not re.fullmatch(r"[0-9a-f]{12,64}", cid):
+            raise ToolsetError("create_id_malformed")
+        removed = False
+        try:
+            os.makedirs(stage, 0o700)
+            os.makedirs(os.path.join(stage, "tree"), 0o700)
+            r = _ctl_run(runner, "copy", "docker", "cp", f"{cid}:{CTL_ROOT}/.", os.path.join(stage, "tree"), timeout=120)
+            if r.returncode != 0:
+                raise ToolsetError("copy_failed")
+        finally:
+            try:
+                removed = _ctl_run(runner, "remove", "docker", "rm", "-f", "-v", cid).returncode == 0
+            except ToolsetError:
+                removed = False
+        if not removed:
+            raise ToolsetError("created_container_not_removed")
+        compare_ctl_trees(image_files, read_ctl_tree(os.path.join(stage, "tree")))
+        default, private = emit_private_helper(installer, runner)
+        hashes = judge_helper(default, private)
+        hp = os.path.join(stage, CTL_HELPER_NAME)
+        try:
+            fd = os.open(hp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+            with os.fdopen(fd, "wb") as f:
+                f.write(private)
+        except OSError:
+            raise ToolsetError("helper_write_failed")
+        if sha(hp) != hashes["sha256_private"]:
+            raise ToolsetError("helper_drift")
+        if not os.path.isfile(cli):
+            raise ToolsetError("cli_missing")
+        cp = os.path.join(stage, CTL_CLI_NAME)
+        with open(cli, "rb") as s_, os.fdopen(os.open(cp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o500), "wb") as d_:
+            d_.write(s_.read())
+        if sha(cp) != sha(cli):
+            raise ToolsetError("cli_drift")
+        return {"image": tag, "image_id": image_id, "platform": CTL_PLATFORM, "tools": list(CTL_TOOL_NAMES), "tree": dict(sorted(image_files.items())),
+                "tree_sha256": hashlib.sha256("".join(f"{k} {v}\n" for k, v in sorted(image_files.items())).encode()).hexdigest(),
+                "helper": dict(hashes, path=CTL_HELPER_PATH, interpreter=f"{CTL_ROOT}/bin/bash"), "cli": {"sha256": sha(cp)}}
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)      # only paths this function created; the label-owned docker objects are swept by Reaper
+        shutil.rmtree(ctxd, ignore_errors=True)
+        raise
+
+
+CTL_K3S_PREFLIGHT = ('command -v sh >/dev/null && echo "BIN sh ok" || echo "BIN sh missing"; '
+                     '[ -c /dev/loop-control ] && echo "LOOP control ok" || echo "LOOP control missing"; '
+                     'grep -qw loop /proc/devices && echo "LOOP driver ok" || echo "LOOP driver missing"; '
+                     '[ -e ' + CTL_ROOT + ' ] && echo "CTL present" || echo "CTL absent"')
+
+
+def ctl_k3s_preflight_argv(k3s):
+    """For part two: read-only probe INSIDE the already-owned k3s container (not called by anything yet)."""
+    return ("docker", "exec", k3s, "sh", "-c", CTL_K3S_PREFLIGHT)
+
+
+def judge_k3s_preflight(out, ctl="absent"):
+    want = {("BIN", "sh"): "ok", ("LOOP", "control"): "ok", ("LOOP", "driver"): "ok", ("CTL", ctl): None}
+    got = set()
+    for line in out.splitlines():
+        p = tuple(line.split())
+        if not p:
+            continue
+        if len(p) == 3 and (p[0], p[1]) in want and want[(p[0], p[1])] is not None:
+            if p[2] != "ok":
+                raise ToolsetError("preflight_failed")
+            got.add((p[0], p[1]))
+        elif len(p) == 2 and p[0] == "CTL" and p[1] in ("present", "absent"):
+            if p[1] != ctl:
+                raise ToolsetError("preflight_failed")
+            got.add(("CTL", ctl))
+        else:
+            raise ToolsetError("preflight_malformed")
+    if got != set(want):
+        raise ToolsetError("preflight_malformed")
+
+
+class ControllerToolsetWiring(unittest.TestCase):
+    """Always runs, no Docker (sorted before TopologyRuntime so -f stops early). Every docker call goes to a recording fake."""
+
+    class _R:
+        def __init__(self, rc=0, out=b"", err=b""):
+            self.returncode, self.stdout, self.stderr = rc, out, err
+
+    class Fake:
+        CID = "0123456789ab0123456789ab"
+
+        def __init__(self, tree=None, **over):
+            self.calls, self.over = [], over
+            self.tree = tree if tree is not None else {"bin/bash": b"w1", "real/bash": b"r1", "lib/" + CTL_LOADER: b"l1"}
+
+        def _o(self, key, default):
+            v = self.over.get(key)
+            if isinstance(v, BaseException):
+                raise v
+            return default if v is None else v
+
+        def report(self):
+            bad = self.over.get("bad_tools", {})
+            lines = [f"TOOL {n} {bad.get(n, 'ok')}" for n in CTL_TOOL_NAMES]
+            lines += [f"FILE {hashlib.sha256(d).hexdigest()} ./{k}" for k, d in sorted(self.over.get("report_tree", self.tree).items())]
+            return "\n".join(lines).encode()
+
+        def __call__(self, *a, timeout=60, **kw):
+            R = ControllerToolsetWiring._R
+            self.calls.append(a)
+            if a[0] == "bash":
+                return subprocess.run(a, capture_output=True, timeout=timeout)
+            sub = a[1]
+            if sub == "image" and a[2] == "inspect":
+                if "--format" in a:
+                    if "{{.Id}}" in a[a.index("--format") + 1]:
+                        return self._o("id", R(0, b"sha256:" + b"a" * 64 + b"\n"))
+                    return self._o("arch", R(0, b"linux/amd64\n"))
+                return R(0) if self.over.get("image_exists") else R(1, b"", b"Error: No such image: x")
+            if sub == "build":
+                return self._o("build", R(0, b"sha256:x\n"))
+            if sub == "run":
+                return self._o("run", R(0, self.report()))
+            if sub == "create":
+                return self._o("create", R(0, self.CID.encode() + b"\n"))
+            if sub == "cp":
+                r = self._o("cp", R(0))
+                if r.returncode == 0:
+                    for k, d in self.over.get("cp_tree", self.tree).items():
+                        p = os.path.join(a[-1], k)
+                        os.makedirs(os.path.dirname(p), 0o755, exist_ok=True)
+                        with open(p, "wb") as f:
+                            f.write(d)
+                        os.chmod(p, self.over.get("cp_modes", {}).get(k, 0o555))
+                    for k, link in self.over.get("cp_links", {}).items():
+                        os.symlink(link, os.path.join(a[-1], k))
+                return r
+            if sub == "rm":
+                return self._o("rm", R(0))
+            raise AssertionError(f"unexpected command {a[:3]}")
+
+    RUN = "0123456789"
+    K3S = "docker.io/rancher/k3s:v0@sha256:" + "b" * 64
+
+    def setUp(self):
+        self.fx = tempfile.mkdtemp(prefix="hossjb-ctlwire-")
+        os.chmod(self.fx, 0o700)
+        self.addCleanup(shutil.rmtree, self.fx, True)
+
+    def stage(self, fake, **kw):
+        return stage_controller_toolset(self.fx, kw.pop("run", self.RUN), BASE, self.K3S, runner=fake, **kw)
+
+    def subs(self, fake):
+        return [c[1] for c in fake.calls if c[0] == "docker"]
+
+    def stage_left(self):
+        return [os.path.exists(os.path.join(self.fx, "ctl")), os.path.exists(os.path.join(self.fx, "ctx", "ctl"))]
+
+    # ---- single source tables
+    def test_tool_tables_are_consistent_and_cover_the_helper_and_controller(self):
+        self.assertEqual(len(set(CTL_TOOL_NAMES)), len(CTL_TOOL_NAMES))
+        self.assertTrue(set(CTL_HELPER_TOOLS) <= set(CTL_TOOL_NAMES))
+        for need in ("bash", "jq", "flock", "ssh-keygen", "mount", "losetup", "mkfs.ext4", "fallocate", "timeout", "sha256sum"):
+            self.assertIn(need, CTL_TOOL_NAMES)
+        stage, val, df = render_ctl_stage_script(), render_ctl_validate_script(), render_ctl_dockerfile(self.RUN)
+        for n in CTL_TOOL_NAMES:
+            self.assertIn("stage " + shlex.quote(n) + " ", stage)
+            self.assertIn("chk " + shlex.quote(n) + " ", val)
+        self.assertIn("stage mkfs.ext4 mke2fs '-t ext4'", stage)        # mkfs.ext4 selects the fs type by program name: the wrapper supplies it
+        self.assertIn("*/busybox*) continue", stage)                     # a busybox applet is never accepted as a "GNU" tool
+        self.assertIn("ARG BASE_IMAGE\nFROM ${BASE_IMAGE}", df)
+        self.assertIn(f"LABEL {LABEL_KEY}={self.RUN}", df)
+        self.assertIn("apk add --no-cache " + " ".join(CTL_APK), df)
+        for banned in ("USER", "ENTRYPOINT", "ADD ", "http://", "https://", "curl", "wget"):
+            self.assertNotIn(banned, df)
+        # the tree lives ONLY under CTL_ROOT: no wrapper or copy is written to /bin, /usr/bin, /etc or any k3s-visible PATH directory
+        self.assertNotRegex(stage, r"(>|cp[^\n]*)\s+/(bin|usr|etc|sbin)/")
+
+    def test_helper_invocation_is_explicit_interpreter_and_fixed_path(self):
+        argv, env = ctl_helper_argv("ensure", "alice", "20001")
+        self.assertEqual(argv, (f"{CTL_ROOT}/bin/bash", CTL_HELPER_PATH, "ensure", "alice", "20001"))
+        self.assertEqual(env, {"PATH": f"{CTL_ROOT}/bin"})
+
+    # ---- happy path: commands, ownership, byte-exactness
+    @unittest.skipUnless(shutil.which("bash"), "bash required to emit the real helper")
+    def test_stage_commands_flags_and_byte_exact_artifacts(self):
+        fake = self.Fake()
+        m = self.stage(fake)
+        self.assertEqual(self.subs(fake), ["image", "image", "image", "build", "image", "run", "create", "cp", "rm"])
+        docker = [c for c in fake.calls if c[0] == "docker"]
+        lbl = f"{LABEL_KEY}={self.RUN}"
+        build = [c for c in docker if c[1] == "build"][0]
+        self.assertEqual(build[build.index("--label") + 1], lbl)
+        self.assertIn(f"BASE_IMAGE={BASE}", build)
+        self.assertEqual(build[build.index("-t") + 1], f"localhost/hossjb-topo-ctl:{self.RUN}")
+        run = [c for c in docker if c[1] == "run"][0]
+        for need in ("--rm", "--read-only", "--cap-drop", "ALL", "no-new-privileges", "none"):
+            self.assertIn(need, run)
+        self.assertEqual(run[run.index("--label") + 1], lbl)
+        create = [c for c in docker if c[1] == "create"][0]
+        self.assertEqual((create[create.index("--label") + 1], create[create.index("--network") + 1]), (lbl, "none"))
+        cp = [c for c in docker if c[1] == "cp"][0]
+        self.assertEqual(cp[2], f"{Fake_CID}:{CTL_ROOT}/.")
+        self.assertEqual([c for c in docker if c[1] == "rm"][0][-1], Fake_CID)          # removed by the id this function received
+        flat = " ".join(" ".join(c) for c in docker)
+        for banned in ("--privileged", " exec ", "--mount", "--volume", "--pid=", "--pid ", "--net=host", "--network host", "docker.sock", "--publish",
+                       "--device", "--user"):
+            self.assertNotIn(banned, flat + " ")
+        self.assertNotIn("hossjb-topo-k3s", flat)                                          # the owned k3s container is never named
+        # byte-exact artifacts
+        default, private = emit_private_helper()
+        hp = os.path.join(self.fx, "ctl", CTL_HELPER_NAME)
+        self.assertEqual(open(hp, "rb").read(), private)
+        self.assertEqual(m["helper"]["sha256_private"], hashlib.sha256(private).hexdigest())
+        self.assertEqual(m["helper"]["sha256_default"], hashlib.sha256(default).hexdigest())
+        self.assertEqual(open(os.path.join(self.fx, "ctl", CTL_CLI_NAME), "rb").read(), open(TOPO, "rb").read())
+        self.assertEqual(m["cli"]["sha256"], sha(TOPO))
+        self.assertEqual(oct(os.stat(hp).st_mode & 0o777), "0o400")
+        self.assertEqual(m["tree"], {k: hashlib.sha256(v).hexdigest() for k, v in fake.tree.items()})
+        self.assertEqual(sorted(os.listdir(os.path.join(self.fx, "ctl"))), sorted(["tree", CTL_HELPER_NAME, CTL_CLI_NAME]))
+        self.assertEqual(m["platform"], CTL_PLATFORM)
+        # every docker object carries the label the existing Reaper filters on
+        self.assertEqual(Reaper(self.RUN).filt, "label=" + lbl)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required")
+    def test_the_real_emitted_helper_is_a_one_option_variant(self):
+        default, private = emit_private_helper()
+        h = judge_helper(default, private)
+        self.assertEqual(set(h), {"sha256_default", "sha256_private"})
+        self.assertNotEqual(h["sha256_default"], h["sha256_private"])
+        text = open(CTL_INSTALLER).read()
+        self.assertEqual(text.count("emit_home_script() {"), 1)                           # the installer source itself is untouched/unforked here
+
+    def test_helper_judge_refuses_drift(self):
+        d = b"#!/bin/bash\nmkfs.ext4 -E nodiscard -L HOSS-OPHOME x\n"
+        p = d.replace(CTL_HELPER_OLD.encode(), CTL_HELPER_NEW.encode())
+        judge_helper(d, p)
+        for bad_d, bad_p in ((d, d), (d, p + b"# extra\n"), (d + d, p + p), (b"#!/bin/sh\n" + d[12:], p), (d, p.replace(b"#!/bin/bash", b"#!/bin/sh")),
+                             (d, p + b"\0"), (b"", b"")):
+            with self.assertRaises(ToolsetError, msg=bad_p) as e:
+                judge_helper(bad_d, bad_p)
+            self.assertEqual(e.exception.category, "helper_drift")
+
+    # ---- tool absence / non-GNU / report shape
+    def test_missing_or_non_gnu_tool_refuses_before_any_extraction(self):
+        fake = self.Fake(bad_tools={"mount": "bad", "fallocate": "missing", "flock": "outside"})
+        with self.assertRaises(ToolsetError) as e:
+            self.stage(fake)
+        self.assertEqual(e.exception.category, "tools_not_usable:fallocate,flock,mount")
+        self.assertNotIn("create", self.subs(fake))                  # nothing was extracted, no container was created
+        self.assertEqual(self.stage_left(), [False, False])
+
+    def test_report_judge_rejects_malformed_incomplete_and_duplicate(self):
+        good = "\n".join([f"TOOL {n} ok" for n in CTL_TOOL_NAMES] + ["FILE " + "a" * 64 + " ./bin/bash"])
+        self.assertEqual(judge_tool_report(good), {"bin/bash": "a" * 64})
+        for text, cat in ((good + "\nTOOL bash ok", "report_malformed"), (good + "\nFILE zz ./x", "report_malformed"), (good + "\nGARBAGE", "report_malformed"),
+                          (good + "\nTOOL nosuch ok", "report_malformed"), ("\n".join(good.splitlines()[1:]), "report_incomplete"),
+                          ("\n".join(good.splitlines()[:-1]), "report_no_files"), (good.replace("TOOL jq ok", "TOOL jq weird"), "report_malformed")):
+            with self.assertRaises(ToolsetError, msg=text[-40:]) as e:
+                judge_tool_report(text)
+            self.assertEqual(e.exception.category, cat)
+
+    # ---- drift of the extracted tree
+    def test_extracted_tree_drift_is_refused_and_container_still_removed(self):
+        for label, over, want in (("changed", dict(cp_tree={"bin/bash": b"EVIL", "real/bash": b"r1", "lib/" + CTL_LOADER: b"l1"}), "tree_drift:missing=0,extra=0,changed=1"),
+                                  ("missing", dict(cp_tree={"bin/bash": b"w1"}), "tree_drift:missing=2,extra=0,changed=0"),
+                                  ("extra", dict(cp_tree={"bin/bash": b"w1", "real/bash": b"r1", "lib/" + CTL_LOADER: b"l1", "bin/new": b"n"}),
+                                   "tree_drift:missing=0,extra=1,changed=0")):
+            with self.subTest(label):
+                fake = self.Fake(**over)
+                with self.assertRaises(ToolsetError) as e:
+                    self.stage(fake)
+                self.assertEqual(e.exception.category, want)
+                self.assertIn(Fake_CID, [c[-1] for c in fake.calls if c[:2] == ("docker", "rm")])
+                self.assertEqual(self.stage_left(), [False, False])
+
+    def test_unsafe_tree_entries_are_refused(self):
+        for label, over, cat in (("setuid", dict(cp_modes={"bin/bash": 0o4555}), "tree_unsafe_mode"),
+                                 ("worldwritable", dict(cp_modes={"real/bash": 0o777}), "tree_unsafe_mode"),
+                                 ("groupwritable", dict(cp_modes={"real/bash": 0o575}), "tree_unsafe_mode"),
+                                 ("symlink", dict(cp_links={"bin/escape": "/etc/passwd"}), "tree_unsafe_symlink")):
+            with self.subTest(label):
+                fake = self.Fake(**over)
+                with self.assertRaises(ToolsetError) as e:
+                    self.stage(fake)
+                self.assertEqual(e.exception.category, cat)
+                self.assertEqual(self.stage_left(), [False, False])
+
+    # ---- ownership / preconditions
+    def test_ownership_and_precondition_refusals_touch_nothing(self):
+        fake = self.Fake(image_exists=True)
+        with self.assertRaises(ToolsetError) as e:
+            self.stage(fake)
+        self.assertEqual(e.exception.category, "image_tag_collision")
+        self.assertEqual(self.subs(fake), ["image"])                              # only the absence query ran: no build, run, create, rm
+        for bad in ("", "xyz", "0123456789a", "0123456789AB", "../x" + "0" * 7, None):
+            with self.assertRaises(ToolsetError) as e:
+                self.stage(self.Fake(), run=bad)
+            self.assertEqual(e.exception.category, "invalid_run_id")
+
+        def failing(*a, **k):
+            return self._R(1, b"", b"Cannot connect to the Docker daemon")
+        with self.assertRaises(ToolsetError) as e:
+            stage_controller_toolset(self.fx, self.RUN, BASE, self.K3S, runner=failing)
+        self.assertEqual(e.exception.category, "ownership_query_failed")
+        os.chmod(self.fx, 0o755)
+        with self.assertRaises(ToolsetError) as e:
+            self.stage(self.Fake())
+        self.assertEqual(e.exception.category, "fixture_dir_unsafe")
+        os.chmod(self.fx, 0o700)
+        os.makedirs(os.path.join(self.fx, "ctl"))
+        with self.assertRaises(ToolsetError) as e:
+            self.stage(self.Fake())
+        self.assertEqual(e.exception.category, "stage_path_exists")
+        self.assertTrue(os.path.isdir(os.path.join(self.fx, "ctl")))               # a pre-existing path is never removed
+
+    def test_platform_must_match_for_base_and_k3s_image(self):
+        fake = self.Fake(arch=self._R(0, b"linux/arm64\n"))
+        with self.assertRaises(ToolsetError) as e:
+            self.stage(fake)
+        self.assertEqual(e.exception.category, "platform_mismatch")
+        self.assertNotIn("build", self.subs(fake))
+        with self.assertRaises(ToolsetError) as e:
+            self.stage(self.Fake(arch=self._R(1)))
+        self.assertEqual(e.exception.category, "arch_query_failed")
+        fake = self.Fake()
+        try:
+            self.stage(fake)
+        except ToolsetError:
+            pass
+        refs = [c[-1] for c in fake.calls if c[:3] == ("docker", "image", "inspect") and "{{.Os}}/{{.Architecture}}" in c]
+        self.assertEqual(refs, [BASE, self.K3S])
+
+    # ---- failure / cleanup
+    def test_failures_clean_up_and_report_finite_categories(self):
+        R = self._R
+        cases = (("build", dict(build=R(1, b"SECRET-OUTPUT")), "image_build_failed", False),
+                 ("id", dict(id=R(0, b"junk")), "image_id_failed", False),
+                 ("validate", dict(run=R(125, b"x")), "validate_failed", False),
+                 ("create", dict(create=R(1)), "create_failed", False),
+                 ("create_id", dict(create=R(0, b"not an id!\n")), "create_id_malformed", False),
+                 ("cp", dict(cp=R(1, b"", b"/home/x/secret")), "copy_failed", True),
+                 ("build_timeout", dict(build=subprocess.TimeoutExpired("docker", 1)), "image_build_timeout", False),
+                 ("run_oserror", dict(run=OSError("no docker")), "validate_unavailable", False))
+        for label, over, cat, created in cases:
+            with self.subTest(label):
+                fake = self.Fake(**over)
+                with self.assertRaises(ToolsetError) as e:
+                    self.stage(fake)
+                self.assertEqual(e.exception.category, cat)
+                self.assertNotIn("SECRET", str(e.exception))
+                self.assertNotIn("/home", str(e.exception))
+                self.assertEqual(self.stage_left(), [False, False])
+                rms = [c for c in fake.calls if c[:2] == ("docker", "rm")]
+                self.assertEqual(len(rms), 1 if created else 0)                    # only a created container is removed, by its own id
+                if created:
+                    self.assertEqual(rms[0][-1], Fake_CID)
+
+    def test_a_container_that_cannot_be_removed_is_reported(self):
+        fake = self.Fake(rm=self._R(1))
+        with self.assertRaises(ToolsetError) as e:
+            self.stage(fake)
+        self.assertEqual(e.exception.category, "created_container_not_removed")
+        self.assertEqual(self.stage_left(), [False, False])
+        fake = self.Fake(rm=subprocess.TimeoutExpired("docker", 1))
+        with self.assertRaises(ToolsetError) as e:
+            self.stage(fake)
+        self.assertEqual(e.exception.category, "created_container_not_removed")
+
+    def test_original_failure_is_not_masked_by_a_failed_removal(self):
+        fake = self.Fake(cp=self._R(1), rm=self._R(1))
+        with self.assertRaises(ToolsetError) as e:
+            self.stage(fake)
+        self.assertEqual(e.exception.category, "copy_failed")
+
+    def test_cli_and_installer_inputs_are_verified(self):
+        with self.assertRaises(ToolsetError) as e:
+            self.stage(self.Fake(), cli=os.path.join(self.fx, "nope"))
+        self.assertIn(e.exception.category, ("cli_missing", "helper_emit_failed"))
+        self.assertEqual(self.stage_left(), [False, False])
+
+    # ---- k3s-side probes (defined for part two; pure judges here)
+    def test_k3s_preflight_argv_and_judge(self):
+        argv = ctl_k3s_preflight_argv("hossjb-topo-k3s-x")
+        self.assertEqual(argv[:4], ("docker", "exec", "hossjb-topo-k3s-x", "sh"))
+        self.assertNotIn("--privileged", argv)
+        good = "BIN sh ok\nLOOP control ok\nLOOP driver ok\nCTL absent\n"
+        judge_k3s_preflight(good)
+        judge_k3s_preflight(good.replace("absent", "present"), ctl="present")
+        for text, cat in ((good.replace("LOOP control ok", "LOOP control missing"), "preflight_failed"),
+                          (good.replace("LOOP driver ok", "LOOP driver missing"), "preflight_failed"),
+                          (good.replace("BIN sh ok", "BIN sh missing"), "preflight_failed"),
+                          (good.replace("absent", "present"), "preflight_failed"),
+                          ("BIN sh ok\n", "preflight_malformed"), (good + "WAT\n", "preflight_malformed")):
+            with self.assertRaises(ToolsetError, msg=text) as e:
+                judge_k3s_preflight(text)
+            self.assertEqual(e.exception.category, cat)
+
+    # ---- disconnection: the runtime fixture does not call any of this yet
+    def test_runtime_fixture_is_not_connected_and_k3s_launch_is_unchanged(self):
+        import inspect
+        rt = inspect.getsource(TopologyRuntime)
+        for name in ("stage_controller_toolset", "ControllerToolset", "CTL_", "ctl_helper_argv", "ctl_k3s_preflight_argv", "emit_private_helper", "hoss-ctl"):
+            self.assertNotIn(name, rt, name)
+        boot = inspect.getsource(TopologyRuntime._bootstrap)
+        self.assertIn('"--privileged"', boot)
+        self.assertEqual(boot.count("--privileged"), 1)                             # still exactly one privileged object: the owned k3s container
+        self.assertIn('K3S_IMAGE, "server", "--disable=servicelb"', boot)           # pinned image + startup arguments unchanged
+        self.assertNotIn("bind,src=/", boot)
+
+    def test_failure_categories_are_finite(self):
+        import inspect
+        src = inspect.getsource(stage_controller_toolset) + inspect.getsource(judge_helper) + inspect.getsource(emit_private_helper) \
+            + inspect.getsource(read_ctl_tree) + inspect.getsource(judge_tool_report) + inspect.getsource(judge_k3s_preflight)
+        used = set(re.findall(r'ToolsetError\(\s*"([a-z_]+)', src))
+        self.assertTrue(used)
+        self.assertEqual(used - set(CTL_CATEGORIES), set())
+
+
+Fake_CID = ControllerToolsetWiring.Fake.CID
 
 
 class TopologyFixtureWiring(unittest.TestCase):
