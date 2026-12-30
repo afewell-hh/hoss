@@ -28,11 +28,14 @@ dir read-only) is confined to the owned k3s container; frontend/backend pods kee
 Every fixture object carries the unique label hossjb-topo=<run>; cleanup enumerates by that label (a failed enumeration is NOT absence) and
 independently re-verifies absence. Evidence never contains keys, tokens, kubeconfigs or the front bundle (only hashes/IDs/outcomes).
 """
+import errno
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
+import struct
 import signal
 import shlex
 import stat
@@ -185,6 +188,155 @@ def loop_release_check(tracked, observe):
     return None
 
 
+# ---- Linux backing-identity domain -------------------------------------------------------------------------------------------------
+# Identity = (backing filesystem device major, minor, backing inode). It is NOT the loop device's own major:minor (loop devices are 7:N)
+# and not a path or loop number. The only source is the kernel's LOOP_GET_STATUS64 answer for each attached loop device (read-only open,
+# read-only ioctl); /sys/block/loopN/loop/ only enumerates which devices are attached. Never guessed from paths or `losetup` text.
+LOOP_GET_STATUS64 = 0x4C05
+LOOP_MAJOR = 7
+_STATUS64 = struct.Struct("<QQQQQIIII64s64s32s2Q")       # struct loop_info64
+assert _STATUS64.size == 232
+LOOP_NAME_RE = re.compile(r"loop(0|[1-9][0-9]{0,5})")
+MAX_LOOP_DEVICES = 1024
+OBSERVE_DEADLINE = 5.0
+BACKING_FS_TYPES = frozenset({"ext2", "ext3", "ext4", "xfs", "tmpfs"})   # st_dev == superblock dev; anything else is an uncertain domain
+MISSING_CODES = frozenset({
+    "loop_driver_not_visible", "sysfs_unreadable", "too_many_devices", "device_node_invalid", "status_query_failed",
+    "status_domain_mismatch", "attached_set_changed", "device_reattached", "identity_unencodable", "unsupported_backing_fs"})
+
+
+def _new_decode_dev(dev):
+    """Inverse of the kernel's huge/new_encode_dev (the encoding lo_device uses)."""
+    return (dev & 0xfff00) >> 8, (dev & 0xff) | ((dev >> 12) & 0xfff00)
+
+
+def decode_status64(buf, number):
+    """(backing_major, backing_minor, backing_inode) from a raw loop_info64 for loop device `number`, else None (never guessed)."""
+    if len(buf) != _STATUS64.size:
+        return None
+    dev, ino, _rdev, _off, _lim, num, *_rest = _STATUS64.unpack(bytes(buf))
+    if num != number or dev >> 32:
+        return None
+    major, minor = _new_decode_dev(dev)
+    return major, minor, ino
+
+
+def tracked_backing_identity(path, mountinfo="/proc/self/mountinfo"):
+    """Identity of a private fixture backing file, taken from the file itself (stat), registered BEFORE any attach.
+    Raises ValueError('unsupported_backing_fs') if the filesystem's st_dev cannot be shown to equal the superblock device the kernel
+    reports in lo_device (unknown mount, btrfs/overlay/fuse/nfs...). No path is placed in the message."""
+    st = os.stat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("unsupported_backing_fs")
+    major, minor = os.major(st.st_dev), os.minor(st.st_dev)
+    if _new_decode_dev(((minor & 0xff) | (major << 8) | ((minor & ~0xff) << 12))) != (major, minor):
+        raise ValueError("unsupported_backing_fs")
+    fstypes = set()
+    try:
+        with open(mountinfo) as f:
+            for line in f:
+                left, sep, right = line.partition(" - ")
+                fields = left.split()
+                if sep and len(fields) >= 3 and fields[2] == f"{major}:{minor}":
+                    fstypes.add(right.split()[0])
+    except OSError:
+        raise ValueError("unsupported_backing_fs")
+    if not fstypes or not fstypes <= BACKING_FS_TYPES:
+        raise ValueError("unsupported_backing_fs")
+    return (major, minor, st.st_ino)
+
+
+def _query_status64(dev_root, name, number):
+    """Default per-device query: read-only open of a real 7:N block node, read-only LOOP_GET_STATUS64. FileNotFoundError / ENXIO => not
+    attached (reported as such); every other failure propagates and makes the observation incomplete."""
+    p = os.path.join(dev_root, name)
+    fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISBLK(st.st_mode) or (os.major(st.st_rdev), os.minor(st.st_rdev)) != (LOOP_MAJOR, number):
+            raise OSError(errno.ENODEV, "device_node_invalid")
+        buf = bytearray(_STATUS64.size)
+        fcntl.ioctl(fd, LOOP_GET_STATUS64, buf, True)
+    finally:
+        os.close(fd)
+    ident = decode_status64(buf, number)
+    if ident is None:
+        raise OSError(errno.EPROTO, "status_domain_mismatch")
+    return ident
+
+
+class LinuxLoopObserver:
+    """Bounded, read-only observer for cleanup_report. One call = one observation (no retries). Returns
+    {"complete": bool, "entries": [(backing_major, backing_minor, backing_inode), ...]} and sets .last_missing to a fixed code when
+    incomplete. complete=True only if ALL hold: the loop driver is visible; /sys/block listing succeeded; the number of attached devices is
+    bounded; every attached device answered the kernel status query with a matching loop number (or was verifiably detached meanwhile);
+    and a second enumeration shows no attached device that was not successfully read (no omitted or newly attached rows).
+    An empty result is therefore only ever credited when the driver and a successful enumeration are positively visible."""
+
+    def __init__(self, sysfs="/sys", dev_root="/dev", query=None, deadline=OBSERVE_DEADLINE, clock=time.monotonic):
+        self.sysfs, self.dev_root, self.deadline, self.clock = sysfs, dev_root, deadline, clock
+        self.query = query or (lambda name, number: _query_status64(self.dev_root, name, number))
+        self.last_missing = None
+
+    def _incomplete(self, code):
+        self.last_missing = code
+        return {"complete": False, "entries": []}
+
+    def _attached(self):
+        """Sorted loop device names with an attached `loop/` sysfs dir; raises OSError if the listing cannot be read."""
+        blk = os.path.join(self.sysfs, "block")
+        names = [n for n in os.listdir(blk) if LOOP_NAME_RE.fullmatch(n)]
+        if len(names) > MAX_LOOP_DEVICES:
+            raise OverflowError("too_many_devices")
+        return sorted(n for n in names if os.path.isdir(os.path.join(blk, n, "loop")))
+
+    def __call__(self):
+        self.last_missing = None
+        end = self.clock() + self.deadline
+
+        def tick():
+            if self.clock() > end:
+                raise TimeoutError("observer deadline")
+        if not os.path.isdir(os.path.join(self.sysfs, "module", "loop")):
+            return self._incomplete("loop_driver_not_visible")
+        try:
+            first = self._attached()
+        except OverflowError:
+            return self._incomplete("too_many_devices")
+        except OSError:
+            return self._incomplete("sysfs_unreadable")
+        entries, read = [], set()
+        for name in first:
+            tick()
+            number = int(name[4:])
+            try:
+                ident = self.query(name, number)
+            except (FileNotFoundError, ProcessLookupError):
+                continue                          # vanished: only credited if the second enumeration does not list it again
+            except OSError as e:
+                if e.errno == errno.ENXIO:
+                    continue
+                return self._incomplete("device_node_invalid" if e.errno == errno.ENODEV else
+                                        "status_domain_mismatch" if e.errno == errno.EPROTO else "status_query_failed")
+            ident = _identity(ident)
+            if ident is None:
+                return self._incomplete("status_domain_mismatch")
+            entries.append(ident)
+            read.add(name)
+        tick()
+        try:
+            second = self._attached()
+        except OverflowError:
+            return self._incomplete("too_many_devices")
+        except OSError:
+            return self._incomplete("sysfs_unreadable")
+        if not set(second) <= set(first):
+            return self._incomplete("attached_set_changed")
+        if not set(second) <= read:
+            return self._incomplete("device_reattached")
+        return {"complete": True, "entries": sorted(set(entries))}
+
+
 def cleanup_report(owned, reaper, fx, tracked_backing=None, observe_loops=None):
     """Remove only what this run owns. Not owned (invalid/colliding id, nothing created) => nothing is deleted and absence is NOT claimed.
     With tracked_backing (registered before each attach) the private dir (which holds the backing files) is deleted only after a valid,
@@ -212,6 +364,9 @@ def cleanup_report(owned, reaper, fx, tracked_backing=None, observe_loops=None):
         rep["loop_release_verified"] = code is None
         if code:
             rep.setdefault("errors", []).append(code)
+            miss = getattr(observe_loops, "last_missing", None)
+            if code == "loop_observation_incomplete" and miss in MISSING_CODES:
+                rep["errors"].append("loop_missing:" + miss)      # fixed-code reason only; never paths or raw output
             rep["verified_absent"] = False
             if fx:
                 rep["private_dir_removed"] = False
@@ -3932,6 +4087,180 @@ class TopologyFixtureWiring(unittest.TestCase):
         self.addCleanup(shutil.rmtree, fx4, True)
         r = cleanup_report(True, self._Reaper(), fx4, tracked_backing=[], observe_loops=None)
         self.assertTrue(r["verified_absent"] and not os.path.exists(fx4))
+
+    # ---- real Linux observer: fixture sysfs tree + injected kernel answers; no attach/detach, no mounts, no devices touched ----------
+    def _sys(self, attached=(), driver=True, plain=()):
+        import tempfile
+        root = tempfile.mkdtemp(prefix="hossjb-sys-")
+        self.addCleanup(shutil.rmtree, root, True)
+        if driver:
+            os.makedirs(os.path.join(root, "module", "loop"))
+        os.makedirs(os.path.join(root, "block"))
+        for n in attached:
+            os.makedirs(os.path.join(root, "block", f"loop{n}", "loop"))
+        for n in plain:
+            os.makedirs(os.path.join(root, "block", f"loop{n}"))      # unattached device: no loop/ dir
+        os.makedirs(os.path.join(root, "block", "sda"))
+        return root
+
+    def _real_cleanup(self, tracked, observer):
+        import tempfile
+        fx = tempfile.mkdtemp(prefix="hossjb-cleanup-")
+        self.addCleanup(shutil.rmtree, fx, True)
+        open(os.path.join(fx, "home.img"), "w").write("x")
+        return cleanup_report(True, self._Reaper(), fx, tracked_backing=tracked, observe_loops=observer), fx
+
+    def test_status64_decode_distinguishes_backing_fs_from_loop_device_and_rejects_mismatch(self):
+        def pack(dev, ino, num, rdev=0):
+            return _STATUS64.pack(dev, ino, rdev, 0, 0, num, 0, 0, 0, b"", b"", b"", 0, 0)
+        enc = lambda ma, mi: (mi & 0xff) | (ma << 8) | ((mi & ~0xff) << 12)
+        # backing fs 259:300000 (minor > 8 bits), the loop device itself is 7:3 and must not be what is reported
+        self.assertEqual(decode_status64(pack(enc(259, 300000), 4242, 3), 3), (259, 300000, 4242))
+        self.assertEqual(decode_status64(pack(enc(8, 1), 5, 3, rdev=enc(7, 3)), 3), (8, 1, 5))
+        self.assertIsNone(decode_status64(pack(enc(8, 1), 5, 4), 3))            # wrong loop number: ambiguous domain
+        self.assertIsNone(decode_status64(pack(1 << 40, 5, 3), 3))              # not a 32-bit encoded dev
+        self.assertIsNone(decode_status64(b"short", 3))
+
+    def test_tracked_identity_comes_from_stat_and_refuses_uncertain_filesystems(self):
+        import tempfile
+        d = tempfile.mkdtemp(prefix="hossjb-id-")
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "home.img")
+        open(p, "w").write("x")
+        st = os.stat(p)
+        ma, mi = os.major(st.st_dev), os.minor(st.st_dev)
+
+        def mi_file(fstype, dev=f"{ma}:{mi}"):
+            f = os.path.join(d, "mountinfo")
+            open(f, "w").write(f"36 25 {dev} / /x rw - {fstype} src rw\n")
+            return f
+        self.assertEqual(tracked_backing_identity(p, mi_file("ext4")), (ma, mi, st.st_ino))
+        for bad in (mi_file("btrfs"), mi_file("overlay"), mi_file("ext4", dev="9:9"), os.path.join(d, "absent")):
+            with self.assertRaises(ValueError) as c:
+                tracked_backing_identity(p, bad)
+            self.assertEqual(str(c.exception), "unsupported_backing_fs")
+            self.assertNotIn(d, str(c.exception))
+        with self.assertRaises(ValueError):
+            tracked_backing_identity(d, mi_file("ext4"))                        # directories are not backing files
+
+    def test_observer_match_is_retained_and_unrelated_identities_release(self):
+        root = self._sys(attached=(0, 1), plain=(2,))
+        answers = {"loop0": (8, 1, 11), "loop1": (8, 1, 99)}
+        calls = []
+
+        def q(name, number):
+            calls.append(name)
+            return answers[name]
+        r, fx = self._real_cleanup([(8, 1, 11)], LinuxLoopObserver(sysfs=root, query=q))
+        self.assertIn("loop_backing_still_attached", r["errors"])
+        self.assertFalse(r["verified_absent"] or r["private_dir_removed"] or r["loop_release_verified"])
+        self.assertTrue(os.path.isfile(os.path.join(fx, "home.img")))
+        self.assertEqual(sorted(calls), ["loop0", "loop1"])                    # unattached loop2 is never opened
+        # same inode on ANOTHER filesystem and a different inode on the same one are unrelated => released
+        answers.update(loop0=(9, 1, 11), loop1=(8, 1, 12))
+        r, fx = self._real_cleanup([(8, 1, 11)], LinuxLoopObserver(sysfs=root, query=q))
+        self.assertTrue(r["verified_absent"] and r["loop_release_verified"] and not os.path.exists(fx), r)
+        # a loop device's own 7:N numbers are never the backing domain: tracked (7,0,11) must not match backing (8,1,11)
+        r, fx = self._real_cleanup([(7, 0, 11)], LinuxLoopObserver(sysfs=root, query=lambda n, k: (8, 1, 11)))
+        self.assertTrue(r["verified_absent"])
+
+    def test_observer_empty_listing_is_credited_only_with_visible_driver_and_successful_enumeration(self):
+        r, fx = self._real_cleanup([(8, 1, 11)], LinuxLoopObserver(sysfs=self._sys(attached=(), plain=(0,)), query=lambda n, k: 1 / 0))
+        self.assertTrue(r["verified_absent"] and not os.path.exists(fx), r)
+        # no driver visible: an empty listing proves nothing
+        obs = LinuxLoopObserver(sysfs=self._sys(driver=False))
+        r, fx = self._real_cleanup([(8, 1, 11)], obs)
+        self.assertIn("loop_observation_incomplete", r["errors"])
+        self.assertIn("loop_missing:loop_driver_not_visible", r["errors"])
+        self.assertTrue(os.path.isfile(os.path.join(fx, "home.img")) and not r["verified_absent"])
+        # unreadable /sys/block
+        root = self._sys()
+        shutil.rmtree(os.path.join(root, "block"))
+        obs = LinuxLoopObserver(sysfs=root)
+        r, fx = self._real_cleanup([(8, 1, 11)], obs)
+        self.assertIn("loop_missing:sysfs_unreadable", r["errors"])
+        self.assertTrue(os.path.isdir(fx))
+
+    def test_observer_detects_omitted_rows_changed_sets_and_ambiguity(self):
+        # a device attached after the first enumeration (silently omitted row) => incomplete
+        root = self._sys(attached=(0,))
+
+        def late(name, number):
+            os.makedirs(os.path.join(root, "block", "loop5", "loop"))
+            return (8, 1, 99)
+        obs = LinuxLoopObserver(sysfs=root, query=late)
+        self.assertEqual(obs(), {"complete": False, "entries": []})
+        self.assertEqual(obs.last_missing, "attached_set_changed")
+        # device vanished then re-attached to something unread: still listed in the second enumeration => incomplete, not released
+        root = self._sys(attached=(0,))
+
+        def gone(name, number):
+            raise OSError(errno.ENXIO, "x")
+        obs = LinuxLoopObserver(sysfs=root, query=gone)
+        self.assertEqual(obs()["complete"], False)
+        self.assertEqual(obs.last_missing, "device_reattached")
+        # truly detached meanwhile (second enumeration no longer lists it) => complete and empty
+        root = self._sys(attached=(0,))
+
+        def detach(name, number):
+            shutil.rmtree(os.path.join(root, "block", name, "loop"))
+            raise OSError(errno.ENXIO, "x")
+        self.assertEqual(LinuxLoopObserver(sysfs=root, query=detach)(), {"complete": True, "entries": []})
+        # query errors, wrong domain, malformed identity, oversized device set
+        for exc, code in ((OSError(errno.EACCES, "x"), "status_query_failed"), (OSError(errno.ENODEV, "x"), "device_node_invalid"),
+                          (OSError(errno.EPROTO, "x"), "status_domain_mismatch")):
+            def bad(n, k, e=exc):
+                raise e
+            o = LinuxLoopObserver(sysfs=self._sys(attached=(0,)), query=bad)
+            self.assertFalse(o()["complete"])
+            self.assertEqual(o.last_missing, code)
+        o = LinuxLoopObserver(sysfs=self._sys(attached=(0,)), query=lambda n, k: (8, 1))
+        self.assertFalse(o()["complete"])
+        self.assertEqual(o.last_missing, "status_domain_mismatch")
+        o = LinuxLoopObserver(sysfs=self._sys(attached=range(MAX_LOOP_DEVICES + 1)), query=lambda n, k: (8, 1, k))
+        self.assertFalse(o()["complete"])
+        self.assertEqual(o.last_missing, "too_many_devices")
+        # the same backing file attached twice is one identity (set semantics), still a match
+        root = self._sys(attached=(0, 1))
+        self.assertEqual(LinuxLoopObserver(sysfs=root, query=lambda n, k: (8, 1, 7))(), {"complete": True, "entries": [(8, 1, 7)]})
+
+    def test_observer_default_query_refuses_non_block_nodes_without_ioctl(self):
+        import tempfile
+        dev = tempfile.mkdtemp(prefix="hossjb-dev-")
+        self.addCleanup(shutil.rmtree, dev, True)
+        open(os.path.join(dev, "loop0"), "w").write("")                         # a regular file posing as a loop node
+        o = LinuxLoopObserver(sysfs=self._sys(attached=(0,)), dev_root=dev)
+        self.assertFalse(o()["complete"])
+        self.assertEqual(o.last_missing, "device_node_invalid")
+        o = LinuxLoopObserver(sysfs=self._sys(attached=(0,)), dev_root=os.path.join(dev, "none"))
+        self.assertFalse(o()["complete"])                                       # node absent but sysfs still says attached: never released
+        self.assertEqual(o.last_missing, "device_reattached")
+
+    def test_observer_timeout_cancellation_and_evidence_hygiene_through_real_cleanup(self):
+        root = self._sys(attached=(0, 1))
+        t = [0.0]
+
+        def clock():
+            t[0] += 3.0
+            return t[0]
+        r, fx = self._real_cleanup([(8, 1, 11)], LinuxLoopObserver(sysfs=root, query=lambda n, k: (8, 1, 1), clock=clock, deadline=5.0))
+        self.assertIn("loop_observation_timeout", r["errors"])
+        self.assertTrue(os.path.isdir(fx) and not r["verified_absent"])
+        import tempfile
+        fx2 = tempfile.mkdtemp(prefix="hossjb-cleanup-")
+        self.addCleanup(shutil.rmtree, fx2, True)
+
+        def cancel(n, k):
+            raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            cleanup_report(True, self._Reaper(), fx2, tracked_backing=[(8, 1, 11)], observe_loops=LinuxLoopObserver(sysfs=root, query=cancel))
+        self.assertTrue(os.path.isdir(fx2))
+        # no raw paths or diagnostic text in any report
+        o = LinuxLoopObserver(sysfs=self._sys(attached=(0,)), query=lambda n, k: (_ for _ in ()).throw(OSError(errno.EACCES, "SECRET-DETAIL /dev/loop0")))
+        r, fx = self._real_cleanup([(8, 1, 11)], o)
+        blob = repr(r)
+        for leak in ("SECRET", "/dev/", fx, root, "home.img"):
+            self.assertNotIn(leak, blob)
 
     def test_runtime_fixture_uses_public_cli_and_real_tools_only(self):
         import inspect
