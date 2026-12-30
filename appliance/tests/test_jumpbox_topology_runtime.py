@@ -1357,7 +1357,7 @@ CTL_INSTALLER = os.path.join(ROOT, "installer", "hoss-install.sh")
 CTL_HELPER_END = "JBHOMEEOF\n}\n"
 CTL_HELPER_OLD = "-E nodiscard -L HOSS-OPHOME"
 CTL_HELPER_NEW = "-E nodiscard,lazy_itable_init=0 -L HOSS-OPHOME"
-CTL_APK = ("bash", "coreutils", "util-linux", "util-linux-misc", "e2fsprogs", "jq", "openssh-keygen", "findutils", "grep", "sed", "gawk")
+CTL_APK = ("bash", "coreutils", "util-linux", "util-linux-misc", "e2fsprogs", "jq", "openssh-keygen", "findutils", "grep", "sed", "gawk", "diffutils")
 _GNU = "GNU coreutils"
 _UL = "util-linux"
 # (name, real binary, forced destination dir inside the fixture root ("" = the dir it was found in), version argv, required version text;
@@ -1365,7 +1365,8 @@ _UL = "util-linux"
 _DEST = {"env": "/usr/bin", "timeout": "/usr/bin"}
 CTL_TOOLS = tuple((n, n, _DEST.get(n, ""), ("--version",), _GNU) for n in
                   ("stat", "cat", "ls", "chmod", "mkdir", "rmdir", "rm", "mv", "basename", "sort", "cut", "tr", "od", "wc", "mktemp",
-                   "env", "timeout", "seq", "sync", "sha256sum")) + (
+                   "env", "timeout", "seq", "sync", "sha256sum",
+                   "cp", "base64", "date", "sleep", "readlink")) + (
     ("bash", "bash", "/bin", ("--version",), "GNU bash"),
     ("mount", "mount", "", ("--version",), _UL), ("umount", "umount", "", ("--version",), _UL),
     ("mountpoint", "mountpoint", "", ("--version",), _UL), ("fallocate", "fallocate", "", ("--version",), _UL),
@@ -1373,8 +1374,22 @@ CTL_TOOLS = tuple((n, n, _DEST.get(n, ""), ("--version",), _GNU) for n in
     ("mkfs.ext4", "mke2fs", "", ("-V",), "mke2fs"),
     ("jq", "jq", "", ("--version",), "jq-"), ("ssh-keygen", "ssh-keygen", "", (), ""),
     ("find", "find", "", ("--version",), "GNU findutils"), ("grep", "grep", "", ("--version",), "GNU grep"),
-    ("sed", "sed", "", ("--version",), "GNU sed"), ("awk", "gawk", "", ("--version",), "GNU Awk"))
+    ("sed", "sed", "", ("--version",), "GNU sed"), ("awk", "gawk", "", ("--version",), "GNU Awk"),
+    ("cmp", "cmp", "", ("--version",), "GNU diffutils"))
 CTL_TOOL_NAMES = tuple(t[0] for t in CTL_TOOLS)
+# Harmless read-only SEMANTIC probes of the exact forms hoss-topology uses (date -u -d RFC3339 +%s, date +%s%N, cmp -s equal/unequal,
+# base64 -d, fractional sleep, readlink -f, cp). (name, bash condition). Run inside the scratch root; nothing is written (read-only rootfs).
+CTL_PROBES = (
+    ("probe_date_rfc3339", '[ "$(date -u -d 2026-01-02T03:04:05Z +%s)" = 1767323045 ]'),
+    ("probe_date_nanos", 'x=$(date +%s%N) && case "$x" in ""|*[!0-9]*) false;; *) [ "${#x}" -ge 19 ];; esac'),
+    ("probe_cmp_equal", 'cmp -s <(printf abc) <(printf abc)'),
+    ("probe_cmp_unequal", '! cmp -s <(printf abc) <(printf abd)'),
+    ("probe_base64_decode", '[ "$(printf aGVsbG8= | base64 -d)" = hello ]'),
+    ("probe_sleep_fraction", 'sleep 0.001'),
+    ("probe_readlink_f", '[ "$(readlink -f /bin/../bin/bash)" = /bin/bash ]'),
+    ("probe_cp", 'cp /etc/mke2fs.conf /dev/null'),
+)
+CTL_PROBE_NAMES = tuple(n for n, _c in CTL_PROBES)
 CTL_HELPER_TOOLS = ("bash", "mount", "umount", "mountpoint", "stat", "fallocate", "mkfs.ext4", "sync", "cat", "ls", "grep", "chmod", "mkdir",
                     "rmdir", "rm", "mv", "basename", "losetup")     # what the emitted helper itself invokes (must be a subset of CTL_TOOLS)
 CTL_CATEGORIES = ("invalid_run_id", "fixture_dir_unsafe", "stage_path_exists", "image_tag_collision", "ownership_query_failed", "arch_query_failed",
@@ -1429,6 +1444,7 @@ def render_ctl_validate_script():
              '  if [ -z "$m" ]; then echo "TOOL $n ok"; return 0; fi',
              '  o=$("$n" "$@" 2>&1 </dev/null) || true', '  case "$o" in *"$m"*) echo "TOOL $n ok";; *) echo "TOOL $n bad";; esac', "}"]
     lines += ["chk " + " ".join(shlex.quote(x) for x in (n, m) + tuple(a)) for n, _r, _x, a, m in CTL_TOOLS]
+    lines += [f"if ( {c} ) >/dev/null 2>&1; then echo \"TOOL {n} ok\"; else echo \"TOOL {n} bad\"; fi" for n, c in CTL_PROBES]
     lines += [f"o=$(env -i PATH={CTL_HOME_PATH} timeout -k 5 {CTL_HOME_TIMEOUT} {CTL_HOME_SCRIPT} ensure 2>&1 </dev/null); rc=$?",
               'if [ "$rc" = 1 ] && [ "$o" = "hoss-jumpbox-home: state is not mounted" ]; then echo "HELPER ok"; else echo "HELPER bad"; fi',
               "cd / && find " + " ".join(CTL_CP_PATHS) + " -type f -exec sha256sum {} + | while read -r d p; do echo \"FILE $d $p\"; done", ""]
@@ -1483,7 +1499,7 @@ def judge_root_layout(files, helper_sha):
         raise ToolsetError("helper_drift")
 
 
-def judge_tool_report(text, tools=CTL_TOOL_NAMES):
+def judge_tool_report(text, tools=CTL_TOOL_NAMES + CTL_PROBE_NAMES):
     seen, files, helper = {}, {}, None
     for line in text.splitlines():
         p = line.split()
@@ -1751,7 +1767,7 @@ class ControllerToolsetWiring(unittest.TestCase):
 
         def report(self):
             bad = self.over.get("bad_tools", {})
-            lines = [f"TOOL {n} {bad.get(n, 'ok')}" for n in CTL_TOOL_NAMES] + [f"HELPER {self.over.get('helper', 'ok')}"]
+            lines = [f"TOOL {n} {bad.get(n, 'ok')}" for n in CTL_TOOL_NAMES + CTL_PROBE_NAMES] + [f"HELPER {self.over.get('helper', 'ok')}"]
             lines += [f"FILE {hashlib.sha256(d).hexdigest()} {k}" for k, d in sorted(self._t("report_tree").items())]
             return "\n".join(lines).encode()
 
@@ -1838,6 +1854,41 @@ class ControllerToolsetWiring(unittest.TestCase):
                 for cp in re.findall(r"cp (?:-L )?(\S+) (\S+)", line):
                     self.assertTrue(cp[1].startswith('"$R'), line)
         self.assertIn("mke2fs.conf", stage)
+
+    def test_cli_dependencies_are_staged_as_gnu_with_semantic_probes(self):
+        need = ("cp", "base64", "date", "sleep", "readlink", "cmp")
+        for n in need:
+            self.assertIn(n, CTL_TOOL_NAMES)
+        by = {t[0]: t for t in CTL_TOOLS}
+        for n in need[:-1]:
+            self.assertEqual(by[n][4], _GNU)                              # coreutils, never a busybox applet (find_real skips */busybox*)
+        self.assertEqual(by["cmp"][4], "GNU diffutils")
+        self.assertIn("diffutils", CTL_APK)
+        val = render_ctl_validate_script()
+        for n in CTL_PROBE_NAMES:
+            self.assertIn(f'TOOL {n} ok', val)
+        for frag in ("date -u -d 2026-01-02T03:04:05Z +%s", "date +%s%N", "cmp -s <(printf abc) <(printf abc)", "! cmp -s <(printf abc) <(printf abd)",
+                     "base64 -d", "readlink -f", "sleep 0.001"):
+            self.assertIn(frag, val)
+        # the CLI still uses exactly these forms (drift => this test must be revisited)
+        cli = open(TOPO).read()
+        for frag in ("base64 -d", "cmp -s", 'date -u -d "$ets" +%s', "date +%s%N", "readlink -f", "sleep "):
+            self.assertIn(frag, cli)
+        # probes are read-only: no mutating commands, no redirect to anything but /dev/null
+        for _n, c in CTL_PROBES:
+            self.assertNotRegex(c, r"\b(rm|mv|touch|mkdir|chmod)\b")
+            self.assertNotRegex(c, r">\s*(?!/dev/null)\S")
+
+    def test_missing_or_bad_cli_dependency_and_probe_is_refused(self):
+        for bad in ({"cmp": "missing"}, {"date": "outside"}, {"base64": "bad"}, {"probe_date_rfc3339": "bad"}, {"probe_cmp_unequal": "bad"},
+                    {"probe_base64_decode": "bad"}):
+            with self.subTest(bad=bad):
+                fake = self.Fake(bad_tools=bad)
+                with self.assertRaises(ToolsetError) as e:
+                    self.stage(fake)
+                self.assertEqual(e.exception.category, "tools_not_usable:" + ",".join(sorted(bad)))
+                self.assertNotIn("create", self.subs(fake))
+                self.assertEqual(self.stage_left(), [False, False])
 
     def test_exact_helper_invocation_is_pinned_and_validated_inside_the_root(self):
         self.assertEqual(ctl_home_argv("alice", "20001"), ("env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "timeout", "-k", "5", "120",
@@ -1974,7 +2025,7 @@ class ControllerToolsetWiring(unittest.TestCase):
         self.assertEqual(self.stage_left(), [False, False])
 
     def test_report_judge_rejects_malformed_incomplete_and_duplicate(self):
-        good = "\n".join([f"TOOL {n} ok" for n in CTL_TOOL_NAMES] + ["HELPER ok", "FILE " + "a" * 64 + " bin/bash"])
+        good = "\n".join([f"TOOL {n} ok" for n in CTL_TOOL_NAMES + CTL_PROBE_NAMES] + ["HELPER ok", "FILE " + "a" * 64 + " bin/bash"])
         self.assertEqual(judge_tool_report(good), {"bin/bash": "a" * 64})
         for text, cat in ((good + "\nTOOL bash ok", "report_malformed"), (good + "\nFILE zz ./x", "report_malformed"), (good + "\nGARBAGE", "report_malformed"),
                           (good + "\nHELPER ok", "report_malformed"), (good + "\nTOOL nosuch ok", "report_malformed"),
