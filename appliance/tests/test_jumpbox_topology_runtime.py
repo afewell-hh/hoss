@@ -143,11 +143,70 @@ def write_evidence(path, ev, run_id, cleanup):
         json.dump({"run": run_id, "cleanup": cleanup}, f, indent=1, sort_keys=True)
 
 
-def cleanup_report(owned, reaper, fx):
-    """Remove only what this run owns. Not owned (invalid/colliding id, nothing created) => nothing is deleted and absence is NOT claimed."""
+def _identity(x):
+    """(major, minor, inode) of non-negative ints (bool excluded) or None."""
+    if isinstance(x, (tuple, list)) and len(x) == 3 and all(type(v) is int and v >= 0 for v in x):
+        return tuple(x)
+    return None
+
+
+def loop_release_check(tracked, observe):
+    """Fixed-code verdict (None = verified released) for explicitly tracked backing-file identities. One observation, no retries.
+    tracked: sequence of (dev_major, dev_minor, inode); observe(): {"complete": True, "entries": [(major, minor, inode), ...]} read-only.
+    Release is never inferred from container removal, paths or loop numbers: only from a complete observation lacking every identity."""
+    if not isinstance(tracked, (tuple, list, set, frozenset)):
+        return "tracked_malformed"
+    ids = [_identity(t) for t in tracked]
+    if any(i is None for i in ids):
+        return "tracked_malformed"
+    if len(set(ids)) != len(ids):
+        return "tracked_duplicate"
+    if not ids:
+        return None
+    if not callable(observe):
+        return "loop_observation_unavailable"
+    try:
+        obs = observe()
+    except TimeoutError:
+        return "loop_observation_timeout"
+    except Exception:
+        return "loop_observation_failed"
+    if not isinstance(obs, dict) or set(obs) != {"complete", "entries"} or not isinstance(obs["entries"], (tuple, list)):
+        return "loop_observation_malformed"
+    seen = [_identity(e) for e in obs["entries"]]
+    if any(s is None for s in seen):
+        return "loop_observation_malformed"
+    if obs["complete"] is not True:
+        return "loop_observation_incomplete"
+    if set(ids) & set(seen):
+        return "loop_backing_still_attached"
+    return None
+
+
+def cleanup_report(owned, reaper, fx, tracked_backing=None, observe_loops=None):
+    """Remove only what this run owns. Not owned (invalid/colliding id, nothing created) => nothing is deleted and absence is NOT claimed.
+    With tracked_backing (registered before each attach) the private dir (which holds the backing files) is deleted only after a valid,
+    complete, read-only loop observation, taken after the reaper, shows no tracked identity. Otherwise it is kept and absence not claimed."""
     if not owned or reaper is None:
         return {"skipped": True, "nothing_owned": True, "removed": {}, "errors": [], "remaining": {}, "verified_absent": False}
     rep = reaper.reap()
+    if tracked_backing is not None:
+        try:
+            code = loop_release_check(tracked_backing, observe_loops)
+        except BaseException:           # cancellation: never delete, then let it propagate
+            rep.setdefault("errors", []).append("loop_observation_cancelled")
+            rep["verified_absent"] = False
+            rep["loop_release_verified"] = False
+            if fx:
+                rep["private_dir_removed"] = False
+            raise
+        rep["loop_release_verified"] = code is None
+        if code:
+            rep.setdefault("errors", []).append(code)
+            rep["verified_absent"] = False
+            if fx:
+                rep["private_dir_removed"] = False
+            return rep
     if fx:
         shutil.rmtree(fx, ignore_errors=True)
         rep["private_dir_removed"] = not os.path.exists(fx)
@@ -3745,6 +3804,119 @@ class TopologyFixtureWiring(unittest.TestCase):
         self.assertFalse(rep["verified_absent"])
         self.assertTrue(rep["errors"])
         self.assertTrue(all("--filter" in a for a in calls), "no removal may be attempted without a successful enumeration")
+
+    class _Reaper:
+        def __init__(self, rep=None):
+            self.n = 0
+            self.rep = rep
+
+        def reap(self):
+            self.n += 1
+            return dict(self.rep or {"removed": {}, "errors": [], "remaining": {}, "verified_absent": True})
+
+    def _cleanup_case(self, tracked, observe, rep=None):
+        import tempfile
+        fx = tempfile.mkdtemp(prefix="hossjb-cleanup-")
+        self.addCleanup(shutil.rmtree, fx, True)
+        open(os.path.join(fx, "home.img"), "w").write("x")
+        calls = []
+
+        def obs():
+            calls.append(1)
+            return observe()
+        reaper = self._Reaper(rep)
+        r = cleanup_report(True, reaper, fx, tracked_backing=tracked, observe_loops=obs)
+        return r, fx, len(calls), reaper
+
+    def test_loop_release_credited_only_after_complete_observation_without_tracked_identity(self):
+        t = [(7, 0, 11), (7, 0, 12)]
+        # valid, unrelated entries (same inode on another device, different inode) => released, dir removed, one observation
+        r, fx, n, rp = self._cleanup_case(t, lambda: {"complete": True, "entries": [(8, 0, 11), (7, 0, 99)]})
+        self.assertEqual((n, rp.n), (1, 1))
+        self.assertTrue(r["loop_release_verified"] and r["private_dir_removed"] and r["verified_absent"], r)
+        self.assertFalse(os.path.exists(fx))
+        r, fx, n, _ = self._cleanup_case(t, lambda: {"complete": True, "entries": []})
+        self.assertTrue(r["verified_absent"] and not os.path.exists(fx))
+
+    def test_loop_surviving_parent_or_child_keeps_backing_files(self):
+        t = [(7, 0, 11), (7, 0, 12)]            # parent image and nested child image
+        for surviving in ([(7, 0, 11)], [(7, 0, 12)], [(1, 0, 1), (7, 0, 12), (7, 0, 11)]):
+            r, fx, n, _ = self._cleanup_case(t, lambda s=surviving: {"complete": True, "entries": s})
+            self.assertIn("loop_backing_still_attached", r["errors"])
+            self.assertFalse(r["loop_release_verified"] or r["verified_absent"] or r["private_dir_removed"])
+            self.assertTrue(os.path.exists(os.path.join(fx, "home.img")))
+            self.assertEqual(n, 1)
+
+    def test_loop_bad_evidence_fails_closed_with_fixed_codes(self):
+        t = [(7, 0, 11)]
+        cases = {
+            "loop_observation_incomplete": lambda: {"complete": False, "entries": []},
+            "loop_observation_malformed": [lambda: None, lambda: [], lambda: {"complete": True},
+                                           lambda: {"complete": True, "entries": [(7, 0)]},
+                                           lambda: {"complete": True, "entries": [(7, 0, -1)]},
+                                           lambda: {"complete": True, "entries": [(True, 0, 11)]},
+                                           lambda: {"complete": "yes", "entries": "x"},
+                                           lambda: {"complete": True, "entries": [], "extra": 1}],
+            "loop_observation_failed": lambda: (_ for _ in ()).throw(RuntimeError("SECRET-DETAIL")),
+            "loop_observation_timeout": lambda: (_ for _ in ()).throw(TimeoutError("SECRET-DETAIL")),
+        }
+        for code, fns in cases.items():
+            for fn in (fns if isinstance(fns, list) else [fns]):
+                r, fx, n, _ = self._cleanup_case(t, fn)
+                self.assertIn(code, r["errors"], (code, r))
+                self.assertFalse(r["loop_release_verified"] or r["verified_absent"] or r["private_dir_removed"])
+                self.assertTrue(os.path.exists(fx))
+                self.assertEqual(n, 1)                           # zero retries
+                self.assertNotIn("SECRET", repr(r))
+        # unavailable observer
+        import tempfile
+        fx = tempfile.mkdtemp(prefix="hossjb-cleanup-")
+        self.addCleanup(shutil.rmtree, fx, True)
+        r = cleanup_report(True, self._Reaper(), fx, tracked_backing=t, observe_loops=None)
+        self.assertIn("loop_observation_unavailable", r["errors"])
+        self.assertTrue(os.path.exists(fx))
+
+    def test_loop_tracked_set_validation_and_duplicates(self):
+        for bad, code in (([(7, 0, 11), (7, 0, 11)], "tracked_duplicate"), ([(7, 0)], "tracked_malformed"), ("abc", "tracked_malformed"),
+                          ([(7, 0, "11")], "tracked_malformed")):
+            r, fx, n, _ = self._cleanup_case(bad, lambda: {"complete": True, "entries": []})
+            self.assertIn(code, r["errors"], (bad, r))
+            self.assertTrue(os.path.exists(fx))
+            self.assertEqual(n, 0)
+
+    def test_loop_cancelled_observation_never_deletes_and_propagates(self):
+        import tempfile
+        fx = tempfile.mkdtemp(prefix="hossjb-cleanup-")
+        self.addCleanup(shutil.rmtree, fx, True)
+
+        def cancel():
+            raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            cleanup_report(True, self._Reaper(), fx, tracked_backing=[(7, 0, 11)], observe_loops=cancel)
+        self.assertTrue(os.path.isdir(fx))
+
+    def test_loop_check_preserves_reaper_failures_no_ownership_and_non_loop_callers(self):
+        bad = {"removed": {}, "errors": ["remove_container"], "remaining": {}, "verified_absent": False}
+        r, fx, _, _ = self._cleanup_case([(7, 0, 11)], lambda: {"complete": True, "entries": []}, rep=bad)
+        self.assertIn("remove_container", r["errors"])
+        self.assertFalse(r["verified_absent"])
+        # not owned: refused before any observation or deletion
+        import tempfile
+        fx2 = tempfile.mkdtemp(prefix="hossjb-cleanup-")
+        self.addCleanup(shutil.rmtree, fx2, True)
+        seen = []
+        r = cleanup_report(False, self._Reaper(), fx2, tracked_backing=[(7, 0, 11)], observe_loops=lambda: seen.append(1))
+        self.assertTrue(r["skipped"] and not seen and os.path.isdir(fx2))
+        # existing non-loop callers (tracked_backing omitted) are unchanged and never observe
+        fx3 = tempfile.mkdtemp(prefix="hossjb-cleanup-")
+        self.addCleanup(shutil.rmtree, fx3, True)
+        r = cleanup_report(True, self._Reaper(), fx3)
+        self.assertTrue(r["verified_absent"] and r["private_dir_removed"] and "loop_release_verified" not in r)
+        # empty tracked set: nothing attached, no observation needed
+        fx4 = tempfile.mkdtemp(prefix="hossjb-cleanup-")
+        self.addCleanup(shutil.rmtree, fx4, True)
+        r = cleanup_report(True, self._Reaper(), fx4, tracked_backing=[], observe_loops=None)
+        self.assertTrue(r["verified_absent"] and not os.path.exists(fx4))
 
     def test_runtime_fixture_uses_public_cli_and_real_tools_only(self):
         import inspect
