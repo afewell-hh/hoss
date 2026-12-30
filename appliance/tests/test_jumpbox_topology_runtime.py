@@ -2050,6 +2050,91 @@ def judge_k3s_preflight(out, ctl="absent"):
         raise ToolsetError("preflight_malformed")
 
 
+class NodePreflightError(AssertionError):
+    """Category only; never carries raw container output."""
+
+    def __init__(self, category):
+        super().__init__(category)
+        self.category = category
+
+
+NODE_PREFLIGHT_DESTS = (CTL_ROOT, "/var/lib/hoss")
+NODE_PREFLIGHT_TIMEOUT = 30
+NODE_PREFLIGHT_MAX_OUT = 4096
+# Read-only probe. `ls -d` lstat()s, so a dangling link counts as present; any error other than the exact ENOENT text is "error".
+NODE_PREFLIGHT_SCRIPT = (
+    'command -v sh >/dev/null && echo "BIN sh ok" || echo "BIN sh missing"; '
+    '[ -c /dev/loop-control ] && echo "LOOP control ok" || echo "LOOP control missing"; '
+    'grep -qw loop /proc/devices && echo "LOOP driver ok" || echo "LOOP driver missing"; '
+    'for d in ' + " ".join(NODE_PREFLIGHT_DESTS) + '; do o=$(ls -d -- "$d" 2>&1); rc=$?; '
+    'if [ "$rc" -eq 0 ]; then echo "DEST $d present"; '
+    'elif [ "$o" = "ls: $d: No such file or directory" ]; then echo "DEST $d absent"; '
+    'else echo "DEST $d error"; fi; done')
+
+
+def node_preflight_argv(cid):
+    return ("docker", "exec", cid, "sh", "-c", NODE_PREFLIGHT_SCRIPT)
+
+
+def judge_node_preflight(out):
+    """Exactly five distinct observations, each once. Known observation with a bad value -> failed; anything else -> malformed."""
+    want = {("BIN", "sh"): "ok", ("LOOP", "control"): "ok", ("LOOP", "driver"): "ok"}
+    want.update({("DEST", d): "absent" for d in NODE_PREFLIGHT_DESTS})
+    seen = set()
+    bad = False
+    for line in out.splitlines():
+        p = tuple(line.split(" "))
+        if len(p) == 3 and p[0] in ("BIN", "LOOP"):
+            key = (p[0], p[1])
+        elif len(p) == 3 and p[0] == "DEST":
+            key = (p[0], p[1])
+        else:
+            raise NodePreflightError("preflight_malformed")
+        if key not in want or key in seen:
+            raise NodePreflightError("preflight_malformed")
+        seen.add(key)
+        if p[2] != want[key]:
+            if p[2] not in ("missing", "present", "error"):
+                raise NodePreflightError("preflight_malformed")
+            bad = True
+    if seen != set(want):
+        raise NodePreflightError("preflight_malformed")
+    if bad:
+        raise NodePreflightError("preflight_failed")
+
+
+def node_suitability_preflight(cid, run_id, runner=sh):
+    """One attempt, no retries. Verifies the exact full running container ID and its run label, then ONE bounded read-only exec by that ID."""
+    if not isinstance(cid, str) or not re.fullmatch(r"[0-9a-f]{64}", cid):
+        raise NodePreflightError("preflight_bad_id")
+    fmt = '{{.Id}} {{.State.Running}} {{index .Config.Labels "' + LABEL_KEY + '"}}'
+    try:
+        r = runner("docker", "inspect", "--format", fmt, cid, timeout=NODE_PREFLIGHT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise NodePreflightError("preflight_timeout") from None
+    if r.returncode != 0 or not isinstance(r.stdout, bytes) or len(r.stdout) > NODE_PREFLIGHT_MAX_OUT:
+        raise NodePreflightError("preflight_ownership")
+    try:
+        parts = r.stdout.decode("ascii").rstrip("\n").split(" ")
+    except UnicodeDecodeError:
+        raise NodePreflightError("preflight_ownership") from None
+    if len(parts) != 3 or parts[0] != cid or parts[1] != "true" or not run_id or parts[2] != run_id:
+        raise NodePreflightError("preflight_ownership")
+    try:
+        r = runner(*node_preflight_argv(cid), timeout=NODE_PREFLIGHT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise NodePreflightError("preflight_timeout") from None
+    if r.returncode != 0:
+        raise NodePreflightError("preflight_failed")
+    if not isinstance(r.stdout, bytes) or len(r.stdout) > NODE_PREFLIGHT_MAX_OUT:
+        raise NodePreflightError("preflight_malformed")
+    try:
+        text = r.stdout.decode("ascii")
+    except UnicodeDecodeError:
+        raise NodePreflightError("preflight_malformed") from None
+    judge_node_preflight(text)
+
+
 _CTL_NAMES = {"stage_controller_toolset", "ControllerToolset", "emit_private_helper", "ToolsetError", "judge_home_invocation", "judge_root_layout",
               "judge_tool_report", "judge_helper", "read_ctl_tree"}
 
@@ -2536,6 +2621,123 @@ class ControllerToolsetWiring(unittest.TestCase):
         used = set(re.findall(r'ToolsetError\(\s*"([a-z_]+)', src))
         self.assertTrue(used)
         self.assertEqual(used - set(CTL_CATEGORIES), set())
+
+
+class NodePreflightWiring(unittest.TestCase):
+    """Docker-free: the read-only node preflight in real _bootstrap, ordering and fail-closed behaviour."""
+    CID = "a" * 64
+    RUN = "run-1"
+    GOOD = (b"BIN sh ok\nLOOP control ok\nLOOP driver ok\nDEST /opt/hoss-ctl absent\nDEST /var/lib/hoss absent\n")
+
+    class R:
+        def __init__(self, rc=0, out=b""):
+            self.returncode, self.stdout = rc, out
+
+    def runner(self, inspect_out=None, exec_out=None, exec_rc=0, inspect_rc=0, timeout_on=None):
+        calls = []
+
+        def run(*a, **kw):
+            calls.append((a, kw))
+            kind = "inspect" if a[1] == "inspect" else "exec"
+            if timeout_on == kind:
+                raise subprocess.TimeoutExpired(a, 1)
+            if kind == "inspect":
+                out = inspect_out if inspect_out is not None else f"{self.CID} true {self.RUN}\n".encode()
+                return self.R(inspect_rc, out)
+            return self.R(exec_rc, self.GOOD if exec_out is None else exec_out)
+        return run, calls
+
+    def cat(self, **kw):
+        run, calls = self.runner(**kw)
+        with self.assertRaises(NodePreflightError) as e:
+            node_suitability_preflight(self.CID, self.RUN, runner=run)
+        return e.exception.category, calls
+
+    def test_valid_order_one_inspect_then_one_bounded_exec_by_full_id(self):
+        run, calls = self.runner()
+        node_suitability_preflight(self.CID, self.RUN, runner=run)
+        self.assertEqual([c[0][1] for c in calls], ["inspect", "exec"])
+        self.assertEqual(calls[1][0][:3], ("docker", "exec", self.CID))
+        self.assertNotIn("--privileged", calls[1][0])
+        self.assertTrue(all(c[1].get("timeout") == NODE_PREFLIGHT_TIMEOUT for c in calls))
+
+    def test_wrong_ownership_or_id_makes_zero_exec_calls(self):
+        for kw in (dict(inspect_out=f"{self.CID} true other\n".encode()), dict(inspect_out=f"{self.CID} false {self.RUN}\n".encode()),
+                   dict(inspect_out=f"{'b' * 64} true {self.RUN}\n".encode()), dict(inspect_out=f"{self.CID} true \n".encode()),
+                   dict(inspect_out=b"junk\n"), dict(inspect_rc=1)):
+            cat, calls = self.cat(**kw)
+            self.assertEqual(cat, "preflight_ownership", kw)
+            self.assertEqual([c[0][1] for c in calls], ["inspect"])
+        for bad in ("abc", "A" * 64, "", None, "a" * 12):
+            with self.assertRaises(NodePreflightError):
+                node_suitability_preflight(bad, self.RUN, runner=self.runner()[0])
+
+    def test_unsuitable_observations_fail_without_retry(self):
+        g = self.GOOD.decode()
+        for text, want in ((g.replace("DEST /opt/hoss-ctl absent", "DEST /opt/hoss-ctl present"), "preflight_failed"),
+                           (g.replace("DEST /var/lib/hoss absent", "DEST /var/lib/hoss present"), "preflight_failed"),
+                           (g.replace("DEST /var/lib/hoss absent", "DEST /var/lib/hoss error"), "preflight_failed"),
+                           (g.replace("LOOP control ok", "LOOP control missing"), "preflight_failed"),
+                           (g.replace("LOOP driver ok", "LOOP driver missing"), "preflight_failed"),
+                           (g.replace("BIN sh ok", "BIN sh missing"), "preflight_failed"),
+                           (g + "BIN sh ok\n", "preflight_malformed"), (g + "WAT\n", "preflight_malformed"),
+                           ("BIN sh ok\n", "preflight_malformed"), (g.replace("DEST /var/lib/hoss absent\n", "DEST /elsewhere absent\n"), "preflight_malformed"),
+                           (g.replace("BIN sh ok", "BIN sh maybe"), "preflight_malformed"), ("", "preflight_malformed")):
+            cat, calls = self.cat(exec_out=text.encode())
+            self.assertEqual(cat, want, text)
+            self.assertEqual(len(calls), 2)                                   # exactly one attempt
+        self.assertEqual(self.cat(exec_out=b"\xff\xfe")[0], "preflight_malformed")
+        self.assertEqual(self.cat(exec_out=b"x" * (NODE_PREFLIGHT_MAX_OUT + 1))[0], "preflight_malformed")
+        self.assertEqual(self.cat(exec_rc=1)[0], "preflight_failed")
+
+    def test_timeouts_are_categorised_and_not_retried(self):
+        cat, calls = self.cat(timeout_on="inspect")
+        self.assertEqual((cat, len(calls)), ("preflight_timeout", 1))
+        cat, calls = self.cat(timeout_on="exec")
+        self.assertEqual((cat, len(calls)), ("preflight_timeout", 2))
+
+    def test_errors_never_carry_raw_output(self):
+        marker = b"SECRET-MARKER"
+        cat, _ = self.cat(exec_out=marker + b"\n")
+        run, _c = self.runner(exec_out=marker + b"\n")
+        with self.assertRaises(NodePreflightError) as e:
+            node_suitability_preflight(self.CID, self.RUN, runner=run)
+        self.assertNotIn("SECRET-MARKER", str(e.exception))
+
+    def test_script_is_read_only_and_covers_dangling_links_and_query_errors(self):
+        s = NODE_PREFLIGHT_SCRIPT
+        for w in ("mkdir", "mount", "rm ", "touch", ">>", "chmod", "chown", "ln "):
+            self.assertNotIn(w, s)
+        self.assertIn("ls -d --", s)                                           # lstat: a dangling link is present
+        self.assertIn("No such file or directory", s)
+        self.assertIn("error", s)                                              # any other query failure is a distinct, failing value
+        for d in ("/opt/hoss-ctl", "/var/lib/hoss"):
+            self.assertIn(d, s)
+
+    def test_bootstrap_calls_preflight_once_after_k3s_run_and_before_any_slot(self):
+        import ast
+        import inspect
+        import textwrap
+        tree = ast.parse(textwrap.dedent(inspect.getsource(TopologyRuntime._bootstrap)))
+        calls = [(n.lineno, n) for n in ast.walk(tree) if isinstance(n, ast.Call)]
+
+        def name(n):
+            f = n.func
+            return f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
+        pre = [(l, n) for l, n in calls if name(n) == "node_suitability_preflight"]
+        self.assertEqual(len(pre), 1)
+        self.assertEqual(len(pre[0][1].args), 2)
+        self.assertEqual(pre[0][1].keywords, [])                               # no runner override / retry parameters in the real call
+        runs = [l for l, n in calls if name(n) == "docker_run" and any(isinstance(a, ast.Attribute) and a.attr == "k3s" for a in n.args)]
+        slots = [l for l, n in calls if name(n) == "_mount_slot"]
+        self.assertEqual(len(runs), 1)
+        self.assertTrue(slots)
+        self.assertLess(runs[0], pre[0][0])
+        self.assertLess(pre[0][0], min(slots))
+        # the full ID comes from the docker_run result, not a shortened/recorded ID
+        src = inspect.getsource(TopologyRuntime._bootstrap)
+        self.assertIn("k3s_run.stdout.decode().strip()", src)
+        self.assertEqual(src.count("--privileged"), 1)
 
 
 Fake_CID = ControllerToolsetWiring.Fake.CID
@@ -4886,9 +5088,11 @@ class TopologyRuntime(unittest.TestCase):
                   "--mount", f"type=bind,src={os.path.join(HOST, 'audit-policy.yaml')},dst={AUDIT_POLICY_IN_K3S},readonly"]
         for name, p in tars.items():
             mounts += ["--mount", f"type=bind,src={p},dst=/var/lib/rancher/k3s/agent/images/{name},readonly"]
-        cls.docker_run("--name", cls.k3s, "--network", cls.net, "--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run", "--pids-limit", "4096",
+        k3s_run = cls.docker_run("--name", cls.k3s, "--network", cls.net, "--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run", "--pids-limit", "4096",
                        "--memory", "3g", *mounts, K3S_IMAGE, "server", "--disable=servicelb", "--disable=traefik", "--disable=metrics-server",
                        "--disable=local-storage", *AUDIT_LOG_ARGS, timeout=120)
+        # refuse an unsuitable node BEFORE any fixture slot is mounted (read-only, one attempt, by full verified container ID)
+        node_suitability_preflight(k3s_run.stdout.decode().strip(), cls.run_id)
         cls.ip = sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cls.k3s, check=True).stdout.decode().strip()
         assert cls.ip, "no k3s container IP"
         cls.until("k3s node Ready", lambda: b" Ready" in cls.kc("get", "nodes", "--no-headers").stdout, 300)
