@@ -514,6 +514,9 @@ H=$M/jumpbox-home
 { [ -d "$M/audit" ] && [ -f "$H/home.img" ] && [ "$(stat -c %s "$H/home.img")" = $((HOME_MIB * 1048576)) ]; } || fail "persisted audit/home state differs"
 read -r blocks bsz < <(stat -c '%b %B' "$H/home.img")
 [ $((blocks * bsz)) -ge $((HOME_MIB * 1048576)) ] || fail "home.img is not fully allocated after remount"
+{ [ -f "$H/limits" ] && [ ! -L "$H/limits" ] && [ "$(stat -c '%u:%a:%h:%s' "$H/limits")" = "0:600:1:11" ]; } || fail "limits record missing or has wrong owner, mode, links or size after remount"
+cmp -s "$H/limits" <(echo "128 4096 8") || fail "limits record bytes are not the fixed defaults after remount"
+[ "$(ls -A "$H" | sort | tr '\n' ' ')" = "home.img limits size-bytes " ] || fail "unexpected entries in jumpbox-home after remount"
 [ "$(cat "$M/instance-id")" = "$INSTANCE_ID" ] || fail "instance-id differs"
 echo "$K3S_SHA  $M/bin/k3s" | sha256sum --check --status || fail "persisted k3s differs"
 rh_verify_topo_seed "$M/$RH_TOPO" || fail "persistent seed tree differs after remount"

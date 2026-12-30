@@ -221,6 +221,15 @@ class GeneratedScript(unittest.TestCase):
         self.assertEqual(trap, ["trap rh_exit EXIT"])
         self.assertNotIn("reboot", fn_text(glue, "rh_exit"))
 
+    def test_limits_probe_precedes_state_verified_and_keeps_both_boot_slots_check_untouched(self):
+        s = script()
+        a, b = s.index('"$H/limits" ]'), s.index("\nok STATE_VERIFIED\n")
+        self.assertLess(s.index("\nok REMOUNTED\n"), a)
+        self.assertLess(a, b)
+        self.assertIn('= "home.img limits size-bytes "', s)
+        self.assertEqual(forbidden_in(script(with_slices=False)), [])
+        self.assertIn("slots_cmd(HOME_BASE)", RUN_TEXT)      # the existing empty-directory probe on both boots is unchanged
+
     def test_trust_gate_is_internal_layout_only_and_derived_from_the_builder(self):
         s = script()
         want = json.loads(re.search(r"^RH_WANT='(.*)'$", s, re.M).group(1))
@@ -1327,6 +1336,93 @@ class K8sIdentityGuestBoundary(unittest.TestCase):
         ex = RUN_TEXT.split("def execute")[1]
         self.assertIn('lab.ev["k8s_identity_digests"]', ex)
         self.assertIn("if k not in K8S_IDENTITY_KEYS", ex)
+
+
+@unittest.skipUnless(HAVE_BASH, "bash required")
+class InstalledLimitsProbe(unittest.TestCase):
+    """The ACTUAL generated limits probe lines (from the glue) run on temporary fixtures. Only the owner is modelled (a file owned by the
+    test user reports uid 0 unless owner_override says otherwise); bytes, mode, links, symlinks and inventory are real. No guest."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossrh-limits-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.h = os.path.join(self.t, "home")
+        os.makedirs(self.h)
+        for n in ("home.img", "size-bytes"):
+            open(os.path.join(self.h, n), "w").close()
+        self.write()
+        self.bin = os.path.join(self.t, "bin")
+        os.makedirs(self.bin)
+        real = shutil.which("stat")
+        p = os.path.join(self.bin, "stat")
+        open(p, "w").write(f'#!/bin/bash\nout=$({real} "$@") || exit $?\nif [ "$1" = "-c" ] && [ "$2" = "%u:%a:%h:%s" ]; then\n'
+                           f'  uid=${{out%%:*}}; rest=${{out#*:}}\n  if [ -e "{self.t}/owner_override" ]; then uid=$(cat "{self.t}/owner_override")\n'
+                           f'  elif [ "$uid" = "{os.getuid()}" ]; then uid=0; fi\n  out="$uid:$rest"\nfi\nprintf "%s\\n" "$out"\n')
+        os.chmod(p, 0o755)
+        g = script(with_slices=False).splitlines()
+        i = [k for k, l in enumerate(g) if l.startswith('{ [ -f "$H/limits" ]')][0]
+        j = [k for k, l in enumerate(g) if "unexpected entries in jumpbox-home after remount" in l][0]
+        self.block = "\n".join(g[i:j + 1])
+
+    def write(self, data=b"128 4096 8\n", mode=0o600):
+        p = os.path.join(self.h, "limits")
+        if os.path.lexists(p):
+            os.unlink(p)
+        open(p, "wb").write(data)
+        os.chmod(p, mode)
+
+    def run_probe(self):
+        s = f'fail() {{ echo "FAIL: $*"; exit 1; }}\nH="{self.h}"\n{self.block}\necho PASS\n'
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
+        return subprocess.run(["bash", "-c", s], capture_output=True, text=True, timeout=30, env=env)
+
+    def refused(self, label):
+        r = self.run_probe()
+        self.assertNotIn("PASS", r.stdout, label)
+        self.assertIn("FAIL:", r.stdout, label)
+
+    def test_exact_record_is_accepted(self):
+        r = self.run_probe()
+        self.assertIn("PASS", r.stdout, r.stdout + r.stderr)
+
+    def test_wrong_bytes_same_size_refused(self):
+        self.write(b"128 4096 9\n")
+        self.refused("wrong bytes")
+
+    def test_wrong_size_refused(self):
+        self.write(b"128 4096 8")
+        self.refused("missing LF")
+        self.write(b"128 4096 8\nx")
+        self.refused("trailing bytes")
+
+    def test_wrong_mode_refused(self):
+        self.write(mode=0o644)
+        self.refused("mode")
+
+    def test_wrong_owner_refused(self):
+        open(os.path.join(self.t, "owner_override"), "w").write("4242\n")
+        self.refused("owner")
+
+    def test_second_link_refused(self):
+        os.link(os.path.join(self.h, "limits"), os.path.join(self.t, "alias"))
+        self.refused("links")
+
+    def test_symlink_and_missing_refused(self):
+        real = os.path.join(self.t, "real")
+        open(real, "wb").write(b"128 4096 8\n")
+        os.chmod(real, 0o600)
+        os.unlink(os.path.join(self.h, "limits"))
+        os.symlink(real, os.path.join(self.h, "limits"))
+        self.refused("symlink")
+        os.unlink(os.path.join(self.h, "limits"))
+        self.refused("missing")
+
+    def test_inventory_must_be_exact(self):
+        open(os.path.join(self.h, "extra"), "w").close()
+        self.refused("extra entry")
+        os.unlink(os.path.join(self.h, "extra"))
+        os.unlink(os.path.join(self.h, "size-bytes"))
+        self.refused("missing entry")
 
 
 class RunnerNoSlots(unittest.TestCase):

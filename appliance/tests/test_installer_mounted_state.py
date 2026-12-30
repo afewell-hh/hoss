@@ -38,6 +38,13 @@ class MountedState(unittest.TestCase):
         realmp = shutil.which("mountpoint")
         self.shim("mountpoint", f'#!/bin/bash\nfor a; do :; done\nf=$(grep -F "$a " "{self.t}/mpstatus" 2>/dev/null | head -n1 | cut -d" " -f2)\n'
                   f'[ -z "$f" ] || exit "$f"\ngrep -qxF "$a" "{self.t}/mounts" && exit 0\n[ "$a" = "{self.mnt}" ] && exit 1\nexec {realmp} "$@"\n')
+        # Unprivileged fixtures cannot create root-owned files. Model ONLY the owner in the '%u:%a:%s' probe: a file owned by the running
+        # test user reports uid 0 (the production expectation). $t/owner_override, when present, forces another reported uid (wrong-owner
+        # denial). Mode, size, link count, bytes and live-descriptor identity are the real values; the installer is unchanged.
+        realstat = shutil.which("stat")
+        self.shim("stat", f'#!/bin/bash\nout=$({realstat} "$@") || exit $?\nif [ "$1" = "-c" ] && [ "$2" = "%u:%a:%s" ]; then\n'
+                  f'  uid=${{out%%:*}}; rest=${{out#*:}}\n  if [ -e "{self.t}/owner_override" ]; then uid=$(cat "{self.t}/owner_override")\n'
+                  f'  elif [ "$uid" = "{os.getuid()}" ]; then uid=0; fi\n  out="$uid:$rest"\nfi\nprintf "%s\\n" "$out"\n')
         self.shim("findmnt", "#!/bin/bash\necho /dev/vda10\n")
         self.shim("blkid", f'#!/bin/bash\necho "$(cat "{self.t}/guid")"\n')
         open(os.path.join(self.t, "mounts"), "w").write(self.mnt + "\n")
@@ -687,6 +694,35 @@ class MountedState(unittest.TestCase):
         r = self.limits_mutation(f'chmod 0644 "{h}/limits"')
         self.assertIn("owner, mode or size is wrong", r.stderr)
         self.assertEqual(self.lineval(r.stdout, "first"), "1", r.stdout + r.stderr)
+
+    def test_limits_wrong_owner_refused(self):
+        h = os.path.join(self.mnt, "jumpbox-home")
+        r = self.limits_mutation(f'echo 4242 > "{self.t}/owner_override"')
+        self.assertIn("owner, mode or size is wrong", r.stderr)
+        self.assertEqual(self.lineval(r.stdout, "first"), "1", r.stdout + r.stderr)
+
+    def test_limits_precreate_collision_is_refused_and_foreign_entry_kept(self):
+        # a foreign limits entry appears AFTER size-bytes is flushed and BEFORE the exclusive create: O_EXCL must refuse it
+        h = os.path.join(self.mnt, "jumpbox-home")
+        flag = os.path.join(self.t, "precreate")
+        real_sync = shutil.which("sync")
+        self.shim("sync", f'#!/bin/bash\nif [ -e "{h}/size-bytes" ] && [ ! -e "{h}/limits" ] && [ ! -e "{flag}" ]; then : > "{flag}"\n'
+                          f'echo foreign > "{h}/limits"\nfi\nexec {real_sync} "$@"\n')
+        r = self.run_script('rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "first=$rc"\n')
+        self.assertTrue(os.path.exists(flag), "pre-create injection point was not reached: " + r.stdout + r.stderr)
+        self.assertIn("cannot create the limits record", r.stderr)
+        self.assertEqual(open(os.path.join(h, "limits")).read(), "foreign\n")         # never overwritten or removed
+        self.assertNotEqual(self.lineval(r.stdout, "first"), "0")
+
+    def test_limits_interrupted_sync_rolls_back_owned_entries(self):
+        h = os.path.join(self.mnt, "jumpbox-home")
+        real_sync = shutil.which("sync")
+        self.shim("sync", f'#!/bin/bash\n[ -e "{h}/limits" ] && exit 1\nexec {real_sync} "$@"\n')
+        r = self.run_script('rc=0; prepare_mounted_state_for_rehearsal "${A[@]}" || rc=$?; echo "first=$rc"\n')
+        self.assertIn("cannot write the limits record", r.stderr)
+        self.assertEqual(self.lineval(r.stdout, "first"), "1", r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(h))                                            # home.img, size-bytes, limits and dir rolled back
+        self.assertFalse(os.path.exists(os.path.join(self.mnt, "audit")))
 
     def test_limits_second_link_refused(self):
         h = os.path.join(self.mnt, "jumpbox-home")
