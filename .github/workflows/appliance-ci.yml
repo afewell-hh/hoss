@@ -54,7 +54,7 @@ on:
         default: false
         type: boolean
       build_jumpbox_image:
-        description: Build the unpublished image (true) or test offline storage (state) or two disk boots (installed)
+        description: Build the unpublished image (true) or test offline storage (state) or three disk boots (installed)
         required: false
         default: 'false'
         type: choice
@@ -1077,7 +1077,7 @@ jobs:
                               "--sha256", manifest["artifact_sha256"], "--out", str(out / "state-evidence")],
                              check=True, env=dict(os.environ, TMPDIR=tmp))
           PY
-      - name: Install offline and verify two isolated disk boots without operator activation
+      - name: Install offline and verify three isolated disk boots without operator activation
         if: inputs.build_jumpbox_image == 'installed'
         timeout-minutes: 115
         env:
@@ -1137,7 +1137,7 @@ jobs:
                   check_kvm("after runner")
               result = json.loads((evidence / "evidence.json").read_text())
               assert result["result"] == "PASS" and result["guests_surviving_cleanup"] == []
-              assert result["guests_started"] == ["rehearsal-boot1", "rehearsal-boot2"]
+              assert result["guests_started"] == ["rehearsal-boot1", "rehearsal-boot2", "rehearsal-boot3"]
               assert result["rehearsal"]["archive_sha256"] == manifest["artifact_sha256"]
               assert not result.get("cleanup_errors") and not result.get("teardown_failed")
           assert not pathlib.Path(tmp).exists()
