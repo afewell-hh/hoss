@@ -4347,10 +4347,14 @@ class PersistedA2Home(unittest.TestCase):
         w, v = RUN.persist_write_cmd(), RUN.persist_verify_cmd()
         self.assertEqual(tuple(re.findall(r"echo (P2-[A-Z0-9-]+)", w)), RUN.P2_TAGS)
         self.assertEqual(tuple(re.findall(r"echo (P3-[A-Z0-9-]+)", v)), RUN.P3_TAGS)
+        def tok(c, t):   # exact token occurrences only: "P2-MARK" must not match the prefix of "P2-MARKER-FLUSHED"
+            return [m.start() for m in re.finditer(r"echo " + re.escape(t) + r"(?![A-Za-z0-9-])", c)]
         for c, tags in ((w, RUN.P2_TAGS), (v, RUN.P3_TAGS)):
-            pos = [c.index("echo " + t) for t in tags]
+            found = [tok(c, t) for t in tags]
+            self.assertTrue(all(len(f) == 1 for f in found), found)       # each tag emitted exactly once
+            pos = [f[0] for f in found]
             self.assertEqual(pos, sorted(pos))
-        self.assertLess(v.index("echo P3-STARTUP-MOUNT"), v.index("echo P3-MOUNT-EXACT"))
+        self.assertLess(tok(v, "P3-STARTUP-MOUNT")[0], tok(v, "P3-MOUNT-EXACT")[0])
         for bad in ("topo_", "ensure", "prepare", "purge", "mkfs", "fallocate", "mount -", "umount", "chown", "mkdir", "rm ", "kubectl", "ssh", "reconcile",
                     "systemctl start", "systemctl restart", "retry", "sleep", "while ", "until "):
             self.assertNotIn(bad, w if bad != "mount -" else "", bad)
@@ -4377,7 +4381,13 @@ class PersistedA2Home(unittest.TestCase):
         self.assertEqual(sum(1 for n in calls if n.func.id == "verify_persisted_home"), 2)
         a2 = src.index("check_home_a2("); aa = src.index('no_activation(lab, vm, f"{tag} after A2")'); pm = src.index("persist_marker(")
         fail = src.index("O.check_no_failed_units(lab, vm, tag)"); leak = src.index("O.check_no_secret_leaks(lab, vm, tag, seed)")
-        rb = src.index('vm.send("reboot")'); b3 = src.index('"rehearsal-boot3"')
+        launcher = 'boot_disk_only(lab, "rehearsal-boot3", disk, vars_fd, dser, seed["password"], a)'
+        self.assertEqual(src.count(launcher), 1)                           # the complete boot3 launcher call, same disk and vars
+        boots = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "boot_disk_only"
+                 and len(n.args) > 1 and isinstance(n.args[1], ast.Constant) and n.args[1].value == "rehearsal-boot3"]
+        self.assertEqual(len(boots), 1)
+        self.assertEqual([ast.unparse(x) for x in boots[0].args], ["lab", "'rehearsal-boot3'", "disk", "vars_fd", "dser", "seed['password']", "a"])
+        rb = src.index('vm.send("reboot")'); b3 = src.index(launcher)
         self.assertTrue(a2 < aa < pm < fail < leak < rb < b3)
         self.assertEqual(src.count('vm.send("reboot")'), 1)                # both boot1 and boot2 reboot through the one loop path
         self.assertEqual(src.count("vm.kill()"), 1)                        # only boot3 is killed
@@ -4395,7 +4405,7 @@ class PersistedA2Home(unittest.TestCase):
         for bad in ("check_home_a2", "persist_marker", "home_a2_cmd", "topo_", "ensure", "purge", "prepare"):
             self.assertNotIn(bad, tail, bad)
         # boot3 gets the disk-only (no network) launcher, same disk/vars
-        self.assertIn("boot_disk_only(lab, \"rehearsal-boot3\", disk, vars_fd, dser", tail)
+        self.assertTrue(tail.startswith(launcher))
 
     def test_baseline_flag_only_skips_the_no_slot_probe(self):
         facts = inspect.getsource(RUN.installed_facts)
