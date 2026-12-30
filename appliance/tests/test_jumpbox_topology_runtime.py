@@ -842,6 +842,119 @@ class ContainerCancelGuard:
         return result
 
 
+class CancelProbeFailed(AssertionError):
+    """The inert exec-cancellation probe did not positively prove cancellation. Message is a category name only (never command output)."""
+
+
+PROBE_SLEEP = "1873"            # distinctive fixed duration, never PID 1's command; bounded, harmless
+PROBE_CLIENT_SECS = 8           # the docker exec CLIENT timeout (expected to fire)
+PROBE_OBSERVE_SECS = 4          # positive observation of the remote sleep must succeed well before the client timeout
+PROBE_ENV_KEYS = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG")      # fixed allowlist copied from the caller's environment; nothing injected
+
+
+def probe_argv(cid):
+    """The ONLY command the probe may run: a fixed harmless bounded sleep in exactly the trusted full container id."""
+    if not isinstance(cid, str) or not FULL_CID_RE.fullmatch(cid):
+        raise CancelProbeFailed("target_not_full_id")
+    return ["docker", "exec", cid, "sleep", PROBE_SLEEP]
+
+
+def probe_env(environ=None):
+    environ = os.environ if environ is None else environ
+    return {k: environ[k] for k in PROBE_ENV_KEYS if k in environ}
+
+
+def count_probe_sleeps(text):
+    """Number of processes whose command is exactly `sleep <PROBE_SLEEP>` in `docker top <cid> -eo pid,args` output; None if the output is
+    not well-formed (header must be PID/ARGS, every row `<digits> <args>`)."""
+    lines = [l for l in text.splitlines() if l.strip()]
+    if not lines or lines[0].split() != ["PID", "COMMAND"] and lines[0].split() != ["PID", "ARGS"]:
+        return None
+    n = 0
+    for l in lines[1:]:
+        parts = l.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            return None
+        if parts[1].split() == ["sleep", PROBE_SLEEP]:
+            n += 1
+    return n
+
+
+def observe_probe_sleep(guard, secs=PROBE_OBSERVE_SECS, clock=time.monotonic, sleep=time.sleep):
+    """Bounded independent positive observation (docker top of the guard's trusted id) that exactly ONE `sleep <PROBE_SLEEP>` is active.
+    Raises CancelProbeFailed on anything else: not seen in time, failed/garbled/raising query, or more than one (relaunch)."""
+    end = clock() + secs
+    while True:
+        try:
+            r = guard.runner("docker", "top", guard.cid, "-eo", "pid,args", timeout=guard.query_secs)
+        except (OSError, subprocess.SubprocessError):
+            raise CancelProbeFailed("observation_unavailable")
+        if r is not None and r.returncode == 0:
+            n = count_probe_sleeps(r.stdout.decode(errors="replace"))
+            if n is None:
+                raise CancelProbeFailed("observation_garbled")
+            if n > 1:
+                raise CancelProbeFailed("unexpected_multiple_sleeps")
+            if n == 1:
+                return True
+        if clock() >= end:
+            raise CancelProbeFailed("sleep_not_observed")
+        sleep(0.25)
+
+
+def probe_exec_cancellation(guard, runs, clock=time.monotonic, sleep=time.sleep):
+    """OPT-IN, INERT, never called by default or by TopologyRuntime. Establishes that a timed-out `docker exec` client does not leave the
+    remote command running, using only an already registered ContainerCancelGuard (dedicated disposable container) and OwnedRuns.
+
+    Sequence: fixed `docker exec <full cid> sleep <PROBE_SLEEP>` through runs.run under a SHORT client timeout; once the client exists, the
+    remote sleep must be positively observed (docker top of the same id) BEFORE the expected client timeout is accepted. The guard then
+    fail-stops that same container; success requires the verified terminal stop, a reaped client and refused reuse.
+    Fails closed with CancelProbeFailed(category) for: missing/garbled/duplicate observation, unexpected completion, a timeout from any other
+    source, an unverified stop (survivor/uncertain), an unreaped client, or reuse of the guard. Any other exception (e.g. a deadline) passes
+    through unchanged after the guard fail-stopped the container; cleanup ownership stays with the guard and OwnedRuns. Returns a
+    category-only dict (no output)."""
+    argv = probe_argv(guard.cid)
+    env = probe_env()
+    st = {"observed": False, "launches": 0}
+
+    def observe():
+        observe_probe_sleep(guard, clock=clock, sleep=sleep)
+        st["observed"] = True
+
+    def attempt():
+        st["launches"] += 1
+        if st["launches"] > 1:
+            raise CancelProbeFailed("relaunch")
+        return runs.run(argv, env, PROBE_CLIENT_SECS, on_started=observe)
+
+    try:
+        guard.guarded(attempt, uncertain=lambda result: True)    # a normal completion is never expected: it is fail-stopped as uncertain
+    except subprocess.TimeoutExpired as e:
+        if list(e.cmd or []) != argv:
+            raise CancelProbeFailed("timeout_from_other_command")
+    except CancelBlocked:
+        if st["launches"] == 0:
+            raise CancelProbeFailed("guard_blocked")
+        if not st["observed"]:
+            raise CancelProbeFailed("sleep_not_observed")
+        raise CancelProbeFailed("unexpected_completion")
+    else:
+        raise CancelProbeFailed("unexpected_completion")
+    if not st["observed"]:
+        raise CancelProbeFailed("sleep_not_observed")
+    if not (guard.verified and guard.teardown_allowed()):
+        raise CancelProbeFailed("stop_not_verified")
+    if runs.active() or any(p.returncode is None for p in getattr(runs, "procs", [])):
+        raise CancelProbeFailed("client_not_reaped")
+    try:
+        guard.guarded(lambda: None)
+    except CancelBlocked:
+        pass
+    else:
+        raise CancelProbeFailed("reuse_not_refused")
+    return {"observed": True, "stopped": True, "client_reaped": True, "reuse_refused": True}
+
+
 def observe_removal(procs, remove_fn, secs, clock=time.monotonic, sleep=time.sleep):
     """Runs remove_fn(start_observer) SYNCHRONOUSLY in the calling thread (the real helper subprocess is owned and bounded by OwnedRuns.run,
     which also stops+reaps it on any exception, e.g. the outer deadline). A small observation-only thread polls the sessions concurrently
@@ -4103,6 +4216,206 @@ class ContainerCancelGuardTests(unittest.TestCase):
             self.assertNotIn(banned, src)
         self.assertNotIn("ContainerCancelGuard", inspect.getsource(TopologyRuntime))
         self.assertNotIn("ContainerCancelGuard", inspect.getsource(ControllerToolsetWiring))
+
+
+class _TopDocker(_FakeDocker):
+    """_FakeDocker plus `docker top`: .top is the output text (or a callable returning it); faults: top_fails, top_raises."""
+    HDR = "PID                 ARGS\n"
+
+    def __init__(self, containers, top=None, **faults):
+        super().__init__(containers, **faults)
+        self.top = top
+
+    def __call__(self, *a, timeout=60, **kw):
+        if len(a) > 1 and a[1] == "top":
+            self.calls.append((a, timeout))
+            if self.f.get("top_raises"):
+                raise subprocess.TimeoutExpired(a, timeout)
+            if self.f.get("top_fails"):
+                return self.R(1, b"", b"x")
+            t = self.top() if callable(self.top) else self.top
+            return self.R(0, (t or "").encode())
+        return super().__call__(*a, timeout=timeout, **kw)
+
+
+class _FakeRuns:
+    """OwnedRuns stand-in. mode: 'timeout' (observer runs, then client timeout), 'complete', 'raise' (RuntimeError), 'no_observe'."""
+    def __init__(self, mode="timeout", argv_override=None):
+        self.mode, self.calls, self.procs, self.live, self.argv_override = mode, [], [], [], argv_override
+
+    def active(self):
+        return list(self.live)
+
+    def run(self, argv, env, timeout, on_started=None):
+        self.calls.append((list(argv), dict(env), timeout))
+        if self.mode == "raise":
+            raise RuntimeError("unrelated")
+        if on_started is not None and self.mode != "no_observe":
+            on_started()
+        if self.mode == "complete":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise subprocess.TimeoutExpired(self.argv_override or argv, timeout)
+
+
+class ExecCancellationProbeTests(unittest.TestCase):
+    RID, CID, OTHER = "0123456789", "a" * 64, "b" * 64
+    SEEN = _TopDocker.HDR + "1   sleep 3600\n4242   sleep " + PROBE_SLEEP + "\n"
+    NOTSEEN = _TopDocker.HDR + "1   sleep 3600\n"
+
+    def mk(self, top=None, **faults):
+        d = _TopDocker({self.CID: {"label": self.RID, "running": True}, self.OTHER: {"label": "ffffffffff", "running": True}},
+                       top=self.SEEN if top is None else top, **faults)
+        g = ContainerCancelGuard(self.RID, runner=d)
+        g.register(self.CID)
+        d.calls.clear()
+        return g, d
+
+    def go(self, g, runs):
+        return probe_exec_cancellation(g, runs, clock=lambda: 0.0, sleep=lambda s: None)
+
+    def test_positive_control_observed_timeout_stops_same_container_reaped_reuse_refused(self):
+        g, d = self.mk()
+        runs = _FakeRuns("timeout")
+        self.assertEqual(self.go(g, runs), {"observed": True, "stopped": True, "client_reaped": True, "reuse_refused": True})
+        self.assertEqual(runs.calls, [(["docker", "exec", self.CID, "sleep", PROBE_SLEEP], probe_env(), PROBE_CLIENT_SECS)])
+        self.assertLess(PROBE_OBSERVE_SECS, PROBE_CLIENT_SECS)
+        self.assertEqual(d.verbs(), ["top", "inspect", "stop", "inspect"])
+        self.assertTrue(all(c[0][-1] in (self.CID, "pid,args") for c in d.calls))
+        self.assertFalse(d.c[self.CID]["running"])
+        self.assertTrue(d.c[self.OTHER]["running"])
+        with self.assertRaises(CancelBlocked):
+            g.guarded(lambda: 1)
+
+    def test_environment_is_a_fixed_allowlist_and_argv_is_fixed(self):
+        env = probe_env({"PATH": "/p", "HOME": "/h", "LD_PRELOAD": "/x", "DOCKER_HOST": "unix:///s", "SECRET": "1"})
+        self.assertEqual(env, {"PATH": "/p", "HOME": "/h", "DOCKER_HOST": "unix:///s"})
+        for bad in ("abc", "A" * 64, None, "a" * 12):
+            with self.assertRaises(CancelProbeFailed):
+                probe_argv(bad)
+
+    def test_missing_observation_disproves_and_fail_stops(self):
+        for top, runs_mode, cat in ((self.NOTSEEN, "timeout", "sleep_not_observed"), (self.SEEN, "no_observe", "sleep_not_observed")):
+            g, d = self.mk(top=top)
+            with self.assertRaises(CancelProbeFailed) as cm:
+                self.go(g, _FakeRuns(runs_mode))
+            self.assertEqual(str(cm.exception), cat)
+            self.assertTrue(g.blocked and g.teardown_allowed())          # still fail-stopped, never left running
+
+    def test_garbled_failed_or_raising_or_duplicate_observation_disproves(self):
+        cases = (("garbled", dict(top="nonsense\n")), ("badrow", dict(top=_TopDocker.HDR + "x sleep\n")), ("failed", dict(top_fails=True)),
+                 ("raises", dict(top_raises=True)), ("dup", dict(top=self.SEEN + "4343   sleep " + PROBE_SLEEP + "\n")))
+        for label, kw in cases:
+            g, d = self.mk(**kw)
+            with self.assertRaises(CancelProbeFailed, msg=label):
+                self.go(g, _FakeRuns("timeout"))
+            self.assertTrue(g.blocked, label)
+
+    def test_pid1_or_similar_sleep_does_not_count_as_observation(self):
+        self.assertEqual(count_probe_sleeps(self.NOTSEEN), 0)
+        self.assertEqual(count_probe_sleeps(_TopDocker.HDR + "1   sleep " + PROBE_SLEEP + "0\n2   sh -c sleep " + PROBE_SLEEP + "\n"), 0)
+        self.assertEqual(count_probe_sleeps(self.SEEN), 1)
+
+    def test_unexpected_completion_is_disproof_and_fail_stops(self):
+        g, d = self.mk()
+        with self.assertRaises(CancelProbeFailed) as cm:
+            self.go(g, _FakeRuns("complete"))
+        self.assertEqual(str(cm.exception), "unexpected_completion")
+        self.assertTrue(g.blocked and g.teardown_allowed())
+
+    def test_timeout_from_another_command_is_not_accepted(self):
+        g, d = self.mk()
+        with self.assertRaises(CancelProbeFailed) as cm:
+            self.go(g, _FakeRuns("timeout", argv_override=["docker", "exec", self.OTHER, "sleep", PROBE_SLEEP]))
+        self.assertEqual(str(cm.exception), "timeout_from_other_command")
+
+    def test_survivor_or_unverified_stop_disproves(self):
+        for faults in (dict(survivor=True), dict(stop_fails=True, survivor=True), dict(verify_garbled=True), dict(status_after_stop="paused")):
+            g, d = self.mk(**faults)
+            with self.assertRaises(CancelProbeFailed) as cm:
+                self.go(g, _FakeRuns("timeout"))
+            self.assertEqual(str(cm.exception), "stop_not_verified", faults)
+            self.assertFalse(g.teardown_allowed())
+
+    def test_mismatched_label_wrong_target_never_stops(self):
+        g, d = self.mk()
+        d.c[self.CID]["label"] = "ffffffffff"
+        with self.assertRaises(CancelProbeFailed):
+            self.go(g, _FakeRuns("timeout"))
+        self.assertNotIn("stop", d.verbs())
+        self.assertFalse(g.teardown_allowed())
+
+    def test_unreaped_client_disproves(self):
+        g, d = self.mk()
+        runs = _FakeRuns("timeout")
+        runs.live = [1234]
+        with self.assertRaises(CancelProbeFailed) as cm:
+            self.go(g, runs)
+        self.assertEqual(str(cm.exception), "client_not_reaped")
+
+    def test_blocked_unregistered_or_reused_guard_refuses_before_any_launch(self):
+        g, d = self.mk()
+        g.blocked = True
+        runs = _FakeRuns("timeout")
+        with self.assertRaises(CancelProbeFailed) as cm:
+            self.go(g, runs)
+        self.assertEqual(str(cm.exception), "guard_blocked")
+        self.assertEqual(runs.calls, [])
+        g2 = ContainerCancelGuard(self.RID, runner=_TopDocker({}))
+        with self.assertRaises(CancelProbeFailed):
+            self.go(g2, runs)                                              # no cid => not a full id
+        self.assertEqual(runs.calls, [])
+        g3, _ = self.mk()
+        self.go(g3, _FakeRuns("timeout"))
+        r2 = _FakeRuns("timeout")
+        with self.assertRaises(CancelProbeFailed):
+            self.go(g3, r2)                                                 # second probe: guard permanently blocked
+        self.assertEqual(r2.calls, [])
+
+    def test_unrelated_exceptions_pass_through_unchanged_after_fail_stop(self):
+        for exc_mode, typ in (("raise", RuntimeError),):
+            g, d = self.mk()
+            with self.assertRaises(typ) as cm:
+                self.go(g, _FakeRuns(exc_mode))
+            self.assertEqual(str(cm.exception), "unrelated")
+            self.assertTrue(g.teardown_allowed() and g.blocked)
+        g, d = self.mk()
+        class Boom(_FakeRuns):
+            def run(self, *a, **kw):
+                raise _Deadline("outer")
+        with self.assertRaises(_Deadline):
+            self.go(g, Boom())
+        self.assertTrue(g.teardown_allowed())
+
+    def test_real_owned_runs_client_is_reaped_with_fake_docker_binary(self):
+        # real OwnedRuns + a fake `docker` script on PATH (benign sleep in its own session); the guard's runner stays fake.
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            b = os.path.join(td, "docker")
+            with open(b, "w") as f:
+                f.write('#!/bin/sh\n[ "$1" = exec ] && exec sleep 30\nexit 1\n')
+            os.chmod(b, 0o700)
+            old = os.environ.get("PATH", "")
+            os.environ["PATH"] = td + os.pathsep + old
+            self.addCleanup(os.environ.__setitem__, "PATH", old)
+            g, d = self.mk()
+            runs = OwnedRuns()
+            self.addCleanup(runs.close)
+            import sys
+            import unittest.mock as um
+            with um.patch.object(sys.modules[__name__], "PROBE_CLIENT_SECS", 2):
+                res = probe_exec_cancellation(g, runs, clock=time.monotonic, sleep=lambda s: None)
+            self.assertTrue(res["client_reaped"])
+            self.assertEqual(runs.active(), [])
+            self.assertEqual(runs.procs, [])
+
+    def test_probe_is_inert_never_default_and_never_leaks_output(self):
+        import inspect
+        src = inspect.getsource(probe_exec_cancellation) + inspect.getsource(observe_probe_sleep) + inspect.getsource(probe_argv)
+        for banned in ("print(", "logging", "os.kill", "killpg", "subprocess.Popen", '"run"', '"rm"', '"kill"', "shell=True", "stderr"):
+            self.assertNotIn(banned, src)
+        for cls in (TopologyRuntime, ControllerToolsetWiring):
+            self.assertNotIn("probe_exec_cancellation", inspect.getsource(cls))
+        self.assertNotIn("probe_exec_cancellation", inspect.getsource(setup_with_evidence))
 
 
 @unittest.skipUnless(ON, "set HOSS_TOPO_RUNTIME=1 (needs docker, ssh, ssh-keygen, jq, flock, verified kubectl + hhfctl)")
