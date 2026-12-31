@@ -1524,11 +1524,32 @@ _RN_PVC = (("name", _rn_one("  name: ")), ("ns", _rn_one("  namespace: ")), ("ui
            ("access", _rn_one("  accessModes: ")), ("class", _rn_one("  storageClassName: ")), ("vol", _rn_one("  volumeName: ")),
            ("req", _rn_one("      storage: ")))
 _RN_POD = (("name", _rn_one("  name: ")), ("ns", _rn_one("  namespace: ")), ("uid", _rn_one("    hoss.dev/uid: ")),
-           ("gen", _rn_one("    hoss.dev/generation: ")), ("claim", _rn_one("        claimName: ")), ("hvol", "hv()"),
+           ("gen", _rn_one("    hoss.dev/generation: ")), ("claim", _rn_one("        claimName: ")), ("hvol", "hv()"), ("tail", "tl()"),
            ("env", _rn_one("        - {name: HOSS_UID, value: ")),
            ("m_home", 'eq("        - {name: home, mountPath: /home/op}")'),
            ("m_tmp", 'cnt("        - {name: home, mountPath: /tmp, subPath: ")'),
            ("chk", 'has("claimName:") "/" has("host" "Path") "/" has("{name: home, ") "/" has("persistentVolumeClaim:")'))
+
+
+# The expected normalized Pod tail (volumeMounts through the end of the Pod document), pinned HERE for the prepared A2 uid and
+# independent of the live template. Production values: home claim, credential Secret of THIS uid (mode 256 = 0400), exact .tmp subPath,
+# read-only credential mount, in-memory etc volume, and no other mount or volume.
+RN_TAIL = ("      volumeMounts:",
+           "        - {name: home, mountPath: /home/op}",
+           "        - {name: home, mountPath: /tmp, subPath: .tmp}",
+           "        - {name: cred, mountPath: /run/hoss/cred, readOnly: true}",
+           "        - {name: etc, mountPath: /run/hoss/etc}",
+           "  volumes:",
+           "    - name: etc",
+           "      emptyDir: {medium: Memory, sizeLimit: 4Mi}",
+           "    - name: home",
+           "      persistentVolumeClaim:",
+           "        claimName: hjb-home-%d" % A2_UID,
+           "    - name: cred",
+           "      secret:",
+           "        secretName: hjb-cred-%d" % A2_UID,
+           "        defaultMode: 256")
+RN_TAIL_BEGIN = "BEGIN{" + "".join('E[%d]="%s"; ' % (i + 1, l) for i, l in enumerate(RN_TAIL)) + "NT=%d} " % len(RN_TAIL)
 
 
 def _rn_awk():
@@ -1536,17 +1557,18 @@ def _rn_awk():
     def facts(tag, fields):
         return "f=\"\"; " + " ".join('f=f "%s.%s=" %s ";"; ' % (tag, k, e) for k, e in fields)
     return (
+        RN_TAIL_BEGIN +
         'function eq(s,  i,c){c=0;for(i=1;i<=n;i++)if(L[i]==s)c++;return c} '
         'function cnt(p,  i,c){c=0;for(i=1;i<=n;i++)if(substr(L[i],1,length(p))==p)c++;return c} '
         'function one(p,  i,c,v){c=0;v="";for(i=1;i<=n;i++)if(substr(L[i],1,length(p))==p){c++;v=substr(L[i],length(p)+1)}return c==1?v:"?"} '
         'function has(s,  i,c){c=0;for(i=1;i<=n;i++)if(index(L[i],s))c++;return c} '
-        # hv(): the claimName owned by the ONE volume item named home under spec.volumes, in ITS OWN block (exactly item line,
-        # persistentVolumeClaim:, claimName:). Any other source (emptyDir etc.), duplicate/unparseable names or ambiguity => "?".
-        'function hv(  i,m,nm,bad,hc,v){split("",S);m=0;bad=0;hc=0;v="?";if(eq("  volumes:")!=1)return "?";'
-        'for(i=1;i<=n;i++){if(L[i]=="  volumes:"){m=1;continue} if(!m)continue; if(substr(L[i],1,4)!="    ")bad=1; '
-        'if(substr(L[i],1,6)=="    - "){if(substr(L[i],1,12)!="    - name: ")bad=1; else{nm=substr(L[i],13); if(nm==""||(nm in S))bad=1; S[nm]=1; '
-        'if(nm=="home"){hc++; if(L[i+1]=="      persistentVolumeClaim:" && substr(L[i+2],1,19)=="        claimName: " && (i+3>n || substr(L[i+3],1,6)=="    - "))v=substr(L[i+2],20); else bad=1}}}} '
-        'return (bad==0 && hc==1 && v!="")?v:"?"} '
+        # tl(): EXACT positive comparison of the unique normalized tail of the Pod document, from its one `      volumeMounts:` line to the
+        # end of the document (line count, indentation, order, values, end), against RN_TAIL pinned in this file (E[], set in BEGIN),
+        # not derived from the live template. Direct whole-line equality: no delimiter parsing. Comments/blank lines are already dropped.
+        'function tl(  i,s,c,j){c=0;s=0;for(i=1;i<=n;i++)if(L[i]==E[1]){c++;s=i} if(c!=1||has("volumeMounts:")!=1||n-s+1!=NT)return 0; '
+        'for(j=1;j<=NT;j++)if(L[s+j-1]!=E[j])return 0; TS=s; return 1} '
+        # hv(): the claimName of the home volume, read from the claim line of the exactly matched tail; anything else => "?".
+        'function hv(){if(!tl())return "?"; return substr(L[TS+' + str(RN_TAIL.index("        claimName: hjb-home-%d" % A2_UID)) + '],20)} '
         'function doc(  k,f){if(n==0)return; nd++; k=one("kind: "); K[k]++; '
         'if(k=="PersistentVolume"){' + facts("PV", _RN_PV) + 'PVf=f; pvn=one("  name: ")} '
         'else if(k=="PersistentVolumeClaim"){' + facts("PVC", _RN_PVC) + 'PCf=f; pcn=one("  name: "); pcns=one("  namespace: "); pcv=one("  volumeName: ")} '
@@ -1584,7 +1606,7 @@ def render_expectation(hexid, base=HOME_BASE, name=A2_NAME, uid=A2_UID, gen=None
           f"PV.path={pv['local']['path']};", f"PV.aff={aff};", "PV.chk=1/0/0/1/1;"]
     f += [f"PVC.name={pvn};", f"PVC.ns={RN_PROD_NS};", f"PVC.uid={q};", f"PVC.access={flow(pvc['accessModes'])};", f"PVC.class={RN_PROD_CLASS};",
           f"PVC.vol={pvn};", f"PVC.req={pvc['resources']['requests']['storage']};"]
-    f += [f"POD.name=hjb-{name}-{uid};", f"POD.ns={RN_PROD_NS};", f"POD.uid={q};", f'POD.gen="{gen}";', f"POD.claim={pvn};", f"POD.hvol={pvn};",
+    f += [f"POD.name=hjb-{name}-{uid};", f"POD.ns={RN_PROD_NS};", f"POD.uid={q};", f'POD.gen="{gen}";', f"POD.claim={pvn};", f"POD.hvol={pvn};", "POD.tail=1;",
           'POD.env=%s};' % q, "POD.m_home=1;", "POD.m_tmp=1;", "POD.chk=1/0/2/1;"]
     f.append("agree=1;")
     return "".join(f)

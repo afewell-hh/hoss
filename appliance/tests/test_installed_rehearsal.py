@@ -5629,6 +5629,17 @@ class KubeletSlotMount(unittest.TestCase):
             "swapped_home_etc_volume_names": lambda t: t.replace("    - name: etc\n", "    - name: @SW@\n").replace(
                 "    - name: home\n", "    - name: etc\n").replace("    - name: @SW@\n", "    - name: home\n"),
             "duplicate_home_volume_names": lambda t: t.replace("    - name: etc\n", "    - name: home\n"),
+            # exact tail comparison: each variant keeps the claim facts but differs in the pinned volumeMounts..volumes tail
+            "quoted_duplicate_home": lambda t: t.replace("    - name: etc\n", '    - name: "home"\n'),
+            "inline_comment_duplicate_home": lambda t: t.replace("    - name: etc\n", "    - name: home # dup\n"),
+            "wrong_credential_uid": lambda t: t.replace("secretName: hjb-cred-@UID@", "secretName: hjb-cred-20009"),
+            "credential_mode": lambda t: t.replace("defaultMode: 256", "defaultMode: 420"),
+            "credential_not_readonly": lambda t: t.replace("mountPath: /run/hoss/cred, readOnly: true}", "mountPath: /run/hoss/cred}"),
+            "tmp_subpath": lambda t: t.replace("subPath: .tmp}", "subPath: .other}"),
+            "nested_mount": lambda t: t.replace("        - {name: etc, mountPath: /run/hoss/etc}\n",
+                                                "        - {name: etc, mountPath: /run/hoss/etc}\n        - {name: etc, mountPath: /run/hoss/etc/x}\n"),
+            "etc_not_memory": lambda t: t.replace("{medium: Memory, sizeLimit: 4Mi}", "{sizeLimit: 4Mi}"),
+            "extra_trailing_volume": lambda t: t.rstrip("\n") + "\n    - name: z\n      emptyDir: {}\n",
             "home_volume_emptydir_with_claim_elsewhere": lambda t: t.replace(
                 "    - name: home\n      persistentVolumeClaim:\n        claimName: hjb-home-@UID@\n",
                 "    - name: home\n      emptyDir: {}\n    - name: z\n      persistentVolumeClaim:\n        claimName: hjb-home-@UID@\n"),
@@ -5645,6 +5656,24 @@ class KubeletSlotMount(unittest.TestCase):
         self.assertIn(f"POD.hvol=hjb-home-{RUN.A2_UID};", RUN.render_expectation(self.HEX, base=self.base))
         self.assertIn("function hv(", RUN.RN_AWK)
         self.assertIn("pcn==pdh", RUN.RN_AWK)
+        for bad in ("'", "@"):
+            self.assertNotIn(bad, RUN.RN_AWK)
+
+    def test_pinned_tail_is_independent_literal_and_matches_canonical_template(self):
+        uid = RUN.A2_UID
+        literal = ["      volumeMounts:",
+                   "        - {name: home, mountPath: /home/op}",
+                   "        - {name: home, mountPath: /tmp, subPath: .tmp}",
+                   "        - {name: cred, mountPath: /run/hoss/cred, readOnly: true}",
+                   "        - {name: etc, mountPath: /run/hoss/etc}",
+                   "  volumes:", "    - name: etc", "      emptyDir: {medium: Memory, sizeLimit: 4Mi}",
+                   "    - name: home", "      persistentVolumeClaim:", f"        claimName: hjb-home-{uid}",
+                   "    - name: cred", "      secret:", f"        secretName: hjb-cred-{uid}", "        defaultMode: 256"]
+        self.assertEqual(list(RUN.RN_TAIL), literal)
+        lines = [l.rstrip() for l in self.tmpl.replace("@UID@", str(uid)).splitlines() if l.strip() and not l.lstrip().startswith("#")]
+        self.assertEqual(lines[lines.index("      volumeMounts:"):], literal)         # canonical live template still equals the pin
+        self.assertIn("function tl(", RUN.RN_AWK)
+        self.assertEqual(RUN.render_expectation(self.HEX, base=self.base).count("POD.tail=1;"), 1)
         for bad in ("'", "@"):
             self.assertNotIn(bad, RUN.RN_AWK)
 
