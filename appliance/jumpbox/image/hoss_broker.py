@@ -1369,6 +1369,11 @@ class LifetimeSet:
             sys.stderr.write("hoss-broker: lifetime set accept failed; intake detached\n")
             self._detach()
             return
+        # main_front signals the relay owner. Its stop may arrive while select waits.
+        if self._relay is not None and self._relay._stop:
+            self.stop()
+            conn.close()
+            return
         lt = None if (self._stop or self._shut) else self._free()
         if lt is None:
             self.refused += 1                 # no outer claim, no inner reservation, no starter, no fork

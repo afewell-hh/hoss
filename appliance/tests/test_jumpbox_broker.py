@@ -5331,7 +5331,7 @@ class GuardedTwoConnectionPilot(GuardedPilotEntry):
             self.connect()
             yield from self.until(lambda: len(self.spawned) == 2)
             ls = self.ls
-            self.assertEqual(ls.outer.capacity if hasattr(ls.outer, "capacity") else 2, 2)
+            self.assertEqual(ls.outer.capacity, 2)
             self.assertEqual(ls.snapshot()["used"], 2)
             self.assertEqual([lt.table.capacity for lt in ls.lifetimes()], [1, 1])
             c3 = self.connect()
@@ -5372,14 +5372,23 @@ class GuardedTwoConnectionPilot(GuardedPilotEntry):
             self.connect()
             self.connect()
             yield from self.until(lambda: len(self.spawned) == 2)
-            for w in self.writers:                                       # let the fixture children finish so shutdown can collect them
-                for ch in (b"R", b"c"):
-                    os.write(w, ch)
-            yield from self.until(lambda: self.ls.snapshot()["used"] == 0, 800)
-            yield                                                        # then the stop arrives (b.stop(), as the signal handler does)
+            self.assertEqual(self.ls.snapshot()["used"], 2)
+            # Returning requests stop with both children still waiting for commands.
+
         calls = []
         real = E._pilot2_shutdown
-        with mock.patch.object(E, "_pilot2_shutdown", lambda *a: (calls.append(a), real(*a))[1]):
+
+        def finish(b, ls, lifetimes):
+            calls.append((b, ls, lifetimes))
+            try:
+                self.assertTrue(b._stop)
+                self.assertEqual(ls.snapshot()["used"], 2)
+                for w in self.writers:
+                    os.write(w, b"Rc")
+            finally:
+                real(b, ls, lifetimes)
+
+        with mock.patch.object(E, "_pilot2_shutdown", finish):
             self.drive2(scenario)
         self.assertEqual(len(calls), 1)
         self.assertIs(calls[0][1], self.ls)
@@ -5401,7 +5410,26 @@ class GuardedTwoConnectionPilot(GuardedPilotEntry):
             self.assertTrue(lb._shut)
         self.assertTrue(self.b._shut)
 
-    def test_failure_before_any_lifetime_exists_still_shuts_the_relay_owner(self):
+    def test_stop_during_listener_wait_prevents_new_start(self):
+        def scenario():
+            self.connect()
+            select = self.ls._sel.select
+
+            def stop_on_ready(timeout):
+                events = select(timeout)
+                if events:
+                    self.b.stop()
+                return events
+
+            with mock.patch.object(self.ls._sel, "select", stop_on_ready):
+                yield from self.until(lambda: self.b._stop)
+            self.assertTrue(self.ls._stop)
+            self.assertEqual(self.spawned, [])
+            self.assertEqual((self.ls.starts, self.ls.refused), (0, 0))
+
+        self.drive2(scenario)
+
+    def test_starter_setup_failure_shuts_the_relay_owner(self):
         calls = []
         real = E._pilot2_shutdown
         with mock.patch.object(E, "_pilot2_shutdown", lambda *a: (calls.append(a), real(*a))[1]), \
