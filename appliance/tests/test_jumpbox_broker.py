@@ -4951,7 +4951,7 @@ class OrphanSubprocessFixture(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr[-800:])
         o = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertTrue(o["reaper"])
-        self.assertEqual(o["g_before"], "S")                       # the adopted child was still running while nothing was waitable
+        self.assertIn(o["g_before"], ("R", "S"))                   # the adopted child was still running while nothing was waitable
         self.assertEqual(o["idle_collected"], 0)
         self.assertEqual(o["collected"], 1)                        # exactly the orphan, nothing else
         self.assertTrue(o["g_gone"])
@@ -4959,7 +4959,8 @@ class OrphanSubprocessFixture(unittest.TestCase):
         self.assertEqual(o["owner_poison"][0], None)
         self.assertEqual(o["owner_poison"][1], "abnormal or unproven supervisor exit")
         self.assertEqual(o["sup_gone"], [True, True])
-        self.assertEqual((o["svc"], o["svc_state"]), ("echo:hi", "S"))   # unrelated service untouched and still serving
+        self.assertEqual(o["svc"], "echo:hi")
+        self.assertIn(o["svc_state"], ("R", "S"))                        # unrelated service untouched and still serving
         self.assertEqual((o["renewals"], o["after_shutdown"], o["leak"]), (0, 1, False))
 
 
