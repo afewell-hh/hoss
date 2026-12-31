@@ -15,7 +15,7 @@ read from `docker stats --no-stream` of the OWNED front at baseline / load / ref
 highest sampled value must leave at least 32 spare under the front's 256 pids limit (<= 224), else the run fails closed.
 
 After recovery ONE read-only `docker exec` inside the same owned front (private cgroup namespace, same ID/start time/PID, never restarted, checked
-before and after) reads cgroup v2 pids.max/pids.peak/pids.events: limit exactly 256, peak (observer overhead NOT subtracted) >= largest sample and
+before and after) reads cgroup v2 pids.max/pids.peak/pids.events: limit exactly 256, peak (including observer overhead) >= largest sample and
 <= 224, zero limit hits, else fail closed. That is the high-water of THIS private workload only: no worst case, no production sizing.
 
 Not claimed: a worst-case peak, capacity, placement, UID/idle/renewal/watchdog policy, production bytes, installed behaviour, Flatcar/k3s. Everything is
@@ -255,7 +255,7 @@ def parse_cgroup_pids(out):
 
 
 def judge_cgroup(obs, largest_sample, st_start, st_before, st_after):
-    """Lifetime unchanged around the single observation; limit exactly 256; peak (observer overhead NOT subtracted) >= largest sample and
+    """Lifetime unchanged around the single observation; limit exactly 256; peak (including observer overhead) >= largest sample and
     <= 224; zero limit hits. A high-water mark of THIS private workload only: not worst case, not a sizing claim."""
     if not (st_start == st_before == st_after):
         raise EightPilotError("front_lifetime_changed_around_observation")
@@ -409,7 +409,7 @@ def run_case8(io, state):
     res = judge_case8(c_load, c_ref, c_dr, c_fresh, third_rc, alive, fresh)
     res["masters"] = masters
     res["tasks"] = judge_tasks8(t)
-    st_before = io.front_state()                                           # ONE observation, after recovery; no retry
+    st_before = io.front_state()                                           # ONE observation, after recovery
     raw = io.cgroup_observe()
     st_after = io.front_state()
     res["cgroup"] = judge_cgroup(parse_cgroup_pids(raw), res["tasks"]["highest_sampled"], st_start, st_before, st_after)
@@ -1104,7 +1104,9 @@ class EightPilotLogic(unittest.TestCase):
         io, state, res, err = self.run_fake()
         self.assertIsNone(err)
         s = self.src(EightPilotRuntime)
-        self.assertNotIn("stdout.decode", s.split("def counts")[1].split("def start_master")[0])
+        for method in (EightPilotRuntime.counts, EightPilotRuntime.cgroup_observe):
+            self.assertNotIn("stdout.decode", self.src(method))
+        self.assertIn("return judge_front_state(", self.src(EightPilotRuntime.front_state))
         self.assertIn('"unexpected_" + type(e).__name__', s)               # unknown exceptions are reduced to a type name, never their text
         self.assertEqual(set(res), {"ok", "outer_budget", "admissions_under_load", "ninth_transport_refused", "refusals_observed",
                                     "starts_unchanged_across_refusal", "originals_alive", "fresh_after_drain", "fresh_admitted_once",
@@ -1166,7 +1168,8 @@ class EightPilotLogic(unittest.TestCase):
         for w in (">", "echo 0", "tee", "rm ", "mv ", "--privileged", "nsenter", "/proc"):
             self.assertNotIn(w, CG_SCRIPT.replace("echo M", "").replace("echo P", "").replace("echo E", ""))
         # no other helper or fixture code touches the cgroup files or builds an exec
-        whole = open(os.path.abspath(__file__)).read().split("\nBASE_ARGV = ")[0]
+        with open(os.path.abspath(__file__)) as source:
+            whole = source.read().split("\nBASE_ARGV = ")[0]
         self.assertEqual(whole.count("/sys/fs/cgroup"), 3)
         self.assertEqual(whole.count('"docker", "exec", cid, "sh", "-c"'), 1)
         self.assertEqual(self.src(EightPilotRuntime.cgroup_observe).count("cgroup_observer_argv("), 1)
