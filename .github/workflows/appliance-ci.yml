@@ -1469,7 +1469,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           sudo -n /usr/bin/python3 -m unittest -v \
-            test_jumpbox_host test_jumpbox.LegacyHostActivationRefused
+            test_jumpbox_host test_jumpbox.LegacyHostActivationRefused test_jumpbox_topology_runtime.NodeControllerRootTests.test_real_script_refusals_and_full_run
       - name: Prove real byte and inode exhaustion without root
         env:
           PYTHONPATH: ${{ github.workspace }}/appliance

@@ -2601,7 +2601,7 @@ NODE_ROOT_TIMEOUT = 120
 NODE_ROOT_MAX_OUT = 1024 * 1024
 NODE_ROOT_DEST = CTL_ROOT
 NODE_ROOT_CLI_REL = "opt/bin/" + CTL_CLI_NAME
-NODE_ROOT_PATH_RE = re.compile(r"[A-Za-z0-9._/-]{1,200}")
+NODE_ROOT_PATH_RE = re.compile(r"[A-Za-z0-9._+/-]{1,300}")
 NODE_ROOT_EXIT = {10: "root_identity", 11: "root_source", 12: "root_parent", 13: "root_dest_present", 14: "root_dest_create", 15: "root_copy"}
 # In-node build of the PRIVATE controller root. Existing node utilities only (sh, find, sort, cp, mkdir, chmod, chown, stat, sha256sum, awk).
 # $1 = fixture dir (read-only bind), $2 = destination. Nothing from the staged tree is executed. No -p/-a (caller ownership is never
@@ -2615,6 +2615,10 @@ NODE_ROOT_SCRIPT = (
     '[ -f "$s/' + CTL_CLI_NAME + '" ] && [ ! -L "$s/' + CTL_CLI_NAME + '" ] || exit 11\n'
     'x=$(find "$s" ! -type f ! -type d) || exit 11\n'
     '[ -z "$x" ] || exit 11\n'
+    'bad=$(LC_ALL=C find "$s" -name "*[!a-zA-Z0-9._+-]*") || exit 11\n'
+    '[ -z "$bad" ] || exit 11\n'
+    'mt=$(awk -v p="$p" -v d="$d" \'$5 == p || $5 == d || index($5, d "/") == 1 {print 1}\' /proc/self/mountinfo) || exit 12\n'
+    '[ -z "$mt" ] || exit 12\n'
     'if [ -L "$p" ]; then exit 12; fi\n'
     'if [ -e "$p" ]; then [ -d "$p" ] || exit 12; else mkdir "$p" || exit 12; chmod 0755 "$p" || exit 12; fi\n'
     'o=$(stat -c %u "$p") && m=$(stat -c %a "$p") || exit 12\n'
@@ -2622,21 +2626,20 @@ NODE_ROOT_SCRIPT = (
     'l=${m#"${m%??}"}\n'
     'case $l in [2367]?|?[2367]) exit 12;; esac\n'
     '[ ! -e "$d" ] && [ ! -L "$d" ] || exit 13\n'
-    'mt=$(awk -v d="$d" \'$5 == d {print 1}\' /proc/self/mountinfo) || exit 13\n'
-    '[ -z "$mt" ] || exit 13\n'
     'mkdir "$d" || exit 14\n'
     'chmod 0755 "$d" && chown 0:0 "$d" || exit 14\n'
     'cd "$s/tree" || exit 15\n'
-    'dl=$(find . -type d | sort) || exit 15\n'
+    'dl=$(find . -type d) || exit 15\n'
     'printf \'%s\\n\' "$dl" | while IFS= read -r e; do [ "$e" = . ] && continue; mkdir "$d/$e" && chmod 0755 "$d/$e" && chown 0:0 "$d/$e" || exit 1; done || exit 15\n'
-    'fl=$(find . -type f | sort) || exit 15\n'
+    'fl=$(find . -type f) || exit 15\n'
     'printf \'%s\\n\' "$fl" | while IFS= read -r f; do cp -- "$f" "$d/$f" && chown 0:0 "$d/$f" || exit 1; '
     'if [ -x "$f" ]; then chmod 0755 "$d/$f"; else chmod 0644 "$d/$f"; fi || exit 1; done || exit 15\n'
     '[ -d "$d/opt/bin" ] && [ ! -L "$d/opt/bin" ] || exit 15\n'
     '[ ! -e "$d/' + NODE_ROOT_CLI_REL + '" ] && [ ! -L "$d/' + NODE_ROOT_CLI_REL + '" ] || exit 15\n'
     'cp -- "$s/' + CTL_CLI_NAME + '" "$d/' + NODE_ROOT_CLI_REL + '" && chown 0:0 "$d/' + NODE_ROOT_CLI_REL + '" && chmod 0755 "$d/' + NODE_ROOT_CLI_REL + '" || exit 15\n'
     'echo BEGIN\n'
-    'find "$d" | sort | while IFS= read -r e; do\n'
+    'entries=$(find "$d") || exit 15\n'
+    'printf \'%s\\n\' "$entries" | while IFS= read -r e; do\n'
     '  if [ -L "$e" ]; then echo "L $e"\n'
     '  elif [ -d "$e" ]; then echo "D $(stat -c \'%u %g %a\' "$e") $e"\n'
     '  elif [ -f "$e" ]; then echo "F $(stat -c \'%u %g %a\' "$e") $(sha256sum "$e" | cut -d\' \' -f1) $e"\n'
@@ -2672,14 +2675,22 @@ def node_root_judge(text, staged, dest=NODE_ROOT_DEST):
         lines.pop()
     if len(lines) < 3 or lines[0] != "BEGIN" or lines[-1] != "END" or lines.count("BEGIN") != 1 or lines.count("END") != 1:
         raise NodeRootError("root_incomplete")
-    seen, root = {}, False
+    expected_dirs = {dest}
+    for rel in want:
+        if not isinstance(rel, str) or any(c in ("", ".", "..") for c in rel.split("/")):
+            raise NodeRootError("root_manifest_invalid")
+        parent = os.path.dirname(rel)
+        while parent:
+            expected_dirs.add(dest + "/" + parent)
+            parent = os.path.dirname(parent)
+    seen, dirs = {}, set()
     for ln in lines[1:-1]:
         p = ln.split(" ")
         if p[0] == "D" and len(p) == 5:
             _, u, g, mode, path = p
         elif p[0] == "F" and len(p) == 6:
             _, u, g, mode, sh_, path = p
-            if not NODE_TOOLSET_SHA_RE.fullmatch(sh_) or path in seen:
+            if not NODE_TOOLSET_SHA_RE.fullmatch(sh_):
                 raise NodeRootError("root_malformed")
         else:
             raise NodeRootError("root_nonregular" if p[0] in ("L", "O") and len(p) == 2 else "root_malformed")
@@ -2691,14 +2702,18 @@ def node_root_judge(text, staged, dest=NODE_ROOT_DEST):
             raise NodeRootError("root_mode")
         if p[0] == "F":
             rel = path[len(dest) + 1:]
-            if rel in (CTL_HELPER_REL, NODE_ROOT_CLI_REL) and mode != "755":
+            if rel in seen:
+                raise NodeRootError("root_malformed")
+            if mode not in ("644", "755") or (rel in (CTL_HELPER_REL, NODE_ROOT_CLI_REL) and mode != "755"):
                 raise NodeRootError("root_mode")
             seen[rel] = sh_
-        elif path == dest:
-            root = True
+        else:
+            if path in dirs:
+                raise NodeRootError("root_malformed")
+            dirs.add(path)
             if mode != "755":
                 raise NodeRootError("root_mode")
-    if not root:
+    if dirs != expected_dirs:
         raise NodeRootError("root_malformed")
     if seen != want:
         m, e = len(set(want) - set(seen)), len(set(seen) - set(want))
@@ -3095,6 +3110,7 @@ class NodeControllerRootTests(unittest.TestCase):
 
     def good(self, **over):
         rows = [("D", "0 0 755", self.D), ("D", "0 0 755", self.D + "/bin"), ("D", "0 0 755", self.D + "/opt"), ("D", "0 0 755", self.D + "/opt/bin"),
+                ("D", "0 0 755", self.D + "/etc"),
                 ("F", "0 0 755", self.D + "/bin/bash", self.staged["tree"]["bin/bash"]),
                 ("F", "0 0 644", self.D + "/etc/mke2fs.conf", self.staged["tree"]["etc/mke2fs.conf"]),
                 ("F", "0 0 755", self.D + "/" + CTL_HELPER_REL, self.staged["tree"][CTL_HELPER_REL]),
@@ -3239,7 +3255,12 @@ class NodeControllerRootTests(unittest.TestCase):
             node_root_judge("\n".join(l for l in lines if NODE_ROOT_CLI_REL not in l) + "\n", self.staged)
         self.assertEqual(e.exception.category, "root_mismatch")
         with self.assertRaises(NodeRootError) as e:
-            node_root_judge("\n".join(lines[:-1] + [lines[4], "END"]) + "\n", self.staged)
+            node_root_judge("\n".join(lines[:-1] + [lines[-2], "END"]) + "\n", self.staged)
+        for extra in (lines[1], f"D 0 0 755 {D}/unused"):
+            with self.assertRaises(NodeRootError):
+                node_root_judge(g.replace("END\n", extra + "\nEND\n"), self.staged)
+        with self.assertRaises(NodeRootError):
+            node_root_judge(g.replace(f"D 0 0 755 {D}/etc\n", ""), self.staged)
         self.assertEqual(e.exception.category, "root_malformed")
         bad = dict(self.staged, helper={"sha256_private": "2" * 64})
         with self.assertRaises(NodeRootError) as e:

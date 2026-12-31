@@ -23,7 +23,7 @@ test-build:
 test-jumpbox:
 	cd tests && $(PY) -m unittest test_jumpbox test_jumpbox_host test_jumpbox_broker test_jumpbox_image_build test_jumpbox_topology test_jumpbox_ledger test_jumpbox_connection_slots test_jumpbox_connection_lifetime test_jumpbox_two_workers test_jumpbox_front_stage test_jumpbox_backend test_jumpbox_backend_runtime.BackendFixtureWiring test_jumpbox_topology_runtime.TopologyFixtureWiring \
 	  test_jumpbox_topology_runtime.ControllerToolsetWiring test_jumpbox_topology_runtime.NodePreflightWiring \
-	  test_jumpbox_topology_runtime.NodeToolsetObservationWiring test_jumpbox_topology_runtime.ContainerCancelGuardTests test_jumpbox_mux_runtime.MuxLogic
+	  test_jumpbox_topology_runtime.NodeControllerRootTests test_jumpbox_topology_runtime.NodeToolsetObservationWiring test_jumpbox_topology_runtime.ContainerCancelGuardTests test_jumpbox_mux_runtime.MuxLogic
 	@if [ "$$(uname -s)" = Linux ] && command -v timeout >/dev/null 2>&1; then \
 	  cd tests && timeout --kill-after=15s 120s $(PY) -m unittest -v test_jumpbox_topology_runtime.ExecCancellationProbeTests; \
 	else echo "NOTE: not Linux/GNU timeout; ExecCancellationProbeTests NOT run"; fi
