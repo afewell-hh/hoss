@@ -13,11 +13,11 @@ on:
   workflow_dispatch:
     inputs:
       topology_runtime:
-        description: Select loop, cancel, node, toolset, visibility or full Kubernetes (true)
+        description: Select loop, cancel, node, toolset, visibility, root or full Kubernetes (true)
         required: false
         default: 'false'
         type: choice
-        options: ['false', 'true', toolset, cancel, node, loop, visibility]
+        options: ['false', 'true', toolset, cancel, node, loop, visibility, root]
       backend_runtime:
         description: Run bounded real backend SSH and k3s component diagnostic
         required: false
@@ -209,7 +209,7 @@ jobs:
   jumpbox-toolset:
     name: Stage private home controller tools without launching k3s
     needs: appliance-tests
-    if: github.event_name == 'workflow_dispatch' && (inputs.topology_runtime == 'toolset' || inputs.topology_runtime == 'visibility')
+    if: github.event_name == 'workflow_dispatch' && (inputs.topology_runtime == 'toolset' || inputs.topology_runtime == 'visibility' || inputs.topology_runtime == 'root')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -239,7 +239,7 @@ jobs:
           os.mkdir(os.path.join(os.environ["RUNNER_TEMP"], "ctl-" + run), 0o700)
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("run=" + run, file=output)
-      - name: Compare extracted toolset and optionally verify visibility in the pinned node
+      - name: Compare extracted toolset and optionally verify the private root in the pinned node
         timeout-minutes: 16
         env:
           PROBE_MODE: ${{ inputs.topology_runtime }}
@@ -251,21 +251,41 @@ jobs:
           run = fx.resolve_run_id()
           root = pathlib.Path(os.environ["RUNNER_TEMP"]) / ("ctl-" + run)
           manifest = fx.stage_controller_toolset(str(root), run, fx.BASE, fx.K3S_IMAGE)
-          if os.environ["PROBE_MODE"] == "visibility":
+          mode = os.environ["PROBE_MODE"]
+          if mode in ("visibility", "root"):
               if os.getuid() == 0:
                   raise SystemExit("non-root fixture owner required")
+              user = f"{os.getuid()}:{os.getgid()}"
+              flags = ["--read-only"]
+              if mode == "root":
+                  # Keep the outer 0700 directory private. Expose only the checked, non-secret
+                  # payload to UID 0 without CAP_DAC_OVERRIDE. No host-writable mount.
+                  payload = root / "payload"
+                  payload.mkdir(mode=0o700)
+                  (root / "ctl").rename(payload / "ctl")
+                  for entry in payload.rglob("*"):
+                      if entry.is_symlink() or not (entry.is_file() or entry.is_dir()):
+                          raise SystemExit("unexpected payload type")
+                      entry.chmod(0o755 if entry.is_dir() or entry.stat().st_mode & 0o100 else 0o644)
+                  payload.chmod(0o755)
+                  root = payload
+                  user = "0:0"
+                  flags = []  # only the disposable container layer receives the copy
               guard = fx.ContainerCancelGuard(run, query_secs=5)
               cid = fx.sh("docker", "create", "--pull=never", "--label", f"{fx.LABEL_KEY}={run}",
-                          "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                          "--user", f"{os.getuid()}:{os.getgid()}", "--pids-limit=16", "--memory=96m", "--restart=no",
+                          "--network=none", *flags, "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                          "--user", user, "--pids-limit=16", "--memory=96m", "--restart=no",
                           "--mount", f"type=bind,src={root},dst={root},readonly",
-                          "--entrypoint=sh", fx.K3S_IMAGE, "-c", "exec sleep 150",
+                          "--entrypoint=sh", fx.K3S_IMAGE, "-c", "exec sleep 300",
                           check=True, timeout=20).stdout.decode("ascii").strip()
               guard.register(cid)
               try:
                   fx.sh("docker", "start", cid, check=True, timeout=20)
                   fx.node_toolset_observation(cid, run, str(root), manifest)
                   print("Verified read-only controller tree, helper and CLI", run, cid, flush=True)
+                  if mode == "root":
+                      fx.node_controller_root(cid, run, str(root), manifest)
+                      print("Verified private controller root and CLI ownership", run, cid, flush=True)
               finally:
                   if not guard.fail_stop() or not guard.teardown_allowed():
                       raise SystemExit("unverified node stop")
