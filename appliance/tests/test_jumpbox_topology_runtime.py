@@ -248,6 +248,33 @@ def tracked_backing_identity(path, mountinfo="/proc/self/mountinfo"):
     return (major, minor, st.st_ino)
 
 
+HOME_IMAGE_LAYOUT = ("installer-state", "jumpbox-home", "home.img")    # mirrors the installer's $WORK/state/jumpbox-home/home.img, under the owned fixture
+
+
+def stage_home_image(fx, tracked, mountinfo="/proc/self/mountinfo"):
+    """Create an exclusive, private, empty regular parent image under the owned fixture dir `fx` (no format, no attach, no mount, not
+    exposed to any container) and register its backing identity in `tracked` BEFORE returning (i.e. before any exposure). Never adopts an
+    existing path: creation is O_EXCL|O_NOFOLLOW and every directory is created fresh (0700). Ownership ambiguity (not a private regular
+    single-link file of this uid, or the path identity differing from the open file's) raises ValueError and registers nothing."""
+    d = fx
+    for part in HOME_IMAGE_LAYOUT[:-1]:
+        d = os.path.join(d, part)
+        os.mkdir(d, 0o700)
+    p = os.path.join(d, HOME_IMAGE_LAYOUT[-1])
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.getuid()):
+            raise ValueError("home_image_ownership")
+        ident = tracked_backing_identity(p, mountinfo)
+        if ident != (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino):
+            raise ValueError("home_image_ownership")
+        tracked.append(ident)
+    finally:
+        os.close(fd)
+    return p, ident
+
+
 def _query_status64(dev_root, name, number):
     """Default per-device query: read-only open of a real 7:N block node, read-only LOOP_GET_STATUS64. FileNotFoundError / ENXIO => not
     attached (reported as such); every other failure propagates and makes the observation incomplete."""
@@ -4151,6 +4178,174 @@ class TopologyFixtureWiring(unittest.TestCase):
         open(os.path.join(fx, "home.img"), "w").write("x")
         return cleanup_report(True, self._Reaper(), fx, tracked_backing=tracked, observe_loops=observer), fx
 
+    # ---- fixture-owned parent image: staged at setUpClass, observed at the actual _cleanup (real temp files, injected observations) ------
+    def _mountinfo_for(self, path):
+        st = os.stat(path)
+        f = os.path.join(os.path.dirname(path) if os.path.isfile(path) else path, ".mountinfo-fixture")
+        open(f, "w").write(f"36 25 {os.major(st.st_dev)}:{os.minor(st.st_dev)} / /x rw - ext4 src rw\n")
+        return f
+
+    def _staged_fixture(self):
+        import tempfile
+        fx = tempfile.mkdtemp(prefix="hossjb-fx-")
+        self.addCleanup(shutil.rmtree, fx, True)
+        os.chmod(fx, 0o700)
+        mi = self._mountinfo_for(fx)
+        tracked = []
+        p, ident = stage_home_image(fx, tracked, mountinfo=mi)
+        return fx, tracked, p, ident
+
+    def _fixture_cls(self, fx, tracked, observer, rep=None, owned=True):
+        order = []
+        reaper = self._Reaper(rep)
+        real_reap = reaper.reap
+
+        def reap():
+            order.append("reap")
+            return real_reap()
+
+        reaper.reap = reap
+
+        class Runs:
+            def terminate_all(self_inner):
+                order.append("helpers")
+                return True
+
+        def obs():
+            order.append("observe")
+            return observer()
+
+        class Fake:
+            pass
+        Fake.owned_runs, Fake.session_procs, Fake.owned = Runs(), [], owned
+        Fake.reaper, Fake.fx, Fake.tracked_backing = reaper, fx, tracked
+        Fake.loop_observer = obs
+        return Fake, order
+
+    def _run_cleanup(self, fake):
+        return TopologyRuntime._cleanup.__func__(fake)
+
+    def test_stage_home_image_is_private_exclusive_registered_and_unadopted(self):
+        fx, tracked, p, ident = self._staged_fixture()
+        self.assertTrue(p.endswith("/installer-state/jumpbox-home/home.img") and os.path.dirname(p).startswith(fx))
+        st = os.stat(p)
+        self.assertTrue(stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600 and st.st_size == 0 and st.st_nlink == 1)
+        for d in (os.path.dirname(os.path.dirname(p)), os.path.dirname(p)):
+            self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
+        self.assertEqual(tracked, [ident])
+        self.assertEqual(ident, (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino))
+        # no adoption: a second staging into the same fixture, or over a pre-existing path/symlink, fails and registers nothing
+        again = []
+        with self.assertRaises(FileExistsError):
+            stage_home_image(fx, again, mountinfo=self._mountinfo_for(fx))
+        self.assertEqual(again, [])
+        import tempfile
+        fx2 = tempfile.mkdtemp(prefix="hossjb-fx-")
+        self.addCleanup(shutil.rmtree, fx2, True)
+        d = os.path.join(fx2, "installer-state", "jumpbox-home")
+        os.makedirs(d, mode=0o700)
+        os.symlink(p, os.path.join(d, "home.img"))
+        pre = os.path.join(fx2, "installer-state")
+        with self.assertRaises(FileExistsError):                     # directory already exists: never adopted
+            stage_home_image(fx2, again, mountinfo=self._mountinfo_for(fx2))
+        self.assertEqual(again, [])
+        self.assertTrue(os.path.isdir(pre))
+        # unsupported/uncertain filesystem: refused, nothing registered, no path in the message
+        fx3 = tempfile.mkdtemp(prefix="hossjb-fx-")
+        self.addCleanup(shutil.rmtree, fx3, True)
+        bad = os.path.join(fx3, "mi")
+        open(bad, "w").write("36 25 9:9 / /x rw - overlay src rw\n")
+        t3 = []
+        with self.assertRaises(ValueError) as c:
+            stage_home_image(fx3, t3, mountinfo=bad)
+        self.assertEqual(t3, [])
+        self.assertNotIn(fx3, str(c.exception))
+
+    def test_staging_is_wired_into_setup_before_bootstrap_and_cleanup_feeds_observer(self):
+        import inspect
+        boot = inspect.getsource(TopologyRuntime.setUpClass)
+        self.assertLess(boot.index("cls.tracked_backing = None"), boot.index("def boot()"))        # reset per run
+        self.assertLess(boot.index("stage_home_image(cls.fx, tracked)"), boot.index("cls._bootstrap()"))
+        self.assertLess(boot.index("cls.tracked_backing = tracked"), boot.index("stage_home_image(cls.fx, tracked)"))
+        self.assertNotIn("home.img", inspect.getsource(TopologyRuntime._bootstrap))               # no mount/format/attach/exposure here
+        clean = inspect.getsource(TopologyRuntime._cleanup)
+        self.assertIn("tracked_backing=tracked", clean)
+        self.assertIn("LinuxLoopObserver()", clean)
+        self.assertLess(clean.index("terminate_all"), clean.index("kill_sessions"))
+        self.assertLess(clean.index("kill_sessions"), clean.index("cleanup_report"))
+
+    def test_fixture_cleanup_clean_removal_after_helpers_then_reaper_then_one_observation(self):
+        fx, tracked, p, ident = self._staged_fixture()
+        fake, order = self._fixture_cls(fx, tracked, lambda: {"complete": True, "entries": [(ident[0], ident[1], ident[2] + 1)]})
+        r = self._run_cleanup(fake)
+        self.assertEqual(order, ["helpers", "reap", "observe"])
+        self.assertTrue(r["loop_release_verified"] and r["private_dir_removed"] and r["verified_absent"], r)
+        self.assertFalse(os.path.exists(fx))
+
+    def test_fixture_cleanup_retains_image_for_match_incomplete_malformed_and_failed_reaping(self):
+        cases = []
+        fx, t, p, i = self._staged_fixture()
+        cases.append((fx, t, p, lambda: {"complete": True, "entries": [i]}, None, "loop_backing_still_attached", 1))
+        fx, t, p, i = self._staged_fixture()
+        cases.append((fx, t, p, lambda: {"complete": False, "entries": []}, None, "loop_observation_incomplete", 1))
+        fx, t, p, i = self._staged_fixture()
+        cases.append((fx, t, p, lambda: (_ for _ in ()).throw(RuntimeError("SECRET")), None, "loop_observation_failed", 1))
+        fx, t, p, i = self._staged_fixture()
+        bad = {"removed": {}, "errors": ["remove_container"], "remaining": {}, "verified_absent": False}
+        cases.append((fx, t, p, lambda: {"complete": True, "entries": []}, bad, "loop_reaper_unverified", 0))
+        for fx, t, p, observer, rep, code, n in cases:
+            fake, order = self._fixture_cls(fx, t, observer, rep=rep)
+            r = self._run_cleanup(fake)
+            self.assertIn(code, r["errors"], (code, r))
+            self.assertFalse(r["verified_absent"] or r["private_dir_removed"] or r["loop_release_verified"])
+            self.assertTrue(os.path.isfile(p), code)
+            self.assertEqual(order.count("observe"), n, (code, order))     # zero retries; no observation after a failed reaping
+            self.assertNotIn("SECRET", repr(r))
+
+    def test_fixture_cleanup_cancellation_keeps_image_and_propagates_and_setup_failure_is_observed(self):
+        fx, t, p, i = self._staged_fixture()
+
+        def cancel():
+            raise KeyboardInterrupt()
+        fake, _ = self._fixture_cls(fx, t, cancel)
+        with self.assertRaises(KeyboardInterrupt):
+            self._run_cleanup(fake)
+        self.assertTrue(os.path.isfile(p))
+        # setup failed right after staging (tracked set, bootstrap never ran): the same observed cleanup path; a match still retains it
+        fx, t, p, i = self._staged_fixture()
+        fake, order = self._fixture_cls(fx, t, lambda: {"complete": True, "entries": [i]})
+        r = finish(type("S", (), {"ev": {"setup": {"outcome": "failed"}}}), lambda: self._run_cleanup(fake), lambda: None)
+        self.assertIn("loop_backing_still_attached", r["errors"])
+        self.assertTrue(os.path.isfile(p) and not r["verified_absent"])
+        # and a clean observation removes it
+        fx, t, p, i = self._staged_fixture()
+        fake, order = self._fixture_cls(fx, t, lambda: {"complete": True, "entries": []})
+        self.assertTrue(self._run_cleanup(fake)["verified_absent"] and not os.path.exists(fx))
+
+    def test_fixture_cleanup_with_real_observer_credits_only_a_positively_covered_empty_set(self):
+        fx, t, p, i = self._staged_fixture()
+        root = self._sys(attached=(), plain=(0, 1))
+        fake, order = self._fixture_cls(fx, t, LinuxLoopObserver(sysfs=root))
+        self.assertTrue(self._run_cleanup(fake)["verified_absent"] and not os.path.exists(fx))
+        fx, t, p, i = self._staged_fixture()
+        fake, _ = self._fixture_cls(fx, t, LinuxLoopObserver(sysfs=self._sys(driver=False)))
+        r = self._run_cleanup(fake)
+        self.assertTrue(os.path.isfile(p) and not r["verified_absent"] and "loop_observation_incomplete" in r["errors"])
+
+    def test_fixture_cleanup_without_a_staged_image_is_unchanged_and_never_observes(self):
+        import tempfile
+        fx = tempfile.mkdtemp(prefix="hossjb-fx-")
+        self.addCleanup(shutil.rmtree, fx, True)
+        seen = []
+        fake, order = self._fixture_cls(fx, None, lambda: seen.append(1))
+        r = self._run_cleanup(fake)
+        self.assertEqual((seen, order), ([], ["helpers", "reap"]))
+        self.assertTrue(r["verified_absent"] and "loop_release_verified" not in r and not os.path.exists(fx))
+        fake, order = self._fixture_cls(fx, [], lambda: seen.append(1), owned=False)    # not owned: nothing deleted, absence not claimed
+        os.makedirs(fx)
+        r = self._run_cleanup(fake)
+        self.assertTrue(r["skipped"] and os.path.isdir(fx) and not seen)
+
     def test_status64_decode_distinguishes_backing_fs_from_loop_device_and_rejects_mismatch(self):
         def pack(dev, ino, num, rdev=0):
             return _STATUS64.pack(dev, ino, rdev, 0, 0, num, 0, 0, 0, b"", b"", b"", 0, 0)
@@ -5790,6 +5985,8 @@ class TopologyRuntime(unittest.TestCase):
         cls.owned_runs = OwnedRuns()   # helper subprocesses (e.g. removal) this fixture started; terminated+reaped before any cleanup
         cls.session_procs = []      # benign SSH sessions started by the lifecycle test; always killed in cleanup
         cls.owned = False           # becomes True only after every collision/ownership preflight passed (nothing created before)
+        cls.tracked_backing = None  # None until a parent image is staged this run (reset per run; no adoption); then the tracked identities
+        cls.loop_observer = None    # injectable in tests; default is the read-only LinuxLoopObserver
         cls.ev = {"schema": "hoss.topology-runtime-evidence/v1", "installed": False, "run": None, "base": BASE, "k3s_image": K3S_IMAGE,
                   "kubectl_sha256": KUBECTL_SHA256, "hhfctl_sha256": HHFCTL_SHA256, "hashes": {}, "tests": {}, "created_container_ids": [],
                   "limits": ["bootstrap needs registry egress (pinned images + k3s system images): NOT offline acceptance",
@@ -5822,6 +6019,10 @@ class TopologyRuntime(unittest.TestCase):
             os.chmod(cls.fx, 0o700)
             for d in ("state", "tmp", "creds", "keys", "ctx"):
                 os.mkdir(os.path.join(cls.fx, d), 0o700)
+            # private parent image (empty, unformatted, unattached, never mounted into any container) registered before node creation
+            tracked = []
+            cls.tracked_backing = tracked      # set first: a failure after the file exists must still go through the observed cleanup
+            stage_home_image(cls.fx, tracked)
             cls._bootstrap()
 
         setup_with_evidence(cls, boot, cls._cleanup, cls._write, cls._restore)
@@ -5849,7 +6050,12 @@ class TopologyRuntime(unittest.TestCase):
         if runs is not None and not runs.terminate_all():      # owned helper subprocesses must be gone before state/cluster is deleted
             raise AssertionError("owned helper subprocess still running at cleanup start")
         kill_sessions(getattr(cls, "session_procs", []))
-        return cleanup_report(cls.owned, cls.reaper, cls.fx)
+        tracked = getattr(cls, "tracked_backing", None)
+        if tracked is None:                    # no parent image was ever staged: unchanged no-image behaviour
+            return cleanup_report(cls.owned, cls.reaper, cls.fx)
+        # helpers/sessions are gone above and the reaper runs inside cleanup_report; the observation is taken after the reaper
+        return cleanup_report(cls.owned, cls.reaper, cls.fx, tracked_backing=tracked,
+                              observe_loops=getattr(cls, "loop_observer", None) or LinuxLoopObserver())
 
     # ---------------------------------------------------------------- helpers
     @classmethod
