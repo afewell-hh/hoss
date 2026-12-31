@@ -2776,6 +2776,98 @@ def node_controller_root(cid, run_id, fx, staged, runner=sh, dest=NODE_ROOT_DEST
     return guard
 
 
+class NodeHelperError(NodeRootError):
+    """Category only (finite set); never carries raw container output."""
+
+
+NODE_HELPER_TIMEOUT = 60
+NODE_HELPER_INNER_SECS = "20"
+NODE_HELPER_PATH = CTL_HOME_PATH
+NODE_HELPER_PROBE_ARG = "refusal-probe"      # not a helper command: the shipped state check precedes the command switch, so nothing can run
+NODE_HELPER_DIAG = "hoss-jumpbox-home: state is not mounted"
+NODE_HELPER_EXIT = {10: "helper_identity", 11: "helper_layout", 12: "helper_isolation", 13: "helper_chroot_missing", 20: "helper_syntax",
+                    21: "helper_timeout", 22: "helper_refusal_mismatch"}
+NODE_HELPER_OUT = "SYNTAX ok\nHELPER state_not_mounted\nEND\n"
+# One bounded preflight INSIDE the owned privileged node (no new capability, mount or state). $1 = the private root. Order: identity,
+# root layout (regular root-owned executables, `#!/bin/bash` shebang, no symlinked directory), isolation (no var/proc/dev/sys in the root, no
+# mount at or below it, chroot present), `bash -n` of the UNMODIFIED CLI (parse only; none of its operations run), then the UNMODIFIED
+# shipped helper under a clean `env -i` with a non-command argument, which can only reach its first state check and must refuse with
+# exactly that diagnostic and status 1. The helper's output is compared in-node and never echoed.
+NODE_HELPER_SCRIPT = (
+    'd=$1; P=' + NODE_HELPER_PATH + '; H=' + CTL_HELPER_REL + '; C=' + NODE_ROOT_CLI_REL + '\n'
+    '[ "$(id -u)" = 0 ] && [ "$(id -g)" = 0 ] || exit 10\n'
+    '[ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c %u "$d")" = 0 ] || exit 11\n'
+    'for e in bin lib usr usr/bin opt opt/bin; do [ -d "$d/$e" ] && [ ! -L "$d/$e" ] || exit 11; done\n'
+    'for f in bin/bash usr/bin/env usr/bin/timeout "$H" "$C"; do '
+    '[ -f "$d/$f" ] && [ ! -L "$d/$f" ] && [ -x "$d/$f" ] && [ "$(stat -c %u "$d/$f")" = 0 ] || exit 11; done\n'
+    '[ -f "$d/lib/' + CTL_LOADER + '" ] && [ ! -L "$d/lib/' + CTL_LOADER + '" ] || exit 11\n'
+    'IFS= read -r l < "$d/$H" || exit 11\n'
+    '[ "$l" = "#!/bin/bash" ] || exit 11\n'
+    'for e in var proc dev sys; do [ ! -e "$d/$e" ] && [ ! -L "$d/$e" ] || exit 12; done\n'
+    'mt=$(awk -v d="$d" \'$5 == d || index($5, d "/") == 1 {print 1}\' /proc/self/mountinfo) || exit 12\n'
+    '[ -z "$mt" ] || exit 12\n'
+    'command -v chroot >/dev/null || exit 13\n'
+    'chroot "$d" /usr/bin/env -i PATH=$P /bin/bash -n "/$C" </dev/null >/dev/null 2>&1 || exit 20\n'
+    'echo "SYNTAX ok"\n'
+    'o=$(chroot "$d" /usr/bin/env -i PATH=$P /usr/bin/timeout -k 5 ' + NODE_HELPER_INNER_SECS + ' "/$H" ' + NODE_HELPER_PROBE_ARG + ' 2>&1 </dev/null); rc=$?\n'
+    'case $rc in 124|137) exit 21;; esac\n'
+    '[ "$rc" = 1 ] && [ "$o" = "' + NODE_HELPER_DIAG + '" ] || exit 22\n'
+    'echo "HELPER state_not_mounted"\n'
+    'echo END\n')
+
+
+def node_helper_argv(cid, dest=NODE_ROOT_DEST):
+    return ("docker", "exec", cid, "sh", "-c", NODE_HELPER_SCRIPT, "sh", dest)
+
+
+def node_helper_preflight(cid, run_id, fx, staged, runner=sh, dest=NODE_ROOT_DEST):
+    """One attempt, zero retries, after node_controller_root and before any child slot. Same exact owned running full ID + run label and a
+    verified read-only fixture source, then ONE bounded in-node exec under a ContainerCancelGuard (any failure, timeout, cancellation or
+    uncertainty fail-stops the whole node and blocks every child; nothing is deleted). Only the exact missing-state refusal passes: the
+    specific diagnostic AND status 1, judged in-node; stdout must be exactly NODE_HELPER_OUT. Raises NodeHelperError (category only)."""
+    if not isinstance(cid, str) or not FULL_CID_RE.fullmatch(cid):
+        raise NodeHelperError("helper_bad_id")
+    if (not isinstance(fx, str) or not NODE_TOOLSET_PATH_RE.fullmatch(fx) or "//" in fx or not isinstance(staged, dict)
+            or dest != NODE_ROOT_DEST or not RUN_ID_RE.fullmatch(run_id or "")):
+        raise NodeHelperError("helper_bad_input")
+    guard = ContainerCancelGuard(run_id, runner=runner)
+    try:
+        guard.register(cid)
+    except CancelBlocked:
+        raise NodeHelperError("helper_ownership") from None
+    fmt = ('{{.Id}} {{.State.Running}} {{index .Config.Labels "' + LABEL_KEY + '"}}'
+           '{{range .Mounts}}{{"\\n"}}{{.Type}}{{"\\t"}}{{.Source}}{{"\\t"}}{{.Destination}}{{"\\t"}}{{.RW}}{{end}}')
+
+    def attempt():
+        try:
+            r = runner("docker", "inspect", "--format", fmt, cid, timeout=NODE_PREFLIGHT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise NodeHelperError("helper_timeout") from None
+        except OSError:
+            raise NodeHelperError("helper_unavailable") from None
+        if r.returncode != 0 or not isinstance(r.stdout, bytes) or len(r.stdout) > NODE_PREFLIGHT_MAX_OUT:
+            raise NodeHelperError("helper_ownership")
+        try:
+            node_toolset_judge_mounts(r.stdout.decode("ascii"), cid, run_id, fx)
+        except UnicodeDecodeError:
+            raise NodeHelperError("helper_ownership") from None
+        except NodeToolsetError:
+            raise NodeHelperError("helper_source_mount") from None
+        try:
+            r = runner(*node_helper_argv(cid, dest), timeout=NODE_HELPER_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise NodeHelperError("helper_timeout") from None
+        except OSError:
+            raise NodeHelperError("helper_unavailable") from None
+        if r.returncode != 0:
+            raise NodeHelperError(NODE_HELPER_EXIT.get(r.returncode, "helper_failed"))
+        if not isinstance(r.stdout, bytes) or r.stdout != NODE_HELPER_OUT.encode("ascii"):
+            raise NodeHelperError("helper_malformed")
+
+    guard.guarded(attempt)
+    return guard
+
+
 _CTL_NAMES = {"stage_controller_toolset","ControllerToolset", "emit_private_helper", "ToolsetError", "judge_home_invocation", "judge_root_layout",
               "judge_tool_report", "judge_helper", "read_ctl_tree"}
 
@@ -2970,7 +3062,7 @@ class NodeToolsetObservationWiring(unittest.TestCase):
         self.assertEqual(e.exception.category, "toolset_mount_wrong")      # a different path string is not accepted; only fx or realpath(fx)
 
     # ---- real _bootstrap wiring (Docker-free): staged result flows in, observation precedes every child slot, refusal stops setup
-    def _drive(self, observe_effect, root_effect=lambda: None):
+    def _drive(self, observe_effect, root_effect=lambda: None, helper_effect=lambda: None):
         import tempfile
         import types
         from unittest import mock
@@ -2999,6 +3091,10 @@ class NodeToolsetObservationWiring(unittest.TestCase):
             order.append(("root", a, kw))
             return root_effect()
 
+        def fake_helper(*a, **kw):
+            order.append(("helper", a, kw))
+            return helper_effect()
+
         tmp = tempfile.mkdtemp(prefix="hossjb-ntd-")
         self.addCleanup(shutil.rmtree, tmp, True)
         for n in ("kubectl", "hhfctl"):
@@ -3015,7 +3111,8 @@ class NodeToolsetObservationWiring(unittest.TestCase):
         os.makedirs(cls.fx)
         g = TopologyRuntime._bootstrap.__func__.__globals__
         with mock.patch.dict(g, {"sh": fake_sh, "stage_controller_toolset": fake_stage, "node_suitability_preflight": fake_pre,
-                                 "node_toolset_observation": fake_obs, "node_controller_root": fake_root}):
+                                 "node_toolset_observation": fake_obs, "node_controller_root": fake_root,
+                                 "node_helper_preflight": fake_helper}):
             try:
                 TopologyRuntime._bootstrap.__func__(cls)
             except (NodeToolsetError, NodePreflightError) as e:
@@ -3081,6 +3178,46 @@ class NodeToolsetObservationWiring(unittest.TestCase):
         for other in inspect.getmembers(TopologyRuntime, inspect.isroutine):
             if other[0] in vars(TopologyRuntime) and other[0] != "_bootstrap":
                 self.assertNotIn("node_controller_root", inspect.getsource(other[1]), other[0])
+
+    def test_helper_preflight_runs_once_right_after_the_root_and_a_refusal_blocks_every_child(self):
+        order, exc, cls, staged, cid = self._drive(lambda: None)
+        names = [o[0] for o in order]
+        self.assertEqual(names.count("helper"), 1)
+        self.assertEqual(names[names.index("root") + 1], "helper")            # immediately after the root build, before ip/slot/pod/kc
+        h = [o for o in order if o[0] == "helper"][0]
+        self.assertEqual(h[1], (cid, "run-9", cls.fx, staged))                 # exact full ID, run id, fixture dir, the ACTUAL staging result
+        self.assertIs(h[1][3], staged)
+        self.assertEqual(h[2], {})                                             # no runner/dest override
+
+        def refuse():
+            raise NodeHelperError("helper_refusal_mismatch")
+        order, exc, cls, staged, cid = self._drive(lambda: None, helper_effect=refuse)
+        self.assertIsInstance(exc, NodeHelperError)
+        names = [o[0] for o in order]
+        self.assertEqual(names[-1], "helper")                                  # nothing after it: no ip query, slot, pod or kc
+        self.assertNotIn("slot", names)
+        self.assertNotIn("kc", names)
+        self.assertNotIn("until", names)
+
+        def root_refuse():
+            raise NodeRootError("root_copy")
+        order, exc, *_ = self._drive(lambda: None, root_effect=root_refuse)
+        self.assertNotIn("helper", [o[0] for o in order])                      # a root failure never reaches the helper preflight
+        order, exc, *_ = self._drive(lambda: (_ for _ in ()).throw(NodeToolsetError("toolset_mismatch")))
+        self.assertNotIn("helper", [o[0] for o in order])
+
+    def test_helper_wiring_in_source_only_in_bootstrap_and_adds_no_privilege(self):
+        import inspect
+        boot = inspect.getsource(TopologyRuntime._bootstrap)
+        self.assertEqual(boot.count("node_helper_preflight("), 1)
+        self.assertLess(boot.index("node_controller_root("), boot.index("node_helper_preflight("))
+        self.assertLess(boot.index("node_helper_preflight("), boot.index("cls._mount_slot(n, u)"))
+        self.assertLess(boot.index("node_helper_preflight("), boot.index("cls.ip ="))
+        self.assertEqual(boot.count("--privileged"), 1)
+        self.assertEqual(boot.count("type=bind,src="), 3)
+        for other in inspect.getmembers(TopologyRuntime, inspect.isroutine):
+            if other[0] in vars(TopologyRuntime) and other[0] != "_bootstrap":
+                self.assertNotIn("node_helper_preflight", inspect.getsource(other[1]), other[0])
 
     def test_source_wiring_and_no_new_privilege_or_mounts(self):
         import inspect
@@ -3230,6 +3367,143 @@ class NodeControllerRootTests(unittest.TestCase):
         self.assertFalse(g.teardown_allowed())                        # survivor: cleanup must not delete state under a possibly live node
         with self.assertRaises(CancelBlocked):
             g.guarded(lambda: None)                                   # and no child can be launched through the blocked guard
+
+    # ---- helper state-check preflight (node_helper_preflight)
+    def helper_ok(self):
+        return NODE_HELPER_OUT
+
+    def hbuild(self, **kw):
+        run, fd = self.runner(**kw)
+        return node_helper_preflight(self.CID, self.RUN, self.FX, self.staged, runner=run), fd
+
+    def hrefused(self, cat, stopped=True, **kw):
+        kw.setdefault("out", self.helper_ok())
+        run, fd = self.runner(**kw)
+        with self.assertRaises(NodeHelperError) as e:
+            node_helper_preflight(self.CID, self.RUN, self.FX, self.staged, runner=run)
+        self.assertEqual(e.exception.category, cat)
+        self.assertEqual(fd.stopped, stopped)
+        if stopped:
+            self.assertFalse(fd.c[self.CID]["running"])
+        self.assertNotIn(self.FX, str(e.exception))
+        return fd
+
+    def test_helper_success_is_one_bounded_exec_by_exact_id_and_stops_nothing(self):
+        guard, fd = self.hbuild(out=self.helper_ok())
+        self.assertFalse(fd.stopped)
+        self.assertFalse(guard.blocked)
+        self.assertEqual(len(fd.exec_calls), 1)
+        a, t = fd.exec_calls[0]
+        self.assertEqual(a, node_helper_argv(self.CID))
+        self.assertEqual(t, NODE_HELPER_TIMEOUT)
+        self.assertEqual(a[:4], ("docker", "exec", self.CID, "sh"))
+        self.assertEqual(a[-1], NODE_ROOT_DEST)
+        self.assertNotIn("--privileged", a)
+        self.assertEqual(fd.verbs()[-1], "exec")
+        self.assertNotIn("stop", fd.verbs())
+
+    def test_helper_bad_inputs_refused_before_any_docker_call(self):
+        run, fd = self.runner()
+        for kw in (dict(cid="a" * 12), dict(cid="A" * 64), dict(cid=None), dict(run_id="XYZ"), dict(run_id=""), dict(fx="relative"),
+                   dict(fx="/a//b"), dict(staged=[]), dict(dest="/opt/other")):
+            args = dict(cid=self.CID, run_id=self.RUN, fx=self.FX, staged=self.staged, dest=NODE_ROOT_DEST)
+            args.update(kw)
+            with self.subTest(kw=kw), self.assertRaises(NodeHelperError):
+                node_helper_preflight(args["cid"], args["run_id"], args["fx"], args["staged"], runner=run, dest=args["dest"])
+        self.assertEqual(fd.calls, [])
+
+    def test_helper_foreign_node_refused_without_stopping_it(self):
+        run, fd = self.runner()
+        with self.assertRaises(NodeHelperError) as e:
+            node_helper_preflight("b" * 64, self.RUN, self.FX, self.staged, runner=run)
+        self.assertEqual(e.exception.category, "helper_ownership")
+        self.assertNotIn("stop", fd.verbs())
+        self.assertEqual(fd.exec_calls, [])
+
+    def test_helper_every_failure_failstops_with_one_attempt(self):
+        for rc, cat in ((10, "helper_identity"), (11, "helper_layout"), (12, "helper_isolation"), (13, "helper_chroot_missing"),
+                        (20, "helper_syntax"), (21, "helper_timeout"), (22, "helper_refusal_mismatch"), (1, "helper_failed"), (127, "helper_failed")):
+            with self.subTest(rc=rc):
+                fd = self.hrefused(cat, rc=rc)
+                self.assertEqual(len(fd.exec_calls), 1)                       # zero retries
+        fd = self.hrefused("helper_timeout", exec_raises=subprocess.TimeoutExpired("x", 1))
+        self.assertEqual(len(fd.exec_calls), 1)
+        self.hrefused("helper_unavailable", exec_raises=FileNotFoundError())
+        self.hrefused("helper_source_mount", rw="true")                       # source bind must be verified read-only
+        for bad in ("", "SYNTAX ok\nEND\n", NODE_HELPER_OUT + "extra\n", NODE_HELPER_OUT.replace("state_not_mounted", "other"),
+                    "usage: mount-all\n" + NODE_HELPER_OUT):
+            with self.subTest(bad=bad):
+                fd = self.hrefused("helper_malformed", out=bad)               # rc 0 but not the exact refusal evidence: never a pass
+                self.assertEqual(len(fd.exec_calls), 1)
+
+    def test_helper_cancellation_failstops_and_unstoppable_node_keeps_children_blocked(self):
+        run, fd = self.runner(exec_raises=KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            node_helper_preflight(self.CID, self.RUN, self.FX, self.staged, runner=run)
+        self.assertTrue(fd.stopped)
+        self.assertFalse(fd.c[self.CID]["running"])
+        run, fd = self.runner(rc=22, survivor=True)
+        holder, orig = [], ContainerCancelGuard.__init__
+
+        def spy(g, *a, **kw):
+            orig(g, *a, **kw)
+            holder.append(g)
+        ContainerCancelGuard.__init__ = spy
+        try:
+            with self.assertRaises(NodeHelperError):
+                node_helper_preflight(self.CID, self.RUN, self.FX, self.staged, runner=run)
+        finally:
+            ContainerCancelGuard.__init__ = orig
+        self.assertTrue(holder[0].blocked)
+        self.assertFalse(holder[0].teardown_allowed())
+        with self.assertRaises(CancelBlocked):
+            holder[0].guarded(lambda: None)
+
+    def test_helper_script_posture_and_exact_contract_with_the_shipped_sources(self):
+        s = NODE_HELPER_SCRIPT
+        for banned in ("cp ", "rm ", "rmdir", "mkdir", "mv ", "ln ", "mknod", "mkfifo", "mount ", "umount", "nsenter", "sudo", "su ", "curl", "wget",
+                       "tee", "touch", "chmod", "chown", "sed -i", "dd ", "kubectl", "ssh", "docker", "-exec", " > /", ">>", "unshare"):
+            self.assertNotIn(banned, s, banned)
+        self.assertEqual(s.count("chroot "), 2)                                # exactly the syntax parse and the helper probe
+        self.assertEqual(s.count("/bin/bash -n"), 1)
+        self.assertEqual(s.count("env -i PATH=$P"), 2)                         # fixed clean environment for both
+        self.assertEqual(NODE_HELPER_PATH, CTL_HOME_PATH)
+        self.assertNotIn(NODE_ROOT_DEST, s)                                    # destination arrives only as $1
+        order = [s.index(x) for x in ("exit 10", "exit 11", "exit 12", "exit 13", "exit 20", "exit 21", "exit 22")]
+        self.assertEqual(order, sorted(order))
+        self.assertLess(s.index("bash -n"), s.index(NODE_HELPER_PROBE_ARG))     # parse first, helper only after
+        self.assertIn('[ "$rc" = 1 ] && [ "$o" = "' + NODE_HELPER_DIAG + '" ]', s)   # specific diagnostic AND status, never generic failure
+        self.assertNotIn('echo "$o"', s)                                       # raw helper output is never echoed
+        self.assertNotIn('"$o"\n', s.replace('[ "$o" = "' + NODE_HELPER_DIAG + '" ]', ""))
+        # the contract against the actual installer helper: the diagnostic is its FIRST state check, before any command dispatch,
+        # and the probe argument is not a command, so nothing past that check (mount, mkdir, mkfs) can run
+        src = open(CTL_INSTALLER).read()
+        helper = src[src.index("#!/bin/bash\n# hoss-jumpbox-home.sh"):src.index("JBHOMEEOF\n", src.index("hoss-jumpbox-home.sh [mount-all"))]
+        check = 'mountpoint -q /var/lib/hoss || fail "state is not mounted"'
+        self.assertEqual(helper.count(check), 1)
+        self.assertIn('fail() { echo "hoss-jumpbox-home: $*" >&2; exit 1; }', helper)
+        self.assertEqual("hoss-jumpbox-home: state is not mounted", NODE_HELPER_DIAG)
+        self.assertLess(helper.index('for t in mount stat mountpoint'), helper.index(check))
+        self.assertLess(helper.index(check), helper.index('case "$cmd" in'))
+        self.assertLess(helper.index(check), helper.index("mount_shared() {"))
+        labels = re.findall(r"^  ([a-z-]+)\)", helper[helper.index('case "$cmd" in'):], re.M)
+        self.assertEqual(labels, ["mount-all", "ensure", "purge"])
+        self.assertNotIn(NODE_HELPER_PROBE_ARG, labels)
+        self.assertEqual(NODE_HELPER_OUT, "SYNTAX ok\nHELPER state_not_mounted\nEND\n")
+
+    @unittest.skipUnless(all(shutil.which(t) for t in ("sh", "stat", "awk", "id")), "needs POSIX tools")
+    def test_helper_real_script_refuses_without_a_root_or_identity(self):
+        import tempfile
+        t = tempfile.mkdtemp(prefix="hossjb-nhp-")
+        self.addCleanup(shutil.rmtree, t, True)
+        r = subprocess.run(["sh", "-c", NODE_HELPER_SCRIPT, "sh", os.path.join(t, "absent")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 10 if os.geteuid() != 0 else 11)       # not root: identity refusal; root: no layout. Never output.
+        self.assertEqual(r.stdout, "")
+        if os.geteuid() == 0:
+            os.makedirs(os.path.join(t, "r", "var"))                          # incomplete layout is refused before isolation or execution
+            r = subprocess.run(["sh", "-c", NODE_HELPER_SCRIPT, "sh", os.path.join(t, "r")], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 11)
+            self.assertEqual(r.stdout, "")
 
     def test_judge_rejects_every_deviation(self):
         node_root_judge(self.good(), self.staged)
@@ -7066,7 +7340,10 @@ class TopologyRuntime(unittest.TestCase):
         # then build the private controller root INSIDE the owned node from the verified tree and CLI only (one attempt, guarded: a failure
         # fail-stops the node and propagates; nothing after it runs). Nothing staged is executed.
         node_controller_root(k3s_run.stdout.decode().strip(), cls.run_id, fx, staged)
-        cls.ip = sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cls.k3s, check=True).stdout.decode().strip()
+        # then ONE bounded preflight inside that root: the unmodified helper may only reach its first state check and must refuse exactly
+        # there (one attempt, same guard rules). Any mismatch fail-stops the node and propagates: no child slot is ever mounted.
+        node_helper_preflight(k3s_run.stdout.decode().strip(), cls.run_id, fx, staged)
+        cls.ip =sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cls.k3s, check=True).stdout.decode().strip()
         assert cls.ip, "no k3s container IP"
         cls.until("k3s node Ready", lambda: b" Ready" in cls.kc("get", "nodes", "--no-headers").stdout, 300)
         cls.until("coredns available", lambda: cls.kc("get", "deployment", "coredns", "-n", "kube-system", "-o", "jsonpath={.status.readyReplicas}").stdout.strip() == b"1", 300)
