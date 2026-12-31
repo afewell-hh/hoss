@@ -176,6 +176,26 @@ class FrontRuntime(unittest.TestCase):
     def _name_tag(cls):
         return str(os.getpid())
 
+    # Identity-plan hooks for derived diagnostics. The defaults reproduce the original three-account fixture exactly.
+    @classmethod
+    def _plan_uids(cls):
+        return (20001, 20002, 20003)
+
+    @classmethod
+    def _plan_backend_user(cls, u):
+        return "op2" if u == 20002 else "op1"
+
+    @classmethod
+    def _plan_wrong_pin(cls, u):
+        return u == 20003
+
+    @classmethod
+    def _plan_side_dockerfile(cls):
+        return SIDE_DOCKERFILE
+
+    CLIENT_PIDS, CLIENT_MEM = "64", "128m"       # resource bounds of the client / backend fixture containers
+    BACKEND_PIDS, BACKEND_MEM = "128", "256m"
+
     @classmethod
     def _set_names(cls):
         t = cls._name_tag()
@@ -298,7 +318,7 @@ class FrontRuntime(unittest.TestCase):
         cls._patch_context(ctx)
         sctx = os.path.join(cls.tmp, "sctx")
         os.makedirs(sctx)
-        open(os.path.join(sctx, "Dockerfile"), "w").write(SIDE_DOCKERFILE % {"base": BASE, "run": cls.run_id})
+        open(os.path.join(sctx, "Dockerfile"), "w").write(cls._plan_side_dockerfile() % {"base": BASE, "run": cls.run_id})
         h = cls.ev["hashes"]
         h.update({f: sha(os.path.join(JB, f)) for f in SRC_FILES})
         h.update(test_sha256=sha(os.path.abspath(__file__)), base_ref=BASE)
@@ -314,22 +334,23 @@ class FrontRuntime(unittest.TestCase):
         # generated credentials: client keys (operator machine -> front), relay keys (front transport -> backend), host keys, a WRONG pin
         keys = os.path.join(cls.tmp, "keys")
         os.makedirs(keys, mode=0o700)
-        names = [f"c{u}" for u in (20001, 20002, 20003)] + [f"r{u}" for u in (20001, 20002, 20003)] + ["fronthost", "backhost", "wrongkey"]
+        uids = cls._plan_uids()
+        names = [f"c{u}" for u in uids] + [f"r{u}" for u in uids] + ["fronthost", "backhost", "wrongkey"]
         for n in names:
             sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hossjb-front", "-f", os.path.join(keys, n), check=True)
         rd = lambda n: open(os.path.join(keys, n), "rb").read()
         pub = lambda n: open(os.path.join(keys, n + ".pub")).read().split()[:2]
-        users = {20001: "p1", 20002: "p2", 20003: "p3"}
+        users = {u: "p%d" % (u - 20000) for u in uids}
         # The front stages EVERYTHING itself from ONE read-only bundle (hoss_front_stage); the fixture no longer pre-stages control files.
         bundle = {"schema": "hoss.front-bundle/v1", "host_key": rd("fronthost").decode(), "identities": [
             {"name": n, "uid": u, "gen": f"gen-{n}-0001", "authorized_keys": [" ".join(pub(f"c{u}"))], "relay_key": rd(f"r{u}").decode(),
-             "backend_host": cls.be, "backend_pin": " ".join(pub("wrongkey") if u == 20003 else pub("backhost")),
-             "backend_user": "op2" if u == 20002 else "op1"} for u, n in users.items()]}
+             "backend_host": cls.be, "backend_pin": " ".join(pub("wrongkey") if cls._plan_wrong_pin(u) else pub("backhost")),
+             "backend_user": cls._plan_backend_user(u)} for u, n in users.items()]}
         ctl = [("inspect.py", INSPECT.encode(), 0o644, 0, False)]
         bnd = [("bundle.json", json.dumps(bundle).encode(), 0o644, 0, False)]
         be = [("ssh_host_ed25519_key", rd("backhost"), 0o600, 0, False),
-              ("ak_op1", "".join(f"{p[0]} {p[1]}\n" for p in (pub("r20001"), pub("r20003"))).encode(), 0o644, 0, False),
-              ("ak_op2", f"{pub('r20002')[0]} {pub('r20002')[1]}\n".encode(), 0o644, 0, False)]
+              *[("ak_" + bu, "".join("%s %s\n" % tuple(pub("r%d" % u)) for u in uids if cls._plan_backend_user(u) == bu).encode(), 0o644, 0, False)
+                for bu in dict.fromkeys(cls._plan_backend_user(u) for u in uids)]]
         fh = pub("fronthost")
         cl = [(f"c{u}", rd(f"c{u}"), 0o600, 0, False) for u in users] + \
              [("known_hosts", f"[{cls.front}]:2200 {fh[0]} {fh[1]}\n".encode(), 0o644, 0, False)]
@@ -340,13 +361,13 @@ class FrontRuntime(unittest.TestCase):
         cls._populate(cls.vol_cl, "/keys", cl)
         cls._mk("container", cls.be, "docker", "run", "-d", "--name", cls.be, "--label", cls.lbl, "--network", cls.net, "--read-only",
                 "--tmpfs", "/run:size=4m", "--tmpfs", "/tmp:size=4m", "--cap-drop", "ALL", *[x for c in FRONT_CAPS for x in ("--cap-add", c)],
-                "--security-opt", "no-new-privileges", "--pids-limit", "128", "--memory", "256m", "-v", f"{cls.vol_be}:/etc/hoss-backend:ro",
+                "--security-opt", "no-new-privileges", "--pids-limit", cls.BACKEND_PIDS, "--memory", cls.BACKEND_MEM, "-v", f"{cls.vol_be}:/etc/hoss-backend:ro",
                 cls.side, "/usr/sbin/sshd", "-D", "-e", "-p", "2200", "-h", "/etc/hoss-backend/ssh_host_ed25519_key",
                 "-o", "AuthorizedKeysFile=/etc/hoss-backend/ak_%u", "-o", "PasswordAuthentication=no", "-o", "PermitRootLogin=no",
-                "-o", "UsePAM=no", "-o", "AllowUsers=op1 op2", "-o", "AllowTcpForwarding=no", timeout=60)
+                "-o", "UsePAM=no", "-o", "AllowUsers=" + " ".join(dict.fromkeys(cls._plan_backend_user(u) for u in uids)), "-o", "AllowTcpForwarding=no", timeout=60)
         cls._mk("container", cls.cl, "docker", "run", "-d", "--name", cls.cl, "--label", cls.lbl, "--network", cls.net, "--read-only",
-                "--tmpfs", "/tmp:size=4m", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "64",
-                "--memory", "128m", "-v", f"{cls.vol_cl}:/keys:ro", cls.side, "sleep", "3600", timeout=60)
+                "--tmpfs", "/tmp:size=4m", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", cls.CLIENT_PIDS,
+                "--memory", cls.CLIENT_MEM, "-v", f"{cls.vol_cl}:/keys:ro", cls.side, "sleep", "3600", timeout=60)
 
     @classmethod
     def _cleanup(cls):
