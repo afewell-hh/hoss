@@ -2461,7 +2461,139 @@ def node_suitability_preflight(cid, run_id, runner=sh):
     judge_node_preflight(text)
 
 
-_CTL_NAMES = {"stage_controller_toolset", "ControllerToolset", "emit_private_helper", "ToolsetError", "judge_home_invocation", "judge_root_layout",
+class NodeToolsetError(NodePreflightError):
+    """Category (+ counts) only; never carries raw container output."""
+
+
+NODE_TOOLSET_TIMEOUT = 60
+NODE_TOOLSET_MAX_OUT = 2 * 1024 * 1024
+NODE_TOOLSET_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]{1,200}")
+NODE_TOOLSET_SHA_RE = re.compile(r"[0-9a-f]{64}")
+NODE_TOOLSET_LINE_RE = re.compile(r"([0-9a-f]{64})  \./(.+)")
+# Read-only, in-node, existing node utilities only (sh, find, ls, sha256sum, echo). The fixture dir arrives as $1 (never interpolated).
+# Nothing is executed from the staged tree. Any failing step exits non-zero before END, so an incomplete observation is never accepted.
+NODE_TOOLSET_SCRIPT = (
+    'd=$1/ctl\n'
+    '[ -d "$d" ] && [ ! -L "$d" ] && [ -d "$d/tree" ] && [ ! -L "$d/tree" ] || exit 1\n'
+    'x=$(find "$d" ! -type f ! -type d) || exit 1\n'
+    'if [ -z "$x" ]; then echo "NONREG 0"; else echo "NONREG 1"; fi\n'
+    't=$(ls -A "$d") || exit 1\n'
+    'for e in $t; do echo "TOP $e"; done\n'
+    'for f in ' + CTL_HELPER_NAME + ' ' + CTL_CLI_NAME + '; do s=$(sha256sum "$d/$f") || exit 1; echo "ROOT $f ${s%% *}"; done\n'
+    'cd "$d/tree" || exit 1\n'
+    'find . -type f -exec sha256sum {} + || exit 1\n'
+    'echo END\n')
+
+
+def node_toolset_argv(cid, fx):
+    return ("docker", "exec", cid, "sh", "-c", NODE_TOOLSET_SCRIPT, "sh", fx)
+
+
+def node_toolset_judge_mounts(text, cid, run_id, fx):
+    """Header: exact full ID, running, run label. Mounts: exactly ONE mount with destination fx, type bind, read-only, source fx (or its real path)."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if not lines:
+        raise NodeToolsetError("toolset_ownership")
+    parts = lines[0].split(" ")
+    if len(parts) != 3 or parts[0] != cid or parts[1] != "true" or not run_id or parts[2] != run_id:
+        raise NodeToolsetError("toolset_ownership")
+    sources = {fx, os.path.realpath(fx)}
+    hits = []
+    for ln in lines[1:]:
+        try:
+            typ, rest = ln.split(" ", 1)
+            rest, rw = rest.rsplit(" ", 1)
+        except ValueError:
+            raise NodeToolsetError("toolset_mount_malformed") from None
+        if rest.endswith(" " + fx):
+            hits.append((typ, rest[:-len(fx) - 1], rw))
+    if len(hits) != 1:
+        raise NodeToolsetError("toolset_mount_ambiguous")
+    typ, src, rw = hits[0]
+    if typ != "bind" or src not in sources or rw != "false":
+        raise NodeToolsetError("toolset_mount_wrong")
+
+
+def node_toolset_judge_observation(text, staged):
+    """Compare the in-node observation to the staged digests. Exact: no extra, missing, duplicate or unparseable entry is tolerated."""
+    tree, helper, cli = staged.get("tree"), (staged.get("helper") or {}).get("sha256_private"), (staged.get("cli") or {}).get("sha256")
+    if (not isinstance(tree, dict) or not tree or not all(isinstance(k, str) and isinstance(v, str) and NODE_TOOLSET_SHA_RE.fullmatch(v) for k, v in tree.items())
+            or not all(isinstance(x, str) and NODE_TOOLSET_SHA_RE.fullmatch(x) for x in (helper, cli))):
+        raise NodeToolsetError("toolset_manifest_invalid")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if not lines or lines[-1] != "END" or lines.count("END") != 1:
+        raise NodeToolsetError("toolset_incomplete")
+    lines.pop()
+    nonreg, top, roots, seen = [], [], {}, {}
+    for ln in lines:
+        p = ln.split(" ")
+        if p[0] == "NONREG" and len(p) == 2:
+            nonreg.append(p[1])
+        elif p[0] == "TOP" and len(p) == 2 and p[1]:
+            top.append(p[1])
+        elif p[0] == "ROOT" and len(p) == 3 and p[1] not in roots and NODE_TOOLSET_SHA_RE.fullmatch(p[2]):
+            roots[p[1]] = p[2]
+        else:
+            m = NODE_TOOLSET_LINE_RE.fullmatch(ln)
+            if not m or m.group(2) in seen:
+                raise NodeToolsetError("toolset_malformed")
+            seen[m.group(2)] = m.group(1)
+    if nonreg != ["0"]:
+        raise NodeToolsetError("toolset_nonregular" if nonreg == ["1"] else "toolset_malformed")
+    if sorted(top) != sorted(["tree", CTL_HELPER_NAME, CTL_CLI_NAME]) or set(roots) != {CTL_HELPER_NAME, CTL_CLI_NAME}:
+        raise NodeToolsetError("toolset_layout")
+    if roots[CTL_HELPER_NAME] != helper or roots[CTL_CLI_NAME] != cli:
+        raise NodeToolsetError("toolset_mismatch", ("helper" if roots[CTL_HELPER_NAME] != helper else "cli",))
+    if seen != tree:
+        m = len(set(tree) - set(seen))
+        e = len(set(seen) - set(tree))
+        c = len([k for k in set(tree) & set(seen) if tree[k] != seen[k]])
+        raise NodeToolsetError("toolset_mismatch", (f"tree:missing={m},extra={e},changed={c}",))
+
+
+def node_toolset_observation(cid, run_id, fx, staged, runner=sh):
+    """One attempt, no retries. Verifies the exact running container ID, run label and the read-only fixture bind, then ONE bounded read-only
+    in-node observation by ID; the tree, helper and CLI digests must equal the staged ones. Raises NodeToolsetError (category only)."""
+    if not isinstance(cid, str) or not re.fullmatch(r"[0-9a-f]{64}", cid):
+        raise NodeToolsetError("toolset_bad_id")
+    if not isinstance(fx, str) or not NODE_TOOLSET_PATH_RE.fullmatch(fx) or "//" in fx or not isinstance(staged, dict):
+        raise NodeToolsetError("toolset_bad_input")
+    fmt = ('{{.Id}} {{.State.Running}} {{index .Config.Labels "' + LABEL_KEY + '"}}{{"\\n"}}'
+           '{{range .Mounts}}{{.Type}} {{.Source}} {{.Destination}} {{.RW}}{{"\\n"}}{{end}}')
+    try:
+        r = runner("docker", "inspect", "--format", fmt, cid, timeout=NODE_PREFLIGHT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise NodeToolsetError("toolset_timeout") from None
+    except OSError:
+        raise NodeToolsetError("toolset_unavailable") from None
+    if r.returncode != 0 or not isinstance(r.stdout, bytes) or len(r.stdout) > NODE_PREFLIGHT_MAX_OUT:
+        raise NodeToolsetError("toolset_ownership")
+    try:
+        node_toolset_judge_mounts(r.stdout.decode("ascii"), cid, run_id, fx)
+    except UnicodeDecodeError:
+        raise NodeToolsetError("toolset_ownership") from None
+    try:
+        r = runner(*node_toolset_argv(cid, fx), timeout=NODE_TOOLSET_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise NodeToolsetError("toolset_timeout") from None
+    except OSError:
+        raise NodeToolsetError("toolset_unavailable") from None
+    if r.returncode != 0:
+        raise NodeToolsetError("toolset_observation_failed")
+    if not isinstance(r.stdout, bytes) or len(r.stdout) > NODE_TOOLSET_MAX_OUT:
+        raise NodeToolsetError("toolset_malformed")
+    try:
+        text = r.stdout.decode("ascii")
+    except UnicodeDecodeError:
+        raise NodeToolsetError("toolset_malformed") from None
+    node_toolset_judge_observation(text, staged)
+
+
+_CTL_NAMES = {"stage_controller_toolset","ControllerToolset", "emit_private_helper", "ToolsetError", "judge_home_invocation", "judge_root_layout",
               "judge_tool_report", "judge_helper", "read_ctl_tree"}
 
 
@@ -2484,6 +2616,254 @@ def ctl_references(src):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and any(s in node.value for s in ("hoss-ctl", CTL_BUILD_ROOT)):
             out.add(repr(node.value))
     return out
+
+
+class NodeToolsetObservationWiring(unittest.TestCase):
+    """Always runs, no Docker. The in-node script really runs locally (sh/find/ls/sha256sum) against a real staged-shaped tree; docker calls are recorders."""
+    CID = "ab" * 32
+    RUN = "run-1"
+
+    class _R:
+        def __init__(self, rc=0, out=b""):
+            self.returncode, self.stdout, self.stderr = rc, out, b""
+
+    def setUp(self):
+        import tempfile
+        self.fx = tempfile.mkdtemp(prefix="hossjb-ntw-")
+        self.addCleanup(shutil.rmtree, self.fx, True)
+        os.chmod(self.fx, 0o700)
+        st = os.path.join(self.fx, "ctl")
+        files = {"bin/bash": b"a", "usr/bin/env": b"b", "opt/bin/" + CTL_HELPER_NAME: b"helper-bytes", "etc/mke2fs.conf": b"c"}
+        for rel, data in files.items():
+            p = os.path.join(st, "tree", rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, "wb").write(data)
+        open(os.path.join(st, CTL_HELPER_NAME), "wb").write(b"private-helper")
+        open(os.path.join(st, CTL_CLI_NAME), "wb").write(b"cli-bytes")
+        h = lambda b: hashlib.sha256(b).hexdigest()
+        self.staged = {"tree": {k: h(v) for k, v in files.items()}, "helper": {"sha256_private": h(b"private-helper")}, "cli": {"sha256": h(b"cli-bytes")}}
+        self.calls = []
+
+    def inspect_out(self, cid=None, running="true", label=None, mounts=None):
+        m = mounts if mounts is not None else [("bind", self.fx, self.fx, "false"), ("bind", "/a/b c", "/var/lib/x", "true")]
+        return (f"{cid or self.CID} {running} {label or self.RUN}\n" + "".join(f"{t} {s} {d} {rw}\n" for t, s, d, rw in m)).encode()
+
+    def runner(self, inspect=None, exec_over=None, exec_rc=None):
+        def run(*a, timeout=60, **kw):
+            self.calls.append(a)
+            if a[:2] == ("docker", "inspect"):
+                if isinstance(inspect, BaseException):
+                    raise inspect
+                return self._R(0, inspect if inspect is not None else self.inspect_out())
+            if a[:2] == ("docker", "exec"):
+                if isinstance(exec_over, BaseException):
+                    raise exec_over
+                if exec_over is not None:
+                    return self._R(exec_rc or 0, exec_over)
+                r = subprocess.run(["sh", "-c", a[4], a[5], a[6]], capture_output=True, timeout=timeout)
+                return self._R(r.returncode, r.stdout)
+            raise AssertionError(a)
+        return run
+
+    def observe(self, **kw):
+        return node_toolset_observation(kw.pop("cid", self.CID), kw.pop("run", self.RUN), kw.pop("fx", self.fx), kw.pop("staged", self.staged),
+                                        runner=self.runner(**kw))
+
+    def refused(self, cat, **kw):
+        with self.assertRaises(NodeToolsetError) as e:
+            self.observe(**kw)
+        self.assertEqual(e.exception.category, cat)
+        self.assertNotIn(self.fx + "/ctl", str(e.exception))
+        return e.exception
+
+    @unittest.skipUnless(shutil.which("sh") and shutil.which("find") and shutil.which("sha256sum"), "needs sh, find, sha256sum")
+    def test_real_script_success_and_argv_is_read_only_one_shot(self):
+        self.observe()
+        self.assertEqual([c[:2] for c in self.calls], [("docker", "inspect"), ("docker", "exec")])
+        ex = self.calls[1]
+        self.assertEqual(ex[:5], ("docker", "exec", self.CID, "sh", "-c"))
+        self.assertEqual(ex[6:], ("sh", self.fx))                     # fixture dir is a positional argument, never interpolated
+        self.assertNotIn("--privileged", ex)
+        for bad in (">", "rm ", "chmod", "mv ", "cp ", "mount", "&& $d", "exec \"$d"):
+            self.assertNotIn(bad, NODE_TOOLSET_SCRIPT)
+
+    @unittest.skipUnless(shutil.which("sh") and shutil.which("find") and shutil.which("sha256sum"), "needs sh, find, sha256sum")
+    def test_real_script_detects_drift_extras_symlinks_and_missing(self):
+        st = os.path.join(self.fx, "ctl")
+        p = os.path.join(st, "tree", "bin", "bash")
+        open(p, "wb").write(b"changed")
+        e = self.refused("toolset_mismatch")
+        self.assertIn("changed=1", e.codes[0])
+        open(p, "wb").write(b"a")
+        open(os.path.join(st, "tree", "bin", "extra"), "wb").write(b"x")
+        self.assertIn("extra=1", self.refused("toolset_mismatch").codes[0])
+        os.unlink(os.path.join(st, "tree", "bin", "extra"))
+        os.symlink("/bin/sh", os.path.join(st, "tree", "bin", "lnk"))
+        self.refused("toolset_nonregular")
+        os.unlink(os.path.join(st, "tree", "bin", "lnk"))
+        open(os.path.join(st, "stray"), "wb").write(b"x")
+        self.refused("toolset_layout")
+        os.unlink(os.path.join(st, "stray"))
+        open(os.path.join(st, CTL_CLI_NAME), "wb").write(b"other")
+        self.assertEqual(self.refused("toolset_mismatch").codes, ("cli",))
+        open(os.path.join(st, CTL_CLI_NAME), "wb").write(b"cli-bytes")
+        os.unlink(os.path.join(st, "tree", "etc", "mke2fs.conf"))
+        self.assertIn("missing=1", self.refused("toolset_mismatch").codes[0])
+
+    @unittest.skipUnless(shutil.which("sh") and shutil.which("find") and shutil.which("sha256sum"), "needs sh, find, sha256sum")
+    def test_real_script_fails_when_tree_dir_is_missing_or_symlinked(self):
+        shutil.rmtree(os.path.join(self.fx, "ctl", "tree"))
+        self.refused("toolset_observation_failed")
+
+    def test_incomplete_or_malformed_observations_refused(self):
+        good = ("NONREG 0\nTOP tree\nTOP " + CTL_HELPER_NAME + "\nTOP " + CTL_CLI_NAME + "\nROOT " + CTL_HELPER_NAME + " " + self.staged["helper"]["sha256_private"]
+                + "\nROOT " + CTL_CLI_NAME + " " + self.staged["cli"]["sha256"] + "\n"
+                + "".join(f"{v}  ./{k}\n" for k, v in self.staged["tree"].items()) + "END\n")
+        self.observe(exec_over=good.encode())                           # the pure judge accepts exactly the staged digests
+        first = good.splitlines()[0]
+        cases = (("toolset_incomplete", good.replace("END\n", "")), ("toolset_incomplete", good + "END\n"), ("toolset_incomplete", ""),
+                 ("toolset_malformed", good.replace("NONREG 0\n", "NONREG 0\n" + "junk\n")),
+                 ("toolset_malformed", good.replace("NONREG 0\n", "")),
+                 ("toolset_malformed", good.replace("END\n", first + "\nEND\n")),
+                 ("toolset_malformed", good.replace(" ./bin/bash", " bin/bash")),
+                 ("toolset_malformed", good.replace("END\n", good.splitlines()[-2] + "\nEND\n")),
+                 ("toolset_layout", good.replace("TOP tree\n", "")))
+        for cat, text in cases:
+            with self.subTest(cat=cat, text=text[:30]):
+                self.refused(cat, exec_over=text.encode())
+        self.refused("toolset_malformed", exec_over="\xe9".encode("latin-1") + b"END\n")
+        self.refused("toolset_malformed", exec_over=b"x" * (NODE_TOOLSET_MAX_OUT + 1))
+        self.refused("toolset_observation_failed", exec_over=good.encode(), exec_rc=1)
+        self.refused("toolset_observation_failed", exec_over=good.encode(), exec_rc=127)       # unavailable utility: exec returns 127
+
+    def test_manifest_shape_is_validated(self):
+        for bad in ({}, {"tree": {}, "helper": {"sha256_private": "0" * 64}, "cli": {"sha256": "0" * 64}},
+                    {**self.staged, "cli": {}}, {**self.staged, "helper": {"sha256_private": "xyz"}},
+                    {**self.staged, "tree": {"a": "short"}}):
+            with self.subTest(bad=str(bad)[:40]):
+                self.refused("toolset_manifest_invalid", staged=bad, exec_over=b"END\n")
+        self.refused("toolset_bad_input", staged="nope")
+
+    def test_ownership_and_mount_refusals_happen_before_any_exec(self):
+        cases = (("toolset_bad_id", dict(cid="short")), ("toolset_bad_id", dict(cid="AB" * 32)), ("toolset_bad_id", dict(cid=None)),
+                 ("toolset_bad_input", dict(fx="/fx with space")), ("toolset_bad_input", dict(fx="rel/path")), ("toolset_bad_input", dict(fx="/a//b")),
+                 ("toolset_ownership", dict(inspect=self.inspect_out(cid="cd" * 32))), ("toolset_ownership", dict(inspect=self.inspect_out(running="false"))),
+                 ("toolset_ownership", dict(inspect=self.inspect_out(label="other"))), ("toolset_ownership", dict(inspect=b"")),
+                 ("toolset_ownership", dict(inspect=b"x" * (NODE_PREFLIGHT_MAX_OUT + 1))),
+                 ("toolset_mount_wrong", dict(inspect=self.inspect_out(mounts=[("bind", self.fx, self.fx, "true")]))),
+                 ("toolset_mount_wrong", dict(inspect=self.inspect_out(mounts=[("bind", "/other", self.fx, "false")]))),
+                 ("toolset_mount_wrong", dict(inspect=self.inspect_out(mounts=[("volume", self.fx, self.fx, "false")]))),
+                 ("toolset_mount_ambiguous", dict(inspect=self.inspect_out(mounts=[]))),
+                 ("toolset_mount_ambiguous", dict(inspect=self.inspect_out(mounts=[("bind", self.fx, self.fx, "false"), ("bind", "/z", self.fx, "false")]))),
+                 ("toolset_mount_malformed", dict(inspect=self.inspect_out(mounts=[]) + b"nospaces\n")),
+                 ("toolset_timeout", dict(inspect=subprocess.TimeoutExpired("docker", 1))), ("toolset_unavailable", dict(inspect=FileNotFoundError())))
+        for cat, kw in cases:
+            with self.subTest(cat=cat):
+                self.calls.clear()
+                self.refused(cat, **kw)
+                self.assertFalse([c for c in self.calls if c[1] == "exec"])
+
+    def test_exec_timeout_and_unavailable_runner(self):
+        self.refused("toolset_timeout", exec_over=subprocess.TimeoutExpired("docker", 1))
+        self.refused("toolset_unavailable", exec_over=FileNotFoundError())
+
+    def test_nonexistent_real_path_still_matches_only_exact_or_realpath_source(self):
+        link = self.fx + "-lnk"
+        os.symlink(self.fx, link)
+        self.addCleanup(os.unlink, link)
+        with self.assertRaises(NodeToolsetError) as e:
+            node_toolset_judge_mounts(self.inspect_out(mounts=[("bind", link, self.fx, "false")]).decode(), self.CID, self.RUN, self.fx)
+        self.assertEqual(e.exception.category, "toolset_mount_wrong")      # a different path string is not accepted; only fx or realpath(fx)
+
+    # ---- real _bootstrap wiring (Docker-free): staged result flows in, observation precedes every child slot, refusal stops setup
+    def _drive(self, observe_effect):
+        import tempfile
+        import types
+        from unittest import mock
+        order = []
+        staged = {"marker": object()}
+
+        class _R:
+            returncode, stdout, stderr = 0, b"sha256:" + b"0" * 64, b""
+
+        def fake_sh(*a, **kw):
+            order.append(("sh", a[:3]))
+            return _R()
+
+        def fake_stage(*a, **kw):
+            order.append(("stage",))
+            return staged
+
+        def fake_pre(cid, run_id, *a, **kw):
+            order.append(("preflight", cid, run_id))
+
+        def fake_obs(*a, **kw):
+            order.append(("observe", a, kw))
+            return observe_effect()
+
+        tmp = tempfile.mkdtemp(prefix="hossjb-ntd-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for n in ("kubectl", "hhfctl"):
+            open(os.path.join(tmp, n), "wb").write(b"x")
+        cid = "ef" * 32
+
+        def docker_run(*a, **kw):
+            order.append(("docker_run",))
+            return types.SimpleNamespace(stdout=cid.encode())
+        cls = types.SimpleNamespace(fx=os.path.join(tmp, "fx"), run_id="run-9", lbl="l=run-9", net="n", k3s="k", ev={"hashes": {}}, kubectl_src=os.path.join(tmp, "kubectl"),
+                                    hhfctl_src=os.path.join(tmp, "hhfctl"), docker_run=docker_run, _mount_slot=lambda *a: order.append(("slot",)),
+                                    until=lambda *a, **k: order.append(("until",)), kc=lambda *a, **k: order.append(("kc",)))
+        os.makedirs(cls.fx)
+        g = TopologyRuntime._bootstrap.__func__.__globals__
+        with mock.patch.dict(g, {"sh": fake_sh, "stage_controller_toolset": fake_stage, "node_suitability_preflight": fake_pre,
+                                 "node_toolset_observation": fake_obs}):
+            try:
+                TopologyRuntime._bootstrap.__func__(cls)
+            except (NodeToolsetError, NodePreflightError) as e:
+                return order, e, cls, staged, cid
+            except Exception as e:           # anything after a passing observation may fail on the thin fake; order is what matters
+                return order, e, cls, staged, cid
+        return order, None, cls, staged, cid
+
+    def test_bootstrap_observes_the_actual_staged_result_before_any_slot_or_child(self):
+        def stop():
+            raise NodeToolsetError("toolset_mismatch")
+        order, exc, cls, staged, cid = self._drive(stop)
+        self.assertIsInstance(exc, NodeToolsetError)
+        names = [o[0] for o in order]
+        self.assertEqual(names.count("observe"), 1)
+        self.assertEqual(names.count("stage"), 1)
+        self.assertEqual(names.count("preflight"), 1)
+        self.assertLess(names.index("stage"), names.index("docker_run"))
+        self.assertLess(names.index("docker_run"), names.index("preflight"))
+        self.assertLess(names.index("preflight"), names.index("observe"))
+        self.assertEqual(names[-1], "observe")                       # refusal: nothing at all after it (no ip query, no slot, no pod, no kc)
+        self.assertNotIn("slot", names)
+        self.assertNotIn("kc", names)
+        obs = order[-1]
+        self.assertEqual(obs[1], (cid, "run-9", cls.fx, staged))      # exact full ID, run id, fixture dir and the ACTUAL staging result object
+        self.assertIs(obs[1][3], staged)
+        self.assertEqual(obs[2], {})
+
+    def test_bootstrap_continues_only_after_a_passing_observation(self):
+        order, exc, cls, staged, cid = self._drive(lambda: None)
+        names = [o[0] for o in order]
+        self.assertLess(names.index("observe"), len(names) - 1)      # setup proceeded (to the inspect of the node IP) only after observation passed
+
+    def test_source_wiring_and_no_new_privilege_or_mounts(self):
+        import inspect
+        boot = inspect.getsource(TopologyRuntime._bootstrap)
+        self.assertEqual(boot.count("node_toolset_observation("), 1)
+        self.assertEqual(boot.count("staged = stage_controller_toolset("), 1)
+        self.assertLess(boot.index("node_suitability_preflight("), boot.index("node_toolset_observation("))
+        self.assertLess(boot.index("node_toolset_observation("), boot.index("cls._mount_slot(n, u)"))
+        self.assertLess(boot.index("node_toolset_observation("), boot.index("cls.ip ="))
+        self.assertEqual(boot.count("--privileged"), 1)
+        self.assertEqual(boot.count("type=bind,src="), 2 + 1)         # fx(readonly), audit policy, image tars: unchanged set of mounts
+        self.assertIn('f"type=bind,src={fx},dst={fx},readonly"', boot)
+        for other in inspect.getmembers(TopologyRuntime, inspect.isroutine):
+            if other[0] in vars(TopologyRuntime) and other[0] != "_bootstrap":
+                self.assertNotIn("node_toolset_observation", inspect.getsource(other[1]), other[0])
 
 
 class ControllerToolsetWiring(unittest.TestCase):
@@ -6176,7 +6556,7 @@ class TopologyRuntime(unittest.TestCase):
         # container; its only docker objects are one run-labelled image tag and a never-started labelled container the stage removes
         # itself. The result lives under the private <fx>/ctl and is reached by the node only through the existing read-only fx bind.
         # A ToolsetError propagates uncaught: setup fails closed here and nothing is launched. The staged tool/helper/CLI is NOT executed.
-        stage_controller_toolset(fx, cls.run_id, BASE, K3S_IMAGE)
+        staged = stage_controller_toolset(fx, cls.run_id, BASE, K3S_IMAGE)
         cls.ev["k3s_image_id"] = sh("docker", "image", "inspect", "--format", "{{.Id}}", K3S_IMAGE, check=True).stdout.decode().strip()
         # --- images from the production Containerfiles (exact production tags, labelled for ownership)
         bctx, fctx = os.path.join(fx, "ctx", "backend"), os.path.join(fx, "ctx", "front")
@@ -6215,6 +6595,8 @@ class TopologyRuntime(unittest.TestCase):
                        "--disable=local-storage", *AUDIT_LOG_ARGS, timeout=120)
         # refuse an unsuitable node BEFORE any fixture slot is mounted (read-only, one attempt, by full verified container ID)
         node_suitability_preflight(k3s_run.stdout.decode().strip(), cls.run_id)
+        # the owned node must see EXACTLY the staged controller payload (read-only, one attempt) before any child slot or pod exists
+        node_toolset_observation(k3s_run.stdout.decode().strip(), cls.run_id, fx, staged)
         cls.ip = sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cls.k3s, check=True).stdout.decode().strip()
         assert cls.ip, "no k3s container IP"
         cls.until("k3s node Ready", lambda: b" Ready" in cls.kc("get", "nodes", "--no-headers").stdout, 300)
