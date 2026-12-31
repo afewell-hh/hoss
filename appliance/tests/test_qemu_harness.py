@@ -1892,6 +1892,112 @@ class StateRehearsalTests(unittest.TestCase):
             if os.path.exists(pidf):
                 self.assertFalse(pid_alive(int(open(pidf).read())))    # the grandchild in the owned group is gone too
 
+    # --- group ownership beyond leader exit (CODE P2): TERM-ignoring descendant, interruption, stale pgid, unrelated session ---
+    @staticmethod
+    def _stubborn(pidf, leader_lives):
+        child = ("import os,signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+                 f"open({pidf!r}+'.tmp','w').write(str(os.getpid()))\nos.rename({pidf!r}+'.tmp',{pidf!r})\ntime.sleep(600)\n")
+        tail = "time.sleep(600)" if leader_lives else f"[time.sleep(0.1) for _ in range(100) if not os.path.exists({pidf!r})]"
+        return (f"import os,subprocess,sys,time\nsubprocess.Popen([sys.executable,'-c',{child!r}])\n"
+                f"{tail}\n")
+
+    def _bystander(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True)
+        self.addCleanup(lambda: (p.poll() is None and os.killpg(p.pid, __import__("signal").SIGKILL), p.wait()))
+        return p
+
+    def _reap_child(self, pidf):
+        def go():
+            try:
+                os.kill(int(open(pidf).read()), __import__("signal").SIGKILL)
+            except (OSError, ValueError):
+                pass
+        self.addCleanup(go)
+
+    def test_term_ignoring_descendant_is_killed_after_leader_exit(self):
+        old = (rehearsal.TERM_WAIT, rehearsal.KILL_WAIT)
+        rehearsal.TERM_WAIT, rehearsal.KILL_WAIT = 1.0, 5.0
+        self.addCleanup(lambda: setattr(rehearsal, "TERM_WAIT", old[0]) or setattr(rehearsal, "KILL_WAIT", old[1]))
+        by = self._bystander()
+        with tempfile.TemporaryDirectory() as d:
+            pidf = os.path.join(d, "pid")
+            self._reap_child(pidf)
+            t0 = time.monotonic()
+            timed_out, proc = rehearsal.run_vm([sys.executable, "-c", self._stubborn(pidf, False)], os.path.join(d, "log"), self.NONCE, 30)
+            self.assertLess(time.monotonic() - t0, 25)
+            self.assertFalse(timed_out)                       # the leader exited by itself; the descendant is what remained
+            self.assertTrue(os.path.exists(pidf))
+            self.assertFalse(pid_alive(int(open(pidf).read())))
+            self.assertTrue(rehearsal.verified_gone(proc))
+            self.assertEqual(rehearsal.group_members(proc.pid), [])
+        self.assertIsNone(by.poll())                         # unrelated session untouched
+
+    def test_interruption_keeps_ownership_and_drains_group(self):
+        sg = __import__("signal")
+        old = (rehearsal.TERM_WAIT, rehearsal.KILL_WAIT)
+        rehearsal.TERM_WAIT, rehearsal.KILL_WAIT = 1.0, 5.0
+        prev = sg.signal(sg.SIGALRM, rehearsal._raise_interrupt)
+
+        def restore():
+            sg.setitimer(sg.ITIMER_REAL, 0)
+            sg.signal(sg.SIGALRM, prev)
+            rehearsal.TERM_WAIT, rehearsal.KILL_WAIT = old
+        self.addCleanup(restore)
+        by = self._bystander()
+        owner = []
+        with tempfile.TemporaryDirectory() as d:
+            pidf = os.path.join(d, "pid")
+            self._reap_child(pidf)
+            sg.setitimer(sg.ITIMER_REAL, 2.5)
+            with self.assertRaises(rehearsal.Interrupted):
+                rehearsal.run_vm([sys.executable, "-c", self._stubborn(pidf, True)], os.path.join(d, "log"), self.NONCE, 60, owner=owner)
+            sg.setitimer(sg.ITIMER_REAL, 0)
+            self.assertEqual(len(owner), 1)                   # the caller holds the handle although run_vm never returned
+            self.assertTrue(os.path.exists(pidf))
+            self.assertFalse(pid_alive(int(open(pidf).read())))
+            self.assertTrue(rehearsal.verified_gone(owner[0]))
+            self.assertTrue(rehearsal.teardown(owner[0]))     # idempotent
+        self.assertIsNone(by.poll())
+
+    def test_reaped_handle_is_never_signalled_and_not_verified(self):
+        by = self._bystander()
+        p = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        p.wait()                                              # reaped elsewhere: its pgid is now stale
+        calls = []
+        real = os.killpg
+        os.killpg = lambda *a: calls.append(a)
+        try:
+            self.assertFalse(rehearsal.teardown(p))
+        finally:
+            os.killpg = real
+        self.assertEqual(calls, [])
+        self.assertFalse(rehearsal.verified_gone(p))
+        self.assertIsNone(by.poll())
+
+    def test_scratch_retained_when_group_unverified_and_removed_otherwise(self):
+        class H:
+            pass
+        with tempfile.TemporaryDirectory() as d:
+            keep, gone = os.path.join(d, "keep"), os.path.join(d, "gone")
+            os.mkdir(keep); os.mkdir(gone)
+            orig = rehearsal.teardown
+            try:
+                rehearsal.teardown = lambda h: False
+                ok, note = rehearsal.release_scratch([H()], keep)
+                self.assertFalse(ok)
+                self.assertIn("retained", note)
+                self.assertTrue(os.path.isdir(keep))
+                def boom(h):
+                    raise RuntimeError("x")
+                rehearsal.teardown = boom
+                ok, note = rehearsal.release_scratch([H()], keep)
+                self.assertFalse(ok); self.assertIn("RuntimeError", note); self.assertTrue(os.path.isdir(keep))
+            finally:
+                rehearsal.teardown = orig
+            ok, note = rehearsal.release_scratch([], gone)    # never spawned: scratch is cleaned
+            self.assertTrue(ok)
+            self.assertFalse(os.path.exists(gone))
+
     def test_early_exit_is_not_timeout(self):
         with tempfile.TemporaryDirectory() as d:
             timed_out, proc = rehearsal.run_vm([sys.executable, "-c", "pass"], os.path.join(d, "log"), self.NONCE, 30)

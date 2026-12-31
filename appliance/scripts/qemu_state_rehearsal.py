@@ -283,43 +283,80 @@ def evaluate_serial(text, nonce):
     return True, "ok"
 
 
-def teardown(proc):
-    """Terminate only the process group this run created; bounded; reaps."""
+TERM_WAIT, KILL_WAIT = 5.0, 10.0
+
+
+def group_members(pgid):
+    """Live (non-zombie) processes whose process group is pgid, from /proc. None when /proc cannot be read (=> unverifiable)."""
+    out = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    for n in names:
+        if not n.isdigit():
+            continue
+        try:
+            with open(f"/proc/{n}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue          # vanished between listdir and open
+        if fields[0] != "Z" and int(fields[2]) == pgid:
+            out.append(int(n))
+    return out
+
+
+def leader_exited(proc):
+    """Has the leader exited? Observed WITHOUT reaping: while it stays an unreaped zombie its pid (= the group id) cannot be reused."""
+    if proc.returncode is not None:
+        return True
+    try:
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
+
+
+def teardown(proc, term_wait=None, kill_wait=None):
+    """Drain ONLY the process group this run created, bounded. Leader exit does not prove the group drained, so the group is scanned
+    (/proc) and signalled while the leader is still unreaped; the leader is reaped only after the group is verified empty.
+    Idempotent. Returns True only when the group is verified gone (or there was never a process)."""
     if proc is None:
-        return
-    if proc.poll() is None:
-        for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 10)):
+        return True
+    if getattr(proc, "_hoss_drained", False):
+        return True
+    if proc.returncode is not None:
+        return False          # leader already reaped by someone else: the pgid may be stale/reused, so never signal it
+    term_wait = TERM_WAIT if term_wait is None else term_wait
+    kill_wait = KILL_WAIT if kill_wait is None else kill_wait
+    pgid = proc.pid
+    members = group_members(pgid)
+    for sig, wait in ((signal.SIGTERM, term_wait), (signal.SIGKILL, kill_wait)):
+        if members is not None and not members:
+            break
+        end = time.monotonic() + wait
+        while True:
             try:
-                os.killpg(proc.pid, sig)
+                os.killpg(pgid, sig)     # leader unreaped => pgid still reserved for this run's group
             except (ProcessLookupError, PermissionError):
                 pass
-            try:
-                proc.wait(wait)
+            time.sleep(0.05)
+            members = group_members(pgid)
+            if members is None or not members or time.monotonic() >= end:
                 break
-            except subprocess.TimeoutExpired:
-                continue
-    else:
+    drained = members is not None and not members
+    if drained:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)   # leftovers of the group, if any
-        except (ProcessLookupError, PermissionError):
-            pass
-    try:
-        proc.wait(5)
-    except subprocess.TimeoutExpired:
-        pass
+            _, st = os.waitpid(proc.pid, 0)    # only a zombie (or already gone) remains, so this cannot block
+            proc.returncode = os.waitstatus_to_exitcode(st)
+        except ChildProcessError:
+            proc.returncode = proc.returncode if proc.returncode is not None else -signal.SIGKILL
+        proc._hoss_drained = True
+    return drained
 
 
 def verified_gone(proc):
-    """True only if the owned process was reaped and its process group no longer exists."""
-    if proc is None or proc.poll() is None:
-        return False
-    try:
-        os.killpg(proc.pid, 0)
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        return False
-    return False
+    """True only if teardown verified the group empty and the leader was reaped."""
+    return proc is not None and proc.returncode is not None and getattr(proc, "_hoss_drained", False) is True
 
 
 def final_verdict(serial, nonce, timed_out, returncode, torn_down):
@@ -334,15 +371,23 @@ def final_verdict(serial, nonce, timed_out, returncode, torn_down):
     return ok, reason
 
 
-def run_vm(argv, log, nonce, deadline_s, popen=subprocess.Popen):
-    """Returns (timed_out, proc). Always leaves the process group torn down."""
+def run_vm(argv, log, nonce, deadline_s, popen=subprocess.Popen, owner=None):
+    """Returns (timed_out, proc). Always drains the process group. `owner` (a list) receives the handle immediately after spawn so the
+    caller can still tear the group down if run_vm is interrupted and never returns it."""
     open(log, "wb").close()
-    proc = popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    end = time.monotonic() + deadline_s
+    proc = None
     timed_out = False
     try:
+        old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGALRM})
+        try:
+            proc = popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            if owner is not None:
+                owner.append(proc)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old)    # a pending signal is delivered here, after ownership is recorded
+        end = time.monotonic() + deadline_s
         while True:
-            if proc.poll() is not None:
+            if leader_exited(proc):
                 break
             if time.monotonic() >= end:
                 timed_out = True
@@ -351,6 +396,23 @@ def run_vm(argv, log, nonce, deadline_s, popen=subprocess.Popen):
     finally:
         teardown(proc)
     return timed_out, proc
+
+
+def release_scratch(handle, scratch, rmtree=shutil.rmtree):
+    """Remove scratch only when the owned group is verified gone (or never existed). Returns (ok, note)."""
+    note = ""
+    drained = True
+    if handle:
+        try:
+            drained = teardown(handle[0])
+        except Exception as e:      # noqa: BLE001 - the cleanup error must be reported, not mask the original failure
+            drained, note = False, f"teardown error: {type(e).__name__}: {e}"
+    if not drained:
+        return False, (note or "teardown of the owned process group could not be verified") + f"; scratch retained at {scratch}"
+    rmtree(scratch, ignore_errors=True)
+    if os.path.exists(scratch):
+        return False, "scratch directory could not be removed"
+    return True, ""
 
 
 def preflight(a, which=shutil.which, kvm_ok=lambda: os.access("/dev/kvm", os.R_OK | os.W_OK)):
@@ -419,6 +481,7 @@ def main(argv=None):
     signal.alarm(a.max_seconds + 120)      # outer watchdog; the VM deadline below is the normal bound
     scratch = tempfile.mkdtemp(prefix="hoss-state-rehearsal-")
     proc, verdict, reason, ev = None, False, "not run", {}
+    handle = []
     try:
         os.chmod(scratch, 0o700)
         s = stage(a, scratch)
@@ -438,7 +501,7 @@ def main(argv=None):
               "script_sha256": sha256_file(os.path.abspath(__file__)), "pps_block_sha256": hashlib.sha256(fn.encode()).hexdigest(),
               "guest_script_sha256": hashlib.sha256(script.encode()).hexdigest(), "installer_sha256": sha256_file(INSTALLER),
               "network": "none", "kernel_args": payload.KERNEL_ARGS}
-        timed_out, proc = run_vm(argv_, log, nonce, a.max_seconds)
+        timed_out, proc = run_vm(argv_, log, nonce, a.max_seconds, owner=handle)
         serial = open(log, "rb").read().decode("utf-8", "replace")
         ok, reason = final_verdict(serial, nonce, timed_out, proc.returncode, verified_gone(proc))
         verdict = ok
@@ -452,11 +515,11 @@ def main(argv=None):
         verdict, reason = False, f"{type(e).__name__}: {e}"
     finally:
         signal.alarm(0)
-        teardown(proc)
-        shutil.rmtree(scratch, ignore_errors=True)
-        if os.path.exists(scratch):
-            print("state-rehearsal: WARNING: scratch directory could not be removed", file=sys.stderr)
+        clean, note = release_scratch(handle, scratch)
+        if not clean:
+            print("state-rehearsal: WARNING:", note, file=sys.stderr)
             verdict = False
+            reason = f"{reason}; {note}"
     print("state-rehearsal:", "PASS" if verdict else "FAIL", "-", reason)
     return 0 if verdict else 1
 
