@@ -46,8 +46,12 @@ MAX_LOG = 8 * 1024 * 1024
 PIDS_LIMIT = 256               # the front's --pids-limit in the stock fixture argv
 SAMPLES = 3
 SAMPLE_GAP = 0.5
-DRAIN_POLLS = 20               # x0.5 s
+DRAIN_POLLS = 30               # x0.5 s, must exceed STABLE_READS
+STABLE_READS = 5               # consecutive readings, each at or below the idle baseline's sampled max, before a drain counts as verified
+READY_POLLS = 60               # x1 s passive readiness budget (log/inspect reads only: no SSH request, no admission)
 COUNT_POLLS = 5                # x1 s
+SAMPLING_LIMITS = ("discrete docker-stats readings about 0.5 s apart; a burst shorter than the gap can be missed, a reading can lag the cgroup, "
+                   "so 'stable' means STABLE_READS consecutive sampled readings at or below the baseline sampled max, never continuous proof")
 THIRD_TIMEOUT = 12
 HOLD_TIMEOUT = 40
 USER_A, USER_B, USER_THIRD, USER_FRESH = 1, 2, 1, 1
@@ -171,9 +175,12 @@ def judge_tasks(t):
         raise TwoPilotError("refusal_grew_tasks")
     if not c["last"] < l["sampled_min"]:
         raise TwoPilotError("recovery_tasks_not_below_load")
+    if c["sampled_max"] > b["sampled_max"]:                                # every recovery reading back at the idle baseline, not merely below load
+        raise TwoPilotError("recovery_tasks_not_at_baseline")
     return {"ok": True, "kind": "samples_not_true_peaks", "includes_root_monitors": True, "source": "docker stats pids.current of the owned front",
             "baseline_max": b["sampled_max"], "load_min": l["sampled_min"], "load_max": l["sampled_max"], "refusal_max": r["sampled_max"],
-            "recovery_last": c["last"], "recovery_minus_baseline": c["last"] - b["last"], "pids_limit": PIDS_LIMIT}
+            "recovery_last": c["last"], "recovery_max": c["sampled_max"], "recovery_minus_baseline": c["last"] - b["last"],
+            "pids_limit": PIDS_LIMIT, "limits": SAMPLING_LIMITS}
 
 
 def expected_hold(tag, user):
@@ -224,11 +231,46 @@ def settled(io, ready, polls=COUNT_POLLS):
     return c
 
 
-def wait_drained(io, below, polls=DRAIN_POLLS):
-    """Poll the owned front's task count until it is below `below`. No sleep-and-hope: failure is a fixed code."""
+def await_pilot_ready(io, polls=READY_POLLS):
+    """PASSIVE readiness of the owned pilot: owned+running container (every poll), the exact override, the pilot marker exactly once and ZERO
+    prior admissions/refusals, all from read-only inspect/log reads. No SSH/relayed request is ever made, so readiness cannot add an admission
+    and no counter is rebased. Only a not-yet-printed marker is retried (bounded); every other problem fails at once with a fixed code."""
     for _ in range(polls):
-        if io.pids() < below:
-            return True
+        io.owner()
+        blob = io.logs()
+        if not isinstance(blob, (bytes, bytearray)) or len(blob) > MAX_LOG:
+            raise TwoPilotError("entry_log_invalid")
+        if FAILED_PREFIX in blob:
+            raise TwoPilotError("two_pilot_failed")
+        n = _lines(blob).count(MARKER)
+        if n > 1:
+            raise TwoPilotError("two_pilot_marker_missing_or_repeated")
+        if n == 1:
+            entry = judge_entry(io.entry_inspect(), blob)
+            c = admission_counts(blob)
+            if c["admitted"] or c["refused"]:
+                raise TwoPilotError("prior_admissions_or_refusals_present")
+            return {"ok": True, "kind": "passive_owned_pilot_marker", "ssh_probe": False, "marker_count": entry["marker_count"],
+                    "prior_admitted": 0, "prior_refused": 0}
+        io.sleep(1.0)
+    raise TwoPilotError("two_pilot_ready_timeout")
+
+
+def wait_stable_idle(io, ceiling, rec, polls=DRAIN_POLLS, need=STABLE_READS):
+    """Return to the idle baseline must be STABLE: `need` consecutive readings each <= ceiling (the baseline sampled max). Any reading above the
+    ceiling resets the streak, so a persistent residual or a transient dip that does not hold never passes. rec is filled in place (partial
+    readings survive a failure). Sampling limits apply: see SAMPLING_LIMITS."""
+    readings = []
+    rec.update({"ceiling": ceiling, "need": need, "readings": readings, "stable": False, "streak": 0, "kind": "samples_not_continuous"})
+    streak = 0
+    for _ in range(polls):
+        v = io.pids()
+        readings.append(v)
+        streak = streak + 1 if v <= ceiling else 0
+        rec["streak"] = streak
+        if streak >= need:
+            rec["stable"] = True
+            return rec
         io.sleep(0.5)
     raise TwoPilotError("drain_not_verified")
 
@@ -238,6 +280,10 @@ def run_case(io, state):
     cleanup of anything registered in state["holds"] (it is registered the moment it is opened)."""
     t = state.setdefault("tasks", {})
     state["holds"] = []
+    drain = state.setdefault("drain", {})
+    c0 = io.counts()                                                           # nothing may have been admitted/refused before the case starts
+    if c0["admitted"] or c0["refused"] or c0["last_start_count"]:
+        raise TwoPilotError("prior_admissions_or_refusals_present")
     t["baseline"] = sample_phase(io.pids, sleep=io.sleep)
     a = io.open_hold(USER_A, "a")
     state["holds"].append(a)
@@ -253,13 +299,17 @@ def run_case(io, state):
     t["refusal"] = sample_phase(io.pids, sleep=io.sleep)
     alive = [io.alive(a), io.alive(b)]
     holds = [io.finish_hold(a), io.finish_hold(b)]
-    wait_drained(io, t["load"]["sampled_min"])
+    base_max = t["baseline"]["sampled_max"]
+    wait_stable_idle(io, base_max, drain.setdefault("before_fresh", {}))
     c_dr = io.counts()
     fresh = io.fresh(USER_FRESH)
+    wait_stable_idle(io, base_max, drain.setdefault("after_fresh", {}))
     t["recovery"] = sample_phase(io.pids, sleep=io.sleep)
     c_fresh = settled(io, lambda c: c["admitted"] >= c_dr["admitted"] + 1)
     res = judge_case(c_hold, c_ref, c_dr, c_fresh, third_rc, alive, holds, fresh)
     res["tasks"] = judge_tasks(t)
+    res["tasks"]["samples"] = {p: list(t[p]["samples"]) for p in PHASES}      # the four actual sanitized sample arrays
+    res["drain"] = drain
     res["counts"] = {"hold": c_hold, "after_refusal": c_ref, "after_drain": c_dr, "after_fresh": c_fresh}
     return res
 
@@ -296,7 +346,31 @@ class TwoPilotRuntime(L.LimitsRuntime):
         return two_pilot_run_argv(super()._front_run_argv(), cls.image)
 
     def _await_ready(self):
-        F.FrontRuntime._await_ready(self)
+        """PASSIVE: read-only owned-container inspect + log reads only. The default readiness (a real relayed `id` as p2) would itself be an
+        admission and would corrupt the exactly-two evidence, so it is deliberately NOT used."""
+        cls = type(self)
+        try:
+            cls.ev["pilot_ready"] = await_pilot_ready(self)
+        except TwoPilotError as e:
+            cls.ev["pilot_ready"] = {"ok": False, "reason": str(e), "kind": "passive_owned_pilot_marker", "ssh_probe": False}
+            self.fail("two-connection pilot not passively ready: %s" % e)
+
+    # io interface of await_pilot_ready()
+    def owner(self):
+        return self._owner()
+
+    def logs(self):
+        return self._logs()
+
+    def entry_inspect(self):
+        cls = type(self)
+        try:
+            r = self._sh(["docker", "inspect", "--format", "{{json .Config.Entrypoint}}%s{{json .Config.Cmd}}" % GUARDED_SEP, cls.front])
+        except subprocess.TimeoutExpired:
+            raise TwoPilotError("entry_inspect_timeout")
+        if r.returncode != 0:
+            raise TwoPilotError("entry_inspect_failed")
+        return r.stdout.decode("utf-8", "replace")
 
     # -- read-only owned-container metadata
     def _sh(self, argv, timeout=30):
@@ -326,13 +400,7 @@ class TwoPilotRuntime(L.LimitsRuntime):
 
     def _check_entry(self):
         cls = type(self)
-        try:
-            r = self._sh(["docker", "inspect", "--format", "{{json .Config.Entrypoint}}%s{{json .Config.Cmd}}" % GUARDED_SEP, cls.front])
-        except subprocess.TimeoutExpired:
-            raise TwoPilotError("entry_inspect_timeout")
-        if r.returncode != 0:
-            raise TwoPilotError("entry_inspect_failed")
-        cls.ev["guarded"] = judge_entry(r.stdout.decode("utf-8", "replace"), self._logs())
+        cls.ev["guarded"] = judge_entry(self.entry_inspect(), self._logs())
 
     # -- io interface of run_case()
     def pids(self):
@@ -402,7 +470,7 @@ class TwoPilotRuntime(L.LimitsRuntime):
     def test_two_pilot_admission_refusal_recovery_and_tasks(self):
         cls = type(self)
         self.holds_open = []
-        self.front_id = None
+        self.front_id = getattr(self, "front_id", None)       # keep the identity pinned by passive readiness: same container throughout
         self.addCleanup(self._reap_holds)
         state = {}
         try:
@@ -415,7 +483,8 @@ class TwoPilotRuntime(L.LimitsRuntime):
             cls.ev["two_pilot"] = run_case(self, state)
         except TwoPilotError as e:                            # the ORIGINAL failure is recorded; partial sampled tasks are kept honestly
             cls.ev["two_pilot"] = {"ok": False, "reason": str(e), "tasks_sampled_so_far": state.get("tasks", {}),
-                                   "counts_hold": state.get("counts_hold")}
+                                   "counts_hold": state.get("counts_hold"), "drain_partial": state.get("drain", {}),
+                                   "limits": SAMPLING_LIMITS}
             self.fail("two-connection pilot case failed: %s" % e)
         g = cls.ev.get("guarded")
         self.assertTrue(isinstance(g, dict) and g.get("ok") is True and g.get("mode") == "guarded_inet_two_pilot", "guarded evidence missing")
@@ -440,7 +509,7 @@ def _log(admitted=0, refused=0, marker=True):
     return b"\n".join(lines) + b"\n"
 
 
-def _tasks(base=(10, 10, 10), load=(14, 14, 14), ref=(14, 14, 14), rec=(11, 10, 10)):
+def _tasks(base=(10, 10, 10), load=(14, 14, 14), ref=(14, 14, 14), rec=(10, 10, 10)):
     return {p: sample_phase(iter(v).__next__, sleep=lambda *_: None) for p, v in zip(PHASES, (base, load, ref, rec))}
 
 
@@ -451,18 +520,36 @@ class FakeIO:
         self.k, self.log, self.admitted, self.refused, self.third_calls, self.fresh_calls = kw, [], 0, 0, 0, 0
         self.open, self.finished, self.phase_tasks = [], [], {"idle": 10, "load": 14}
         self.state = "idle"
+        self.admitted = kw.get("prior_admitted", 0)          # an admission made BEFORE the case (e.g. by a readiness probe)
+        self.refused = kw.get("prior_refused", 0)
+        self.after_finish_reads = 0
+        self.pid_reads = 0
 
     def sleep(self, _):
         pass
 
     def pids(self):
+        self.pid_reads += 1
         if self.k.get("pids_fail"):
             raise TwoPilotError("task_evidence_unavailable")
         if self.k.get("pids_flat"):
             return 10
         if self.state == "drained_stuck":
             return 14
-        return 14 if len(self.open) >= 2 and not self.finished else self.phase_tasks["idle"] + (1 if self.fresh_calls else 0)
+        if len(self.open) >= 2 and not self.finished:
+            return 14
+        if self.finished:
+            self.after_finish_reads += 1
+            n = self.after_finish_reads
+            if self.k.get("residual"):                       # persistent partial drain: never returns to the idle baseline
+                return self.k["residual"]
+            if self.k.get("dip_then_high") and n >= 2:        # one low reading, then the workers are back: not a stable drain
+                return 14
+            if self.k.get("flap"):                            # never 5 consecutive baseline readings
+                return 10 if n % 3 else 14
+            if self.k.get("late_rise") and self.fresh_calls and n > 1:
+                return self.k["late_rise"]
+        return self.phase_tasks["idle"]
 
     def counts(self):
         return {"admitted": self.admitted, "refused": self.refused, "last_start_count": self.admitted}
@@ -568,6 +655,8 @@ class TwoPilotLogic(unittest.TestCase):
         self.refuses("load_tasks_not_above_baseline", judge_tasks, _tasks(load=(10, 14, 14)))
         self.refuses("refusal_grew_tasks", judge_tasks, _tasks(ref=(14, 14, 15)))
         self.refuses("recovery_tasks_not_below_load", judge_tasks, _tasks(rec=(14, 14, 14)))
+        self.refuses("recovery_tasks_not_at_baseline", judge_tasks, _tasks(rec=(13, 13, 13)))     # below load but a residual above idle
+        self.refuses("recovery_tasks_not_at_baseline", judge_tasks, _tasks(rec=(10, 10, 11)))
         self.refuses("task_count_implausible", judge_tasks, _tasks(load=(14, 14, PIDS_LIMIT + 1)))
         t = _tasks()
         del t["recovery"]
@@ -643,6 +732,118 @@ class TwoPilotLogic(unittest.TestCase):
             run_case(io, state)
         self.assertEqual(str(cm.exception), "exactly_two_admissions_not_evidenced")
 
+    # ---- prior admissions / drain stability
+    def test_prior_admission_or_refusal_fails_before_anything_is_opened(self):
+        for knob in ({"prior_admitted": 1}, {"prior_refused": 1}):
+            with self.subTest(knob=knob):
+                io, state, res, err = self.run_fake(**knob)
+                self.assertEqual(err, "prior_admissions_or_refusals_present")
+                self.assertEqual((io.third_calls, io.fresh_calls, len(io.open), state["holds"]), (0, 0, 0, []))
+                self.assertEqual(io.pid_reads, 0)                # fails before any sampling; no counter was rebased
+
+    def test_persistent_residual_after_drain_is_rejected_before_fresh(self):
+        io, state, res, err = self.run_fake(residual=13)          # baseline 10, load 14, 13 after both finished
+        self.assertIsNone(res)
+        self.assertEqual(err, "drain_not_verified")
+        self.assertEqual(io.fresh_calls, 0)                       # the one fresh attempt is never made on a partial drain
+        d = state["drain"]["before_fresh"]
+        self.assertFalse(d["stable"])
+        self.assertEqual(set(d["readings"]), {13})                # partial evidence kept
+        self.assertEqual(len(d["readings"]), DRAIN_POLLS)
+        self.assertIn("baseline", state["tasks"]); self.assertIn("refusal", state["tasks"])
+
+    def test_transient_dip_is_not_a_stable_drain(self):
+        for knob in ({"dip_then_high": True}, {"flap": True}):
+            with self.subTest(knob=knob):
+                io, state, res, err = self.run_fake(**knob)
+                self.assertEqual(err, "drain_not_verified")
+                self.assertEqual(io.fresh_calls, 0)
+                self.assertFalse(state["drain"]["before_fresh"]["stable"])
+                self.assertLess(state["drain"]["before_fresh"]["streak"], STABLE_READS)
+
+    def test_residual_after_the_fresh_attempt_is_rejected_and_fresh_is_not_repeated(self):
+        io, state, res, err = self.run_fake(late_rise=12)
+        self.assertEqual(err, "drain_not_verified")
+        self.assertEqual(io.fresh_calls, 1)                       # exactly one attempt, no retry
+        self.assertTrue(state["drain"]["before_fresh"]["stable"])
+        self.assertFalse(state["drain"]["after_fresh"]["stable"])
+        self.assertNotIn("recovery", state["tasks"])
+
+    def test_stable_idle_requires_consecutive_readings_at_or_below_ceiling(self):
+        class Seq:
+            def __init__(self, v): self.v = iter(v)
+            def pids(self): return next(self.v)
+            def sleep(self, _): pass
+        rec = {}
+        self.assertTrue(wait_stable_idle(Seq([10, 9, 10, 10, 10]), 10, rec)["stable"])
+        self.assertEqual(rec["readings"], [10, 9, 10, 10, 10])
+        rec = {}
+        self.refuses("drain_not_verified", wait_stable_idle, Seq([10, 10, 10, 10, 11] * 6), 10, rec, polls=30)
+        self.assertEqual(len(rec["readings"]), 30)
+        rec = {}
+        self.assertTrue(wait_stable_idle(Seq([14, 10, 14, 10, 10, 10, 10, 10]), 10, rec)["stable"])   # settles after the bump: only then counts
+        self.assertEqual(rec["streak"], STABLE_READS)
+
+    def test_success_keeps_four_sample_arrays_and_both_drain_records(self):
+        io, state, res, err = self.run_fake()
+        self.assertIsNone(err)
+        self.assertEqual(res["tasks"]["samples"], {"baseline": [10] * 3, "load": [14] * 3, "refusal": [14] * 3, "recovery": [10] * 3})
+        self.assertTrue(res["drain"]["before_fresh"]["stable"] and res["drain"]["after_fresh"]["stable"])
+        self.assertEqual(len(res["drain"]["before_fresh"]["readings"]), STABLE_READS)
+        self.assertIn("never continuous", res["tasks"]["limits"])
+        self.assertEqual(json.loads(json.dumps(res))["drain"], res["drain"])
+        self.assertEqual((io.third_calls, io.fresh_calls), (1, 1))
+
+    # ---- passive readiness (real dispatch over a recording io)
+    class ReadyIO:
+        def __init__(self, logs, **kw):
+            self.logs_seq, self.k, self.calls = list(logs), kw, []
+        def owner(self):
+            self.calls.append("owner")
+            if self.k.get("owner_fail"):
+                raise TwoPilotError(self.k["owner_fail"])
+        def logs(self):
+            self.calls.append("logs")
+            return self.logs_seq.pop(0) if len(self.logs_seq) > 1 else self.logs_seq[0]
+        def entry_inspect(self):
+            self.calls.append("entry_inspect")
+            return "%s%s%s" % (json.dumps([GUARDED_ENTRYPOINT]), GUARDED_SEP, json.dumps(list(GUARDED_ARGS)))
+        def sleep(self, _):
+            self.calls.append("sleep")
+        # any request-making method would be a readiness SSH probe or admission: absent by construction
+        def __getattr__(self, name):
+            raise AssertionError("readiness must not call io.%s" % name)
+
+    def test_passive_readiness_dispatches_only_owner_logs_and_inspect(self):
+        io = self.ReadyIO([_log(marker=False), _log()])
+        r = await_pilot_ready(io)
+        self.assertEqual((r["ok"], r["ssh_probe"], r["prior_admitted"], r["prior_refused"]), (True, False, 0, 0))
+        self.assertEqual(set(io.calls), {"owner", "logs", "entry_inspect", "sleep"})
+        self.assertEqual(io.calls.count("entry_inspect"), 1)
+
+    def test_passive_readiness_failures_are_fixed_codes_and_only_missing_marker_is_retried(self):
+        self.refuses("prior_admissions_or_refusals_present", await_pilot_ready, self.ReadyIO([_log(admitted=1)]))
+        self.refuses("prior_admissions_or_refusals_present", await_pilot_ready, self.ReadyIO([_log(refused=1)]))
+        self.refuses("two_pilot_failed", await_pilot_ready, self.ReadyIO([_log() + FAILED_PREFIX + b"\n"]))
+        io = self.ReadyIO([_log() + MARKER + b"\n"])
+        self.refuses("two_pilot_marker_missing_or_repeated", await_pilot_ready, io)
+        self.assertNotIn("sleep", io.calls)                       # not retried
+        self.refuses("front_not_owned_by_this_run", await_pilot_ready, self.ReadyIO([_log()], owner_fail="front_not_owned_by_this_run"))
+        io = self.ReadyIO([_log(marker=False)])
+        self.refuses("two_pilot_ready_timeout", await_pilot_ready, io, polls=3)
+        self.assertEqual(io.calls.count("logs"), 3)               # bounded
+        self.refuses("entry_log_invalid", await_pilot_ready, self.ReadyIO([b"x" * (MAX_LOG + 1)]))
+
+    def test_fixture_readiness_is_passive_and_the_default_probe_is_not_inherited(self):
+        s = self.src(TwoPilotRuntime._await_ready)
+        self.assertIn("await_pilot_ready(self)", s)
+        for forbidden in ("F.FrontRuntime._await_ready", "self.ssh(", "sshargv", ".ssh("):
+            self.assertNotIn(forbidden, s, forbidden)
+        self.assertIsNot(TwoPilotRuntime._await_ready, F.FrontRuntime._await_ready)
+        a = self.src(await_pilot_ready)
+        for forbidden in ("ssh", "third_transport", "fresh(", "open_hold"):
+            self.assertNotIn(forbidden.replace("ssh", "ssh("), a, forbidden)
+
     # ---- source posture
     def src(self, obj):
         return inspect.getsource(obj)
@@ -675,9 +876,11 @@ class TwoPilotLogic(unittest.TestCase):
 
     def test_case_order_and_all_four_phases(self):
         s = self.src(run_case)
-        order = [s.index(x) for x in ('t["baseline"]', "open_hold(USER_A", "open_hold(USER_B", 't["load"]', "third_transport()", 't["refusal"]',
-                                      "finish_hold(a)", "wait_drained(", "io.fresh(", 't["recovery"]', "judge_case(")]
+        order = [s.index(x) for x in ("io.counts()", 't["baseline"]', "open_hold(USER_A", "open_hold(USER_B", 't["load"]', "third_transport()",
+                                      't["refusal"]', "finish_hold(a)", "wait_stable_idle(", "io.fresh(", "wait_stable_idle(io, base_max, drain.setdefault(\"after",
+                                      't["recovery"]', "judge_case(")]
         self.assertEqual(order, sorted(order))
+        self.assertEqual(s.count("wait_stable_idle("), 2)
         self.assertEqual(s.count("third_transport()"), 1)
         self.assertEqual(s.count("io.fresh("), 1)
 
