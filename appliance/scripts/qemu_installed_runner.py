@@ -1428,8 +1428,9 @@ KS_READER = ("set -e; f=/home/op/" + P_MARK + "; [ -f \"$f\" ] && [ ! -L \"$f\" 
              "[ \"$(awk '$2==\"/home/op\"{print $4}' /proc/mounts | wc -l)\" = 1 ]; "
              "awk '$2==\"/home/op\"{print $4}' /proc/mounts | grep -q '^ro,'; echo KS-RO; "
              "d=$(sha256sum < \"$f\"); echo \"KS-MARK ${d%% *}\"")
-KS_SPEC_PATH = ("{.spec.containers[0].image}|{.spec.containers[0].imagePullPolicy}|{.spec.automountServiceAccountToken}|{.spec.hostPID}|"
-                "{.spec.hostNetwork}|{.spec.hostIPC}|{.spec.restartPolicy}|{.spec.volumes[*].name}|"
+# hostPID/hostNetwork/hostIPC (core/v1 bool, omitempty) are read back separately in the guest script: omitted or "false" accepted, else refused.
+KS_SPEC_PATH = ("{.spec.containers[0].image}|{.spec.containers[0].imagePullPolicy}|{.spec.automountServiceAccountToken}|"
+                "{.spec.restartPolicy}|{.spec.volumes[*].name}|"
                 "{.spec.volumes[0].persistentVolumeClaim.claimName}|{.spec.volumes[0].persistentVolumeClaim.readOnly}|"
                 "{.spec.containers[0].securityContext.privileged}|{.spec.containers[0].securityContext.allowPrivilegeEscalation}|"
                 "{.spec.containers[0].securityContext.readOnlyRootFilesystem}|{.spec.containers[0].securityContext.capabilities.drop[*]}|"
@@ -1473,7 +1474,7 @@ def ks_manifests(hexid, base=HOME_BASE):
 
 def ks_expected_spec(hexid):
     n = ks_names(hexid)
-    return f"{JB_TAG}|Never|false|false|false|false|Never|home|{n['pvc']}|true|false|false|true|ALL||/home/op|true|RuntimeDefault|/bin/sh"
+    return f"{JB_TAG}|Never|false|Never|home|{n['pvc']}|true|false|false|true|ALL||/home/op|true|RuntimeDefault|/bin/sh"
 
 
 _KS_TEMPLATE = r"""
@@ -1482,7 +1483,7 @@ HEX=@HEX@; NS=@NS@; PV=@PV@; PVC=@PVC@; POD=@POD@; SC=@SC@; CRI=@CRI@; K=@K3S@; 
 kc() { timeout -k 5 @KCT@ $K kubectl "$@"; };
 own() { [ "$(kc get "$@" -o jsonpath='{.metadata.labels.hoss\.dev/a2ks}' --ignore-not-found)" = "$HEX" ]; };
 gone() { o=$(kc get "$@" -o name --ignore-not-found) && [ -z "$o" ]; };
-del() { if own get "$@"; then kc delete "$@" --wait=true --timeout=60s >/dev/null || return 1; fi; };
+del() { if own "$@"; then kc delete "$@" --wait=true --timeout=60s >/dev/null || return 1; fi; };
 homeh() { o=$(find $MP -mindepth 1 -printf '%p|%y|%s|%m|%u|%T@\n') && r=$(stat -c %u:%a:%Y $MP) && printf '%s\n%s\n' "$r" "$o" | sort | sha256sum | cut -d' ' -f1; };
 cleanup() { c=0; del pod $POD -n $NS || c=1; del pvc $PVC -n $NS || c=1; del pv $PV || c=1; del namespace $NS || c=1;
  end=$((SECONDS+60)); while [ $SECONDS -lt $end ]; do gone namespace $NS && gone pv $PV && break; sleep 2; done;
@@ -1491,15 +1492,16 @@ main() {
  [ -d $MP ] && [ ! -L $MP ] && [ -f $M ] && [ ! -L $M ] || return 1;
  gone namespace $NS && gone pv $PV || return 1;
  h1=$(homeh) && [[ $h1 =~ ^[0-9a-f]{64}$ ]] || return 1; echo KS-PRECHECK;
- printf %s @STORAGE@ | kc apply -f - >/dev/null || return 1; echo KS-STORAGE;
+ printf %s @STORAGE@ | kc create -f - >/dev/null || return 1; echo KS-STORAGE;
  end=$((SECONDS+60)); while [ $SECONDS -lt $end ]; do p=$(kc get pvc $PVC -n $NS -o jsonpath='{.status.phase}'); [ "$p" = Bound ] && break; sleep 2; done;
  [ "$(kc get pvc $PVC -n $NS -o jsonpath='{.status.phase}|{.spec.volumeName}|{.spec.storageClassName}|{.spec.accessModes[0]}')" = "Bound|$PV|$SC|ReadWriteOnce" ] || return 1;
  [ "$(kc get pv $PV -o jsonpath='{.status.phase}|{.spec.claimRef.namespace}|{.spec.claimRef.name}|{.spec.local.path}|{.spec.persistentVolumeReclaimPolicy}|{.spec.volumeMode}|{.spec.capacity.storage}|{.spec.storageClassName}')" = "Bound|$NS|$PVC|$MP|Retain|Filesystem|@MIB@Mi|$SC" ] || return 1; echo KS-BOUND;
- printf %s @POD_JSON@ | kc apply -f - >/dev/null || return 1;
+ printf %s @POD_JSON@ | kc create -f - >/dev/null || return 1;
  end=$((SECONDS+120)); while [ $SECONDS -lt $end ]; do p=$(kc get pod $POD -n $NS -o jsonpath='{.status.phase}'); case $p in Succeeded|Failed) break;; esac; sleep 2; done;
  [ "$(kc get pod $POD -n $NS -o jsonpath='{.status.phase}|{.status.containerStatuses[0].state.terminated.exitCode}|{.status.containerStatuses[0].state.terminated.reason}')" = "Succeeded|0|Completed" ] || return 1; echo KS-POD-DONE;
  iid=$(kc get pod $POD -n $NS -o jsonpath='{.status.containerStatuses[0].imageID}') && [ -n "$iid" ] && case $iid in *"$CRI") ;; *) return 1;; esac; echo KS-IMAGE;
- [ "$(kc get pod $POD -n $NS -o jsonpath='@SPECPATH@')" = '@SPEC@' ] || return 1; echo KS-SPEC;
+ [ "$(kc get pod $POD -n $NS -o jsonpath='@SPECPATH@')" = '@SPEC@' ] || return 1;
+ for f in hostPID hostNetwork hostIPC; do v=$(kc get pod $POD -n $NS -o jsonpath="{.spec.$f}") || return 1; [ -z "$v" ] || [ "$v" = false ] || return 1; done; echo KS-SPEC;
  lg=$(kc logs $POD -n $NS --limit-bytes=512) && [ "$(printf '%s\n' "$lg" | wc -l)" = 2 ] && [ "$(printf '%s\n' "$lg" | sed -n 1p)" = KS-RO ] || return 1; echo KS-RO;
  l2=$(printf '%s\n' "$lg" | sed -n 2p) && [[ $l2 =~ ^KS-MARK\ [0-9a-f]{64}$ ]] || return 1; echo "$l2"; return 0; };
 main; rc=$?; cleanup; crc=$?; [ $rc = 0 ] && [ $crc = 0 ] || exit 1; echo KS-CLEANED;

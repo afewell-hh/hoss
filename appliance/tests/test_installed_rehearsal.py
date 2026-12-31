@@ -5074,29 +5074,46 @@ def load(): return json.load(open(ST)) if os.path.exists(ST) else {}
 def save(d): json.dump(d, open(ST, "w"))
 KM = {"namespace": "Namespace", "ns": "Namespace", "pv": "PersistentVolume", "pvc": "PersistentVolumeClaim", "pod": "Pod"}
 a = sys.argv[2:]
+open(os.path.join(S, "calls"), "a").write(" ".join(a) + "\n")          # actual arguments, asserted by the tests
+VERBS = ("get", "delete", "create", "apply", "logs")
+if len(a) > 1 and a[1] in VERBS: sys.exit(4)                           # a second verb ("kubectl get get pod") is a hard failure
+if a and a[0] == "apply": sys.exit(5)                                  # apply could adopt a colliding object: never allowed
 st = load()
 verb = a[0]
 def b(x): return "true" if x is True else "false" if x is False else ("" if x is None else str(x))
 def spec(p):
     sp = p["spec"]; c = sp["containers"][0]; sc = c.get("securityContext", {}); v = sp.get("volumes", []); vm = c.get("volumeMounts", [])
     pvc = v[0].get("persistentVolumeClaim", {}) if v else {}
-    return "|".join([c["image"], c["imagePullPolicy"], b(sp.get("automountServiceAccountToken")), b(sp.get("hostPID")), b(sp.get("hostNetwork")),
-                     b(sp.get("hostIPC")), sp["restartPolicy"], " ".join(x["name"] for x in v), pvc.get("claimName", ""), b(pvc.get("readOnly")),
+    return "|".join([c["image"], c["imagePullPolicy"], b(sp.get("automountServiceAccountToken")), sp["restartPolicy"], " ".join(x["name"] for x in v), pvc.get("claimName", ""), b(pvc.get("readOnly")),
                      b(sc.get("privileged")), b(sc.get("allowPrivilegeEscalation")), b(sc.get("readOnlyRootFilesystem")),
                      " ".join(sc.get("capabilities", {}).get("drop", [])), json.dumps(c["ports"]) if c.get("ports") else "",
                      " ".join(x["mountPath"] for x in vm), b(vm[0].get("readOnly") if vm else None),
                      sp.get("securityContext", {}).get("seccompProfile", {}).get("type", ""), c["command"][0]])
-if verb == "apply":
-    if K("fail_apply"): sys.exit(1)
+if verb == "create":                                                    # create-only: an existing object of that kind+name is AlreadyExists
+    if K("fail_create"): sys.exit(1)
     d = json.load(sys.stdin)
-    for it in (d["items"] if d["kind"] == "List" else [d]):
+    items = d["items"] if d["kind"] == "List" else [d]
+    if K("late_foreign") and d["kind"] == "List":                       # a foreign, unlabeled object appears after the precheck
+        st["Namespace"] = {"kind": "Namespace", "metadata": {"name": items[0]["metadata"]["name"]}}; save(st); sys.exit(1)
+    for it in items:
+        old = st.get(it["kind"])
+        if old and old["metadata"]["name"] == it["metadata"]["name"]: sys.exit(1)
         st[it["kind"]] = it
+        save(st)
         if it["kind"] == "Pod":
+            sp = it["spec"]
             if K("touch_home"): open(os.path.join(os.environ["KS_MP"], "x"), "w").write("x")
-            if K("tamper_pod"): it["spec"]["hostNetwork"] = True
-    save(st); sys.exit(0)
+            if K("omit_hosts"):                                         # API readback: false omitempty bools are absent
+                for f in ("hostPID", "hostNetwork", "hostIPC"): sp.pop(f, None)
+            if K("tamper_pod"): sp["hostNetwork"] = True
+            if K("hostpid_true"): sp["hostPID"] = True
+            if K("hostipc_true"): sp["hostIPC"] = True
+            save(st)
+    sys.exit(0)
 if verb in ("get", "delete"):
-    kind = KM[a[1]]; name = a[2] if len(a) > 2 and not a[2].startswith("-") else None
+    kind = KM.get(a[1])
+    if kind is None: sys.exit(4)
+    name = a[2] if len(a) > 2 and not a[2].startswith("-") else None
     obj = st.get(kind)
     if obj and name and obj["metadata"]["name"] != name: obj = None
     if verb == "delete":
@@ -5121,6 +5138,7 @@ if verb in ("get", "delete"):
                         s["local"]["path"] + ("X" if K("pv_path_drift") else ""), s["persistentVolumeReclaimPolicy"], s["volumeMode"],
                         s["capacity"]["storage"], s["storageClassName"]])); sys.exit(0)
     if kind == "Pod":
+        if j in ("{.spec.hostPID}", "{.spec.hostNetwork}", "{.spec.hostIPC}"): print(b(obj["spec"].get(j[7:-1]))); sys.exit(0)
         if j == "{.status.phase}": print("Pending" if K("stuck") else "Succeeded"); sys.exit(0)
         if "exitCode" in j: print("Pending||" if K("stuck") else "Failed|1|Error" if K("pod_failed") else "Succeeded|0|Completed"); sys.exit(0)
         if "imageID" in j: print("localhost/hoss-jumpbox@" + ("sha256:" + "9" * 64 if K("wrong_image") else os.environ["KS_CRI"])); sys.exit(0)
@@ -5211,9 +5229,13 @@ class KubeletSlotMount(unittest.TestCase):
                                               "KS-HOME-UNCHANGED", "KS-DONE")]
         self.assertEqual(pos, sorted(pos))
         self.assertLess(c.index("main; rc=$?; cleanup"), c.index("echo KS-CLEANED"))
-        self.assertIn("own get", c); self.assertIn("timeout -k 5 20", c)
+        self.assertIn('own() { [ "$(kc get "$@" ', c)                                          # own supplies the ONE verb ...
+        self.assertIn('del() { if own "$@"; then kc delete "$@" ', c)                           # ... del must not add a second
+        self.assertNotIn("own get", c); self.assertNotIn("kc get get", c)
+        self.assertIn("timeout -k 5 20", c)
         self.assertEqual(c.count("sleep "), 3); self.assertEqual(c.count("SECONDS+"), 3)           # every wait loop is deadline-bounded
-        self.assertEqual(c.count("kc apply"), 2)
+        self.assertEqual(c.count("kc create -f -"), 2)                                          # create-only: collisions fail, never adopted
+        self.assertNotIn("apply", c)
         if shutil.which("bash"):
             r = subprocess.run(["bash", "-n"], input=c, capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -5308,6 +5330,49 @@ class KubeletSlotMount(unittest.TestCase):
         self.assertEqual(self.state(), {})                               # namespace, PV, PVC, Pod all removed and verified absent
         self.assertEqual(open(os.path.join(self.mp, RUN.P_MARK), "rb").read(), self.MARK)
         self.assertEqual(sorted(os.listdir(self.mp)), ["lost+found", RUN.P_MARK])
+        calls = [l.split() for l in open(os.path.join(self.fake, "calls")).read().splitlines()]
+        verbs = ("get", "delete", "create", "apply", "logs")
+        self.assertTrue(calls)
+        for c in calls:                                                  # actual arguments: exactly one verb, never apply
+            self.assertIn(c[0], ("get", "delete", "create", "logs"), c)
+            self.assertNotIn(c[1] if len(c) > 1 else "", verbs, c)
+        deleted = [c for c in calls if c[0] == "delete"]
+        self.assertEqual([c[1] for c in deleted], ["pod", "pvc", "pv", "namespace"])
+        n = RUN.ks_names(self.HEX)
+        self.assertEqual([c[2] for c in deleted], [n["pod"], n["pvc"], n["pv"], n["ns"]])   # only this run's four owned names
+        self.assertEqual(sum(1 for c in calls if c[0] == "create"), 2)
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_omitted_host_fields_are_accepted_like_false(self):
+        self.knob("omit_hosts")
+        rc, out = self.run_guest()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(tuple(self.tags(out)), RUN.KS_TAGS)
+        self.assertEqual(self.state(), {})
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_omitted_host_fields_do_not_mask_true_values_or_query_errors(self):
+        for ks in (("omit_hosts", "hostpid_true"), ("omit_hosts", "hostipc_true"), ("omit_hosts", "tamper_pod")):
+            with self.subTest(ks):
+                self.setUp(); self.refused(*ks, tail="KS-SPEC")
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_late_foreign_collision_is_not_adopted_or_deleted(self):
+        n = RUN.ks_names(self.HEX)
+        self.knob("late_foreign")
+        rc, out = self.run_guest()
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn("KS-STORAGE", out); self.assertNotIn("KS-DONE", out)
+        self.assertEqual(self.state(), {"Namespace": {"kind": "Namespace", "metadata": {"name": n["ns"]}}})   # foreign object untouched
+        calls = open(os.path.join(self.fake, "calls")).read().splitlines()
+        self.assertFalse([c for c in calls if c.startswith("delete")], calls)
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_second_verb_and_apply_are_rejected_by_the_fake(self):
+        env = dict(os.environ, KS_FAKE=self.fake, KS_MP=self.mp, KS_CRI=self.CRI)
+        for args in (["get", "get", "pod", "x"], ["delete", "delete", "pod", "x"], ["apply", "-f", "-"]):
+            r = subprocess.run([self.k3s, "kubectl", *args], capture_output=True, text=True, timeout=30, env=env, input="{}")
+            self.assertNotEqual(r.returncode, 0, args)
 
     def refused(self, *knobs, cleaned=True, tail=None):
         self.knob(*knobs)
@@ -5322,13 +5387,13 @@ class KubeletSlotMount(unittest.TestCase):
 
     @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
     def test_binding_and_spec_drift_refuse_and_clean(self):
-        for k in ("pv_path_drift", "wrong_claim", "pvc_pending", "tamper_pod", "wrong_image"):
+        for k in ("pv_path_drift", "wrong_claim", "pvc_pending", "tamper_pod", "wrong_image", "hostpid_true", "hostipc_true"):
             with self.subTest(k):
                 self.setUp(); self.refused(k)
 
     @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
     def test_timeout_failed_pod_log_ambiguity_and_apply_or_api_errors_refuse(self):
-        for k in ("stuck", "pod_failed", "extra_line", "fail_apply", "fail_get"):
+        for k in ("stuck", "pod_failed", "extra_line", "fail_create", "fail_get"):
             with self.subTest(k):
                 self.setUp(); self.refused(k, cleaned=(k != "fail_get"))
 
@@ -5368,7 +5433,8 @@ class KubeletSlotMount(unittest.TestCase):
 
     def test_no_unowned_delete_path_in_source(self):
         c = RUN.kubelet_slot_cmd(self.HEX, self.CRI)
-        self.assertIn("del() { if own get", c)
+        self.assertIn('del() { if own "$@"; then kc delete "$@"', c)
+        self.assertNotIn("own get", c)
         self.assertNotIn("delete -A", c); self.assertNotIn("--all", c); self.assertNotIn("delete ns ", c)
         self.assertNotIn(" -l ", c)
 
