@@ -2470,15 +2470,14 @@ NODE_TOOLSET_MAX_OUT = 2 * 1024 * 1024
 NODE_TOOLSET_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]{1,200}")
 NODE_TOOLSET_SHA_RE = re.compile(r"[0-9a-f]{64}")
 NODE_TOOLSET_LINE_RE = re.compile(r"([0-9a-f]{64})  \./(.+)")
-# Read-only, in-node, existing node utilities only (sh, find, ls, sha256sum, echo). The fixture dir arrives as $1 (never interpolated).
+# Read-only, in-node, existing node utilities only (sh, find, sha256sum, echo). The fixture dir arrives as $1 (never interpolated).
 # Nothing is executed from the staged tree. Any failing step exits non-zero before END, so an incomplete observation is never accepted.
 NODE_TOOLSET_SCRIPT = (
     'd=$1/ctl\n'
     '[ -d "$d" ] && [ ! -L "$d" ] && [ -d "$d/tree" ] && [ ! -L "$d/tree" ] || exit 1\n'
     'x=$(find "$d" ! -type f ! -type d) || exit 1\n'
-    'if [ -z "$x" ]; then echo "NONREG 0"; else echo "NONREG 1"; fi\n'
-    't=$(ls -A "$d") || exit 1\n'
-    'for e in $t; do echo "TOP $e"; done\n'
+    'if [ -z "$x" ]; then echo "NONREG 0"; else echo "NONREG 1"; echo END; exit 0; fi\n'
+    'for e in "$d"/* "$d"/.[!.]* "$d"/..?*; do [ -e "$e" ] || continue; echo "TOP ${e##*/}"; done\n'
     'for f in ' + CTL_HELPER_NAME + ' ' + CTL_CLI_NAME + '; do s=$(sha256sum "$d/$f") || exit 1; echo "ROOT $f ${s%% *}"; done\n'
     'cd "$d/tree" || exit 1\n'
     'find . -type f -exec sha256sum {} + || exit 1\n'
@@ -2503,12 +2502,13 @@ def node_toolset_judge_mounts(text, cid, run_id, fx):
     hits = []
     for ln in lines[1:]:
         try:
-            typ, rest = ln.split(" ", 1)
-            rest, rw = rest.rsplit(" ", 1)
+            typ, src, dst, rw = ln.split("\t")
         except ValueError:
             raise NodeToolsetError("toolset_mount_malformed") from None
-        if rest.endswith(" " + fx):
-            hits.append((typ, rest[:-len(fx) - 1], rw))
+        if dst.startswith(fx + "/"):
+            raise NodeToolsetError("toolset_mount_ambiguous")
+        if dst == fx:
+            hits.append((typ, src, rw))
     if len(hits) != 1:
         raise NodeToolsetError("toolset_mount_ambiguous")
     typ, src, rw = hits[0]
@@ -2562,8 +2562,8 @@ def node_toolset_observation(cid, run_id, fx, staged, runner=sh):
         raise NodeToolsetError("toolset_bad_id")
     if not isinstance(fx, str) or not NODE_TOOLSET_PATH_RE.fullmatch(fx) or "//" in fx or not isinstance(staged, dict):
         raise NodeToolsetError("toolset_bad_input")
-    fmt = ('{{.Id}} {{.State.Running}} {{index .Config.Labels "' + LABEL_KEY + '"}}{{"\\n"}}'
-           '{{range .Mounts}}{{.Type}} {{.Source}} {{.Destination}} {{.RW}}{{"\\n"}}{{end}}')
+    fmt = ('{{.Id}} {{.State.Running}} {{index .Config.Labels "' + LABEL_KEY + '"}}'
+           '{{range .Mounts}}{{"\\n"}}{{.Type}}{{"\\t"}}{{.Source}}{{"\\t"}}{{.Destination}}{{"\\t"}}{{.RW}}{{end}}')
     try:
         r = runner("docker", "inspect", "--format", fmt, cid, timeout=NODE_PREFLIGHT_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -2637,16 +2637,19 @@ class NodeToolsetObservationWiring(unittest.TestCase):
         for rel, data in files.items():
             p = os.path.join(st, "tree", rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
-            open(p, "wb").write(data)
-        open(os.path.join(st, CTL_HELPER_NAME), "wb").write(b"private-helper")
-        open(os.path.join(st, CTL_CLI_NAME), "wb").write(b"cli-bytes")
+            with open(p, "wb") as out:
+                out.write(data)
+        with open(os.path.join(st, CTL_HELPER_NAME), "wb") as out:
+            out.write(b"private-helper")
+        with open(os.path.join(st, CTL_CLI_NAME), "wb") as out:
+            out.write(b"cli-bytes")
         h = lambda b: hashlib.sha256(b).hexdigest()
         self.staged = {"tree": {k: h(v) for k, v in files.items()}, "helper": {"sha256_private": h(b"private-helper")}, "cli": {"sha256": h(b"cli-bytes")}}
         self.calls = []
 
     def inspect_out(self, cid=None, running="true", label=None, mounts=None):
         m = mounts if mounts is not None else [("bind", self.fx, self.fx, "false"), ("bind", "/a/b c", "/var/lib/x", "true")]
-        return (f"{cid or self.CID} {running} {label or self.RUN}\n" + "".join(f"{t} {s} {d} {rw}\n" for t, s, d, rw in m)).encode()
+        return (f"{cid or self.CID} {running} {label or self.RUN}\n" + "".join(f"{t}\t{s}\t{d}\t{rw}\n" for t, s, d, rw in m)).encode()
 
     def runner(self, inspect=None, exec_over=None, exec_rc=None):
         def run(*a, timeout=60, **kw):
@@ -2660,7 +2663,7 @@ class NodeToolsetObservationWiring(unittest.TestCase):
                     raise exec_over
                 if exec_over is not None:
                     return self._R(exec_rc or 0, exec_over)
-                r = subprocess.run(["sh", "-c", a[4], a[5], a[6]], capture_output=True, timeout=timeout)
+                r = subprocess.run(a[3:], capture_output=True, timeout=timeout)
                 return self._R(r.returncode, r.stdout)
             raise AssertionError(a)
         return run
@@ -2691,22 +2694,28 @@ class NodeToolsetObservationWiring(unittest.TestCase):
     def test_real_script_detects_drift_extras_symlinks_and_missing(self):
         st = os.path.join(self.fx, "ctl")
         p = os.path.join(st, "tree", "bin", "bash")
-        open(p, "wb").write(b"changed")
+        with open(p, "wb") as out:
+            out.write(b"changed")
         e = self.refused("toolset_mismatch")
         self.assertIn("changed=1", e.codes[0])
-        open(p, "wb").write(b"a")
-        open(os.path.join(st, "tree", "bin", "extra"), "wb").write(b"x")
+        with open(p, "wb") as out:
+            out.write(b"a")
+        with open(os.path.join(st, "tree", "bin", "extra"), "wb") as out:
+            out.write(b"x")
         self.assertIn("extra=1", self.refused("toolset_mismatch").codes[0])
         os.unlink(os.path.join(st, "tree", "bin", "extra"))
         os.symlink("/bin/sh", os.path.join(st, "tree", "bin", "lnk"))
         self.refused("toolset_nonregular")
         os.unlink(os.path.join(st, "tree", "bin", "lnk"))
-        open(os.path.join(st, "stray"), "wb").write(b"x")
+        with open(os.path.join(st, "stray"), "wb") as out:
+            out.write(b"x")
         self.refused("toolset_layout")
         os.unlink(os.path.join(st, "stray"))
-        open(os.path.join(st, CTL_CLI_NAME), "wb").write(b"other")
+        with open(os.path.join(st, CTL_CLI_NAME), "wb") as out:
+            out.write(b"other")
         self.assertEqual(self.refused("toolset_mismatch").codes, ("cli",))
-        open(os.path.join(st, CTL_CLI_NAME), "wb").write(b"cli-bytes")
+        with open(os.path.join(st, CTL_CLI_NAME), "wb") as out:
+            out.write(b"cli-bytes")
         os.unlink(os.path.join(st, "tree", "etc", "mke2fs.conf"))
         self.assertIn("missing=1", self.refused("toolset_mismatch").codes[0])
 
@@ -2754,6 +2763,8 @@ class NodeToolsetObservationWiring(unittest.TestCase):
                  ("toolset_mount_wrong", dict(inspect=self.inspect_out(mounts=[("bind", "/other", self.fx, "false")]))),
                  ("toolset_mount_wrong", dict(inspect=self.inspect_out(mounts=[("volume", self.fx, self.fx, "false")]))),
                  ("toolset_mount_ambiguous", dict(inspect=self.inspect_out(mounts=[]))),
+                 ("toolset_mount_ambiguous", dict(inspect=self.inspect_out(mounts=[
+                     ("bind", self.fx, self.fx, "false"), ("bind", "/other", self.fx + "/ctl", "true")]))),
                  ("toolset_mount_ambiguous", dict(inspect=self.inspect_out(mounts=[("bind", self.fx, self.fx, "false"), ("bind", "/z", self.fx, "false")]))),
                  ("toolset_mount_malformed", dict(inspect=self.inspect_out(mounts=[]) + b"nospaces\n")),
                  ("toolset_timeout", dict(inspect=subprocess.TimeoutExpired("docker", 1))), ("toolset_unavailable", dict(inspect=FileNotFoundError())))
@@ -2804,7 +2815,8 @@ class NodeToolsetObservationWiring(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="hossjb-ntd-")
         self.addCleanup(shutil.rmtree, tmp, True)
         for n in ("kubectl", "hhfctl"):
-            open(os.path.join(tmp, n), "wb").write(b"x")
+            with open(os.path.join(tmp, n), "wb") as out:
+                out.write(b"x")
         cid = "ef" * 32
 
         def docker_run(*a, **kw):
