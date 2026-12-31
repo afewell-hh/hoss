@@ -5439,6 +5439,145 @@ class KubeletSlotMount(unittest.TestCase):
         self.assertNotIn(" -l ", c)
 
 
+class PlacementTransport(unittest.TestCase):
+    """boot3 placement transport: the REAL generated command moved through a length-limited, framed fake console backed by a persistent
+    bash. `eval` is shadowed by a recording function so exact bytes and execution count are observable. Written UNRUN (no interpreter in
+    the agent job)."""
+    LIMIT = 4095
+
+    class FakeVM:
+        def __init__(s, tmp, limit, cut_line=None, fail_line=None):
+            s.limit, s.cut_line, s.fail_line, s.n, s.lines, s.timeouts = limit, cut_line, fail_line, 0, [], []
+            s.out = tmp
+            s.p = subprocess.Popen(["bash", "--norc", "--noprofile"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            s._w(f'eval() {{ printf %s "$1" > "{tmp}/evaled"; echo x >> "{tmp}/count"; }}; stty -echo 2>/dev/null; true')
+            s.raw("echo __READY__")
+
+        def _w(s, line):
+            s.p.stdin.write(line.encode() + b"\n"); s.p.stdin.flush()
+
+        def raw(s, line):
+            s._w(line)
+            buf = b""
+            while not buf.rstrip().endswith(line.split("echo ")[-1].encode().strip()):
+                c = s.p.stdout.read1(65536)
+                if not c:
+                    break
+                buf += c
+
+        def run(s, cmd, timeout=60):
+            s.timeouts.append(timeout)
+            line = f"{cmd}; echo __ENDtag{s.n}__$?"
+            s.lines.append(line)
+            if len(line) >= s.limit:
+                line = line[:s.limit - 1]                    # the console truncates: the shell then waits for a continuation
+            if s.cut_line == s.n:
+                line = line[:len(line) // 2]
+            if s.fail_line == s.n:
+                line = "false; echo __ENDtag%d__$?" % s.n
+            tag = f"__ENDtag{s.n}__"
+            s.n += 1
+            s._w(line)
+            if "__END" not in line:                           # truncated: never completes (bounded by the caller's deadline)
+                raise TimeoutError("console wait timed out")
+            buf = b""
+            while True:
+                c = s.p.stdout.read1(65536)
+                if not c:
+                    raise RuntimeError("shell died")
+                buf += c
+                m = re.search(tag.encode() + rb"(\d+)", buf)
+                if m:
+                    return int(m.group(1)), buf.decode(errors="replace")
+
+        def close(s):
+            s.p.kill(); s.p.wait()
+
+    def mk(self, **kw):
+        t = tempfile.mkdtemp(prefix="hosspl-")
+        self.addCleanup(shutil.rmtree, t, True)
+        vm = self.FakeVM(t, self.LIMIT, **kw)
+        self.addCleanup(vm.close)
+        return vm, t
+
+    def cmd(self):
+        return RUN.kubelet_slot_cmd("a" * 12, "sha256:" + "1" * 64)
+
+    def count(self, t):
+        p = os.path.join(t, "count")
+        return len(open(p).read().split()) if os.path.exists(p) else 0
+
+    def test_the_unchunked_command_exceeds_the_console_line_limit(self):
+        self.assertGreaterEqual(len(self.cmd()) + 32, 4095)   # why the transport exists
+
+    def test_every_physical_line_is_far_below_the_limit(self):
+        assigns, run, chk, n, sha = RUN.placement_lines(self.cmd(), "HOSSPLdeadbeef")
+        for l in assigns + [run, chk]:
+            self.assertLess(len(l) + 32, RUN.PL_MAX_LINE)
+        self.assertLess(RUN.PL_MAX_LINE, self.LIMIT // 3)
+
+    def test_exact_bytes_reach_the_guest_and_execute_exactly_once(self):
+        vm, t = self.mk()
+        cmd = self.cmd()
+        rc, _ = RUN.run_placed(vm, cmd, 60)
+        self.assertEqual(rc, 0)
+        self.assertEqual(open(os.path.join(t, "evaled"), "rb").read().decode(), cmd.rstrip("\n"))
+        self.assertEqual(self.count(t), 1)
+        self.assertTrue(all(len(l) < RUN.PL_MAX_LINE for l in vm.lines))
+        rc, _ = vm.run("set | grep -q '^HOSSPL'", 5)
+        self.assertNotEqual(rc, 0)                      # the staging variable is unset afterwards
+
+    def test_quoting_and_special_bytes_survive(self):
+        vm, t = self.mk()
+        cmd = "(echo 'a\"b' $HOME `x` \\\\ ; printf '%s' \"$(echo é)\")"
+        RUN.run_placed(vm, cmd, 60)
+        self.assertEqual(open(os.path.join(t, "evaled"), "rb").read().decode(), cmd)
+
+    def test_truncated_chunk_means_no_execution_and_bounded_failure(self):
+        vm, t = self.mk(cut_line=3)
+        with self.assertRaises(TimeoutError):
+            RUN.run_placed(vm, self.cmd(), 60)
+        self.assertEqual(self.count(t), 0)
+
+    def test_failed_chunk_means_no_execution(self):
+        vm, t = self.mk(fail_line=2)
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.run_placed(vm, self.cmd(), 60)
+        self.assertEqual(self.count(t), 0)
+
+    def test_corrupted_staging_fails_integrity_before_execution(self):
+        vm, t = self.mk()
+        orig = vm.run
+        def tamper(cmd, timeout=60):
+            if cmd.startswith("HOSSPL") and "=$HOSSPL" in cmd and not hasattr(tamper, "done"):
+                tamper.done = True
+                cmd = re.sub(r"(=\$HOSSPL\w+)(.)", r"\1X", cmd, count=1)
+            return orig(cmd, timeout)
+        vm.run = tamper
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.run_placed(vm, self.cmd(), 60)
+        self.assertEqual(self.count(t), 0)
+
+    def test_one_overall_deadline_no_expansion(self):
+        vm, t = self.mk()
+        RUN.run_placed(vm, self.cmd(), 60)
+        self.assertTrue(all(x <= 60 for x in vm.timeouts))
+        self.assertTrue(vm.timeouts[-1] <= vm.timeouts[0])
+        vm2, t2 = self.mk()
+        with self.assertRaises(TimeoutError):
+            RUN.run_placed(vm2, self.cmd(), 0.0001)
+        self.assertEqual(self.count(t2), 0)
+
+    def test_check_uses_placement_and_guest_script_and_cleanup_are_unchanged(self):
+        src = inspect.getsource(RUN.check_kubelet_slot_mount)
+        self.assertIn("run_placed(vm, kubelet_slot_cmd(", src)
+        self.assertNotIn("vm.run(", src)
+        c = self.cmd()
+        for needle in ("cleanup()", "gone namespace $NS", "KS-CLEANED", "KS-HOME-UNCHANGED", "KS-DONE"):
+            self.assertIn(needle, c)
+        self.assertTrue(shutil.which("bash"))
+
+
 def textwrap_dedent(s):
     import textwrap
     return textwrap.dedent(s)

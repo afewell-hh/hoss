@@ -1526,10 +1526,61 @@ def kubelet_slot_cmd(hexid, cri_id, base=HOME_BASE, k3s=K3S_BIN):
     return c
 
 
+# --- bounded placement transport: the generated command is far longer than one tty line (the serial console cut a 4095-byte echo
+# mid-JSON). It is moved into a guest SHELL VARIABLE (memory only, no disk) as base64 in short framed lines that only ASSIGN (nothing is
+# executed), its length and sha256 are verified, and only then is it eval'd exactly once. ONE overall deadline; no retry.
+PL_CHUNK = 700          # base64 characters per assignment line; physical line (with `; echo __ENDxxxxxxxx__$?` framing) stays < PL_MAX_LINE
+PL_MAX_LINE = 1024      # far below the 4095-byte tty line limit
+PL_RESERVE = 10         # seconds of the single deadline reserved for the final best-effort `unset`
+
+
+def placement_lines(cmd, var):
+    """(assignment lines, exec line, verify line, length, sha). Pure; the guest reconstructs the exact bytes of `cmd`."""
+    import base64
+    raw = cmd.encode()
+    b64 = base64.b64encode(raw).decode()
+    sha = hashlib.sha256(raw).hexdigest()
+    parts = [b64[i:i + PL_CHUNK] for i in range(0, len(b64), PL_CHUNK)]
+    assigns = [f"{var}={parts[0]}"] + [f"{var}=${var}{p}" for p in parts[1:]]
+    chk = f'[ "${{#{var}}}" = {len(b64)} ] && [ "$(printf %s "${var}" | base64 -d | sha256sum | cut -d" " -f1)" = {sha} ]'
+    run = f'{{ {chk} && eval "$(printf %s "${var}" | base64 -d)"; }}; r=$?; unset {var}; (exit $r)'
+    return assigns, run, chk, len(b64), sha
+
+
+def run_placed(vm, cmd, timeout):
+    """Run `cmd` in the guest via the chunked transport under ONE overall deadline. Raises on any chunk failure/mismatch BEFORE executing."""
+    end = time.monotonic() + timeout
+    var = "HOSSPL" + secrets.token_hex(4)
+    assigns, run, chk, _n, _sha = placement_lines(cmd, var)
+    if max(len(l) for l in assigns + [chk, run]) + 32 >= PL_MAX_LINE:
+        raise O.InstrumentationError("placement line exceeds the physical line bound")
+
+    def left(reserve=0):
+        r = end - time.monotonic() - reserve
+        if r <= 0:
+            raise TimeoutError("placement deadline exhausted")
+        return r
+    try:
+        for l in assigns:
+            rc, _ = vm.run(l, left(PL_RESERVE))
+            if rc != 0:
+                raise O.InstrumentationError("placement staging failed (exit %d)" % rc)
+        rc, _ = vm.run(chk, left(PL_RESERVE))
+        if rc != 0:
+            raise O.InstrumentationError("placement integrity check failed; nothing executed")
+    except BaseException:
+        try:
+            vm.run(f"unset {var}", max(2.0, min(PL_RESERVE, end - time.monotonic())))
+        except BaseException:
+            pass
+        raise
+    return vm.run(run, left())
+
+
 def check_kubelet_slot_mount(lab, vm, tag, expect, cri_id, hexid=None):
     """Boot3 only. One attempt: fail closed on mismatch, ambiguity, timeout or cleanup failure (the guest removes only objects carrying its
     own ownership label and verifies absence; the remaining home/activation rechecks are the existing checks run right after)."""
-    rc, out = vm.run(kubelet_slot_cmd(hexid or secrets.token_hex(6), cri_id), KS_RUN + 60)
+    rc, out = run_placed(vm, kubelet_slot_cmd(hexid or secrets.token_hex(6), cri_id), KS_RUN + 60)
     d = parse_persist(rc, out, KS_TAGS, ("KS-MARK",))
     lab.ev.setdefault("kubelet_slot_mount", {})[tag] = {"id": A2_ID, "image_tag": JB_TAG, "cri_id": cri_id, "listener": False, "production_pod": False,
                                                         "scope": "one-shot read-only diagnostic pod, fresh owned objects removed and verified absent"}
