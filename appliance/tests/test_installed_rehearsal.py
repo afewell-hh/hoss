@@ -5548,15 +5548,60 @@ class PlacementTransport(unittest.TestCase):
     def test_corrupted_staging_fails_integrity_before_execution(self):
         vm, t = self.mk()
         orig = vm.run
+        hit = []
         def tamper(cmd, timeout=60):
-            if cmd.startswith("HOSSPL") and "=$HOSSPL" in cmd and not hasattr(tamper, "done"):
-                tamper.done = True
-                cmd = re.sub(r"(=\$HOSSPL\w+)(.)", r"\1X", cmd, count=1)
+            if cmd.startswith("HOSSPL") and "=${HOSSPL" in cmd and not hit:
+                m = re.match(r"(HOSSPL\w+=\$\{HOSSPL\w+\})(.)", cmd)     # mutate the actual payload char AFTER the delimiter
+                self.assertIsNotNone(m)
+                hit.append(1)
+                cmd = m.group(1) + ("A" if m.group(2) != "A" else "B") + cmd[m.end():]
             return orig(cmd, timeout)
         vm.run = tamper
         with self.assertRaises(RUN.O.InstrumentationError):
             RUN.run_placed(vm, self.cmd(), 60)
+        self.assertTrue(hit, "tamper injection must actually have happened")
         self.assertEqual(self.count(t), 0)
+        vm2, t2 = self.mk()                              # intact control (same transport, no injection) succeeds
+        self.assertEqual(RUN.run_placed(vm2, self.cmd(), 60)[0], 0)
+        self.assertEqual(self.count(t2), 1)
+
+    def test_expansion_is_delimited_and_chunk_starting_with_name_chars_appends(self):
+        assigns, _r, _c, _n, _s = RUN.placement_lines(self.cmd(), "HOSSPLabc")
+        self.assertTrue(all(l.startswith("HOSSPLabc=${HOSSPLabc}") for l in assigns[1:]))
+        vm, t = self.mk()
+        vm.run("HOSSPLabc=xyz", 5)
+        rc, out = vm.run('HOSSPLabc=${HOSSPLabc}b3Qt; [ "${HOSSPLabc}" = xyzb3Qt ]', 5)
+        self.assertEqual(rc, 0)
+
+    def test_deadline_is_absolute_with_controlled_clock_including_cleanup(self):
+        class Clock:
+            t = 100.0
+            def __call__(s): return s.t
+        clk = Clock()
+        vm, t = self.mk()
+        orig = vm.run
+        def slow(cmd, timeout=60):
+            r = orig(cmd, timeout)
+            clk.t += 7.0                                   # every call "takes" 7s
+            return r
+        vm.run = slow
+        RUN.run_placed(vm, self.cmd(), 600, clock=clk)
+        self.assertTrue(vm.timeouts[-1] <= vm.timeouts[0])
+        self.assertTrue(all(x <= 600 for x in vm.timeouts))
+        # failure after expiry: no call may be granted time beyond the deadline, and no cleanup call is made at all
+        clk2 = Clock(); clk2.t = 0.0
+        vm2, t2 = self.mk()
+        o2 = vm2.run
+        def burn(cmd, timeout=60):
+            clk2.t += 100.0
+            return o2(cmd, timeout)
+        vm2.run = burn
+        with self.assertRaises(TimeoutError):
+            RUN.run_placed(vm2, self.cmd(), 50, clock=clk2)
+        self.assertEqual(self.count(t2), 0)
+        self.assertEqual(len(vm2.timeouts), 1)            # only the first staging call was ever issued
+        self.assertFalse(any("unset" in l for l in vm2.lines), "cleanup must not run after the deadline expired")
+        self.assertTrue(all(x <= 50 for x in vm2.timeouts))
 
     def test_one_overall_deadline_no_expansion(self):
         vm, t = self.mk()

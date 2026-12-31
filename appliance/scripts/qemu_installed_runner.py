@@ -1541,24 +1541,33 @@ def placement_lines(cmd, var):
     b64 = base64.b64encode(raw).decode()
     sha = hashlib.sha256(raw).hexdigest()
     parts = [b64[i:i + PL_CHUNK] for i in range(0, len(b64), PL_CHUNK)]
-    assigns = [f"{var}={parts[0]}"] + [f"{var}=${var}{p}" for p in parts[1:]]
+    # The expansion MUST be delimited: the shell parses `$HOSSPLabcb3Qt` as the (unset) variable `HOSSPLabcb3Qt`, silently dropping
+    # the accumulated prefix whenever the next chunk starts with [A-Za-z0-9_]. `${var}` appends correctly.
+    assigns = [f"{var}={parts[0]}"] + [f"{var}=${{{var}}}{p}" for p in parts[1:]]
     chk = f'[ "${{#{var}}}" = {len(b64)} ] && [ "$(printf %s "${var}" | base64 -d | sha256sum | cut -d" " -f1)" = {sha} ]'
     run = f'{{ {chk} && eval "$(printf %s "${var}" | base64 -d)"; }}; r=$?; unset {var}; (exit $r)'
     return assigns, run, chk, len(b64), sha
 
 
-def run_placed(vm, cmd, timeout):
-    """Run `cmd` in the guest via the chunked transport under ONE overall deadline. Raises on any chunk failure/mismatch BEFORE executing."""
-    end = time.monotonic() + timeout
+def run_placed(vm, cmd, timeout, clock=time.monotonic):
+    """Run `cmd` in the guest via the chunked transport under ONE absolute deadline (never extended, including failure cleanup).
+    Raises on any chunk failure/mismatch BEFORE executing. `clock` is injectable so tests control elapsed time."""
+    end = clock() + timeout
     var = "HOSSPL" + secrets.token_hex(4)
     assigns, run, chk, _n, _sha = placement_lines(cmd, var)
     if max(len(l) for l in assigns + [chk, run]) + 32 >= PL_MAX_LINE:
         raise O.InstrumentationError("placement line exceeds the physical line bound")
 
+    cap = []   # the first per-call timeout; no later call may be granted more (timeouts never grow)
+
     def left(reserve=0):
-        r = end - time.monotonic() - reserve
+        r = end - clock() - reserve
         if r <= 0:
             raise TimeoutError("placement deadline exhausted")
+        if cap:
+            r = min(r, cap[0])
+        else:
+            cap.append(r)
         return r
     try:
         for l in assigns:
@@ -1569,10 +1578,14 @@ def run_placed(vm, cmd, timeout):
         if rc != 0:
             raise O.InstrumentationError("placement integrity check failed; nothing executed")
     except BaseException:
-        try:
-            vm.run(f"unset {var}", max(2.0, min(PL_RESERVE, end - time.monotonic())))
-        except BaseException:
-            pass
+        # best-effort unset strictly inside the same absolute deadline: no minimum grant; skipped when nothing is left
+        # (the variable lives only in guest shell memory)
+        rem = end - clock()
+        if rem > 0:
+            try:
+                vm.run(f"unset {var}", min(PL_RESERVE, rem))
+            except BaseException:
+                pass
         raise
     return vm.run(run, left())
 
