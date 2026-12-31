@@ -440,6 +440,8 @@ class Lab:
                 errs.append(f"save_log {vm.name}: {type(e).__name__}")
         self.ev["guests_started"] = [vm.name for vm in self.vms]
         self.ev["guests_surviving_cleanup"] = survivors
+        if group_survivors:
+            self.ev["scratch_retained"] = "owned process group not confirmed drained"
         if errs:
             self.ev["cleanup_errors"] = errs
         clean = not errs and not survivors
@@ -457,9 +459,7 @@ class Lab:
             clean = False
             self.ev.setdefault("failure", "evidence write failed")
             print("FAILED: evidence.json could not be written (" + type(e).__name__ + ")", file=sys.stderr)
-        if group_survivors:
-            self.ev["scratch_retained"] = "owned process group not confirmed drained"
-        else:
+        if not group_survivors:
             shutil.rmtree(self.tmp, ignore_errors=True)
         return clean
 

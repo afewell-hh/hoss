@@ -1094,8 +1094,10 @@ class RunnerGroupDrainInFinish(unittest.TestCase):
         self.assertTrue(os.path.isdir(lab.tmp))           # scratch retained
         self.assertIn("owned-process-group", lab.ev["guests_surviving_cleanup"])
         self.assertTrue(lab.ev["teardown_failed"])
-        ev = open(os.path.join(lab.out, "evidence.json")).read()
-        self.assertIn("owned-process-group", ev)
+        with open(os.path.join(lab.out, "evidence.json")) as saved:
+            ev = json.load(saved)
+        self.assertIn("owned-process-group", ev["guests_surviving_cleanup"])
+        self.assertEqual(ev["scratch_retained"], "owned process group not confirmed drained")
 
     def test_reaped_leader_with_confirmed_absence_is_clean_and_sticky(self):
         lab = self.lab()
