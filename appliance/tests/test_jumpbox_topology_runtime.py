@@ -1943,9 +1943,9 @@ class RotationWatcher:
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
-# Controller toolset + private home helper STAGING (P2 5097525366, part one). FIXTURE-ONLY and DISCONNECTED: nothing below is called by
-# TopologyRuntime (a Docker-free test pins that). Part two (not done here; its mechanism is an open design question, see the PR
-# note) would have to execute inside an isolated root; nothing in this part touches the k3s container, its image, startup, mounts or PATH.
+# Controller toolset and private home helper staging (P2 5097525366). TopologyRuntime._bootstrap prepares the tree before node
+# creation. The existing read-only fixture bind exposes the files. Executing the controller inside the node still requires a
+# separate isolated root. Staging leaves the k3s image, launch arguments and PATH unchanged.
 #
 # Design (no second privileged container, no mounted-image copy, no shared propagation, no credential export, no CLI override):
 #   * a disposable, label-owned image is built FROM the pinned BASE (build-time registry egress only, as the other fixture images);
@@ -3003,7 +3003,7 @@ class ControllerToolsetWiring(unittest.TestCase):
     def test_only_bootstrap_stages_and_setup_has_a_single_bootstrap_caller(self):
         import inspect
         for name, fn in inspect.getmembers(TopologyRuntime, inspect.isroutine):
-            if name != "_bootstrap":
+            if name in vars(TopologyRuntime) and name != "_bootstrap":
                 self.assertNotIn("stage_controller_toolset", inspect.getsource(fn), name)
         self.assertEqual(inspect.getsource(TopologyRuntime.setUpClass).count("cls._bootstrap()"), 1)
 
