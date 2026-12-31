@@ -5624,6 +5624,14 @@ class KubeletSlotMount(unittest.TestCase):
             "second_claim": lambda t: t.replace("    - name: cred\n", "    - name: y\n      persistentVolumeClaim:\n        claimName: hjb-home-20009\n    - name: cred\n"),
             "pod_uid_env": lambda t: t.replace('{name: HOSS_UID, value: "@UID@"}', '{name: HOSS_UID, value: "20009"}'),
             "garbage": lambda t: "not yaml at all\n",
+            # the home/etc relationship: ONLY the two list-item names under spec.volumes are exchanged, so the mount text and the claimName
+            # line survive but /home/op would be supplied by the in-memory emptyDir; the byte-for-byte same facts as canonical otherwise.
+            "swapped_home_etc_volume_names": lambda t: t.replace("    - name: etc\n", "    - name: @SW@\n").replace(
+                "    - name: home\n", "    - name: etc\n").replace("    - name: @SW@\n", "    - name: home\n"),
+            "duplicate_home_volume_names": lambda t: t.replace("    - name: etc\n", "    - name: home\n"),
+            "home_volume_emptydir_with_claim_elsewhere": lambda t: t.replace(
+                "    - name: home\n      persistentVolumeClaim:\n        claimName: hjb-home-@UID@\n",
+                "    - name: home\n      emptyDir: {}\n    - name: z\n      persistentVolumeClaim:\n        claimName: hjb-home-@UID@\n"),
         }
         for label, mutate in cases.items():
             with self.subTest(label):
@@ -5632,6 +5640,23 @@ class KubeletSlotMount(unittest.TestCase):
                 self.assertNotEqual(bad, self.tmpl, label)                          # each case really changes the template
                 self.set_template(bad)
                 self.render_refused(label)
+
+    def test_expectation_pins_the_home_volume_claim_and_awk_has_the_ownership_function(self):
+        self.assertIn(f"POD.hvol=hjb-home-{RUN.A2_UID};", RUN.render_expectation(self.HEX, base=self.base))
+        self.assertIn("function hv(", RUN.RN_AWK)
+        self.assertIn("pcn==pdh", RUN.RN_AWK)
+        for bad in ("'", "@"):
+            self.assertNotIn(bad, RUN.RN_AWK)
+
+    def test_swap_mutation_is_a_pure_exchange_of_the_two_volume_item_names(self):
+        t = self.tmpl
+        s = t.replace("    - name: etc\n", "    - name: @SW@\n").replace("    - name: home\n", "    - name: etc\n").replace(
+            "    - name: @SW@\n", "    - name: home\n")
+        self.assertNotEqual(s, t)
+        self.assertEqual(s.count("    - name: home\n"), 1)
+        self.assertEqual(s.count("    - name: etc\n"), 1)
+        self.assertIn("      emptyDir: {medium: Memory, sizeLimit: 4Mi}", s)
+        self.assertIn("claimName: hjb-home-@UID@", s)
 
     @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
     def test_real_render_missing_template_or_failed_render_refuses_before_creation(self):

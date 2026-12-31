@@ -1524,7 +1524,7 @@ _RN_PVC = (("name", _rn_one("  name: ")), ("ns", _rn_one("  namespace: ")), ("ui
            ("access", _rn_one("  accessModes: ")), ("class", _rn_one("  storageClassName: ")), ("vol", _rn_one("  volumeName: ")),
            ("req", _rn_one("      storage: ")))
 _RN_POD = (("name", _rn_one("  name: ")), ("ns", _rn_one("  namespace: ")), ("uid", _rn_one("    hoss.dev/uid: ")),
-           ("gen", _rn_one("    hoss.dev/generation: ")), ("claim", _rn_one("        claimName: ")),
+           ("gen", _rn_one("    hoss.dev/generation: ")), ("claim", _rn_one("        claimName: ")), ("hvol", "hv()"),
            ("env", _rn_one("        - {name: HOSS_UID, value: ")),
            ("m_home", 'eq("        - {name: home, mountPath: /home/op}")'),
            ("m_tmp", 'cnt("        - {name: home, mountPath: /tmp, subPath: ")'),
@@ -1540,14 +1540,21 @@ def _rn_awk():
         'function cnt(p,  i,c){c=0;for(i=1;i<=n;i++)if(substr(L[i],1,length(p))==p)c++;return c} '
         'function one(p,  i,c,v){c=0;v="";for(i=1;i<=n;i++)if(substr(L[i],1,length(p))==p){c++;v=substr(L[i],length(p)+1)}return c==1?v:"?"} '
         'function has(s,  i,c){c=0;for(i=1;i<=n;i++)if(index(L[i],s))c++;return c} '
+        # hv(): the claimName owned by the ONE volume item named home under spec.volumes, in ITS OWN block (exactly item line,
+        # persistentVolumeClaim:, claimName:). Any other source (emptyDir etc.), duplicate/unparseable names or ambiguity => "?".
+        'function hv(  i,m,nm,bad,hc,v){split("",S);m=0;bad=0;hc=0;v="?";if(eq("  volumes:")!=1)return "?";'
+        'for(i=1;i<=n;i++){if(L[i]=="  volumes:"){m=1;continue} if(!m)continue; if(substr(L[i],1,4)!="    ")bad=1; '
+        'if(substr(L[i],1,6)=="    - "){if(substr(L[i],1,12)!="    - name: ")bad=1; else{nm=substr(L[i],13); if(nm==""||(nm in S))bad=1; S[nm]=1; '
+        'if(nm=="home"){hc++; if(L[i+1]=="      persistentVolumeClaim:" && substr(L[i+2],1,19)=="        claimName: " && (i+3>n || substr(L[i+3],1,6)=="    - "))v=substr(L[i+2],20); else bad=1}}}} '
+        'return (bad==0 && hc==1 && v!="")?v:"?"} '
         'function doc(  k,f){if(n==0)return; nd++; k=one("kind: "); K[k]++; '
         'if(k=="PersistentVolume"){' + facts("PV", _RN_PV) + 'PVf=f; pvn=one("  name: ")} '
         'else if(k=="PersistentVolumeClaim"){' + facts("PVC", _RN_PVC) + 'PCf=f; pcn=one("  name: "); pcns=one("  namespace: "); pcv=one("  volumeName: ")} '
-        'else if(k=="Pod"){' + facts("POD", _RN_POD) + 'PDf=f; pdc=one("        claimName: "); pdns=one("  namespace: ")}} '
+        'else if(k=="Pod"){' + facts("POD", _RN_POD) + 'PDf=f; pdc=one("        claimName: "); pdh=hv(); pdns=one("  namespace: ")}} '
         '/^---[ \\t]*$/ {doc(); n=0; split("",L); next} '
         '/^[ \\t]*#/ || /^[ \\t]*$/ {next} '
         '{sub(/[ \\t]+$/,""); L[++n]=$0} '
-        'END{doc(); a=(pvn!="?" && pvn!="" && pvn==pcv && pcn==pdc && pcns==pdns && pcn!="?")?1:0; '
+        'END{doc(); a=(pvn!="?" && pvn!="" && pvn==pcv && pcn==pdc && pcn==pdh && pcns==pdns && pcn!="?")?1:0; '
         'printf "docs=%d;kinds=%d/%d/%d/%d;%s%s%sagree=%d;", nd, K["PersistentVolume"], K["PersistentVolumeClaim"], K["Service"], K["Pod"], PVf, PCf, PDf, a}')
 
 
@@ -1577,7 +1584,7 @@ def render_expectation(hexid, base=HOME_BASE, name=A2_NAME, uid=A2_UID, gen=None
           f"PV.path={pv['local']['path']};", f"PV.aff={aff};", "PV.chk=1/0/0/1/1;"]
     f += [f"PVC.name={pvn};", f"PVC.ns={RN_PROD_NS};", f"PVC.uid={q};", f"PVC.access={flow(pvc['accessModes'])};", f"PVC.class={RN_PROD_CLASS};",
           f"PVC.vol={pvn};", f"PVC.req={pvc['resources']['requests']['storage']};"]
-    f += [f"POD.name=hjb-{name}-{uid};", f"POD.ns={RN_PROD_NS};", f"POD.uid={q};", f'POD.gen="{gen}";', f"POD.claim={pvn};",
+    f += [f"POD.name=hjb-{name}-{uid};", f"POD.ns={RN_PROD_NS};", f"POD.uid={q};", f'POD.gen="{gen}";', f"POD.claim={pvn};", f"POD.hvol={pvn};",
           'POD.env=%s};' % q, "POD.m_home=1;", "POD.m_tmp=1;", "POD.chk=1/0/2/1;"]
     f.append("agree=1;")
     return "".join(f)
