@@ -14,7 +14,11 @@ return to a STABLE idle baseline and a fresh session must succeed (exactly one m
 read from `docker stats --no-stream` of the OWNED front at baseline / load / refusal / recovery. They are SAMPLES, never true peaks; the
 highest sampled value must leave at least 32 spare under the front's 256 pids limit (<= 224), else the run fails closed.
 
-Not claimed: a peak, capacity, placement, UID/idle/renewal/watchdog policy, production bytes, installed behaviour, Flatcar/k3s. Everything is
+After recovery ONE read-only `docker exec` inside the same owned front (private cgroup namespace, same ID/start time/PID, never restarted, checked
+before and after) reads cgroup v2 pids.max/pids.peak/pids.events: limit exactly 256, peak (observer overhead NOT subtracted) >= largest sample and
+<= 224, zero limit hits, else fail closed. That is the high-water of THIS private workload only: no worst case, no production sizing.
+
+Not claimed: a worst-case peak, capacity, placement, UID/idle/renewal/watchdog policy, production bytes, installed behaviour, Flatcar/k3s. Everything is
 an ephemeral `--internal` fixture owned by this run (inherited preflight / unique-run-id cleanup arming): no host port, no external network,
 no extra privileges, no host mounts, no real credentials, no retries. Evidence: counts, booleans and fixed reason codes only; never keys,
 session data or raw ssh output.
@@ -197,6 +201,77 @@ def judge_tasks8(t):
     return res
 
 
+# ---- one-shot cgroup v2 high-water observation INSIDE the owned front (read-only; the only place these paths appear)
+CG_SCRIPT = ("set -e; echo M; cat /sys/fs/cgroup/pids.max; echo P; cat /sys/fs/cgroup/pids.peak; "
+             "echo E; cat /sys/fs/cgroup/pids.events")
+CG_STATE_FMT = "{{.Id}}%s{{index .Config.Labels \"hossjb-front\"}}%s{{.State.Running}}%s{{.HostConfig.CgroupnsMode}}%s" \
+               "{{.State.StartedAt}}%s{{.State.Pid}}%s{{.RestartCount}}" % ((GUARDED_SEP,) * 6)
+_STARTED_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,32}Z")
+
+
+def cgroup_observer_argv(cid):
+    """The ONE fixed read-only observer command: `docker exec` of a constant script in the immutable-ID front. No host path, no write."""
+    if type(cid) is not str or not re.fullmatch(r"[0-9a-f]{64}", cid):
+        raise EightPilotError("cgroup_observer_bad_owner")
+    return ["docker", "exec", cid, "sh", "-c", CG_SCRIPT]
+
+
+def judge_front_state(text, run_id, known_id=None):
+    """Owned (label), running, PRIVATE cgroup namespace, never restarted; returns the lifetime identity tuple to compare before/after."""
+    if type(text) is not str or text.strip().count(GUARDED_SEP) != 6:
+        raise EightPilotError("cgroup_state_malformed")
+    cid, label, running, ns, started, pid, restarts = text.strip().split(GUARDED_SEP)
+    if not re.fullmatch(r"[0-9a-f]{64}", cid) or not _STARTED_RE.fullmatch(started) \
+            or not re.fullmatch(r"[1-9][0-9]{0,9}", pid) or not re.fullmatch(r"[0-9]{1,6}", restarts):
+        raise EightPilotError("cgroup_state_malformed")
+    if label != run_id:
+        raise EightPilotError("front_not_owned_by_this_run")
+    if running != "true":
+        raise EightPilotError("front_not_running")
+    if ns != "private":
+        raise EightPilotError("cgroup_namespace_not_private")
+    if restarts != "0":
+        raise EightPilotError("front_restarted")
+    if known_id is not None and cid != known_id:
+        raise EightPilotError("front_container_changed")
+    return (cid, started, int(pid))
+
+
+def parse_cgroup_pids(out):
+    """Strict: exactly M/<max>/P/<peak>/E/'max <n>'. Plain decimal integers only; anything else (incl. `max` unlimited) fails closed."""
+    if not isinstance(out, (bytes, bytearray)) or len(out) > 256:
+        raise EightPilotError("cgroup_observation_malformed")
+    try:
+        lines = bytes(out).decode("ascii").split("\n")
+    except UnicodeDecodeError:
+        raise EightPilotError("cgroup_observation_malformed")
+    if len(lines) != 7 or lines[6] != "" or lines[0] != "M" or lines[2] != "P" or lines[4] != "E":
+        raise EightPilotError("cgroup_observation_malformed")
+    m, p, e = lines[1], lines[3], lines[5]
+    ev = re.fullmatch(r"max ([0-9]{1,9})", e)
+    if not re.fullmatch(r"[0-9]{1,9}", m) or not re.fullmatch(r"[0-9]{1,9}", p) or not ev:
+        raise EightPilotError("cgroup_observation_malformed")
+    return {"pids_max": int(m), "pids_peak": int(p), "limit_hits": int(ev.group(1))}
+
+
+def judge_cgroup(obs, largest_sample, st_start, st_before, st_after):
+    """Lifetime unchanged around the single observation; limit exactly 256; peak (observer overhead NOT subtracted) >= largest sample and
+    <= 224; zero limit hits. A high-water mark of THIS private workload only: not worst case, not a sizing claim."""
+    if not (st_start == st_before == st_after):
+        raise EightPilotError("front_lifetime_changed_around_observation")
+    if obs["pids_max"] != PIDS_LIMIT:
+        raise EightPilotError("cgroup_pids_max_not_256")
+    if obs["pids_peak"] < largest_sample:
+        raise EightPilotError("cgroup_peak_below_sampled")
+    if obs["pids_peak"] > TASK_CEILING:
+        raise EightPilotError("cgroup_peak_spare_below_32")
+    if obs["limit_hits"] != 0:
+        raise EightPilotError("cgroup_pids_limit_hit")
+    return {"ok": True, "pids_max": obs["pids_max"], "pids_peak": obs["pids_peak"], "limit_hits": 0, "largest_sample": largest_sample,
+            "spare_at_peak": PIDS_LIMIT - obs["pids_peak"], "observer_overhead_subtracted": False, "observations": 1,
+            "scope": "high-water of this private workload only; not worst case, no production sizing claim"}
+
+
 def judge_case8(c_load, c_ref, c_drained, c_fresh, third_rc, alive_after_refusal, fresh):
     """A client failure/timeout is NEVER evidence of refusal: only the pilot's counters are."""
     if c_load["admitted"] != LIFETIMES or c_load["last_start_count"] != LIFETIMES or c_load["refused"] != 0:
@@ -290,6 +365,7 @@ def run_case8(io, state):
     c0 = io.counts()
     if c0["admitted"] or c0["refused"] or c0["last_start_count"]:
         raise EightPilotError("prior_admissions_or_refusals_present")
+    st_start = io.front_state()
     t["baseline"] = T.sample_phase(io.pids, sleep=io.sleep)
     pids = {}
     for i in MASTERS:
@@ -333,6 +409,10 @@ def run_case8(io, state):
     res = judge_case8(c_load, c_ref, c_dr, c_fresh, third_rc, alive, fresh)
     res["masters"] = masters
     res["tasks"] = judge_tasks8(t)
+    st_before = io.front_state()                                           # ONE observation, after recovery; no retry
+    raw = io.cgroup_observe()
+    st_after = io.front_state()
+    res["cgroup"] = judge_cgroup(parse_cgroup_pids(raw), res["tasks"]["highest_sampled"], st_start, st_before, st_after)
     res["tasks"]["samples"] = {p: list(t[p]["samples"]) for p in PHASES}   # the four actual sanitized sample arrays
     res["drain"] = drain
     res["counts"] = {"load": c_load, "after_refusal": c_ref, "after_drain": c_dr, "after_fresh": c_fresh}
@@ -423,6 +503,27 @@ class EightPilotRuntime(T.TwoPilotRuntime):
 
     def counts(self):
         return admission_counts(self._logs())
+
+    def front_state(self):
+        cls = type(self)
+        cid = self._owner()                                   # owned, running, same immutable ID
+        try:
+            r = self._sh(["docker", "inspect", "--format", CG_STATE_FMT, cid])
+        except subprocess.TimeoutExpired:
+            raise EightPilotError("cgroup_state_unavailable")
+        if r.returncode != 0:
+            raise EightPilotError("cgroup_state_unavailable")
+        return judge_front_state(r.stdout.decode("utf-8", "replace"), cls.run_id, cid)
+
+    def cgroup_observe(self):
+        """The single read-only observation: one fixed docker exec inside the owned front. Raw output goes only to the strict parser."""
+        try:
+            r = self._sh(cgroup_observer_argv(self._owner()), timeout=30)
+        except subprocess.TimeoutExpired:
+            raise EightPilotError("cgroup_observation_unavailable")
+        if r.returncode != 0 or r.stderr:
+            raise EightPilotError("cgroup_observation_unavailable")
+        return r.stdout
 
     # -- io interface of run_case8() (owner/logs/entry_inspect/pids/third_transport/fresh/alive are inherited, read-only or single-shot)
     def start_master(self, i):
@@ -551,6 +652,10 @@ def _tasks(base=(10, 10, 10), load=(120, 130, 125), ref=(125, 125, 125), rec=(10
     return {p: T.sample_phase(iter(v).__next__, sleep=lambda *_: None) for p, v in zip(PHASES, (base, load, ref, rec))}
 
 
+def cg_out(mx=256, peak=125, hits=0):
+    return ("M\n%s\nP\n%s\nE\nmax %s\n" % (mx, peak, hits)).encode()
+
+
 class FakeIO8:
     """Deterministic stand-in following the pilot's rules. Knobs inject misleading/partial results; everything is recorded."""
 
@@ -589,6 +694,26 @@ class FakeIO8:
 
     def counts(self):
         return {"admitted": self.admitted, "refused": self.refused, "last_start_count": self.admitted}
+
+    def front_state(self):
+        self.events = getattr(self, "events", [])
+        self.events.append("state")
+        n = sum(1 for e in self.events if e == "state")
+        if self.k.get("state_fail"):
+            raise EightPilotError("cgroup_state_unavailable")
+        if self.k.get("state_changes_at") == n:
+            return ("a" * 64, "2026-01-01T00:00:01.000000000Z", 99)
+        return ("a" * 64, "2026-01-01T00:00:00.000000000Z", 42)
+
+    def cgroup_observe(self):
+        self.events = getattr(self, "events", [])
+        self.events.append("observe")
+        self.observe_calls = getattr(self, "observe_calls", 0) + 1
+        if self.k.get("obs_fail"):
+            raise EightPilotError("cgroup_observation_unavailable")
+        if "obs_raw" in self.k:
+            return self.k["obs_raw"]
+        return cg_out(self.k.get("cg_max", 256), self.k.get("peak", self.k.get("load", 125)), self.k.get("hits", 0))
 
     def start_master(self, i):
         if self.k.get("fail_master") == i:
@@ -812,6 +937,15 @@ class EightPilotLogic(unittest.TestCase):
             "transient_dip": ({"dip_then_high": True}, "drain_not_verified"),
             "flap": ({"flap": True}, "drain_not_verified"),
             "evidence_unavailable": ({"pids_fail": True}, "task_evidence_unavailable"),
+            "cg_unavailable": ({"obs_fail": True}, "cgroup_observation_unavailable"),
+            "cg_state_unavailable": ({"state_fail": True}, "cgroup_state_unavailable"),
+            "cg_malformed": ({"obs_raw": b"M\nmax\nP\n5\nE\nmax 0\n"}, "cgroup_observation_malformed"),
+            "cg_limit_not_256": ({"cg_max": 128}, "cgroup_pids_max_not_256"),
+            "cg_peak_below_sample": ({"peak": 100}, "cgroup_peak_below_sampled"),
+            "cg_peak_above_ceiling": ({"peak": 225}, "cgroup_peak_spare_below_32"),
+            "cg_limit_hit": ({"hits": 1}, "cgroup_pids_limit_hit"),
+            "cg_front_changed_before": ({"state_changes_at": 2}, "front_lifetime_changed_around_observation"),
+            "cg_front_changed_after": ({"state_changes_at": 3}, "front_lifetime_changed_around_observation"),
             "slow_case": ({"step": 5.0}, "case_deadline_exceeded"),
         }
         for label, (kw, code) in cases.items():
@@ -974,7 +1108,79 @@ class EightPilotLogic(unittest.TestCase):
         self.assertIn('"unexpected_" + type(e).__name__', s)               # unknown exceptions are reduced to a type name, never their text
         self.assertEqual(set(res), {"ok", "outer_budget", "admissions_under_load", "ninth_transport_refused", "refusals_observed",
                                     "starts_unchanged_across_refusal", "originals_alive", "fresh_after_drain", "fresh_admitted_once",
-                                    "total_starts", "scope", "masters", "tasks", "drain", "counts"})
+                                    "total_starts", "scope", "masters", "tasks", "drain", "counts", "cgroup"})
+        cg = res["cgroup"]
+        self.assertEqual(set(cg), {"ok", "pids_max", "pids_peak", "limit_hits", "largest_sample", "spare_at_peak", "observer_overhead_subtracted",
+                                   "observations", "scope"})
+        self.assertEqual((cg["pids_max"], cg["pids_peak"], cg["limit_hits"], cg["observations"], cg["observer_overhead_subtracted"]),
+                         (256, 125, 0, 1, False))
+        for k in ("pids_max", "pids_peak", "limit_hits", "largest_sample", "spare_at_peak"):
+            self.assertIs(type(cg[k]), int)
+
+    # ---- cgroup high-water observation
+    def test_cgroup_observation_is_once_after_recovery_and_bracketed_by_state_checks(self):
+        io, state, res, err = self.run_fake()
+        self.assertIsNone(err)
+        self.assertEqual(io.observe_calls, 1)
+        self.assertEqual(io.events, ["state", "state", "observe", "state"])
+        s = self.src(run_case8)
+        order = [s.index(x) for x in ('t["recovery"]', "settled(io, lambda c: c[\"admitted\"] >= c_dr", "judge_case8(", "st_before = io.front_state()",
+                                      "io.cgroup_observe()", "st_after = io.front_state()", "judge_cgroup(")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(s.count("io.cgroup_observe()"), 1)
+        io, state, res, err = self.run_fake(residual=40)
+        self.assertEqual(getattr(io, "observe_calls", 0), 0)               # never observed after an unverified drain
+
+    def test_cgroup_parser_is_strict(self):
+        self.assertEqual(parse_cgroup_pids(cg_out(256, 7, 0)), {"pids_max": 256, "pids_peak": 7, "limit_hits": 0})
+        for bad in (b"", cg_out(256, 7, 0)[:-1], cg_out("max", 7, 0), cg_out(256, "-1", 0), cg_out(256, " 7", 0), cg_out(256, "0x7", 0),
+                    cg_out(256, 7, 0) + b"max.imposed 0\n", b"P\n7\nM\n256\nE\nmax 0\n", b"M\n256\nP\n7\nE\nmax\n", b"M\n256\nP\n7\nE\nmax 0 1\n",
+                    b"M\n256\nP\n7\nE\nmax.imposed 0\n", b"M\r\n256\r\nP\r\n7\r\nE\r\nmax 0\r\n", b"x" * 300, "M\n256\n", None):
+            with self.subTest(bad=bad):
+                self.refuses("cgroup_observation_malformed", parse_cgroup_pids, bad)
+
+    def test_front_state_requires_owned_running_private_unrestarted(self):
+        S = GUARDED_SEP
+        good = S.join([CID, RID, "true", "private", "2026-01-01T00:00:00.123456789Z", "42", "0"])
+        self.assertEqual(judge_front_state(good, RID, CID), (CID, "2026-01-01T00:00:00.123456789Z", 42))
+        mut = lambda i, v: S.join(v if j == i else x for j, x in enumerate(good.split(S)))
+        cases = {"front_not_owned_by_this_run": mut(1, "other"), "front_not_running": mut(2, "false"),
+                 "cgroup_namespace_not_private": mut(3, "host"), "front_restarted": mut(6, "1"), "cgroup_state_malformed": mut(5, "0"),
+                 "front_container_changed": None}
+        for code, text in cases.items():
+            with self.subTest(code):
+                if text is None:
+                    self.refuses(code, judge_front_state, good, RID, "b" * 64)
+                else:
+                    self.refuses(code, judge_front_state, text, RID, CID)
+        self.refuses("cgroup_state_malformed", judge_front_state, "junk", RID)
+        self.refuses("cgroup_state_malformed", judge_front_state, mut(0, "zz"), RID)
+        self.refuses("cgroup_state_malformed", judge_front_state, mut(2, "true") + S + "x", RID)
+
+    def test_cgroup_observer_is_one_fixed_read_only_exec_in_the_front_only(self):
+        self.assertEqual(cgroup_observer_argv(CID), ["docker", "exec", CID, "sh", "-c", CG_SCRIPT])
+        for bad in ("front-name", CID[:-1], CID.upper(), None):
+            self.refuses("cgroup_observer_bad_owner", cgroup_observer_argv, bad)
+        for p in ("/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/pids.peak", "/sys/fs/cgroup/pids.events"):
+            self.assertEqual(CG_SCRIPT.count(p), 1)
+        for w in (">", "echo 0", "tee", "rm ", "mv ", "--privileged", "nsenter", "/proc"):
+            self.assertNotIn(w, CG_SCRIPT.replace("echo M", "").replace("echo P", "").replace("echo E", ""))
+        # no other helper or fixture code touches the cgroup files or builds an exec
+        whole = open(os.path.abspath(__file__)).read().split("\nBASE_ARGV = ")[0]
+        self.assertEqual(whole.count("/sys/fs/cgroup"), 3)
+        self.assertEqual(whole.count('"docker", "exec", cid, "sh", "-c"'), 1)
+        self.assertEqual(self.src(EightPilotRuntime.cgroup_observe).count("cgroup_observer_argv("), 1)
+        self.assertNotIn("retry", self.src(EightPilotRuntime.cgroup_observe).lower())
+        self.assertNotIn("pids.max", self.src(EightPilotRuntime))
+        self.assertIn("cgroup_observe", self.src(run_case8))
+
+    def test_cgroup_judgement_counts_observer_overhead_conservatively(self):
+        st = (CID, "2026-01-01T00:00:00Z", 1)
+        ok = {"pids_max": 256, "pids_peak": 224, "limit_hits": 0}
+        self.assertEqual(judge_cgroup(ok, 224, st, st, st)["spare_at_peak"], 32)
+        self.assertNotIn("subtract", self.src(judge_cgroup).replace("observer_overhead_subtracted", ""))
+        self.refuses("cgroup_peak_below_sampled", judge_cgroup, dict(ok, pids_peak=96), 97, st, st, st)
+        self.refuses("cgroup_peak_spare_below_32", judge_cgroup, dict(ok, pids_peak=225), 97, st, st, st)
 
 
 def T_log(admitted, refused):
