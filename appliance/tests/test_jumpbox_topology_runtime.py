@@ -2921,12 +2921,23 @@ class ControllerToolsetWiring(unittest.TestCase):
                 judge_k3s_preflight(text)
             self.assertEqual(e.exception.category, cat)
 
-    # ---- disconnection: the runtime fixture does not call any of this yet
-    def test_runtime_fixture_is_not_connected_and_k3s_launch_is_unchanged(self):
+    # ---- connection: the runtime fixture performs ONLY the staging call; tool/helper/CLI execution stays disconnected
+    def test_runtime_fixture_only_stages_and_k3s_launch_is_unchanged(self):
+        import ast
         import inspect
+        import textwrap
         # identifier/AST check (a substring test would trip on KUBECTL_SHA256, which legitimately contains "CTL_")
         rt = inspect.getsource(TopologyRuntime)
-        self.assertEqual(ctl_references(rt), set())
+        self.assertEqual(ctl_references(rt), {"stage_controller_toolset"})
+        calls = [n for n in ast.walk(ast.parse(textwrap.dedent(rt))) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Name) and n.func.id == "stage_controller_toolset"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls[0].args), 4)
+        self.assertEqual(calls[0].keywords, [])        # no runner/installer/cli override: the real defaults only
+        boot_src = inspect.getsource(TopologyRuntime._bootstrap)
+        self.assertEqual(boot_src.count("stage_controller_toolset("), 1)
+        self.assertLess(boot_src.index("stage_controller_toolset("), boot_src.index("docker_run("))
+        self.assertLess(boot_src.index("stage_controller_toolset("), boot_src.index('"network", "create"'))
         # negative controls: the checker really flags staging identifiers and strings, and ignores the unrelated KUBECTL_SHA256
         self.assertEqual(ctl_references("def f():\n    return CTL_ROOT"), {"CTL_ROOT"})
         self.assertEqual(ctl_references("stage_controller_toolset(fx)"), {"stage_controller_toolset"})
@@ -2939,6 +2950,62 @@ class ControllerToolsetWiring(unittest.TestCase):
         self.assertEqual(boot.count("--privileged"), 1)                             # still exactly one privileged object: the owned k3s container
         self.assertIn('K3S_IMAGE, "server", "--disable=servicelb"', boot)           # pinned image + startup arguments unchanged
         self.assertNotIn("bind,src=/", boot)
+
+    # ---- real _bootstrap, Docker-free: module-level `sh` and the staging function are replaced by recorders
+    class _Stop(Exception):
+        pass
+
+    def _drive_bootstrap(self, stage_effect):
+        import types
+        from unittest import mock
+        order = []
+
+        class _R:
+            returncode, stdout, stderr = 0, b"", b""
+
+        def fake_sh(*a, **kw):
+            if a[:2] == ("docker", "pull"):
+                order.append(("pull", a[-1]))
+                return _R()
+            order.append(("sh", a[:3]))
+            raise self._Stop()                 # anything after the pulls that is not the staging call ends the drive
+
+        def fake_stage(*a, **kw):
+            order.append(("stage", a, kw))
+            return stage_effect()
+
+        fake_cls = types.SimpleNamespace(fx="/fx-private", run_id="run-1", ev={}, lbl="l=run-1")
+        g = TopologyRuntime._bootstrap.__func__.__globals__
+        with mock.patch.dict(g, {"sh": fake_sh, "stage_controller_toolset": fake_stage}):
+            try:
+                TopologyRuntime._bootstrap.__func__(fake_cls)
+            except (self._Stop, ToolsetError) as e:
+                return order, e
+        return order, None
+
+    def test_bootstrap_stages_once_after_both_pulls_with_owned_arguments(self):
+        order, exc = self._drive_bootstrap(lambda: {})
+        self.assertIsInstance(exc, self._Stop)
+        self.assertEqual([o[0] for o in order], ["pull", "pull", "stage", "sh"])
+        self.assertEqual([o[1] for o in order[:2]], [BASE, K3S_IMAGE])
+        self.assertEqual(order[2][1], ("/fx-private", "run-1", BASE, K3S_IMAGE))
+        self.assertEqual(order[2][2], {})
+        self.assertEqual(sum(1 for o in order if o[0] == "stage"), 1)
+
+    def test_staging_failure_stops_setup_before_any_node_or_network_object(self):
+        def boom():
+            raise ToolsetError("image_build_failed")
+        order, exc = self._drive_bootstrap(boom)
+        self.assertIsInstance(exc, ToolsetError)
+        self.assertEqual(exc.category, "image_build_failed")
+        self.assertEqual([o[0] for o in order], ["pull", "pull", "stage"])      # no k3s inspect, build, network create or docker run
+
+    def test_only_bootstrap_stages_and_setup_has_a_single_bootstrap_caller(self):
+        import inspect
+        for name, fn in inspect.getmembers(TopologyRuntime, inspect.isroutine):
+            if name != "_bootstrap":
+                self.assertNotIn("stage_controller_toolset", inspect.getsource(fn), name)
+        self.assertEqual(inspect.getsource(TopologyRuntime.setUpClass).count("cls._bootstrap()"), 1)
 
     def test_failure_categories_are_finite(self):
         import inspect
@@ -6105,6 +6172,11 @@ class TopologyRuntime(unittest.TestCase):
         fx = cls.fx
         for ref in (BASE, K3S_IMAGE):
             assert sh("docker", "pull", "-q", ref, timeout=300).returncode == 0, f"BLOCKER: cannot pull pinned image {ref.split('@')[0]}"
+        # controller toolset staging (exactly once, after both pinned pulls, BEFORE any node/network object exists). It touches no k3s
+        # container; its only docker objects are one run-labelled image tag and a never-started labelled container the stage removes
+        # itself. The result lives under the private <fx>/ctl and is reached by the node only through the existing read-only fx bind.
+        # A ToolsetError propagates uncaught: setup fails closed here and nothing is launched. The staged tool/helper/CLI is NOT executed.
+        stage_controller_toolset(fx, cls.run_id, BASE, K3S_IMAGE)
         cls.ev["k3s_image_id"] = sh("docker", "image", "inspect", "--format", "{{.Id}}", K3S_IMAGE, check=True).stdout.decode().strip()
         # --- images from the production Containerfiles (exact production tags, labelled for ownership)
         bctx, fctx = os.path.join(fx, "ctx", "backend"), os.path.join(fx, "ctx", "front")
