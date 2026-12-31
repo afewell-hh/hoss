@@ -13,11 +13,11 @@ on:
   workflow_dispatch:
     inputs:
       topology_runtime:
-        description: Verify cancellation (cancel), node preflight (node), tool staging (toolset) or full Kubernetes (true)
+        description: Select loop, cancel, node, toolset or full Kubernetes (true)
         required: false
         default: 'false'
         type: choice
-        options: ['false', 'true', toolset, cancel, node]
+        options: ['false', 'true', toolset, cancel, node, loop]
       backend_runtime:
         description: Run bounded real backend SSH and k3s component diagnostic
         required: false
@@ -74,6 +74,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  jumpbox-loop:
+    name: Verify private home image retention and release on Linux
+    if: github.event_name == 'workflow_dispatch' && inputs.topology_runtime == 'loop'
+    needs: appliance-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check source and system Python
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "Source $GITHUB_SHA"
+          if ! /usr/bin/python3 -c 'import yaml'; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y --no-install-recommends python3-yaml
+          fi
+      - name: Check one read-only autoclear attachment without mounting
+        timeout-minutes: 2
+        working-directory: appliance/tests
+        run: |
+          set -Eeuo pipefail
+          sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOSS_LOOP_PROBE=1 \
+            /usr/bin/timeout --kill-after=5s 45s /usr/bin/python3 -B probe_home_loop.py
+
   jumpbox-cancellation:
     name: Verify cancellation or node suitability in one disposable container
     needs: appliance-tests

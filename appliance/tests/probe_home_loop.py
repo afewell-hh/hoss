@@ -67,7 +67,8 @@ def run():
         # 1. complete baseline (before anything is created): a complete observation is required
         base = observer()
         if not isinstance(base, dict) or base.get("complete") is not True:
-            raise Fail("baseline_incomplete")
+            reason = observer.last_missing
+            raise Fail("baseline_" + reason if reason in T.MISSING_CODES else "baseline_incomplete")
         phase("baseline")
 
         # 2. stage the REAL parent image, then size it to exactly 1 MiB on the SAME owned inode
@@ -95,7 +96,7 @@ def run():
         n = fcntl.ioctl(ctl_fd, LOOP_CTL_GET_FREE)
         if type(n) is not int or n < 0 or n > T.MAX_LOOP_NUMBER:
             raise Fail("free_loop_invalid")
-        loop_fd = os.open(f"/dev/loop{n}", os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        loop_fd = os.open(f"/dev/loop{n}", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
         lst = os.fstat(loop_fd)
         if not stat.S_ISBLK(lst.st_mode) or (os.major(lst.st_rdev), os.minor(lst.st_rdev)) != (LOOP_MAJOR, n):
             raise Fail("loop_node_invalid")
@@ -143,6 +144,10 @@ def run():
             raise Fail("held_not_refused")
         if rep.get("private_dir_removed") is not False or rep.get("verified_absent") is not False or not os.path.isfile(path):
             raise Fail("held_file_not_retained")
+        kept = os.stat(path, follow_symlinks=False)
+        if (not stat.S_ISREG(kept.st_mode) or kept.st_nlink != 1 or kept.st_size != SIZE
+                or (os.major(kept.st_dev), os.minor(kept.st_dev), kept.st_ino) != ident):
+            raise Fail("retained_identity_changed")
         phase("refuse_held")
 
         # 7. final close (autoclear is the only release path), then ONE fresh positive observation inside cleanup_report and deletion
