@@ -2630,7 +2630,9 @@ NODE_ROOT_SCRIPT = (
     'chmod 0755 "$d" && chown 0:0 "$d" || exit 14\n'
     'cd "$s/tree" || exit 15\n'
     'dl=$(find . -type d) || exit 15\n'
-    'printf \'%s\\n\' "$dl" | while IFS= read -r e; do [ "$e" = . ] && continue; mkdir "$d/$e" && chmod 0755 "$d/$e" && chown 0:0 "$d/$e" || exit 1; done || exit 15\n'
+    'printf \'%s\\n\' "$dl" | while IFS= read -r e; do [ "$e" = . ] && continue; '
+    # The scratch build pre-creates optional search paths. Only materialize parents of manifest files.
+    'children=$(find "$e" -type f) || exit 1; [ -n "$children" ] || continue; mkdir "$d/$e" && chmod 0755 "$d/$e" && chown 0:0 "$d/$e" || exit 1; done || exit 15\n'
     'fl=$(find . -type f) || exit 15\n'
     'printf \'%s\\n\' "$fl" | while IFS= read -r f; do cp -- "$f" "$d/$f" && chown 0:0 "$d/$f" || exit 1; '
     'if [ -x "$f" ]; then chmod 0755 "$d/$f"; else chmod 0644 "$d/$f"; fi || exit 1; done || exit 15\n'
@@ -2714,7 +2716,7 @@ def node_root_judge(text, staged, dest=NODE_ROOT_DEST):
             if mode != "755":
                 raise NodeRootError("root_mode")
     if dirs != expected_dirs:
-        raise NodeRootError("root_malformed")
+        raise NodeRootError("root_directory_mismatch", (f"missing={len(expected_dirs - dirs)},extra={len(dirs - expected_dirs)}",))
     if seen != want:
         m, e = len(set(want) - set(seen)), len(set(seen) - set(want))
         c = len([k for k in set(want) & set(seen) if want[k] != seen[k]])
@@ -3299,6 +3301,8 @@ class NodeControllerRootTests(unittest.TestCase):
             f.write(b"cli")
         h = self.H
         staged = {"tree": {k: h(v[0]) for k, v in files.items()}, "helper": {"sha256_private": h(b"helper")}, "cli": {"sha256": h(b"cli")}}
+        os.makedirs(os.path.join(fx, "ctl", "tree", "usr", "sbin"))
+        os.makedirs(os.path.join(fx, "ctl", "tree", "opt", "unused"))
         parent = os.path.join(t, "opt")
         dest = parent + "/hoss-ctl"
 
@@ -3312,6 +3316,8 @@ class NodeControllerRootTests(unittest.TestCase):
         r = run()                                                     # fresh parent: created exclusively
         self.assertEqual(r.returncode, 0, r.stderr)
         node_root_judge(r.stdout, staged, dest)
+        self.assertFalse(os.path.lexists(os.path.join(dest, "usr")))
+        self.assertFalse(os.path.lexists(os.path.join(dest, "opt", "unused")))
         self.assertEqual(run().returncode, 13)                        # destination exists
         os.rename(dest, dest + ".old")
         os.symlink(os.path.join(t, "nowhere"), dest)                  # dangling link
