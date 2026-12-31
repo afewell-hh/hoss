@@ -1045,6 +1045,121 @@ class RunnerLiveLifecycle(unittest.TestCase):
         self.assertEqual((len(lab.procs), len(torn)), (1, 1))
 
 
+class RunnerGroupDrainInFinish(unittest.TestCase):
+    """Lab.finish must treat the live phase's process group as an OWNED GROUP: a reaped leader never proves absence. No real VMs/processes."""
+
+    class GP:
+        def __init__(self, returncode, tear, gone):
+            self.pid, self.returncode, self.stdout, self.stderr = 99999998, returncode, None, None
+            self._hoss_group = (tear, gone)
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            raise AssertionError("a group-owned leader must never be killed as an ordinary helper")
+
+        def wait(self, timeout=None):
+            raise AssertionError("a group-owned leader must never be waited as an ordinary helper")
+
+    class Helper:
+        returncode, stdout, stderr = None, None, None
+
+        def __init__(self):
+            self.killed = False
+
+        def poll(self):
+            return 0 if self.killed else None
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    def lab(self):
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out, True)
+        lab = RUN.O.Lab("unused.iso", out, kvm=False)
+        self.addCleanup(shutil.rmtree, lab.tmp, True)
+        return lab
+
+    def test_reaped_leader_unverified_group_fails_retains_scratch_never_signals(self):
+        lab, h = self.lab(), self.Helper()
+        calls = []
+        lab.procs += [h, self.GP(0, lambda p: calls.append("tear") or True, lambda g: False)]
+        self.assertIs(lab.finish(), False)
+        self.assertEqual(calls, [])                       # reaped leader: no signalling path at all
+        self.assertTrue(h.killed)                         # unrelated helpers are still cleaned
+        self.assertTrue(os.path.isdir(lab.tmp))           # scratch retained
+        self.assertIn("owned-process-group", lab.ev["guests_surviving_cleanup"])
+        self.assertTrue(lab.ev["teardown_failed"])
+        ev = open(os.path.join(lab.out, "evidence.json")).read()
+        self.assertIn("owned-process-group", ev)
+
+    def test_reaped_leader_with_confirmed_absence_is_clean_and_sticky(self):
+        lab = self.lab()
+        p = self.GP(0, lambda q: self.fail("must not signal"), lambda g: True)
+        lab.procs.append(p)
+        self.assertIs(lab.finish(), True)
+        self.assertTrue(p._hoss_drained)
+        self.assertFalse(os.path.exists(lab.tmp))
+
+    def test_live_leader_is_torn_down_by_owned_group_path(self):
+        lab, calls = self.lab(), []
+
+        def tear(q):
+            calls.append(q.pid)
+            q.returncode = 0
+            q._hoss_drained = True
+            return True
+        lab.procs.append(self.GP(None, tear, lambda g: self.fail("no absence poll before teardown")))
+        self.assertIs(lab.finish(), True)
+        self.assertEqual(calls, [99999998])
+
+    def test_interruption_before_return_still_drains_and_keeps_primary_failure(self):
+        lab = self.lab()
+        calls = []
+
+        def body():
+            lab.procs.append(self.GP(None, lambda q: calls.append("tear") or False, lambda g: False))
+            raise RUN.O.Interrupted("signal 15")
+        self.assertEqual(RUN.O.guarded(lab, body), 130)
+        self.assertEqual(calls, ["tear"])
+        self.assertTrue(lab.ev["failure"].startswith("Interrupted"))     # first failure stays primary
+        self.assertTrue(os.path.isdir(lab.tmp))
+        self.assertIn("owned-process-group", lab.ev["guests_surviving_cleanup"])
+
+    def test_success_with_unverified_group_fails_run(self):
+        lab = self.lab()
+        self.assertEqual(RUN.O.guarded(lab, lambda: lab.procs.append(self.GP(0, None, lambda g: False))), 1)
+        self.assertTrue(os.path.isdir(lab.tmp))
+
+    def test_teardown_exception_is_recorded_not_raised(self):
+        lab = self.lab()
+
+        def boom(q):
+            raise RuntimeError("x")
+        lab.procs.append(self.GP(None, boom, lambda g: False))
+        self.assertIs(lab.finish(), False)
+        self.assertTrue(any("drain owned group" in e for e in lab.ev["cleanup_errors"]))
+
+    def test_run_live_marks_the_process_as_group_owned(self):
+        lab = type("L", (), {"procs": []})()
+        saved = RUN.S.run_vm
+
+        def boom(argv, log, nonce, deadline, popen=None):
+            popen(argv)
+            raise RuntimeError("interrupted")
+        RUN.S.run_vm = boom
+        try:
+            with self.assertRaises(RuntimeError):
+                RUN.run_live(["q"], "/l", 10, lab, popen=lambda *a, **k: RunnerLiveLifecycle.FakeProc())
+        finally:
+            RUN.S.run_vm = saved
+        self.assertIsNotNone(getattr(lab.procs[0], "_hoss_group", None))
+
+
 class RunnerSeed(unittest.TestCase):
     def test_secrets_registered_and_hash_only_in_seed(self):
         lab = type("L", (), {"secrets_": [], "new_keypair": lambda s, n: ("/k", "ssh-ed25519 AAAA test-x")})()

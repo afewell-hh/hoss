@@ -318,6 +318,8 @@ def run_live(argv, log, deadline, lab, popen=subprocess.Popen):
 
     def reg(*a, **k):
         p = popen(*a, **k)
+        # sticky marker: Lab.finish drains this as an OWNED GROUP (never as an ordinary helper) even if this function never returns
+        p._hoss_group = (lambda q: S.teardown(q), lambda pgid: S.group_gone(pgid))
         holder.append(p)
         lab.procs.append(p)
         return p

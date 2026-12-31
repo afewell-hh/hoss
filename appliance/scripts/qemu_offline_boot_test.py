@@ -390,7 +390,33 @@ class Lab:
         """Unconditional teardown: kill+wait every guest, save sanitized logs, write evidence, THEN delete temp files.
         Never raises (an original failure must not be masked); cleanup problems are recorded in evidence."""
         errs = []
+        group_survivors = []
         for pr in self.procs:
+            if getattr(pr, "_hoss_group", None) is not None:
+                # Owned process group (own session): a reaped leader proves nothing about its members, so it is never treated as an
+                # ordinary helper. Leader still pinned -> ownership-safe teardown (signals the group). Leader already reaped -> never
+                # signal (the pgid may be stale); only an absence check can confirm. Unconfirmed => survivor, scratch retained.
+                tear, gone = pr._hoss_group
+                ok = getattr(pr, "_hoss_drained", False) is True and pr.returncode is not None
+                try:
+                    if not ok and pr.returncode is None:
+                        ok = bool(tear(pr))
+                    if not ok and pr.returncode is not None:
+                        ok = bool(gone(pr.pid))
+                        if ok:
+                            pr._hoss_drained = True
+                except Exception as e:
+                    errs.append(f"drain owned group: {type(e).__name__}")
+                    ok = False
+                if not ok:
+                    group_survivors.append("owned-process-group")
+                for f in (getattr(pr, "stdout", None), getattr(pr, "stderr", None)):
+                    try:
+                        if f:
+                            f.close()
+                    except Exception:
+                        pass
+                continue
             try:
                 if pr.poll() is None:
                     pr.kill()
@@ -405,7 +431,8 @@ class Lab:
                 vm.kill()
             except Exception as e:
                 errs.append(f"kill {vm.name}: {type(e).__name__}")
-        survivors = [vm.name for vm in self.vms if vm.alive()] + ["helper-process" for pr in self.procs if pr.poll() is None]
+        survivors = [vm.name for vm in self.vms if vm.alive()] + ["helper-process" for pr in self.procs
+                                                                if getattr(pr, "_hoss_group", None) is None and pr.poll() is None] + group_survivors
         for vm in self.vms:
             try:
                 self.save_log(vm)
@@ -430,7 +457,10 @@ class Lab:
             clean = False
             self.ev.setdefault("failure", "evidence write failed")
             print("FAILED: evidence.json could not be written (" + type(e).__name__ + ")", file=sys.stderr)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        if group_survivors:
+            self.ev["scratch_retained"] = "owned process group not confirmed drained"
+        else:
+            shutil.rmtree(self.tmp, ignore_errors=True)
         return clean
 
 
