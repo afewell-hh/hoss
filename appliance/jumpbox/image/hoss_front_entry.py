@@ -237,9 +237,35 @@ def _pilot2_shutdown(b, ls, lifetimes):
     b.shutdown(deadline=1)
 
 
-def _pilot_run_two(b):
-    """Pilot body for main_front(_pilot=...): same position and guarantees as _pilot_run, with two connection lifetimes. `b` stays the sole
-    relay authority; its own orphan reaping is handed to the set (a wildcard wait in two places could consume each other's status)."""
+class _PilotShape:
+    """Fixed, module-internal shape of one multi-connection pilot (lifetime count, backlog, exact log lines). Only the two constants
+    below exist; nothing is read from argv, environment or configuration."""
+    __slots__ = ("lifetimes", "backlog", "marker", "refused", "admitted", "failed")
+
+    def __init__(self, lifetimes, backlog, marker, refused, admitted, failed):
+        self.lifetimes, self.backlog, self.marker = lifetimes, backlog, marker
+        self.refused, self.admitted, self.failed = refused, admitted, failed
+
+
+# The ORIGINAL two-connection pilot: markers and behaviour exactly as before.
+_PILOT2_SHAPE = _PilotShape(PILOT2_LIFETIMES, PILOT2_BACKLOG, PILOT2_MARKER, PILOT2_REFUSED, PILOT2_ADMITTED, PILOT2_FAILED)
+
+# INTERNAL eight-connection test shape (disabled; explicit test entrypoint override only): eight one-slot lifetimes, one shared outer
+# budget of 8, the same single relay authority and set-level orphan owner. A ninth connection is refused before any start. No raised
+# process or operator limits, no sizing claim. Distinct markers/counts so logs can never be mistaken for the two pilot.
+PILOT8_LIFETIMES = 8
+PILOT8_BACKLOG = 8
+PILOT8_MARKER = "hoss-broker: guarded inet eight-connection pilot active (single listener 2200; lifetimes=8 outer=8 inner=1 each; no authentication sshd)"
+PILOT8_REFUSED = "hoss-broker: guarded inet eight-connection pilot admission refused capacity (%d) starts_unchanged"
+PILOT8_ADMITTED = "hoss-broker: guarded inet eight-connection pilot admission admitted starts=%d"
+PILOT8_FAILED = "hoss-broker: guarded inet eight-connection pilot failed: %s"
+_PILOT8_SHAPE = _PilotShape(PILOT8_LIFETIMES, PILOT8_BACKLOG, PILOT8_MARKER, PILOT8_REFUSED, PILOT8_ADMITTED, PILOT8_FAILED)
+
+
+def _pilot_run_multi(b, shape):
+    """The ONE shared pilot body (and the sole place a LifetimeSet is constructed) for main_front(_pilot=...): same position and guarantees
+    as _pilot_run, with shape.lifetimes connection lifetimes. `b` stays the sole relay authority; its own orphan reaping is handed to the
+    set (a wildcard wait in two places could consume each other's status)."""
     lsn, ls = None, None
     lifetimes, peers = [], []
     rc = 70
@@ -247,8 +273,8 @@ def _pilot_run_two(b):
         lsn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         lsn.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         lsn.bind(("0.0.0.0", PILOT_PORT))
-        lsn.listen(PILOT2_BACKLOG)
-        for _ in range(PILOT2_LIFETIMES):
+        lsn.listen(shape.backlog)
+        for _ in range(shape.lifetimes):
             mine, theirs = socket.socketpair()          # private, never bound: not a relay socket (the set unregisters it)
             peers.append(theirs)
             try:
@@ -261,19 +287,19 @@ def _pilot_run_two(b):
         starter = hoss_broker._candidate_inetd_starter()
         b.reap_orphans = False                          # ownership moves to the set; the set verifies it is a child reaper or consumes nothing
         ls = hoss_broker.LifetimeSet(lifetimes, starter, lsn, collect_orphans=True, relay=b)
-        sys.stderr.write(PILOT2_MARKER + "\n")
+        sys.stderr.write(shape.marker + "\n")
         sys.stderr.flush()
         seen_refused = seen_starts = 0
         while not b._stop and not ls._stop:
             ls.poll()
             if ls.starts > seen_starts:
                 seen_starts = ls.starts
-                _emit(PILOT2_ADMITTED, seen_starts)
+                _emit(shape.admitted, seen_starts)
             if ls.refused > seen_refused:
                 seen_refused = ls.refused
-                _emit(PILOT2_REFUSED, seen_refused)
+                _emit(shape.refused, seen_refused)
     except Exception as e:
-        sys.stderr.write(PILOT2_FAILED % type(e).__name__ + "\n")
+        sys.stderr.write(shape.failed % type(e).__name__ + "\n")
     finally:
         try:
             _pilot2_shutdown(b, ls, lifetimes)
@@ -286,10 +312,26 @@ def _pilot_run_two(b):
     return rc
 
 
+def _pilot_run_two(b):
+    """Original two-connection pilot body: the shared implementation with the two-connection shape (markers unchanged)."""
+    return _pilot_run_multi(b, _PILOT2_SHAPE)
+
+
+def _pilot_run_eight(b):
+    """Internal eight-connection test body: the shared implementation with the eight-connection shape. Disabled."""
+    return _pilot_run_multi(b, _PILOT8_SHAPE)
+
+
 def _guarded_inet_two_pilot():
     """INTERNAL. main_front staging/validation/relay lifecycle unchanged; only the post-setup step is _pilot_run_two. Called by nothing
     except an explicit entrypoint override."""
     return hoss_broker.main_front(sys.argv, _pilot=_pilot_run_two)
+
+
+def _guarded_inet_eight_pilot():
+    """INTERNAL. Same fixed PID-1/argument rules and lifecycle as the default entry; only the post-setup step is _pilot_run_eight.
+    Called by nothing except an explicit entrypoint override. No default change, no CLI/env/config switch."""
+    return hoss_broker.main_front(sys.argv, _pilot=_pilot_run_eight)
 
 
 if __name__ == "__main__":

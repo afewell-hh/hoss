@@ -4342,7 +4342,7 @@ class LifetimeSetRecovery(unittest.TestCase):
         # The only frontend reference must be a direct construction inside the disabled two-connection pilot.
         with open(os.path.join(JB, "image", "hoss_front_entry.py")) as fh:
             entry = ast.parse(fh.read())
-        pilots = [n for n in entry.body if isinstance(n, ast.FunctionDef) and n.name == "_pilot_run_two"]
+        pilots = [n for n in entry.body if isinstance(n, ast.FunctionDef) and n.name == "_pilot_run_multi"]
         self.assertEqual(len(pilots), 1)
         refs = [n for n in ast.walk(entry) if "LifetimeSet" in
                 (getattr(n, "id", None), getattr(n, "attr", None), getattr(n, "name", None), getattr(n, "value", None))]
@@ -5279,7 +5279,7 @@ class GuardedTwoConnectionPilot(GuardedPilotEntry):
         err = io.StringIO()
         with mock.patch.object(E, "PILOT_PORT", self.port), mock.patch.object(B, "_candidate_inetd_starter", self.starter_factory2()), \
                 mock.patch.object(B, "LifetimeSet", self.new_set_class(fail)), mock.patch.object(sys, "stderr", err):
-            rc = E._pilot_run_two(self.b)
+            rc = self.run_fn()(self.b)
         self.assertIsNone(self.err, repr(self.err))
         self.assertEqual(rc, 70)
         if expect_done:
@@ -5291,6 +5291,9 @@ class GuardedTwoConnectionPilot(GuardedPilotEntry):
     def until2(self, cond, limit=400):
         yield from self.until(cond, limit)
 
+    def run_fn(self):
+        return E._pilot_run_two
+
     # ---- source / wiring -----------------------------------------------------------------------------------------------------------
     def test_two_pilot_has_no_caller_no_switch_and_default_and_single_pilot_unchanged(self):
         import ast
@@ -5301,8 +5304,17 @@ class GuardedTwoConnectionPilot(GuardedPilotEntry):
         for n in ast.walk(tree):
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
                 called.add(n.func.id)
-        for name in ("_pilot_run_two", "_guarded_inet_two_pilot", "_guarded_inet_pilot", "_pilot_run"):
+        for name in ("_pilot_run_two", "_guarded_inet_two_pilot", "_guarded_inet_pilot", "_pilot_run",
+                     "_pilot_run_eight", "_guarded_inet_eight_pilot"):
             self.assertNotIn(name, called, name)
+        # the shared body is called only by the two exact disabled wrappers, each exactly once
+        callers = {}
+        for fn in [n for n in tree.body if isinstance(n, ast.FunctionDef)]:
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_pilot_run_multi":
+                    callers.setdefault(fn.name, []).append(n)
+        self.assertEqual(sorted(callers), ["_pilot_run_eight", "_pilot_run_two"])
+        self.assertTrue(all(len(v) == 1 for v in callers.values()))
         self.assertEqual(s.count("_pilot=_pilot_run_two"), 1)
         for rel in ("Containerfile.front", "hoss_broker.py", "hoss_front_stage.py", "sshd_config.front", "entrypoint.sh"):
             with open(os.path.join(JB, "image", rel)) as fh:
@@ -5313,18 +5325,18 @@ class GuardedTwoConnectionPilot(GuardedPilotEntry):
 
     def test_two_pilot_body_order_and_single_ownership_in_source(self):
         s = self.entry_src()
-        body = s[s.index("def _pilot_run_two("):s.index("def _guarded_inet_two_pilot(")]
+        body = s[s.index("def _pilot_run_multi("):s.index("def _pilot_run_two(")]
         order = [body.index(x) for x in ("lsn.bind(", "lsn.listen(", "socket.socketpair()", "_candidate_inetd_starter()",
-                                         "b.reap_orphans = False", "hoss_broker.LifetimeSet(", "PILOT2_MARKER", "ls.poll()",
+                                         "b.reap_orphans = False", "hoss_broker.LifetimeSet(", "shape.marker", "ls.poll()",
                                          "_pilot2_shutdown(b, ls, lifetimes)", "s.close()")]
         self.assertEqual(order, sorted(order))
         self.assertIn("collect_orphans=True", body)
         self.assertIn("relay=b", body)
         self.assertEqual(body.count("_pilot2_shutdown("), 1)             # one shutdown path, never two reapers
         self.assertEqual(body.count("SharedAdmission"), 0)               # the set owns the one shared outer budget
-        sd = s[s.index("def _pilot2_shutdown("):s.index("def _pilot_run_two(")]
+        sd = s[s.index("def _pilot2_shutdown("):s.index("class _PilotShape")]
         self.assertIn("ls.shutdown()\n        return", sd)               # with a set: the set alone shuts everything
-        self.assertNotIn("AF_UNIX", s[s.index("def _pilot_run_two("):])   # no public relay socket; peers are unbound socketpairs
+        self.assertNotIn("AF_UNIX", s[s.index("def _pilot_run_multi("):])   # no public relay socket; peers are unbound socketpairs
 
     def test_two_pilot_refused_outside_pid1_and_with_arguments_before_it_is_called(self):
         called = []
@@ -5478,6 +5490,171 @@ class GuardedTwoConnectionPilot(GuardedPilotEntry):
 for _n in dir(GuardedPilotEntry):
     if _n.startswith("test") and _n not in GuardedTwoConnectionPilot.__dict__:
         setattr(GuardedTwoConnectionPilot, _n, None)        # only this class's own tests; the single-pilot suite runs once, unchanged
+
+
+TWO_PILOT_LITERALS = (
+    "hoss-broker: guarded inet two-connection pilot active (single listener 2200; lifetimes=2 outer=2 inner=1 each; no authentication sshd)",
+    "hoss-broker: guarded inet two-connection pilot admission refused capacity (%d) starts_unchanged",
+    "hoss-broker: guarded inet two-connection pilot admission admitted starts=%d",
+    "hoss-broker: guarded inet two-connection pilot failed: %s",
+)
+
+
+class GuardedEightConnectionPilot(GuardedTwoConnectionPilot):
+    """hoss_front_entry._pilot_run_eight (internal, disabled, explicit test override only): the SAME shared body as the two pilot
+    (_pilot_run_multi, sole LifetimeSet construction) with eight one-slot lifetimes under one shared outer budget of 8, one relay
+    authority, one set-level orphan owner. Real loopback TCP, benign fixture children only; no raised limits, no sizing claim. UNRUN by the agent."""
+
+    N = 8
+
+    def run_fn(self):
+        return E._pilot_run_eight
+
+    # ---- source / wiring -----------------------------------------------------------------------------------------------------------
+    def test_eight_pilot_has_only_exact_disabled_callers_and_defaults_unchanged(self):
+        import ast
+        s = self.entry_src()
+        self.assertEqual(s[s.index('if __name__ == "__main__":'):].strip(), 'if __name__ == "__main__":\n    sys.exit(hoss_broker.main_front(sys.argv))')
+        tree = ast.parse(s)
+        called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        for name in ("_pilot_run_eight", "_guarded_inet_eight_pilot", "_pilot_run_two", "_guarded_inet_two_pilot"):
+            self.assertNotIn(name, called, name)
+        self.assertEqual(s.count("_pilot=_pilot_run_eight"), 1)
+        self.assertEqual(s.count("hoss_broker.LifetimeSet("), 1)               # sole shared constructor
+        self.assertEqual(s.count("_PILOT8_SHAPE"), 2)                          # definition + the one exact disabled caller
+        for rel in ("Containerfile.front", "hoss_broker.py", "hoss_front_stage.py", "sshd_config.front", "entrypoint.sh"):
+            with open(os.path.join(JB, "image", rel)) as fh:
+                t = fh.read()
+            for name in ("_pilot_run_eight", "_guarded_inet_eight_pilot", "PILOT8"):
+                self.assertNotIn(name, t, (rel, name))
+        for forbidden in ("os.environ", "getenv", "argparse", "getopt"):
+            self.assertNotIn(forbidden, s, forbidden)                          # no CLI/env/config switch
+        self.assertEqual((E.PILOT8_LIFETIMES, E.PILOT2_LIFETIMES, E.PILOT_OUTER, E.PILOT_INNER), (8, 2, 1, 1))
+        # no raised process/operator limits
+        self.assertEqual((B.OP_NPROC, B.OP_NOFILE, B.TRANSPORT_NPROC, B.MAX_PER_PEER), (80, 64, 40, 4))
+
+    def test_two_pilot_markers_exact_and_eight_markers_distinct(self):
+        two = (E.PILOT2_MARKER, E.PILOT2_REFUSED, E.PILOT2_ADMITTED, E.PILOT2_FAILED)
+        self.assertEqual(two, TWO_PILOT_LITERALS)
+        eight = (E.PILOT8_MARKER, E.PILOT8_REFUSED, E.PILOT8_ADMITTED, E.PILOT8_FAILED)
+        self.assertEqual(len(set(two + eight)), 8)
+        for m in eight:
+            self.assertIn("eight-connection", m)
+        self.assertIn("lifetimes=8 outer=8 inner=1", E.PILOT8_MARKER)
+
+    def test_default_entry_never_reaches_the_eight_or_two_pilot(self):
+        called = []
+        with mock.patch.object(E, "_pilot_run_eight", lambda b: called.append("eight")), \
+                mock.patch.object(E, "_pilot_run_two", lambda b: called.append("two")), \
+                mock.patch.object(E, "_pilot_run_multi", lambda b, s: called.append("multi")):
+            self.assertEqual(B.main_front(["x"]), 78)                          # default: refused outside PID 1, no pilot
+            self.assertEqual(B.main_front(["x", "y"]), 64)
+        self.assertEqual(called, [])
+
+    def test_eight_pilot_refused_outside_pid1_and_with_arguments_before_it_is_called(self):
+        called = []
+        self.assertEqual(B.main_front(["x", "y"], _pilot=lambda b: called.append(b)), 64)
+        self.assertEqual(B.main_front(["x"], _pilot=lambda b: called.append(b)), 78)
+        self.assertEqual(called, [])
+        r = subprocess.run([sys.executable, "-E", "-s", "-c", "import sys; sys.path.insert(0, %r); import hoss_front_entry; "
+                            "sys.exit(hoss_front_entry._guarded_inet_eight_pilot())" % os.path.join(JB, "image")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 78, r.stderr)
+        self.assertIn("PID 1", r.stderr)
+
+    # ---- behaviour through the pilot ------------------------------------------------------------------------------------------------
+    def test_eight_held_ninth_refused_before_start_then_drain_recovery_stop_and_cleanup(self):
+        def scenario():
+            for _ in range(8):
+                self.connect()
+            yield from self.until(lambda: len(self.spawned) == 8, 1500)
+            ls = self.ls
+            self.assertEqual(ls.outer.capacity, 8)
+            self.assertEqual(ls.snapshot()["used"], 8)
+            self.assertEqual([lt.table.capacity for lt in ls.lifetimes()], [1] * 8)
+            c9 = self.connect()
+            yield from self.until(lambda: self.refused(c9), 1500)
+            self.assertEqual(self.spawned, ["spawn"] * 8)                # the ninth connection never started anything
+            self.assertEqual((ls.starts, ls.refused), (8, 1))
+            self.assertEqual(ls.snapshot()["used"], 8)
+            for ch in (b"R", b"c"):                                       # drain exactly one held worker
+                os.write(self.writers[0], ch)
+            yield from self.until(lambda: ls.snapshot()["used"] == 7, 1500)
+            self.connect()                                                # recovery: the freed slot admits again
+            yield from self.until(lambda: len(self.spawned) == 9, 1500)
+            self.assertEqual((ls.starts, ls.refused), (9, 1))
+            for w in self.writers:
+                for ch in (b"R", b"c"):
+                    try:
+                        os.write(w, ch)
+                    except OSError:
+                        pass
+            yield from self.until(lambda: ls.snapshot()["used"] == 0, 2000)
+        out = self.drive2(scenario)
+        self.assertEqual(out.count(E.PILOT8_MARKER), 1)
+        self.assertIn(E.PILOT8_REFUSED % 1, out)
+        self.assertEqual(out.count(E.PILOT8_ADMITTED % 8), 1)
+        self.assertNotIn("two-connection", out)                           # never the two pilot's markers
+        self.assertNotIn("eight-connection pilot failed", out)
+        kw = self.ctor_kw
+        self.assertIs(kw["collect_orphans"], True)
+        self.assertIs(kw["relay"], self.b)
+        self.assertFalse(self.b.reap_orphans)
+        self.assertEqual(len(self.sets), 1)                               # exactly one LifetimeSet construction
+        self.assertEqual(len(self.ls.lifetimes()), 8)
+        self.assertIsNone(self.b._stream)
+        self.assertTrue(self.ls._shut)
+
+    def test_signal_stop_with_eight_live_workers_shuts_down_once_bounded_and_releases_everything(self):
+        t0 = time.monotonic()
+
+        def scenario():
+            for _ in range(8):
+                self.connect()
+            yield from self.until(lambda: len(self.spawned) == 8, 1500)
+            self.assertEqual(self.ls.snapshot()["used"], 8)
+            # Returning requests stop with all eight children still waiting for commands.
+
+        calls = []
+        real = E._pilot2_shutdown
+
+        def finish(b, ls, lifetimes):
+            calls.append((b, ls, lifetimes))
+            try:
+                self.assertTrue(b._stop)
+                self.assertEqual(ls.snapshot()["used"], 8)
+                for w in self.writers:
+                    os.write(w, b"Rc")
+            finally:
+                real(b, ls, lifetimes)
+
+        with mock.patch.object(E, "_pilot2_shutdown", finish):
+            self.drive2(scenario)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][1], self.ls)
+        self.assertLess(time.monotonic() - t0, 60)
+        self.assertEqual(self.ls.snapshot()["used"], 0)
+        self.assertTrue(self.ls._shut)
+
+    def test_eight_set_construction_failure_cleans_partial_setup_and_uses_eight_failure_marker(self):
+        calls = []
+        real = E._pilot2_shutdown
+        with mock.patch.object(E, "_pilot2_shutdown", lambda *a: (calls.append(a), real(*a))[1]):
+            out = self.drive2(None, fail=True, expect_done=False)
+        self.assertIn(E.PILOT8_FAILED % "ValueError", out)
+        self.assertNotIn(E.PILOT8_MARKER, out)
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(calls[0][1])
+        self.assertEqual(len(calls[0][2]), 8)
+        self.assertEqual(self.spawned, [])
+        for lb in calls[0][2]:
+            self.assertTrue(lb._shut)
+        self.assertTrue(self.b._shut)
+
+
+for _n in dir(GuardedTwoConnectionPilot):
+    if _n.startswith("test") and _n not in GuardedEightConnectionPilot.__dict__:
+        setattr(GuardedEightConnectionPilot, _n, None)      # only this class's own tests; two-pilot and single-pilot suites run once, unchanged
 
 
 if __name__ == "__main__":
