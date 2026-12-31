@@ -277,7 +277,7 @@ def await_pilot_ready(io, polls=T.READY_POLLS):
 
 
 def run_case8(io, state):
-    """The whole case over an io object (real fixture or deterministic fake). Every client action happens ONCE (no retry). Masters and channels
+    """The whole case over an io object (real fixture or deterministic fake). Every client action happens ONCE. Masters and channels
     are registered in `state` BEFORE/AS they are opened so the caller's cleanup can always reach them."""
     t = state.setdefault("tasks", {})
     state["masters"], state["chans"] = [], []
