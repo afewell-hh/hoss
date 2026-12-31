@@ -3464,7 +3464,8 @@ class NodeControllerRootTests(unittest.TestCase):
         for banned in ("cp ", "rm ", "rmdir", "mkdir", "mv ", "ln ", "mknod", "mkfifo", "mount ", "umount", "nsenter", "sudo", "su ", "curl", "wget",
                        "tee", "touch", "chmod", "chown", "sed -i", "dd ", "kubectl", "ssh", "docker", "-exec", " > /", ">>", "unshare"):
             self.assertNotIn(banned, s, banned)
-        self.assertEqual(s.count("chroot "), 2)                                # exactly the syntax parse and the helper probe
+        self.assertEqual(s.count("command -v chroot "), 1)
+        self.assertEqual(s.count('chroot "$d" '), 2)  # parse and probe, excluding the availability check
         self.assertEqual(s.count("/bin/bash -n"), 1)
         self.assertEqual(s.count("env -i PATH=$P"), 2)                         # fixed clean environment for both
         self.assertEqual(NODE_HELPER_PATH, CTL_HOME_PATH)
@@ -3477,7 +3478,8 @@ class NodeControllerRootTests(unittest.TestCase):
         self.assertNotIn('"$o"\n', s.replace('[ "$o" = "' + NODE_HELPER_DIAG + '" ]', ""))
         # the contract against the actual installer helper: the diagnostic is its FIRST state check, before any command dispatch,
         # and the probe argument is not a command, so nothing past that check (mount, mkdir, mkfs) can run
-        src = open(CTL_INSTALLER).read()
+        with open(CTL_INSTALLER) as installer:
+            src = installer.read()
         helper = src[src.index("#!/bin/bash\n# hoss-jumpbox-home.sh"):src.index("JBHOMEEOF\n", src.index("hoss-jumpbox-home.sh [mount-all"))]
         check = 'mountpoint -q /var/lib/hoss || fail "state is not mounted"'
         self.assertEqual(helper.count(check), 1)
@@ -7343,7 +7345,7 @@ class TopologyRuntime(unittest.TestCase):
         # then ONE bounded preflight inside that root: the unmodified helper may only reach its first state check and must refuse exactly
         # there (one attempt, same guard rules). Any mismatch fail-stops the node and propagates: no child slot is ever mounted.
         node_helper_preflight(k3s_run.stdout.decode().strip(), cls.run_id, fx, staged)
-        cls.ip =sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cls.k3s, check=True).stdout.decode().strip()
+        cls.ip = sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cls.k3s, check=True).stdout.decode().strip()
         assert cls.ip, "no k3s container IP"
         cls.until("k3s node Ready", lambda: b" Ready" in cls.kc("get", "nodes", "--no-headers").stdout, 300)
         cls.until("coredns available", lambda: cls.kc("get", "deployment", "coredns", "-n", "kube-system", "-o", "jsonpath={.status.readyReplicas}").stdout.strip() == b"1", 300)
