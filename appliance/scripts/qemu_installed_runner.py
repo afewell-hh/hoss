@@ -1372,8 +1372,45 @@ def verify_persisted_home(lab, vm, tag, expect, when):
              "of its own fully allocated backing, isolated, root-owned 0700, inode-bounded, the only slot, limits unchanged", True)
     lab.step(f"{tag} ({when}): same filesystem identity as before the reboot (not recreated)", d["P3-IDENT"] == expect["ident"])
     lab.step(f"{tag} ({when}): the boot2 marker is present with the same digest and nothing else is in the home", d["P3-MARK"] == expect["mark"])
+# --- read-only comparison of the synthetic slot/marker with the RUNNING hoss-k3s.service mount view (/proc/<MainPID>/root) ---
+# Boot2 (after the marker write) and boot3 (after readiness + persistence checks). Pure observation: no namespace entry, no write, no
+# service action. It shows that the service's own mount namespace sees the SAME single dedicated loop mount, slot and marker; it does NOT
+# prove that a kubelet backend pod is placed on this storage. Only fixed tags and ONE marker digest leave the guest.
+SV_TAGS = ("SV-ACTIVE", "SV-MOUNT-ONE", "SV-NO-SYMLINK", "SV-SAME-OBJECT", "SV-MARK", "SV-STABLE", "SV-DONE")
+_SV_SNAP = (
+    "snap() { o=$(systemctl show hoss-k3s.service -p ActiveState -p MainPID --no-pager) && "
+    "[ \"$(printf '%s\\n' \"$o\" | grep -c '^ActiveState=')\" = 1 ] && [ \"$(printf '%s\\n' \"$o\" | grep -c '^MainPID=')\" = 1 ] && "
+    "printf '%s\\n' \"$o\" | grep -qx ActiveState=active && p=$(printf '%s\\n' \"$o\" | sed -n 's/^MainPID=//p') && "
+    "[[ $p =~ ^[1-9][0-9]*$ ]] && [ \"$p\" -gt 1 ] && st=$(cat /proc/$p/stat) && st=${st##*) } && "
+    "s=$(printf '%s\\n' \"$st\" | awk '{print $20}') && [[ $s =~ ^[1-9][0-9]*$ ]] && "
+    "ns=$(readlink /proc/$p/ns/mnt) && [[ $ns =~ ^mnt:\\[[0-9]+\\]$ ]] && SNAP=\"$p $s $ns\"; }; ")
+_P_SVC = (
+    _P_VARS + _SV_SNAP +
+    "snap || exit 1; S1=$SNAP; V=/proc/$p/root; PID=$p; echo SV-ACTIVE; "
+    "hm=$(awk -v mp=$MP '$5 == mp {print $3}' @MINFO@) && vm=$(awk -v mp=$MP '$5 == mp {print $3}' /proc/$PID/mountinfo) && "
+    "[[ $vm =~ ^7:[0-9]+$ ]] && [ \"$vm\" = \"$hm\" ] && "
+    "vi=$(awk -v mp=$MP '$5 == mp {c++; for (i = 1; i <= NF; i++) if ($i == \"-\") t = $(i + 1)} END {print c + 0, t}' /proc/$PID/mountinfo) && "
+    "[ \"$vi\" = \"1 ext4\" ] || exit 1; echo SV-MOUNT-ONE; "
+    "for x in $MP $M; do [ ! -L \"$x\" ] && [ ! -L \"$V$x\" ] && [ \"$(readlink -f \"$V$x\")\" = \"$x\" ] || exit 1; done; "
+    "[ -d \"$V$MP\" ] && [ -f \"$V$M\" ] && [ -f $M ] && [ \"$(stat -c %h:%s \"$V$M\")\" = 1:36 ] || exit 1; echo SV-NO-SYMLINK; "
+    "hs=$(stat -c %d:%i $MP) && ss=$(stat -c %d:%i \"$V$MP\") && hk=$(stat -c %d:%i $M) && sk=$(stat -c %d:%i \"$V$M\") && "
+    "[ -n \"$hs\" ] && [ \"$hs\" = \"$ss\" ] && [ \"$hk\" = \"$sk\" ] && [ \"${hs%%:*}\" = \"${hk%%:*}\" ] || exit 1; echo SV-SAME-OBJECT; "
+    "md=$(sha256sum < \"$V$M\") && md=${md%% *} && [[ $md =~ ^[0-9a-f]{64}$ ]] || exit 1; echo SV-MARK $md; "
+    "snap || exit 1; [ \"$SNAP\" = \"$S1\" ] || exit 1; echo SV-STABLE; echo SV-DONE)")
 
 
+def service_view_cmd(base=HOME_BASE, stateroot="/var/lib/hoss", minfo="/proc/self/mountinfo", sysroot="/sys", want=A2_BYTES,
+                     inomin=A2_INODES, inomax=A2_INODES_MAX, owner="0"):
+    return _persist_cmd(_P_SVC, base, stateroot, minfo, sysroot, want, inomin, inomax, owner)
+
+
+def verify_service_view(lab, vm, tag, expect, when):
+    """Read-only; the evidence is fixed tags and one digest compared in memory with the already accepted marker digest (never recorded)."""
+    rc, out = vm.run(service_view_cmd(), P_RUN + 60)
+    d = parse_persist(rc, out, SV_TAGS, ("SV-MARK",))
+    lab.step(f"{tag} ({when}): the running hoss-k3s.service mount view (read-only, via its main process root, no namespace entry) shows the same "
+             "single dedicated loop mount, slot and marker object with an unchanged service process and mount namespace; this does not prove "
+             "kubelet backend pod placement", d["SV-MARK"] == expect["mark"])
 
 
 # ------------------------------------------------------------------------------------------------------------------ orchestration
@@ -1475,6 +1512,7 @@ def execute(lab, a):
             check_topology_seed(lab, vm, tag, "after A2")
             no_activation(lab, vm, f"{tag} after A2")
             persisted = persist_marker(lab, vm, tag)                       # boot2 only, once, after the A2 proof; digests stay in memory
+            verify_service_view(lab, vm, tag, persisted, "after the marker write")
         O.check_no_failed_units(lab, vm, tag)
         O.check_no_secret_leaks(lab, vm, tag, seed)
         vm.send("reboot")                                                  # clean reboot of the same disk (boot1 -> boot2, boot2 -> boot3)
@@ -1493,6 +1531,7 @@ def execute(lab, a):
     no_activation(lab, vm, tag)
     check_topology_seed(lab, vm, tag, "after the reboot, with the seed intact, and after")
     verify_persisted_home(lab, vm, tag, persisted, "after the other checks: still the same home, no recreation")
+    verify_service_view(lab, vm, tag, persisted, "after readiness and persistence checks")
     O.check_no_failed_units(lab, vm, tag)
     O.check_no_secret_leaks(lab, vm, tag, seed)
     vm.kill()

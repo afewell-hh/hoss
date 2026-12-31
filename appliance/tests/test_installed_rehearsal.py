@@ -4975,6 +4975,94 @@ class PersistedA2Home(unittest.TestCase):
         self.assertNotEqual(self.gen(RUN.persist_verify_cmd)[0], 0)
 
 
+class ServiceView(unittest.TestCase):
+    """Read-only comparison of the synthetic slot/marker with the running hoss-k3s.service view. Host logic with doubles; the generated
+    command is checked statically (no guest). Written UNRUN by the implementer (no interpreter available in the agent job)."""
+
+    D = "b" * 64
+    EXP = {"ident": "a" * 64, "mark": "b" * 64}
+
+    class Lab:
+        def __init__(s): s.steps = []
+        def step(s, name, ok, **k):
+            s.steps.append((name, ok))
+            if not ok:
+                raise AssertionError(name)
+
+    class VM:
+        def __init__(s, rc, out): s.rc, s.out, s.cmds = rc, out, []
+        def run(s, cmd, timeout=60): s.cmds.append((cmd, timeout)); return s.rc, s.out
+
+    def out(self, mark=None):
+        return "\n".join(f"{t} {mark or self.D}" if t == "SV-MARK" else t for t in RUN.SV_TAGS) + "\n"
+
+    def test_success_records_one_step_without_digest_or_process_data(self):
+        lab, vm = self.Lab(), self.VM(0, self.out())
+        RUN.verify_service_view(lab, vm, "boot2", self.EXP, "x")
+        self.assertEqual(len(lab.steps), 1); self.assertEqual(len(vm.cmds), 1)
+        blob = json.dumps(lab.steps)
+        self.assertNotIn(self.D, blob)
+        self.assertIn("not prove", blob)
+
+    def test_differing_marker_digest_fails(self):
+        with self.assertRaises(AssertionError):
+            RUN.verify_service_view(self.Lab(), self.VM(0, self.out(mark="c" * 64)), "boot3", self.EXP, "x")
+
+    def test_missing_changed_service_or_guest_refusal_fails_closed(self):
+        L = self.out().splitlines()
+        for rc, out in ((1, ""), (1, self.out()), (0, "\n".join(l for l in L if l != "SV-ACTIVE")),
+                        (0, "\n".join(l for l in L if l != "SV-STABLE")), (0, "\n".join(l for l in L if l != "SV-SAME-OBJECT")),
+                        (0, "\n".join(l for l in L if l != "SV-MOUNT-ONE"))):
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.verify_service_view(self.Lab(), self.VM(rc, out), "boot3", self.EXP, "x")
+
+    def test_malformed_duplicate_reordered_or_extra_evidence_fails(self):
+        L = self.out().splitlines()
+        bad = [self.out() + "extra\n", "\n".join(L + [L[4]]), "\n".join(L[:2] + [L[1]] + L[2:]), "\n".join([L[1], L[0]] + L[2:]),
+               self.out().replace("SV-MARK " + self.D, "SV-MARK short"), self.out().replace("SV-MARK " + self.D, "SV-MARK"),
+               self.out().replace("SV-MARK " + self.D, "SV-MARK " + "B" * 64), self.out().replace("SV-DONE", "SV-DONE 1234")]
+        for out in bad:
+            with self.assertRaises(RUN.O.InstrumentationError, msg=out[:50]):
+                RUN.verify_service_view(self.Lab(), self.VM(0, out), "boot3", self.EXP, "x")
+
+    def test_command_is_ordered_readonly_and_never_enters_or_acts(self):
+        c = RUN.service_view_cmd()
+        pos = []
+        for t in RUN.SV_TAGS:
+            m = [x.start() for x in re.finditer(r"echo " + re.escape(t) + r"(?![A-Za-z0-9-])", c)]
+            self.assertEqual(len(m), 1, t); pos.append(m[0])
+        self.assertEqual(pos, sorted(pos))
+        self.assertEqual(c.count("snap || exit 1"), 2)               # observed before and after; compared for equality
+        self.assertLess(c.index("S1=$SNAP"), c.index("SV-ACTIVE")); self.assertLess(c.index('[ "$SNAP" = "$S1" ]'), c.index("echo SV-STABLE"))
+        for needle in ("/proc/$p/root", "/proc/$PID/mountinfo", "/proc/$p/ns/mnt", "stat", "-gt 1"):
+            self.assertIn(needle, c)
+        for bad in ("nsenter", "setns", "chroot", "unshare", "systemctl start", "systemctl restart", "systemctl stop", "kill", "mount -", "umount",
+                    "mkdir", "rm ", "chmod", "chown", "kubectl", "ssh", "sleep", "retry", "while ", "until ", "topo_", "ensure", "purge", "prepare"):
+            self.assertNotIn(bad, c, bad)
+        self.assertEqual(c.count(">"), c.count(">&"))                # no redirection to any file
+        if shutil.which("bash"):
+            r = subprocess.run(["bash", "-n"], input=c, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        for kw in ({"base": "/a b"}, {"owner": "0;id"}, {"want": -1}, {"minfo": "/p`x`"}):
+            with self.assertRaises(ValueError):
+                RUN.service_view_cmd(**kw)
+
+    def test_wiring_exact_ordering(self):
+        src = inspect.getsource(RUN.execute)
+        self.assertEqual(src.count("verify_service_view("), 2)
+        pm = src.index("persist_marker("); s2 = src.index("verify_service_view(", pm)
+        fail = src.index("O.check_no_failed_units(lab, vm, tag)")
+        self.assertLess(pm, s2); self.assertLess(s2, fail)
+        b3 = src.index('boot_disk_only(lab, "rehearsal-boot3"'); tail = src[b3:]
+        node = tail.index("O.verify_node("); v2 = tail.index("verify_persisted_home(", tail.index("verify_persisted_home(") + 1)
+        s3 = tail.index("verify_service_view(")
+        self.assertLess(node, s3); self.assertLess(v2, s3)
+        self.assertLess(s3, tail.index("O.check_no_failed_units("))
+        self.assertLess(s3, tail.index("vm.kill()"))
+        self.assertEqual(src[:b3].count("verify_service_view("), 1)
+        self.assertEqual(tail.count("verify_service_view("), 1)
+
+
 def textwrap_dedent(s):
     import textwrap
     return textwrap.dedent(s)
