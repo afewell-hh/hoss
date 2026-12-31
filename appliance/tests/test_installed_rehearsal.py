@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from helpers import ROOT
 from test_installer_mounted_state import slice_fn
@@ -5269,8 +5270,9 @@ class KubeletSlotMount(unittest.TestCase):
 
     def test_host_success_uses_exact_generated_command_and_records_no_digest(self):
         lab, vm = self.Lab(), self.VM(0, self.out())
-        RUN.check_kubelet_slot_mount(lab, vm, "boot3", self.EXP, self.CRI, hexid=self.HEX)
-        self.assertEqual(vm.cmds, [(RUN.kubelet_slot_cmd(self.HEX, self.CRI), RUN.KS_RUN + 60)])
+        with mock.patch.object(RUN, "run_placed", wraps=RUN.run_placed) as spy:
+            RUN.check_kubelet_slot_mount(lab, vm, "boot3", self.EXP, self.CRI, hexid=self.HEX)
+        spy.assert_called_once_with(vm, RUN.kubelet_slot_cmd(self.HEX, self.CRI), RUN.KS_RUN + 60)
         self.assertEqual(len(lab.steps), 2)
         self.assertNotIn(self.D, json.dumps(lab.ev) + json.dumps(lab.steps))
 
