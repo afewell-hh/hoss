@@ -3531,6 +3531,29 @@ class NodeControllerRootTests(unittest.TestCase):
             self.assertEqual(r.returncode, 11)
             self.assertEqual(r.stdout, "")
 
+            # A structurally complete but inert tree must refuse even an empty or dangling dev entry.
+            from pathlib import Path
+            root = Path(t) / "r"
+            (root / "var").rmdir()
+            for rel in ("bin/bash", "usr/bin/env", "usr/bin/timeout", CTL_HELPER_REL, NODE_ROOT_CLI_REL, "lib/" + CTL_LOADER):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"#!/bin/bash\nexit 99\n")
+                path.chmod(0o755)
+            dev = root / "dev"
+            for link in (False, True):
+                if link:
+                    dev.symlink_to(root / "missing")
+                else:
+                    dev.mkdir()
+                before = dev.lstat().st_ino
+                r = subprocess.run(["sh", "-c", NODE_HELPER_SCRIPT, "sh", str(root)], capture_output=True, timeout=10)
+                self.assertEqual((r.returncode, r.stdout), (12, b""))
+                self.assertEqual(dev.lstat().st_ino, before)
+                self.assertFalse((dev / "null").exists())
+                if not link:
+                    dev.rmdir()
+
     def test_judge_rejects_every_deviation(self):
         node_root_judge(self.good(), self.staged)
         g = self.good()

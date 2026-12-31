@@ -272,8 +272,9 @@ jobs:
                   user = "0:0"
                   flags = []  # only the disposable container layer receives the copy
                   if mode == "helper":
-                      # Only the isolated helper check enters the verified root.
-                      flags = ["--cap-add=SYS_CHROOT"]
+                      # The manually dispatched diagnostic creates only /dev/null (1:3)
+                      # inside the private root. No host devices or writable binds.
+                      flags = ["--cap-add=SYS_CHROOT", "--cap-add=MKNOD"]
               guard = fx.ContainerCancelGuard(run, query_secs=5)
               cid = fx.sh("docker", "create", "--pull=never", "--label", f"{fx.LABEL_KEY}={run}",
                           "--network=none", "--cap-drop=ALL", *flags, "--security-opt=no-new-privileges",
@@ -1319,6 +1320,8 @@ jobs:
           doc, _, _ = config.check("appliance/examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml", sys.stderr)
           name = "flatcar-live-iso"
           base = next(a for a in doc["artifacts"] if a["name"] == name)
+          # Only the input cache is disposable here. The runner owns its sibling scratch
+          # directory and may retain it if process-group teardown is unverified.
           with tempfile.TemporaryDirectory(dir=root, prefix="hoss-state-") as tmp:
               pins = {"build": {"cache_dir": "cache", "offline": False}, "artifacts": [base]}
               iso = artifacts.resolve(pins, tmp)[name]
@@ -1328,7 +1331,7 @@ jobs:
               subprocess.run([sys.executable, "appliance/scripts/qemu_state_rehearsal.py",
                               "--iso", iso["path"], "--archive", str(archive),
                               "--sha256", manifest["artifact_sha256"], "--out", str(out / "state-evidence")],
-                             check=True, env=dict(os.environ, TMPDIR=tmp))
+                             check=True, env=dict(os.environ, TMPDIR=str(root)))
           PY
       - name: Install offline and verify three isolated disk boots without operator activation
         if: inputs.build_jumpbox_image == 'installed'
@@ -1374,6 +1377,8 @@ jobs:
           archive = out / "hoss-jumpbox-image.tar"
           assert artifacts.sha256_file(archive) == manifest["artifact_sha256"]
           doc, _, _ = config.check("appliance/examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml", sys.stderr)
+          # Only the input cache is disposable here. The runner owns its sibling scratch
+          # directory and may retain it if process-group teardown is unverified.
           with tempfile.TemporaryDirectory(dir=root, prefix="hoss-installed-") as tmp:
               cache = pathlib.Path(tmp) / "cache"
               doc["build"] = dict(doc["build"], cache_dir=str(cache), offline=False)
@@ -1385,7 +1390,7 @@ jobs:
                   subprocess.run([sys.executable, "appliance/scripts/qemu_installed_runner.py",
                                   "--cache", str(cache), "--archive", str(archive),
                                   "--sha256", manifest["artifact_sha256"], "--out", str(evidence),
-                                  "--max-seconds", "5400"], check=True, env=dict(os.environ, TMPDIR=tmp))
+                                  "--max-seconds", "5400"], check=True, env=dict(os.environ, TMPDIR=str(root)))
               finally:
                   check_kvm("after runner")
               result = json.loads((evidence / "evidence.json").read_text())
@@ -1495,7 +1500,8 @@ jobs:
         run: |
           set -Eeuo pipefail
           sudo -n /usr/bin/python3 -m unittest -v \
-            test_jumpbox_host test_jumpbox.LegacyHostActivationRefused test_jumpbox_topology_runtime.NodeControllerRootTests.test_real_script_refusals_and_full_run
+            test_jumpbox_host test_jumpbox.LegacyHostActivationRefused test_jumpbox_topology_runtime.NodeControllerRootTests.test_real_script_refusals_and_full_run \
+            test_jumpbox_topology_runtime.NodeControllerRootTests.test_helper_real_script_refuses_without_a_root_or_identity
       - name: Prove real byte and inode exhaustion without root
         env:
           PYTHONPATH: ${{ github.workspace }}/appliance
