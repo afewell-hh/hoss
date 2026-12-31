@@ -1110,15 +1110,30 @@ def check_manager_adapter_rehearsal(lab, vm, tag):
 
 
 CRI_ID_RX = re.compile(r"sha256:[0-9a-f]{64}")
+JB_REPO = JB_TAG.rsplit(":", 1)[0]                                  # localhost/hoss-jumpbox
+REPO_DIGEST_RX = re.compile(re.escape(JB_REPO) + r"@sha256:[0-9a-f]{64}")
+BACKEND_RD = "backend_repo_digest"                                  # key in the ids dict returned by jumpbox_archive_imported
+
+
+def backend_repo_digest(record):
+    """The ONE repository digest of the unique imported backend CRI record, or None. Registry-normalised (docker.io/ stripped); the record
+    must carry exactly one repoDigests entry, in the backend repository, with a full sha256: anything else is malformed/foreign/ambiguous."""
+    rd = record.get("repoDigests") if isinstance(record, dict) else None
+    if not isinstance(rd, list) or len(rd) != 1 or not isinstance(rd[0], str):
+        return None
+    n = O._norm_image(rd[0])
+    return n if REPO_DIGEST_RX.fullmatch(n) else None
 
 
 def jumpbox_archive_imported(lab, vm, tag, archive_sha):
     rc, out = vm.run(O.CRICTL_CMD, 120)
     O.check_images(rc, out)
     seen = {}   # normalized tag -> list of CRI image ids carrying it (one entry per occurrence)
+    recs = {}   # normalized tag -> list of the CRI records carrying it (the SAME occurrences)
     for i in json.loads(out)["images"]:
         for t in i.get("repoTags", []):
             seen.setdefault(O._norm_image(t), []).append(i.get("id"))
+            recs.setdefault(O._norm_image(t), []).append(i)
     ids = {}
     for name, want in (("jumpbox backend", JB_TAG), ("front", FRONT_TAG)):   # BOTH images of the one digest-bound archive
         occ = seen.get(want, [])
@@ -1131,6 +1146,11 @@ def jumpbox_archive_imported(lab, vm, tag, archive_sha):
     lab.step(f"{tag}: the two imported images have distinct CRI ids",
              ids[JB_TAG] is not None and ids[FRONT_TAG] is not None and ids[JB_TAG] != ids[FRONT_TAG],
              backend_cri_id=ids[JB_TAG], front_cri_id=ids[FRONT_TAG])
+    occ = recs.get(JB_TAG, [])
+    rd = backend_repo_digest(occ[0]) if len(occ) == 1 and ids[JB_TAG] is not None else None
+    ids[BACKEND_RD] = rd
+    lab.step(f"{tag}: the unique imported backend CRI record carries exactly one repository digest in the backend repository",
+             rd is not None, backend_repo_digest=rd)
     rc, out = vm.run("sha256sum /var/lib/hoss/k3s/agent/images/hoss-jumpbox-image.tar", 120)
     lab.step(f"{tag}: persisted archive digest is the trusted one", rc == 0 and out.split()[:1] == [archive_sha])
     return ids
@@ -1479,7 +1499,7 @@ def ks_expected_spec(hexid):
 
 _KS_TEMPLATE = r"""
 (set +e; export LC_ALL=C;
-HEX=@HEX@; NS=@NS@; PV=@PV@; PVC=@PVC@; POD=@POD@; SC=@SC@; CRI=@CRI@; K=@K3S@; MP=@BASE@/mnt/@ID@; M=$MP/@MARK@;
+HEX=@HEX@; NS=@NS@; PV=@PV@; PVC=@PVC@; POD=@POD@; SC=@SC@; CRI=@CRI@; RD=@RD@; K=@K3S@; MP=@BASE@/mnt/@ID@; M=$MP/@MARK@;
 kc() { timeout -k 5 @KCT@ $K kubectl "$@"; };
 own() { [ "$(kc get "$@" -o jsonpath='{.metadata.labels.hoss\.dev/a2ks}' --ignore-not-found)" = "$HEX" ]; };
 gone() { o=$(kc get "$@" -o name --ignore-not-found) && [ -z "$o" ]; };
@@ -1499,7 +1519,8 @@ main() {
  printf %s @POD_JSON@ | kc create -f - >/dev/null || return 1;
  end=$((SECONDS+120)); while [ $SECONDS -lt $end ]; do p=$(kc get pod $POD -n $NS -o jsonpath='{.status.phase}'); case $p in Succeeded|Failed) break;; esac; sleep 2; done;
  [ "$(kc get pod $POD -n $NS -o jsonpath='{.status.phase}|{.status.containerStatuses[0].state.terminated.exitCode}|{.status.containerStatuses[0].state.terminated.reason}')" = "Succeeded|0|Completed" ] || return 1; echo KS-POD-DONE;
- iid=$(kc get pod $POD -n $NS -o jsonpath='{.status.containerStatuses[0].imageID}') && [ -n "$iid" ] && case $iid in *"$CRI") ;; *) return 1;; esac; echo KS-IMAGE;
+ iid=$(kc get pod $POD -n $NS -o jsonpath='{.status.containerStatuses[0].imageID}') || return 1; [ -n "$iid" ] || return 1;
+ { [ "$iid" = "$CRI" ] || [ "$iid" = "$RD" ]; } || return 1; echo KS-IMAGE;
  [ "$(kc get pod $POD -n $NS -o jsonpath='@SPECPATH@')" = '@SPEC@' ] || return 1;
  for f in hostPID hostNetwork hostIPC; do v=$(kc get pod $POD -n $NS -o jsonpath="{.spec.$f}") || return 1; [ -z "$v" ] || [ "$v" = false ] || return 1; done; echo KS-SPEC;
  lg=$(kc logs $POD -n $NS --limit-bytes=512) && [ "$(printf '%s\n' "$lg" | wc -l)" = 2 ] && [ "$(printf '%s\n' "$lg" | sed -n 1p)" = KS-RO ] || return 1; echo KS-RO;
@@ -1509,10 +1530,13 @@ h2=$(homeh) && [ "$h2" = "$h1" ] || exit 1; echo KS-HOME-UNCHANGED; echo KS-DONE
 """
 
 
-def kubelet_slot_cmd(hexid, cri_id, base=HOME_BASE, k3s=K3S_BIN):
+def kubelet_slot_cmd(hexid, cri_id, base=HOME_BASE, k3s=K3S_BIN, repo_digest=None):
+    """The guest accepts the Pod imageID only if it EQUALS the config id or the repository digest, both taken from the one imported record."""
     n = ks_names(hexid)
     if not isinstance(cri_id, str) or not CRI_ID_RX.fullmatch(cri_id):
         raise ValueError("cri id must be a full sha256 image id")
+    if not isinstance(repo_digest, str) or not REPO_DIGEST_RX.fullmatch(repo_digest):
+        raise ValueError("repo digest must be the backend repository digest of the imported record")
     for v in (base, k3s):
         if not re.fullmatch(r"/[A-Za-z0-9._/-]+", v):
             raise ValueError("unsafe path")
@@ -1520,7 +1544,7 @@ def kubelet_slot_cmd(hexid, cri_id, base=HOME_BASE, k3s=K3S_BIN):
     c = " ".join(l.strip() for l in _KS_TEMPLATE.strip().splitlines())
     for k, v in (("@STORAGE@", shlex.quote(storage)), ("@POD_JSON@", shlex.quote(pod)), ("@SPECPATH@", KS_SPEC_PATH), ("@SPEC@", ks_expected_spec(hexid)),
                  ("@HEX@", hexid), ("@NS@", n["ns"]), ("@PV@", n["pv"]), ("@PVC@", n["pvc"]), ("@POD@", n["pod"]), ("@SC@", n["sc"]),
-                 ("@CRI@", cri_id), ("@K3S@", k3s), ("@BASE@", base), ("@ID@", A2_ID), ("@MARK@", P_MARK), ("@KCT@", str(KS_KCT)),
+                 ("@CRI@", cri_id), ("@RD@", repo_digest), ("@K3S@", k3s), ("@BASE@", base), ("@ID@", A2_ID), ("@MARK@", P_MARK), ("@KCT@", str(KS_KCT)),
                  ("@MIB@", str(A2_MIB))):
         c = c.replace(k, v)
     return c
@@ -1590,12 +1614,12 @@ def run_placed(vm, cmd, timeout, clock=time.monotonic):
     return vm.run(run, left())
 
 
-def check_kubelet_slot_mount(lab, vm, tag, expect, cri_id, hexid=None):
+def check_kubelet_slot_mount(lab, vm, tag, expect, cri_id, repo_digest=None, hexid=None):
     """Boot3 only. One attempt: fail closed on mismatch, ambiguity, timeout or cleanup failure (the guest removes only objects carrying its
     own ownership label and verifies absence; the remaining home/activation rechecks are the existing checks run right after)."""
-    rc, out = run_placed(vm, kubelet_slot_cmd(hexid or secrets.token_hex(6), cri_id), KS_RUN + 60)
+    rc, out = run_placed(vm, kubelet_slot_cmd(hexid or secrets.token_hex(6), cri_id, repo_digest=repo_digest), KS_RUN + 60)
     d = parse_persist(rc, out, KS_TAGS, ("KS-MARK",))
-    lab.ev.setdefault("kubelet_slot_mount", {})[tag] = {"id": A2_ID, "image_tag": JB_TAG, "cri_id": cri_id, "listener": False, "production_pod": False,
+    lab.ev.setdefault("kubelet_slot_mount", {})[tag] = {"id": A2_ID, "image_tag": JB_TAG, "cri_id": cri_id, "repo_digest": repo_digest, "listener": False, "production_pod": False,
                                                         "scope": "one-shot read-only diagnostic pod, fresh owned objects removed and verified absent"}
     lab.step(f"{tag}: kubelet mounted the persisted {A2_ID} slot read-only through a fresh local PV/PVC (installed backend semantics, bound, owned "
              "names) into a one-shot listener-less pod of the imported backend image (Never; image id matched; fixed spec: no token/Secret/Service/"
@@ -1723,7 +1747,7 @@ def execute(lab, a):
     check_topology_seed(lab, vm, tag, "after the reboot, with the seed intact, and after")
     verify_persisted_home(lab, vm, tag, persisted, "after the other checks: still the same home, no recreation")
     verify_service_view(lab, vm, tag, persisted, "after readiness and persistence checks")
-    check_kubelet_slot_mount(lab, vm, tag, persisted, b3_ids[JB_TAG])
+    check_kubelet_slot_mount(lab, vm, tag, persisted, b3_ids[JB_TAG], b3_ids[BACKEND_RD])
     verify_persisted_home(lab, vm, tag, persisted, "after the kubelet read-only mount probe: unchanged home, no recreation")
     no_activation(lab, vm, f"{tag} after the kubelet mount probe")
     O.check_no_failed_units(lab, vm, tag)

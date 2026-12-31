@@ -1716,15 +1716,42 @@ class RunnerImageInventory(unittest.TestCase):
 
     IDA, IDB = "sha256:" + "1" * 64, "sha256:" + "2" * 64
 
-    def inv(self, tags, rc=0, ids=None):
+    RDA = RUN.JB_REPO + "@sha256:" + "a" * 64
+
+    def inv(self, tags, rc=0, ids=None, rds=None):
         """Core images carry no id (unrelated handling unchanged). Target tags get ids from `ids` (default: distinct per tag);
-        an id of None omits the field."""
+        an id of None omits the field. `rds` overrides the `repoDigests` value of each target record (default: one valid digest)."""
         core = list(RUN.O.REQUIRED_IMAGES)
         ims = [{"repoTags": [t]} for t in core]
         for n, t in enumerate(tags):
             iid = ids[n] if ids is not None else (self.IDA if n % 2 == 0 else self.IDB)
-            ims.append({"id": iid, "repoTags": [t]} if iid is not None else {"repoTags": [t]})
+            rec = {"id": iid, "repoTags": [t]} if iid is not None else {"repoTags": [t]}
+            rd = rds[n] if rds is not None else [self.RDA if n % 2 == 0 else "localhost/hoss-front@sha256:" + "b" * 64]
+            if rd is not None:
+                rec["repoDigests"] = rd
+            ims.append(rec)
         return rc, json.dumps({"images": ims})
+
+    def test_backend_repo_digest_comes_only_from_the_unique_backend_record(self):
+        lab = self.Lab()
+        d = (0, self.SHA + "  x")
+        ids = RUN.jumpbox_archive_imported(lab, self.VM(self.inv(self.both()), d), "b3", self.SHA)
+        self.assertEqual((ids[RUN.JB_TAG], ids[RUN.BACKEND_RD]), (self.IDA, self.RDA))
+        ids = RUN.jumpbox_archive_imported(self.Lab(), self.VM(self.inv(["docker.io/" + RUN.JB_TAG, RUN.FRONT_TAG],
+                                                                         rds=[["docker.io/" + self.RDA], ["localhost/hoss-front@sha256:" + "b" * 64]]), d), "b3", self.SHA)
+        self.assertEqual(ids[RUN.BACKEND_RD], self.RDA)                      # registry-normalised
+
+    def test_malformed_foreign_or_ambiguous_repo_digest_refused(self):
+        h = "sha256:" + "a" * 64
+        fr = ["localhost/hoss-front@sha256:" + "b" * 64]
+        for label, rd in (("missing", None), ("empty list", []), ("two entries", [self.RDA, RUN.JB_REPO + "@sha256:" + "c" * 64]),
+                          ("duplicate entry", [self.RDA, self.RDA]), ("foreign repo", ["example.com/other@" + h]),
+                          ("front repo on backend", fr), ("tag not digest", [RUN.JB_TAG]), ("short", [RUN.JB_REPO + "@sha256:" + "a" * 63]),
+                          ("uppercase", [RUN.JB_REPO + "@sha256:" + "A" * 64]), ("trailing newline", [self.RDA + "\n"]),
+                          ("non-string", [5]), ("not a list", self.RDA), ("suffix repo", ["evil/" + self.RDA]),
+                          ("remote registry", ["example.com/" + self.RDA])):
+            with self.subTest(label), self.assertRaises(AssertionError):
+                self.run_it(self.inv(self.both(), rds=[rd, fr]))
 
     def run_it(self, inv, digest=None):
         d = (0, (digest or self.SHA) + "  /var/lib/hoss/k3s/agent/images/hoss-jumpbox-image.tar")
@@ -1738,7 +1765,7 @@ class RunnerImageInventory(unittest.TestCase):
     def test_both_images_and_digest_accepted(self):
         self.assertEqual(RUN.FRONT_TAG, "localhost/hoss-front:appliance")
         lab = self.run_it(self.inv(self.both()))
-        self.assertEqual(len(lab.steps), 4)
+        self.assertEqual(len(lab.steps), 5)
         self.assertTrue(all(ok for _, ok in lab.steps))
         ev = [k for _, k in lab.evidence]
         self.assertEqual((ev[0]["observed_tag"], ev[0]["observed_cri_id"]), (RUN.JB_TAG, self.IDA))
@@ -5142,7 +5169,18 @@ if verb in ("get", "delete"):
         if j in ("{.spec.hostPID}", "{.spec.hostNetwork}", "{.spec.hostIPC}"): print(b(obj["spec"].get(j[7:-1]))); sys.exit(0)
         if j == "{.status.phase}": print("Pending" if K("stuck") else "Succeeded"); sys.exit(0)
         if "exitCode" in j: print("Pending||" if K("stuck") else "Failed|1|Error" if K("pod_failed") else "Succeeded|0|Completed"); sys.exit(0)
-        if "imageID" in j: print("localhost/hoss-jumpbox@" + ("sha256:" + "9" * 64 if K("wrong_image") else os.environ["KS_CRI"])); sys.exit(0)
+        if "imageID" in j:
+            cfg, rd = os.environ["KS_CRI"], os.environ["KS_RD"]; hx = rd.split("sha256:")[1]
+            if K("fail_image"): sys.exit(1)
+            alt = {"image_cfg": cfg, "image_empty": "", "wrong_image": "localhost/hoss-jumpbox@sha256:" + "9" * 64,
+                   "image_cfg_in_repo_form": "localhost/hoss-jumpbox@" + cfg,               # config hex presented as a repo digest
+                   "image_rd_hex_as_cfg": "sha256:" + hx,                                    # repo-digest hex presented as a config id
+                   "image_tag": "localhost/hoss-jumpbox:appliance", "image_suffix": "evil/" + rd, "image_foreign_repo": "example.com/other@sha256:" + hx,
+                   "image_ws": rd + " ", "image_multi": rd + "\n" + rd, "image_prefix_junk": "x" + cfg, "image_hexonly": hx,
+                   "image_cfg_suffix": "foo" + cfg}
+            for k, v in alt.items():
+                if K(k): print(v); sys.exit(0)
+            print(rd); sys.exit(0)
         if j.startswith("{.spec.containers[0].image}"): print(spec(obj)); sys.exit(0)
     sys.exit(2)
 if verb == "logs":
@@ -5161,6 +5199,7 @@ class KubeletSlotMount(unittest.TestCase):
 
     HEX = "a" * 12
     CRI = "sha256:" + "1" * 64
+    RD = RUN.JB_REPO + "@sha256:" + "a" * 64          # a DIFFERENT hex than the config id, like the real record
     MARK = b"0123456789abcdef0123456789abcdef0123"
     SHORT = (("SECONDS+60", "SECONDS+3"), ("SECONDS+120", "SECONDS+3"))
 
@@ -5223,7 +5262,7 @@ class KubeletSlotMount(unittest.TestCase):
             self.assertNotEqual(drifted[0], {k: pv[k] for k in want_pv}, old)      # the comparison above would then refuse the probe objects
 
     def test_command_validation_order_and_bounds(self):
-        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI)
+        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI, repo_digest=self.RD)
         for bad in ("nsenter", "ssh ", "sshd", "chroot", "mount -", "umount", "mkdir", ".tmp", "create secret", "hostPath", "retry"):
             self.assertNotIn(bad, c, bad)
         pos = [c.index("echo " + t) for t in ("KS-PRECHECK", "KS-STORAGE", "KS-BOUND", "KS-POD-DONE", "KS-IMAGE", "KS-SPEC", "KS-CLEANED",
@@ -5241,16 +5280,23 @@ class KubeletSlotMount(unittest.TestCase):
             r = subprocess.run(["bash", "-n"], input=c, capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
         for kw in ({"hexid": "XYZ"}, {"hexid": "A" * 12}, {"hexid": self.HEX, "cri_id": "sha256:short"}, {"hexid": self.HEX, "cri_id": None},
-                   {"hexid": self.HEX, "base": "/a b"}, {"hexid": self.HEX, "k3s": "/k;id"}):
+                   {"hexid": self.HEX, "base": "/a b"}, {"hexid": self.HEX, "k3s": "/k;id"},
+                   {"repo_digest": None}, {"repo_digest": "sha256:" + "a" * 64}, {"repo_digest": RUN.JB_TAG},
+                   {"repo_digest": "example.com/x@sha256:" + "a" * 64}, {"repo_digest": self.RD + "\n"}, {"repo_digest": self.RD + ";id"},
+                   {"repo_digest": "evil/" + self.RD}, {"repo_digest": RUN.JB_REPO + "@sha256:" + "A" * 64}):
             with self.assertRaises(ValueError):
-                RUN.kubelet_slot_cmd(**{"hexid": self.HEX, "cri_id": self.CRI, **kw})
+                RUN.kubelet_slot_cmd(**{"hexid": self.HEX, "cri_id": self.CRI, "repo_digest": self.RD, **kw})
+        self.assertIn("RD=" + self.RD + ";", c)
+        self.assertIn('[ "$iid" = "$CRI" ] || [ "$iid" = "$RD" ]', c)
+        self.assertNotIn('case $iid in', c)                                                     # no suffix/glob matching of the image id
+        self.assertIn('iid=$(kc get pod $POD -n $NS -o jsonpath=\'{.status.containerStatuses[0].imageID}\') || return 1; [ -n "$iid" ] || return 1;', c)
 
     def test_wiring_boot3_only_after_service_view_with_recheck_and_no_activation(self):
         src = inspect.getsource(RUN.execute)
         self.assertEqual(src.count("check_kubelet_slot_mount("), 1)
         b3 = src.index('boot_disk_only(lab, "rehearsal-boot3"'); tail = src[b3:]
         self.assertEqual(src[:b3].count("check_kubelet_slot_mount("), 0)
-        k = tail.index("check_kubelet_slot_mount(lab, vm, tag, persisted, b3_ids[JB_TAG])")
+        k = tail.index("check_kubelet_slot_mount(lab, vm, tag, persisted, b3_ids[JB_TAG], b3_ids[BACKEND_RD])")
         self.assertIn("b3_ids = jumpbox_archive_imported(", tail)
         self.assertLess(tail.index("verify_service_view("), k)
         self.assertLess(k, tail.index("verify_persisted_home(", k)); self.assertLess(tail.index("verify_persisted_home(", k), tail.index("no_activation(", k))
@@ -5271,21 +5317,29 @@ class KubeletSlotMount(unittest.TestCase):
     def test_host_success_uses_exact_generated_command_and_records_no_digest(self):
         lab, vm = self.Lab(), self.VM(0, self.out())
         with mock.patch.object(RUN, "run_placed", wraps=RUN.run_placed) as spy:
-            RUN.check_kubelet_slot_mount(lab, vm, "boot3", self.EXP, self.CRI, hexid=self.HEX)
-        spy.assert_called_once_with(vm, RUN.kubelet_slot_cmd(self.HEX, self.CRI), RUN.KS_RUN + 60)
+            RUN.check_kubelet_slot_mount(lab, vm, "boot3", self.EXP, self.CRI, self.RD, hexid=self.HEX)
+        spy.assert_called_once_with(vm, RUN.kubelet_slot_cmd(self.HEX, self.CRI, repo_digest=self.RD), RUN.KS_RUN + 60)
+        self.assertEqual(lab.ev["kubelet_slot_mount"]["boot3"]["repo_digest"], self.RD)
+        self.assertEqual(lab.ev["kubelet_slot_mount"]["boot3"]["cri_id"], self.CRI)
         self.assertEqual(len(lab.steps), 2)
         self.assertNotIn(self.D, json.dumps(lab.ev) + json.dumps(lab.steps))
 
     def test_host_mismatch_refusal_and_malformed_evidence_fail_closed(self):
         with self.assertRaises(AssertionError):
-            RUN.check_kubelet_slot_mount(self.Lab(), self.VM(0, self.out(mark="c" * 64)), "boot3", self.EXP, self.CRI)
+            RUN.check_kubelet_slot_mount(self.Lab(), self.VM(0, self.out(mark="c" * 64)), "boot3", self.EXP, self.CRI, self.RD)
+        with self.assertRaises(ValueError):                                                     # no repo digest: refused before any guest command
+            vm0 = self.VM(0, self.out())
+            try:
+                RUN.check_kubelet_slot_mount(self.Lab(), vm0, "boot3", self.EXP, self.CRI)
+            finally:
+                self.assertEqual(vm0.cmds, [])
         L = self.out().splitlines()
         bad = [(1, ""), (1, self.out()), (0, "\n".join(l for l in L if l != "KS-CLEANED")), (0, "\n".join(l for l in L if l != "KS-IMAGE")),
                (0, self.out() + "extra\n"), (0, "\n".join([L[1], L[0]] + L[2:])), (0, self.out().replace("KS-MARK " + self.D, "KS-MARK short")),
                (0, "\n".join(L[:-1]))]
         for rc, o in bad:
             with self.assertRaises(RUN.O.InstrumentationError, msg=o[:40]):
-                RUN.check_kubelet_slot_mount(self.Lab(), self.VM(rc, o), "boot3", self.EXP, self.CRI)
+                RUN.check_kubelet_slot_mount(self.Lab(), self.VM(rc, o), "boot3", self.EXP, self.CRI, self.RD)
 
     # ---- the real generated guest script against a fake kubectl ---------------------------------------------------------------------
     HAVE = bool(shutil.which("bash") and shutil.which("timeout") and shutil.which("find") and sys.platform.startswith("linux"))
@@ -5310,13 +5364,13 @@ class KubeletSlotMount(unittest.TestCase):
         return json.load(open(p)) if os.path.exists(p) else {}
 
     def guest(self):
-        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI, base=self.base, k3s=self.k3s)
+        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI, base=self.base, k3s=self.k3s, repo_digest=self.RD)
         for a, b in self.SHORT:
             c = c.replace(a, b)
         return c
 
     def run_guest(self):
-        env = dict(os.environ, KS_FAKE=self.fake, KS_MP=self.mp, KS_CRI=self.CRI)
+        env = dict(os.environ, KS_FAKE=self.fake, KS_MP=self.mp, KS_CRI=self.CRI, KS_RD=self.RD)
         r = subprocess.run(["bash", "-c", self.guest()], capture_output=True, text=True, timeout=180, env=env)
         return r.returncode, r.stdout
 
@@ -5345,6 +5399,38 @@ class KubeletSlotMount(unittest.TestCase):
         self.assertEqual(sum(1 for c in calls if c[0] == "create"), 2)
 
     @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_image_identity_exact_config_id_or_exact_repo_digest_accepted(self):
+        for k in (None, "image_cfg"):                                    # default fake reports the repo digest; the knob reports the config id
+            with self.subTest(k):
+                self.setUp()
+                if k:
+                    self.knob(k)
+                rc, out = self.run_guest()
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(tuple(self.tags(out)), RUN.KS_TAGS)
+                self.assertEqual(self.state(), {})
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_image_identity_suffix_conflation_foreign_empty_malformed_and_lookup_errors_refuse_and_clean(self):
+        for k in ("wrong_image", "image_cfg_in_repo_form", "image_rd_hex_as_cfg", "image_tag", "image_suffix", "image_foreign_repo", "image_ws",
+                  "image_multi", "image_prefix_junk", "image_hexonly", "image_cfg_suffix", "image_empty", "fail_image"):
+            with self.subTest(k):
+                self.setUp()
+                out = self.refused(k, tail="KS-IMAGE")
+                self.assertIn("KS-POD-DONE", out)                        # the refusal is the identity check, not an earlier failure
+                self.assertNotIn("KS-SPEC", out); self.assertNotIn("KS-MARK", out)
+                self.assertEqual(self.state(), {})                       # owned objects removed after the refusal
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_image_lookup_error_does_not_fall_through_to_the_success_echo(self):
+        self.knob("fail_image")
+        rc, out = self.run_guest()
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("KS-IMAGE", out)
+        self.assertNotIn("KS-CLEANED", out)                              # a failed main still never reports the later phases
+        self.assertEqual(open(os.path.join(self.mp, RUN.P_MARK), "rb").read(), self.MARK)
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
     def test_omitted_host_fields_are_accepted_like_false(self):
         self.knob("omit_hosts")
         rc, out = self.run_guest()
@@ -5371,7 +5457,7 @@ class KubeletSlotMount(unittest.TestCase):
 
     @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
     def test_second_verb_and_apply_are_rejected_by_the_fake(self):
-        env = dict(os.environ, KS_FAKE=self.fake, KS_MP=self.mp, KS_CRI=self.CRI)
+        env = dict(os.environ, KS_FAKE=self.fake, KS_MP=self.mp, KS_CRI=self.CRI, KS_RD=self.RD)
         for args in (["get", "get", "pod", "x"], ["delete", "delete", "pod", "x"], ["apply", "-f", "-"]):
             r = subprocess.run([self.k3s, "kubectl", *args], capture_output=True, text=True, timeout=30, env=env, input="{}")
             self.assertNotEqual(r.returncode, 0, args)
@@ -5408,7 +5494,7 @@ class KubeletSlotMount(unittest.TestCase):
         self.assertNotEqual(d["KS-MARK"], self.digest)
         vm = self.VM(rc, out)
         with self.assertRaises(AssertionError):
-            RUN.check_kubelet_slot_mount(self.Lab(), vm, "boot3", {"mark": self.digest, "ident": "a" * 64}, self.CRI, hexid=self.HEX)
+            RUN.check_kubelet_slot_mount(self.Lab(), vm, "boot3", {"mark": self.digest, "ident": "a" * 64}, self.CRI, self.RD, hexid=self.HEX)
 
     @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
     def test_home_change_during_probe_refuses_after_cleanup(self):
@@ -5434,7 +5520,7 @@ class KubeletSlotMount(unittest.TestCase):
         self.assertEqual(self.state(), foreign)                           # untouched
 
     def test_no_unowned_delete_path_in_source(self):
-        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI)
+        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI, repo_digest=self.RD)
         self.assertIn('del() { if own "$@"; then kc delete "$@"', c)
         self.assertNotIn("own get", c)
         self.assertNotIn("delete -A", c); self.assertNotIn("--all", c); self.assertNotIn("delete ns ", c)
@@ -5503,7 +5589,7 @@ class PlacementTransport(unittest.TestCase):
         return vm, t
 
     def cmd(self):
-        return RUN.kubelet_slot_cmd("a" * 12, "sha256:" + "1" * 64)
+        return RUN.kubelet_slot_cmd("a" * 12, "sha256:" + "1" * 64, repo_digest=RUN.JB_REPO + "@sha256:" + "a" * 64)
 
     def count(self, t):
         p = os.path.join(t, "count")
