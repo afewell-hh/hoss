@@ -948,14 +948,17 @@ jobs:
               def counts($a;$r): {admitted:$a,refused:$r,last_start_count:$a};
               def valid: type=="number" and floor==. and .>=1 and .<=224;
               .ok == true and .ninth_transport_refused == true and .starts_unchanged_across_refusal == true and
-              .originals_alive == 32 and .total_starts == 9 and .masters == {ok:true,masters:8,independent_masters:true,channels_per_master:4,channels:32,simultaneous_channels:32,route_specific_identity_exact:true,direct_fallback:false,master_stable:true,master_checks_each:3} and
+              .release == {released_once:true,relay_deferred_delta:0,window_polls:20} and
+              .reconnect == {ok:true,user:1,new_starts:1,exact_route:true,refused_unchanged:true,
+                             other_channels_alive:28,other_masters_stable:7,fallback:false,attempts:1} and
+              .originals_alive == 32 and .total_starts == 10 and .masters == {ok:true,masters:8,independent_masters:true,channels_per_master:4,channels:32,simultaneous_channels:32,route_specific_identity_exact:true,direct_fallback:false,master_stable:true,master_checks_each:3} and
               .cgroup.ok == true and .cgroup.pids_max == 256 and .cgroup.limit_hits == 0 and
               .cgroup.observations == 1 and .cgroup.observer_overhead_subtracted == false and
               .cgroup.largest_sample == ([.tasks.samples[][]] | max) and
               (.cgroup.pids_peak | valid) and .cgroup.pids_peak >= .cgroup.largest_sample and
               .cgroup.spare_at_peak == (256 - .cgroup.pids_peak) and
               .tasks.no_peak_claim == true and .tasks.spare_at_highest_sample >= 32 and .fresh_after_drain == true and .fresh_admitted_once == true and
-              .counts == {load:counts(8;0),after_refusal:counts(8;1),after_drain:counts(8;1),after_fresh:counts(9;1)} and
+              .counts == {load:counts(8;0),after_refusal:counts(8;1),after_reconnect:counts(9;1),after_drain:counts(9;1),after_fresh:counts(10;1)} and
               .tasks.ok == true and .tasks.kind == "samples_not_true_peaks" and
               (.tasks.samples as $s | ($s.baseline|max) as $idle |
                 all($s.baseline,$s.load,$s.refusal,$s.recovery; type=="array" and length==3 and all(.[];valid)) and
