@@ -5329,7 +5329,7 @@ class KubeletSlotMount(unittest.TestCase):
         self.assertEqual(RUN.parse_persist(rc, out, RUN.KS_TAGS, ("KS-MARK",))["KS-MARK"], self.digest)
         self.assertEqual(self.state(), {})                               # namespace, PV, PVC, Pod all removed and verified absent
         self.assertEqual(open(os.path.join(self.mp, RUN.P_MARK), "rb").read(), self.MARK)
-        self.assertEqual(sorted(os.listdir(self.mp)), ["lost+found", RUN.P_MARK])
+        self.assertEqual(sorted(os.listdir(self.mp)), sorted(["lost+found", RUN.P_MARK]))
         calls = [l.split() for l in open(os.path.join(self.fake, "calls")).read().splitlines()]
         verbs = ("get", "delete", "create", "apply", "logs")
         self.assertTrue(calls)
