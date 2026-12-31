@@ -4339,7 +4339,20 @@ class LifetimeSetRecovery(unittest.TestCase):
         # wait/collection surface: precise AST audit (docstrings and comments are irrelevant), source is parsed only, never executed
         self.assertEqual(self.wait_audit(src), [])
         self.assertNotIn("LifetimeSet(", src)                        # nothing in the module constructs it
-        for rel in ("hoss_front_entry.py", "Containerfile.front", "entrypoint.sh", "hoss_front_stage.py", "sshd_config.front"):
+        # The only frontend reference must be a direct construction inside the disabled two-connection pilot.
+        with open(os.path.join(JB, "image", "hoss_front_entry.py")) as fh:
+            entry = ast.parse(fh.read())
+        pilots = [n for n in entry.body if isinstance(n, ast.FunctionDef) and n.name == "_pilot_run_two"]
+        self.assertEqual(len(pilots), 1)
+        refs = [n for n in ast.walk(entry) if "LifetimeSet" in
+                (getattr(n, "id", None), getattr(n, "attr", None), getattr(n, "name", None), getattr(n, "value", None))]
+        self.assertEqual(len(refs), 1)
+        self.assertIsInstance(refs[0], ast.Attribute)
+        self.assertIsInstance(refs[0].value, ast.Name)
+        self.assertEqual(refs[0].value.id, "hoss_broker")
+        self.assertTrue(any(isinstance(n, ast.Call) and n.func is refs[0]
+                            for stmt in pilots[0].body for n in ast.walk(stmt)))
+        for rel in ("Containerfile.front", "entrypoint.sh", "hoss_front_stage.py", "sshd_config.front"):
             with open(os.path.join(JB, "image", rel)) as fh:
                 self.assertNotIn("LifetimeSet", fh.read(), rel)
         self.assertEqual((E.PILOT_OUTER, E.PILOT_INNER, E.PILOT_PORT, E.PILOT_MAX_RENEWALS, E.PILOT_RENEW_WINDOW), (1, 1, 2200, 16, 60.0))
