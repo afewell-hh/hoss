@@ -5321,7 +5321,7 @@ class KubeletSlotMount(unittest.TestCase):
         spy.assert_called_once_with(vm, RUN.kubelet_slot_cmd(self.HEX, self.CRI, repo_digest=self.RD), RUN.KS_RUN + 60)
         self.assertEqual(lab.ev["kubelet_slot_mount"]["boot3"]["repo_digest"], self.RD)
         self.assertEqual(lab.ev["kubelet_slot_mount"]["boot3"]["cri_id"], self.CRI)
-        self.assertEqual(len(lab.steps), 2)
+        self.assertEqual(len(lab.steps), 3)                              # render linkage, mount, marker
         self.assertNotIn(self.D, json.dumps(lab.ev) + json.dumps(lab.steps))
 
     def test_host_mismatch_refusal_and_malformed_evidence_fail_closed(self):
@@ -5354,6 +5354,15 @@ class KubeletSlotMount(unittest.TestCase):
         self.k3s = os.path.join(self.t, "k3s")
         open(self.k3s, "w").write(f"#!{sys.executable}\n" + FAKE_KS_K3S); os.chmod(self.k3s, 0o755)
         self.digest = hashlib.sha256(self.MARK).hexdigest()
+        # the INSTALLED render inputs: the real hoss-topology and the real backend template (only the slot path is re-rooted onto the fixture base)
+        self.host = os.path.join(ROOT, "jumpbox", "host")
+        self.assets = os.path.join(self.t, "assets"); os.makedirs(self.assets)
+        self.tmpl = Path(self.host, "backend.yaml.tmpl").read_text()
+        self.run_dir = os.path.join(self.t, "run"); os.makedirs(self.run_dir)
+        self.set_template(self.tmpl)
+
+    def set_template(self, text):
+        Path(self.assets, "backend.yaml.tmpl").write_text(text.replace("/var/lib/hoss/jumpbox-home/mnt/", self.base + "/mnt/"))
 
     def knob(self, *names):
         for n in names:
@@ -5364,7 +5373,8 @@ class KubeletSlotMount(unittest.TestCase):
         return json.load(open(p)) if os.path.exists(p) else {}
 
     def guest(self):
-        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI, base=self.base, k3s=self.k3s, repo_digest=self.RD)
+        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI, base=self.base, k3s=self.k3s, repo_digest=self.RD,
+                                 topo=os.path.join(self.host, "hoss-topology"), assets=self.assets, run=self.run_dir)
         for a, b in self.SHORT:
             c = c.replace(a, b)
         return c
@@ -5518,6 +5528,121 @@ class KubeletSlotMount(unittest.TestCase):
         out = self.refused(cleaned=False)
         self.assertEqual(self.tags(out), [])                              # refused before any effect
         self.assertEqual(self.state(), foreign)                           # untouched
+
+    # ---- production storage linkage: the REAL hoss-topology render of the backend template, checked before any reader object -----------
+    def calls(self):
+        p = os.path.join(self.fake, "calls")
+        return open(p).read().splitlines() if os.path.exists(p) else []
+
+    def test_render_expectation_is_derived_from_the_reader_objects_and_accounts_for_differences(self):
+        w = RUN.render_expectation(self.HEX, base=self.base)
+        pv = next(i for i in json.loads(RUN.ks_manifests(self.HEX, self.base)[0])["items"] if i["kind"] == "PersistentVolume")["spec"]
+        for frag in (f"PV.path={pv['local']['path']};", f"PV.cap={RUN.A2_MIB}Mi;", "PV.reclaim=Retain;", "PV.mode=Filesystem;",
+                     'PV.access=["ReadWriteOnce"];', "PV.aff={key: kubernetes.io/os, operator: In, values: [linux]};",
+                     "PV.class=hoss-backend-home;", "PVC.ns=hoss-backend;", f"PVC.vol=hjb-home-{RUN.A2_UID};", f"POD.claim=hjb-home-{RUN.A2_UID};",
+                     f"PV.name=hjb-home-{RUN.A2_UID};", "docs=4;kinds=1/1/1/1;", f'POD.gen="ksr{self.HEX}";', "agree=1;"):
+            self.assertIn(frag, w)
+        self.assertTrue(pv["local"]["path"].endswith("/mnt/" + RUN.A2_ID))
+        self.assertEqual(set(RUN.RN_ACCOUNTED), {"object_names", "storage_class", "namespace", "claim_ref", "read_only", "labels", "pod_only"})
+        self.assertNotIn(RUN.ks_names(self.HEX)["pv"], w)                      # the private reader names are NOT what production renders
+
+    def test_render_step_is_before_creation_and_never_prints_applies_or_persists(self):
+        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI, repo_digest=self.RD)
+        self.assertLess(c.index("echo KS-PRECHECK"), c.index("rend; rr=$?"))
+        self.assertLess(c.index("echo KS-RENDER"), c.index("kc create -f -"))
+        self.assertIn("HOSS_TOPO_SOURCE_ONLY=1", c); self.assertIn("env -i", c)
+        self.assertIn(">$f 2>/dev/null </dev/null", c)                           # render output goes only to the scratch file
+        self.assertIn('rm -rf "$RN"; [ $rr = 0 ] && [ ! -e "$RN" ]', c)          # scratch removed and verified even when the check failed
+        self.assertNotIn("cat $f", c); self.assertNotIn("echo $got", c)
+        self.assertNotIn("render \"$2\" \"$3\" \"$4\" |", c)
+        for bad in ("/var/lib/hoss/topology", "python", "yq", "jq "):
+            self.assertNotIn(bad, c, bad)
+        for bad in ("../x", "/a b", "/k;id"):
+            for kw in ("topo", "assets", "run"):
+                with self.assertRaises(ValueError):
+                    RUN.kubelet_slot_cmd(self.HEX, self.CRI, repo_digest=self.RD, **{kw: bad})
+        r = subprocess.run(["bash", "-n"], input=c, capture_output=True, text=True, timeout=30) if shutil.which("bash") else None
+        if r is not None:
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_real_render_positive_order_scratch_removed_nothing_logged_or_written(self):
+        before = Path(self.assets, "backend.yaml.tmpl").read_bytes()
+        rc, out = self.run_guest()
+        self.assertEqual(rc, 0, out)
+        tags = self.tags(out)
+        self.assertEqual(tuple(tags), RUN.KS_TAGS)
+        self.assertEqual(tags.index("KS-RENDER"), tags.index("KS-PRECHECK") + 1)
+        self.assertLess(tags.index("KS-RENDER"), tags.index("KS-STORAGE"))
+        for leak in ("hjb-home", "hoss-backend", "ReadWriteOnce", "Retain", self.base, "ksr" + self.HEX):
+            self.assertNotIn(leak, out, leak)                                   # raw render / its facts are never logged
+        self.assertEqual(os.listdir(self.run_dir), [])                          # scratch (and the scratch state path) removed
+        self.assertEqual(os.listdir(self.assets), ["backend.yaml.tmpl"])        # nothing written beside the installed template
+        self.assertEqual(Path(self.assets, "backend.yaml.tmpl").read_bytes(), before)
+        self.assertEqual(sorted(os.listdir(self.mp)), sorted(["lost+found", RUN.P_MARK]))
+
+    def render_refused(self, label, cmd=None):
+        c = cmd
+        if c is None:
+            c = RUN.kubelet_slot_cmd(self.HEX, self.CRI, base=self.base, k3s=self.k3s, repo_digest=self.RD,
+                                     topo=os.path.join(self.host, "hoss-topology"), assets=self.assets, run=self.run_dir)
+            for a, b in self.SHORT:
+                c = c.replace(a, b)
+        env = dict(os.environ, KS_FAKE=self.fake, KS_MP=self.mp, KS_CRI=self.CRI, KS_RD=self.RD)
+        r = subprocess.run(["bash", "-c", c], capture_output=True, text=True, timeout=180, env=env)
+        self.assertNotEqual(r.returncode, 0, label)
+        self.assertEqual(self.tags(r.stdout), ["KS-PRECHECK"], label)             # refused after the precheck, before KS-RENDER and any creation
+        self.assertEqual([x for x in self.calls() if x.startswith(("create", "delete", "apply"))], [], label)
+        self.assertEqual(self.state(), {}, label)
+        self.assertEqual(os.listdir(self.run_dir), [], label)                      # scratch removed even on refusal
+        self.assertEqual(open(os.path.join(self.mp, RUN.P_MARK), "rb").read(), self.MARK)
+        return r
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_real_render_drift_malformed_foreign_duplicate_or_binding_refuses_before_creation(self):
+        first_doc = self.tmpl.split("\n---\n")[0]
+        cases = {
+            "reclaim": lambda t: t.replace("persistentVolumeReclaimPolicy: Retain", "persistentVolumeReclaimPolicy: Delete"),
+            "pv_size": lambda t: t.replace("128Mi", "256Mi", 1),
+            "pvc_size": lambda t: t.replace("128Mi", "256Mi").replace("256Mi", "128Mi", 1),
+            "foreign_path_name": lambda t: t.replace("mnt/@NAME@.@UID@", "mnt/other.@UID@"),
+            "foreign_path_uid": lambda t: t.replace("mnt/@NAME@.@UID@", "mnt/@NAME@.20009"),
+            "pv_uid_label": lambda t: t.replace('hoss.dev/uid: "@UID@"', 'hoss.dev/uid: "20009"', 1),
+            "claim_drift": lambda t: t.replace("claimName: hjb-home-@UID@", "claimName: hjb-home-20009"),
+            "volume_name_drift": lambda t: t.replace("volumeName: hjb-home-@UID@", "volumeName: hjb-home-20009"),
+            "class_drift": lambda t: t.replace("storageClassName: hoss-backend-home", "storageClassName: other", 1),
+            "pvc_class_drift": lambda t: t.replace("storageClassName: hoss-backend-home", "storageClassName: other").replace("storageClassName: other", "storageClassName: hoss-backend-home", 1),
+            "pvc_namespace": lambda t: t.replace("namespace: hoss-backend", "namespace: other", 1),
+            "access": lambda t: t.replace('accessModes: ["ReadWriteOnce"]', 'accessModes: ["ReadWriteMany"]', 1),
+            "affinity": lambda t: t.replace("values: [linux]", "values: [windows]"),
+            "mode_missing": lambda t: t.replace("  volumeMode: Filesystem\n", "", 1),
+            "duplicate_pv": lambda t: t + "\n---\n" + first_doc,
+            "missing_pv": lambda t: "\n---\n".join(t.split("\n---\n")[1:]),
+            "host_path": lambda t: t.replace("    - name: cred\n", "    - name: x\n      hostPath: {path: /x}\n    - name: cred\n"),
+            "extra_home_mount": lambda t: t.replace("        - {name: home, mountPath: /home/op}\n",
+                                                    "        - {name: home, mountPath: /home/op}\n        - {name: home, mountPath: /srv}\n"),
+            "second_claim": lambda t: t.replace("    - name: cred\n", "    - name: y\n      persistentVolumeClaim:\n        claimName: hjb-home-20009\n    - name: cred\n"),
+            "pod_uid_env": lambda t: t.replace('{name: HOSS_UID, value: "@UID@"}', '{name: HOSS_UID, value: "20009"}'),
+            "garbage": lambda t: "not yaml at all\n",
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                bad = mutate(self.tmpl)
+                self.assertNotEqual(bad, self.tmpl, label)                          # each case really changes the template
+                self.set_template(bad)
+                self.render_refused(label)
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_real_render_missing_template_or_failed_render_refuses_before_creation(self):
+        os.unlink(os.path.join(self.assets, "backend.yaml.tmpl"))
+        self.render_refused("missing template")
+        self.setUp()
+        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI, base=self.base, k3s=self.k3s, repo_digest=self.RD,
+                                 topo=os.path.join(self.t, "absent-topology"), assets=self.assets, run=self.run_dir)
+        for a, b in self.SHORT:
+            c = c.replace(a, b)
+        self.render_refused("missing controller", cmd=c)
 
     def test_no_unowned_delete_path_in_source(self):
         c = RUN.kubelet_slot_cmd(self.HEX, self.CRI, repo_digest=self.RD)

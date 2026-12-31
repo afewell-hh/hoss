@@ -1442,7 +1442,7 @@ def verify_service_view(lab, vm, tag, expect, when):
 KS_RUN = 420
 KS_KCT = 20                                     # per-kubectl bound inside the guest; every wait loop is additionally deadline-bounded
 KS_LABEL = "hoss.dev/a2ks"
-KS_TAGS = ("KS-PRECHECK", "KS-STORAGE", "KS-BOUND", "KS-POD-DONE", "KS-IMAGE", "KS-SPEC", "KS-RO", "KS-MARK", "KS-CLEANED",
+KS_TAGS = ("KS-PRECHECK", "KS-RENDER", "KS-STORAGE", "KS-BOUND", "KS-POD-DONE", "KS-IMAGE", "KS-SPEC", "KS-RO", "KS-MARK", "KS-CLEANED",
            "KS-HOME-UNCHANGED", "KS-DONE")
 KS_READER = ("set -e; f=/home/op/" + P_MARK + "; [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ \"$(stat -c %s \"$f\")\" = 36 ]; "
              "[ \"$(awk '$2==\"/home/op\"{print $4}' /proc/mounts | wc -l)\" = 1 ]; "
@@ -1492,6 +1492,97 @@ def ks_manifests(hexid, base=HOME_BASE):
     return json.dumps(storage, sort_keys=True, separators=(",", ":")), json.dumps(pod, sort_keys=True, separators=(",", ":"))
 
 
+# --- production storage linkage (checked in the guest BEFORE any KS object is created) -----------------------------------------------
+# The REAL installed hoss-topology `render` (sourced with HOSS_TOPO_SOURCE_ONLY, clean env, scratch state under /run) renders the INSTALLED
+# backend template for the prepared A2 name/uid with a valid synthetic generation. The output stays in a root-only scratch file that is
+# NEVER printed and is NEVER applied; only awk-derived facts are compared (in the guest) with the expectation built here from the SAME
+# values the private reader objects use (path, size, reclaim, mode, access, affinity). Only awk/bash/timeout/mktemp/stat (already used).
+# Explicitly ACCOUNTED differences (production value on the left is checked, the reader's differs by design):
+RN_ACCOUNTED = {
+    "object_names": "production hjb-home-<uid> for PV/PVC/claim; reader uses private a2ks-<hex>",
+    "storage_class": "production hoss-backend-home; reader uses a private per-run class",
+    "namespace": "production hoss-backend; reader uses a private per-run namespace",
+    "claim_ref": "neither side pre-sets claimRef; both bind through PVC.volumeName",
+    "read_only": "reader PVC volume and mount are readOnly (diagnostic); production Pod mounts the claim read-write",
+    "labels": "production hoss.dev/uid label; reader hoss.dev/a2ks ownership label",
+    "pod_only": "production Pod additionally carries the generation label, HOSS_UID env, /tmp subpath mount and credential Secret volume",
+}
+RN_PROD_CLASS, RN_PROD_NS = "hoss-backend-home", "hoss-backend"
+
+
+def _rn_one(prefix):
+    return 'one("%s")' % prefix
+
+
+# (fact key, awk expression) per kind; the expected value is produced by render_expectation in the same order.
+_RN_PV = (("name", _rn_one("  name: ")), ("uid", _rn_one("    hoss.dev/uid: ")), ("cap", _rn_one("    storage: ")),
+          ("access", _rn_one("  accessModes: ")), ("reclaim", _rn_one("  persistentVolumeReclaimPolicy: ")),
+          ("class", _rn_one("  storageClassName: ")), ("mode", _rn_one("  volumeMode: ")), ("path", _rn_one("    path: ")),
+          ("aff", _rn_one("            - ")),
+          ("chk", 'has("path:") "/" has("host" "Path") "/" has("claimRef") "/" has("nodeAffinity:") "/" has("required:")'))
+_RN_PVC = (("name", _rn_one("  name: ")), ("ns", _rn_one("  namespace: ")), ("uid", _rn_one("    hoss.dev/uid: ")),
+           ("access", _rn_one("  accessModes: ")), ("class", _rn_one("  storageClassName: ")), ("vol", _rn_one("  volumeName: ")),
+           ("req", _rn_one("      storage: ")))
+_RN_POD = (("name", _rn_one("  name: ")), ("ns", _rn_one("  namespace: ")), ("uid", _rn_one("    hoss.dev/uid: ")),
+           ("gen", _rn_one("    hoss.dev/generation: ")), ("claim", _rn_one("        claimName: ")),
+           ("env", _rn_one("        - {name: HOSS_UID, value: ")),
+           ("m_home", 'eq("        - {name: home, mountPath: /home/op}")'),
+           ("m_tmp", 'cnt("        - {name: home, mountPath: /tmp, subPath: ")'),
+           ("chk", 'has("claimName:") "/" has("host" "Path") "/" has("{name: home, ") "/" has("persistentVolumeClaim:")'))
+
+
+def _rn_awk():
+    """ONE single-line awk program (no quote characters, no '@'): per-document facts, document/kind counts and cross-object agreement."""
+    def facts(tag, fields):
+        return "f=\"\"; " + " ".join('f=f "%s.%s=" %s ";"; ' % (tag, k, e) for k, e in fields)
+    return (
+        'function eq(s,  i,c){c=0;for(i=1;i<=n;i++)if(L[i]==s)c++;return c} '
+        'function cnt(p,  i,c){c=0;for(i=1;i<=n;i++)if(substr(L[i],1,length(p))==p)c++;return c} '
+        'function one(p,  i,c,v){c=0;v="";for(i=1;i<=n;i++)if(substr(L[i],1,length(p))==p){c++;v=substr(L[i],length(p)+1)}return c==1?v:"?"} '
+        'function has(s,  i,c){c=0;for(i=1;i<=n;i++)if(index(L[i],s))c++;return c} '
+        'function doc(  k,f){if(n==0)return; nd++; k=one("kind: "); K[k]++; '
+        'if(k=="PersistentVolume"){' + facts("PV", _RN_PV) + 'PVf=f; pvn=one("  name: ")} '
+        'else if(k=="PersistentVolumeClaim"){' + facts("PVC", _RN_PVC) + 'PCf=f; pcn=one("  name: "); pcns=one("  namespace: "); pcv=one("  volumeName: ")} '
+        'else if(k=="Pod"){' + facts("POD", _RN_POD) + 'PDf=f; pdc=one("        claimName: "); pdns=one("  namespace: ")}} '
+        '/^---[ \\t]*$/ {doc(); n=0; split("",L); next} '
+        '/^[ \\t]*#/ || /^[ \\t]*$/ {next} '
+        '{sub(/[ \\t]+$/,""); L[++n]=$0} '
+        'END{doc(); a=(pvn!="?" && pvn!="" && pvn==pcv && pcn==pdc && pcns==pdns && pcn!="?")?1:0; '
+        'printf "docs=%d;kinds=%d/%d/%d/%d;%s%s%sagree=%d;", nd, K["PersistentVolume"], K["PersistentVolumeClaim"], K["Service"], K["Pod"], PVf, PCf, PDf, a}')
+
+
+RN_AWK = _rn_awk()
+
+
+def ks_render_gen(hexid):
+    return "ksr" + hexid
+
+
+def render_expectation(hexid, base=HOME_BASE, name=A2_NAME, uid=A2_UID, gen=None):
+    """The exact fact string the guest must derive from the rendered installed template. Storage semantics are taken from the SAME objects
+    the private reader creates (ks_manifests), so the two cannot drift apart; names/class/namespace are the production ones (accounted)."""
+    gen = gen or ks_render_gen(hexid)
+    st = json.loads(ks_manifests(hexid, base)[0])
+    pv = next(i for i in st["items"] if i["kind"] == "PersistentVolume")["spec"]
+    pvc = next(i for i in st["items"] if i["kind"] == "PersistentVolumeClaim")["spec"]
+    me = pv["nodeAffinity"]["required"]["nodeSelectorTerms"][0]["matchExpressions"][0]
+    aff = "{key: %s, operator: %s, values: [%s]}" % (me["key"], me["operator"], ", ".join(me["values"]))
+    flow = lambda l: "[" + ", ".join('"%s"' % x for x in l) + "]"
+    pvn = f"hjb-home-{uid}"
+    q = '"%s"' % uid
+    f = []
+    f.append("docs=4;kinds=1/1/1/1;")
+    f += [f"PV.name={pvn};", f"PV.uid={q};", f"PV.cap={pv['capacity']['storage']};", f"PV.access={flow(pv['accessModes'])};",
+          f"PV.reclaim={pv['persistentVolumeReclaimPolicy']};", f"PV.class={RN_PROD_CLASS};", f"PV.mode={pv['volumeMode']};",
+          f"PV.path={pv['local']['path']};", f"PV.aff={aff};", "PV.chk=1/0/0/1/1;"]
+    f += [f"PVC.name={pvn};", f"PVC.ns={RN_PROD_NS};", f"PVC.uid={q};", f"PVC.access={flow(pvc['accessModes'])};", f"PVC.class={RN_PROD_CLASS};",
+          f"PVC.vol={pvn};", f"PVC.req={pvc['resources']['requests']['storage']};"]
+    f += [f"POD.name=hjb-{name}-{uid};", f"POD.ns={RN_PROD_NS};", f"POD.uid={q};", f'POD.gen="{gen}";', f"POD.claim={pvn};",
+          'POD.env=%s};' % q, "POD.m_home=1;", "POD.m_tmp=1;", "POD.chk=1/0/2/1;"]
+    f.append("agree=1;")
+    return "".join(f)
+
+
 def ks_expected_spec(hexid):
     n = ks_names(hexid)
     return f"{JB_TAG}|Never|false|Never|home|{n['pvc']}|true|false|false|true|ALL||/home/op|true|RuntimeDefault|/bin/sh"
@@ -1505,6 +1596,9 @@ own() { [ "$(kc get "$@" -o jsonpath='{.metadata.labels.hoss\.dev/a2ks}' --ignor
 gone() { o=$(kc get "$@" -o name --ignore-not-found) && [ -z "$o" ]; };
 del() { if own "$@"; then kc delete "$@" --wait=true --timeout=60s >/dev/null || return 1; fi; };
 homeh() { o=$(find $MP -mindepth 1 -printf '%p|%y|%s|%m|%u|%T@\n') && r=$(stat -c %u:%a:%Y $MP) && printf '%s\n%s\n' "$r" "$o" | sort | sha256sum | cut -d' ' -f1; };
+rend() { f=$RN/r; timeout -k 5 20 env -i PATH="$PATH" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$RN/s HOSS_JUMPBOX_ASSETS=@ASSETS@ bash -c 'source "$1" && render "$2" "$3" "$4"' x @TOPO@ @NAME@ @UID@ @RGEN@ >$f 2>/dev/null </dev/null || return 1;
+ [ -f $f ] && [ ! -L $f ] && [ -s $f ] && [ "$(stat -c %s $f)" -le 16384 ] || return 1;
+ got=$(awk @RAWK@ $f) || return 1; [ "$got" = @RWANT@ ]; };
 cleanup() { c=0; del pod $POD -n $NS || c=1; del pvc $PVC -n $NS || c=1; del pv $PV || c=1; del namespace $NS || c=1;
  end=$((SECONDS+60)); while [ $SECONDS -lt $end ]; do gone namespace $NS && gone pv $PV && break; sleep 2; done;
  gone namespace $NS && gone pv $PV && gone pod $POD -n $NS && gone pvc $PVC -n $NS || c=1; return $c; };
@@ -1512,6 +1606,7 @@ main() {
  [ -d $MP ] && [ ! -L $MP ] && [ -f $M ] && [ ! -L $M ] || return 1;
  gone namespace $NS && gone pv $PV || return 1;
  h1=$(homeh) && [[ $h1 =~ ^[0-9a-f]{64}$ ]] || return 1; echo KS-PRECHECK;
+ RN=$(mktemp -d @RUN@/hoss-a2rn-XXXXXX) && [ -d "$RN" ] && [ ! -L "$RN" ] || return 1; rend; rr=$?; rm -rf "$RN"; [ $rr = 0 ] && [ ! -e "$RN" ] || return 1; echo KS-RENDER;
  printf %s @STORAGE@ | kc create -f - >/dev/null || return 1; echo KS-STORAGE;
  end=$((SECONDS+60)); while [ $SECONDS -lt $end ]; do p=$(kc get pvc $PVC -n $NS -o jsonpath='{.status.phase}'); [ "$p" = Bound ] && break; sleep 2; done;
  [ "$(kc get pvc $PVC -n $NS -o jsonpath='{.status.phase}|{.spec.volumeName}|{.spec.storageClassName}|{.spec.accessModes[0]}')" = "Bound|$PV|$SC|ReadWriteOnce" ] || return 1;
@@ -1530,14 +1625,14 @@ h2=$(homeh) && [ "$h2" = "$h1" ] || exit 1; echo KS-HOME-UNCHANGED; echo KS-DONE
 """
 
 
-def kubelet_slot_cmd(hexid, cri_id, base=HOME_BASE, k3s=K3S_BIN, repo_digest=None):
+def kubelet_slot_cmd(hexid, cri_id, base=HOME_BASE, k3s=K3S_BIN, repo_digest=None, topo=PF_TOPO, assets="/etc/hoss/jumpbox", run="/run"):
     """The guest accepts the Pod imageID only if it EQUALS the config id or the repository digest, both taken from the one imported record."""
     n = ks_names(hexid)
     if not isinstance(cri_id, str) or not CRI_ID_RX.fullmatch(cri_id):
         raise ValueError("cri id must be a full sha256 image id")
     if not isinstance(repo_digest, str) or not REPO_DIGEST_RX.fullmatch(repo_digest):
         raise ValueError("repo digest must be the backend repository digest of the imported record")
-    for v in (base, k3s):
+    for v in (base, k3s, topo, assets, run):
         if not re.fullmatch(r"/[A-Za-z0-9._/-]+", v):
             raise ValueError("unsafe path")
     storage, pod = ks_manifests(hexid, base)
@@ -1545,7 +1640,9 @@ def kubelet_slot_cmd(hexid, cri_id, base=HOME_BASE, k3s=K3S_BIN, repo_digest=Non
     for k, v in (("@STORAGE@", shlex.quote(storage)), ("@POD_JSON@", shlex.quote(pod)), ("@SPECPATH@", KS_SPEC_PATH), ("@SPEC@", ks_expected_spec(hexid)),
                  ("@HEX@", hexid), ("@NS@", n["ns"]), ("@PV@", n["pv"]), ("@PVC@", n["pvc"]), ("@POD@", n["pod"]), ("@SC@", n["sc"]),
                  ("@CRI@", cri_id), ("@RD@", repo_digest), ("@K3S@", k3s), ("@BASE@", base), ("@ID@", A2_ID), ("@MARK@", P_MARK), ("@KCT@", str(KS_KCT)),
-                 ("@MIB@", str(A2_MIB))):
+                 ("@MIB@", str(A2_MIB)), ("@ASSETS@", assets), ("@TOPO@", topo), ("@RUN@", run), ("@NAME@", A2_NAME), ("@UID@", str(A2_UID)),
+                 ("@RGEN@", ks_render_gen(hexid)), ("@RAWK@", shlex.quote(RN_AWK)),
+                 ("@RWANT@", shlex.quote(render_expectation(hexid, base)))):
         c = c.replace(k, v)
     return c
 
@@ -1620,7 +1717,15 @@ def check_kubelet_slot_mount(lab, vm, tag, expect, cri_id, repo_digest=None, hex
     rc, out = run_placed(vm, kubelet_slot_cmd(hexid or secrets.token_hex(6), cri_id, repo_digest=repo_digest), KS_RUN + 60)
     d = parse_persist(rc, out, KS_TAGS, ("KS-MARK",))
     lab.ev.setdefault("kubelet_slot_mount", {})[tag] = {"id": A2_ID, "image_tag": JB_TAG, "cri_id": cri_id, "repo_digest": repo_digest, "listener": False, "production_pod": False,
-                                                        "scope": "one-shot read-only diagnostic pod, fresh owned objects removed and verified absent"}
+                                                        "scope": "one-shot read-only diagnostic pod, fresh owned objects removed and verified absent",
+                                                        "production_render_linkage": {"checked_before_creation": True, "rendered_not_applied": True,
+                                                                                      "accounted_differences": sorted(RN_ACCOUNTED)}}
+    lab.step(f"{tag}: before any reader object was created, the REAL installed hoss-topology render of the installed backend template for "
+             f"{A2_ID} (valid synthetic generation; rendered into a root-only /run scratch, never printed, never applied, removed and verified absent) "
+             "yielded exactly one PV, PVC and Pod whose home references agree end-to-end (PV name = PVC volumeName, PVC name = Pod claim, same "
+             f"namespace) with that slot's exact path, {A2_MIB}Mi, Retain, Filesystem, ReadWriteOnce, local linux node affinity and class, equal to "
+             "the reader's storage semantics; names/class/namespace, ownership labels, read-only diagnostic mounts and Pod-only extras are the "
+             "explicitly accounted differences", True)
     lab.step(f"{tag}: kubelet mounted the persisted {A2_ID} slot read-only through a fresh local PV/PVC (installed backend semantics, bound, owned "
              "names) into a one-shot listener-less pod of the imported backend image (Never; image id matched; fixed spec: no token/Secret/Service/"
              "port/host namespace/hostPath/capability, read-only root and home); owned objects removed and verified absent, home listing/metadata "
