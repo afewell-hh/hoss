@@ -4718,7 +4718,7 @@ class PersistedA2Home(unittest.TestCase):
         src = inspect.getsource(RUN.execute)
         calls = [n for n in ast.walk(ast.parse(RUN_TEXT)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
         self.assertEqual(sum(1 for n in calls if n.func.id == "persist_marker"), 1)
-        self.assertEqual(sum(1 for n in calls if n.func.id == "verify_persisted_home"), 2)
+        self.assertEqual(sum(1 for n in calls if n.func.id == "verify_persisted_home"), 3)   # boot3: before, after the other checks, after the kubelet probe
         a2 = src.index("check_home_a2("); aa = src.index('no_activation(lab, vm, f"{tag} after A2")'); pm = src.index("persist_marker(")
         fail = src.index("O.check_no_failed_units(lab, vm, tag)"); leak = src.index("O.check_no_secret_leaks(lab, vm, tag, seed)")
         launcher = 'boot_disk_only(lab, "rehearsal-boot3", disk, vars_fd, dser, seed["password"], a)'
@@ -5061,6 +5061,316 @@ class ServiceView(unittest.TestCase):
         self.assertLess(s3, tail.index("vm.kill()"))
         self.assertEqual(src[:b3].count("verify_service_view("), 1)
         self.assertEqual(tail.count("verify_service_view("), 1)
+
+
+# Fake `k3s kubectl`: just enough of the API surface used by the kubelet-slot probe, state in $KS_FAKE/state.json, behaviour knobs are files
+# $KS_FAKE/knob_<name>. It is a test double: it proves the probe's fail-closed logic, not kubelet behaviour.
+FAKE_KS_K3S = r'''
+import hashlib, json, os, sys
+S = os.environ["KS_FAKE"]
+def K(n): return os.path.exists(os.path.join(S, "knob_" + n))
+ST = os.path.join(S, "state.json")
+def load(): return json.load(open(ST)) if os.path.exists(ST) else {}
+def save(d): json.dump(d, open(ST, "w"))
+KM = {"namespace": "Namespace", "ns": "Namespace", "pv": "PersistentVolume", "pvc": "PersistentVolumeClaim", "pod": "Pod"}
+a = sys.argv[2:]
+st = load()
+verb = a[0]
+def b(x): return "true" if x is True else "false" if x is False else ("" if x is None else str(x))
+def spec(p):
+    sp = p["spec"]; c = sp["containers"][0]; sc = c.get("securityContext", {}); v = sp.get("volumes", []); vm = c.get("volumeMounts", [])
+    pvc = v[0].get("persistentVolumeClaim", {}) if v else {}
+    return "|".join([c["image"], c["imagePullPolicy"], b(sp.get("automountServiceAccountToken")), b(sp.get("hostPID")), b(sp.get("hostNetwork")),
+                     b(sp.get("hostIPC")), sp["restartPolicy"], " ".join(x["name"] for x in v), pvc.get("claimName", ""), b(pvc.get("readOnly")),
+                     b(sc.get("privileged")), b(sc.get("allowPrivilegeEscalation")), b(sc.get("readOnlyRootFilesystem")),
+                     " ".join(sc.get("capabilities", {}).get("drop", [])), json.dumps(c["ports"]) if c.get("ports") else "",
+                     " ".join(x["mountPath"] for x in vm), b(vm[0].get("readOnly") if vm else None),
+                     sp.get("securityContext", {}).get("seccompProfile", {}).get("type", ""), c["command"][0]])
+if verb == "apply":
+    if K("fail_apply"): sys.exit(1)
+    d = json.load(sys.stdin)
+    for it in (d["items"] if d["kind"] == "List" else [d]):
+        st[it["kind"]] = it
+        if it["kind"] == "Pod":
+            if K("touch_home"): open(os.path.join(os.environ["KS_MP"], "x"), "w").write("x")
+            if K("tamper_pod"): it["spec"]["hostNetwork"] = True
+    save(st); sys.exit(0)
+if verb in ("get", "delete"):
+    kind = KM[a[1]]; name = a[2] if len(a) > 2 and not a[2].startswith("-") else None
+    obj = st.get(kind)
+    if obj and name and obj["metadata"]["name"] != name: obj = None
+    if verb == "delete":
+        if K("fail_delete_" + a[1]): sys.exit(1)
+        if obj and not K("stick_ns" if kind == "Namespace" else "never"):
+            st.pop(kind)
+            if kind == "Namespace": st.pop("Pod", None); st.pop("PersistentVolumeClaim", None)
+            save(st)
+        sys.exit(0)
+    if K("fail_get"): sys.exit(1)
+    fmt = a[a.index("-o") + 1]; ign = "--ignore-not-found" in a
+    if not obj: sys.exit(0 if ign else 1)
+    if fmt == "name": print(f"{a[1]}/{obj['metadata']['name']}"); sys.exit(0)
+    j = fmt[len("jsonpath="):] if fmt.startswith("jsonpath=") else fmt
+    if "labels" in j: print(obj["metadata"].get("labels", {}).get("hoss.dev/a2ks", "")); sys.exit(0)
+    if kind == "PersistentVolumeClaim" and j == "{.status.phase}": print("Pending" if K("pvc_pending") else "Bound"); sys.exit(0)
+    if kind == "PersistentVolumeClaim":
+        s = obj["spec"]; print(f"{'Pending' if K('pvc_pending') else 'Bound'}|{s['volumeName']}|{s['storageClassName']}|{s['accessModes'][0]}"); sys.exit(0)
+    if kind == "PersistentVolume":
+        s = obj["spec"]; pvc = st["PersistentVolumeClaim"]
+        print("|".join(["Bound", pvc["metadata"]["namespace"], "x" if K("wrong_claim") else pvc["metadata"]["name"],
+                        s["local"]["path"] + ("X" if K("pv_path_drift") else ""), s["persistentVolumeReclaimPolicy"], s["volumeMode"],
+                        s["capacity"]["storage"], s["storageClassName"]])); sys.exit(0)
+    if kind == "Pod":
+        if j == "{.status.phase}": print("Pending" if K("stuck") else "Succeeded"); sys.exit(0)
+        if "exitCode" in j: print("Pending||" if K("stuck") else "Failed|1|Error" if K("pod_failed") else "Succeeded|0|Completed"); sys.exit(0)
+        if "imageID" in j: print("localhost/hoss-jumpbox@" + ("sha256:" + "9" * 64 if K("wrong_image") else os.environ["KS_CRI"])); sys.exit(0)
+        if j.startswith("{.spec.containers[0].image}"): print(spec(obj)); sys.exit(0)
+    sys.exit(2)
+if verb == "logs":
+    m = hashlib.sha256(open(os.path.join(os.environ["KS_MP"], ".persist-marker"), "rb").read()).hexdigest()
+    if K("bad_marker"): m = "0" * 64
+    print("KS-RO"); print("KS-MARK " + m)
+    if K("extra_line"): print("more")
+    sys.exit(0)
+sys.exit(3)
+'''
+
+
+class KubeletSlotMount(unittest.TestCase):
+    """boot3 kubelet read-only mount probe: generated objects/command statically, host decision with doubles, and the REAL generated guest
+    script under bash against a fake kubectl (loops shortened). Written UNRUN by the implementer (no interpreter in the agent job)."""
+
+    HEX = "a" * 12
+    CRI = "sha256:" + "1" * 64
+    MARK = b"0123456789abcdef0123456789abcdef0123"
+    SHORT = (("SECONDS+60", "SECONDS+3"), ("SECONDS+120", "SECONDS+3"))
+
+    class Lab:
+        def __init__(s): s.steps = []; s.ev = {}
+        def step(s, name, ok, **k):
+            s.steps.append((name, ok))
+            if not ok:
+                raise AssertionError(name)
+
+    # ---- static --------------------------------------------------------------------------------------------------------------------
+    def test_objects_are_minimal_fresh_owned_and_have_no_activation_surface(self):
+        st, pod = RUN.ks_manifests(self.HEX)
+        s, p = json.loads(st), json.loads(pod)
+        self.assertEqual([i["kind"] for i in s["items"]], ["Namespace", "PersistentVolume", "PersistentVolumeClaim"])
+        for o in s["items"] + [p]:
+            self.assertEqual(o["metadata"]["labels"], {RUN.KS_LABEL: self.HEX})
+            self.assertTrue(o["metadata"]["name"].startswith("a2ks-" + self.HEX))
+        blob = st + pod
+        for bad in ("hostPath", '"kind":"Secret"', '"kind":"Service"', "secretName", "hostPort", "containerPort", "serviceAccountName", "hoss-backend",
+                    "hoss.dev/uid", "NET_", "SYS_"):
+            self.assertNotIn(bad, blob, bad)
+        sp, c = p["spec"], p["spec"]["containers"][0]
+        for k in ("hostPID", "hostNetwork", "hostIPC", "automountServiceAccountToken"):
+            self.assertIs(sp[k], False)
+        self.assertEqual((c["image"], c["imagePullPolicy"], c["command"][0]), (RUN.JB_TAG, "Never", "/bin/sh"))
+        self.assertNotIn("hoss-backend-entry", json.dumps(c["command"]))
+        self.assertEqual(c["securityContext"], {"privileged": False, "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                                "runAsUser": 0, "capabilities": {"drop": ["ALL"]}})
+        self.assertEqual(sp["securityContext"], {"seccompProfile": {"type": "RuntimeDefault"}})
+        self.assertNotIn("ports", c); self.assertNotIn("env", c)
+        self.assertEqual(c["volumeMounts"], [{"name": "home", "mountPath": "/home/op", "readOnly": True}])
+        self.assertEqual(sp["volumes"][0]["persistentVolumeClaim"]["readOnly"], True)
+        self.assertEqual(len(sp["volumes"]), 1)
+        self.assertNotIn(".tmp", blob); self.assertNotIn("subPath", blob)
+        self.assertEqual(sp["restartPolicy"], "Never"); self.assertLessEqual(sp["activeDeadlineSeconds"], 120)
+        self.assertEqual(len(set(RUN.ks_names("b" * 12).values())), 1)     # one private name per run, never a production object name
+        self.assertNotEqual(RUN.ks_names("a" * 12)["pv"], RUN.ks_names("b" * 12)["pv"])
+
+    def template_semantics(self, text):
+        import yaml
+        docs = list(yaml.safe_load_all(text.replace("@NAME@", RUN.A2_NAME).replace("@UID@", str(RUN.A2_UID)).replace("@GEN@", "gen0123456789")))
+        pv = next(d for d in docs if d["kind"] == "PersistentVolume")["spec"]
+        pvc = next(d for d in docs if d["kind"] == "PersistentVolumeClaim")["spec"]
+        return ({k: pv[k] for k in ("capacity", "accessModes", "persistentVolumeReclaimPolicy", "volumeMode", "local", "nodeAffinity")},
+                {"accessModes": pvc["accessModes"], "requests": pvc["resources"], "bound": "volumeName" in pvc})
+
+    def test_probe_storage_semantics_equal_the_installed_template_and_drift_is_detected(self):
+        tmpl = Path(ROOT, "jumpbox", "host", "backend.yaml.tmpl").read_text()
+        want_pv, want_pvc = self.template_semantics(tmpl)
+        s = json.loads(RUN.ks_manifests(self.HEX)[0])
+        pv = next(i for i in s["items"] if i["kind"] == "PersistentVolume")["spec"]
+        pvc = next(i for i in s["items"] if i["kind"] == "PersistentVolumeClaim")["spec"]
+        self.assertEqual({k: pv[k] for k in want_pv}, want_pv)
+        self.assertEqual({"accessModes": pvc["accessModes"], "requests": pvc["resources"], "bound": True}, want_pvc)
+        for old, new in (("Retain", "Delete"), ("Filesystem", "Block"), ("128Mi", "256Mi"), ("jumpbox-home/mnt/@NAME@", "jumpbox-home/mnt/other"),
+                         ("ReadWriteOnce", "ReadWriteMany")):
+            self.assertIn(old, tmpl)
+            drifted = self.template_semantics(tmpl.replace(old, new, 1))
+            self.assertNotEqual(drifted[0], {k: pv[k] for k in want_pv}, old)      # the comparison above would then refuse the probe objects
+
+    def test_command_validation_order_and_bounds(self):
+        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI)
+        for bad in ("nsenter", "ssh ", "sshd", "chroot", "mount -", "umount", "mkdir", ".tmp", "create secret", "hostPath", "retry"):
+            self.assertNotIn(bad, c, bad)
+        pos = [c.index("echo " + t) for t in ("KS-PRECHECK", "KS-STORAGE", "KS-BOUND", "KS-POD-DONE", "KS-IMAGE", "KS-SPEC", "KS-CLEANED",
+                                              "KS-HOME-UNCHANGED", "KS-DONE")]
+        self.assertEqual(pos, sorted(pos))
+        self.assertLess(c.index("main; rc=$?; cleanup"), c.index("echo KS-CLEANED"))
+        self.assertIn("own get", c); self.assertIn("timeout -k 5 20", c)
+        self.assertEqual(c.count("sleep "), 3); self.assertEqual(c.count("SECONDS+"), 3)           # every wait loop is deadline-bounded
+        self.assertEqual(c.count("kc apply"), 2)
+        if shutil.which("bash"):
+            r = subprocess.run(["bash", "-n"], input=c, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        for kw in ({"hexid": "XYZ"}, {"hexid": "A" * 12}, {"hexid": self.HEX, "cri_id": "sha256:short"}, {"hexid": self.HEX, "cri_id": None},
+                   {"hexid": self.HEX, "base": "/a b"}, {"hexid": self.HEX, "k3s": "/k;id"}):
+            with self.assertRaises(ValueError):
+                RUN.kubelet_slot_cmd(**{"hexid": self.HEX, "cri_id": self.CRI, **kw})
+
+    def test_wiring_boot3_only_after_service_view_with_recheck_and_no_activation(self):
+        src = inspect.getsource(RUN.execute)
+        self.assertEqual(src.count("check_kubelet_slot_mount("), 1)
+        b3 = src.index('boot_disk_only(lab, "rehearsal-boot3"'); tail = src[b3:]
+        self.assertEqual(src[:b3].count("check_kubelet_slot_mount("), 0)
+        k = tail.index("check_kubelet_slot_mount(lab, vm, tag, persisted, b3_ids[JB_TAG])")
+        self.assertIn("b3_ids = jumpbox_archive_imported(", tail)
+        self.assertLess(tail.index("verify_service_view("), k)
+        self.assertLess(k, tail.index("verify_persisted_home(", k)); self.assertLess(tail.index("verify_persisted_home(", k), tail.index("no_activation(", k))
+        self.assertLess(tail.index("no_activation(", k), tail.index("O.check_no_failed_units("))
+        self.assertTrue(inspect.getsource(RUN.jumpbox_archive_imported).rstrip().endswith("return ids"))
+
+    # ---- host decision --------------------------------------------------------------------------------------------------------------
+    D = "b" * 64
+    EXP = {"ident": "a" * 64, "mark": "b" * 64}
+
+    class VM:
+        def __init__(s, rc, out): s.rc, s.out, s.cmds = rc, out, []
+        def run(s, cmd, timeout=60): s.cmds.append((cmd, timeout)); return s.rc, s.out
+
+    def out(self, mark=None):
+        return "\n".join(f"{t} {mark or self.D}" if t == "KS-MARK" else t for t in RUN.KS_TAGS) + "\n"
+
+    def test_host_success_uses_exact_generated_command_and_records_no_digest(self):
+        lab, vm = self.Lab(), self.VM(0, self.out())
+        RUN.check_kubelet_slot_mount(lab, vm, "boot3", self.EXP, self.CRI, hexid=self.HEX)
+        self.assertEqual(vm.cmds, [(RUN.kubelet_slot_cmd(self.HEX, self.CRI), RUN.KS_RUN + 60)])
+        self.assertEqual(len(lab.steps), 2)
+        self.assertNotIn(self.D, json.dumps(lab.ev) + json.dumps(lab.steps))
+
+    def test_host_mismatch_refusal_and_malformed_evidence_fail_closed(self):
+        with self.assertRaises(AssertionError):
+            RUN.check_kubelet_slot_mount(self.Lab(), self.VM(0, self.out(mark="c" * 64)), "boot3", self.EXP, self.CRI)
+        L = self.out().splitlines()
+        bad = [(1, ""), (1, self.out()), (0, "\n".join(l for l in L if l != "KS-CLEANED")), (0, "\n".join(l for l in L if l != "KS-IMAGE")),
+               (0, self.out() + "extra\n"), (0, "\n".join([L[1], L[0]] + L[2:])), (0, self.out().replace("KS-MARK " + self.D, "KS-MARK short")),
+               (0, "\n".join(L[:-1]))]
+        for rc, o in bad:
+            with self.assertRaises(RUN.O.InstrumentationError, msg=o[:40]):
+                RUN.check_kubelet_slot_mount(self.Lab(), self.VM(rc, o), "boot3", self.EXP, self.CRI)
+
+    # ---- the real generated guest script against a fake kubectl ---------------------------------------------------------------------
+    HAVE = bool(shutil.which("bash") and shutil.which("timeout") and shutil.which("find") and sys.platform.startswith("linux"))
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-ks-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.base = os.path.join(self.t, "base"); self.mp = os.path.join(self.base, "mnt", RUN.A2_ID)
+        os.makedirs(self.mp); os.makedirs(os.path.join(self.mp, "lost+found"))
+        open(os.path.join(self.mp, RUN.P_MARK), "wb").write(self.MARK)
+        self.fake = os.path.join(self.t, "fake"); os.makedirs(self.fake)
+        self.k3s = os.path.join(self.t, "k3s")
+        open(self.k3s, "w").write(f"#!{sys.executable}\n" + FAKE_KS_K3S); os.chmod(self.k3s, 0o755)
+        self.digest = hashlib.sha256(self.MARK).hexdigest()
+
+    def knob(self, *names):
+        for n in names:
+            open(os.path.join(self.fake, "knob_" + n), "w").close()
+
+    def state(self):
+        p = os.path.join(self.fake, "state.json")
+        return json.load(open(p)) if os.path.exists(p) else {}
+
+    def guest(self):
+        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI, base=self.base, k3s=self.k3s)
+        for a, b in self.SHORT:
+            c = c.replace(a, b)
+        return c
+
+    def run_guest(self):
+        env = dict(os.environ, KS_FAKE=self.fake, KS_MP=self.mp, KS_CRI=self.CRI)
+        r = subprocess.run(["bash", "-c", self.guest()], capture_output=True, text=True, timeout=180, env=env)
+        return r.returncode, r.stdout
+
+    def tags(self, out):
+        return [l.split()[0] for l in out.splitlines() if l.strip()]
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_positive_exact_tags_digest_and_everything_removed(self):
+        rc, out = self.run_guest()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(tuple(self.tags(out)), RUN.KS_TAGS)
+        self.assertEqual(RUN.parse_persist(rc, out, RUN.KS_TAGS, ("KS-MARK",))["KS-MARK"], self.digest)
+        self.assertEqual(self.state(), {})                               # namespace, PV, PVC, Pod all removed and verified absent
+        self.assertEqual(open(os.path.join(self.mp, RUN.P_MARK), "rb").read(), self.MARK)
+        self.assertEqual(sorted(os.listdir(self.mp)), ["lost+found", RUN.P_MARK])
+
+    def refused(self, *knobs, cleaned=True, tail=None):
+        self.knob(*knobs)
+        rc, out = self.run_guest()
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn("KS-DONE", out)
+        if tail is not None:
+            self.assertNotIn(tail, out)
+        if cleaned:
+            self.assertEqual(self.state(), {}, "owned objects must be removed even after a failed check")
+        return out
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_binding_and_spec_drift_refuse_and_clean(self):
+        for k in ("pv_path_drift", "wrong_claim", "pvc_pending", "tamper_pod", "wrong_image"):
+            with self.subTest(k):
+                self.setUp(); self.refused(k)
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_timeout_failed_pod_log_ambiguity_and_apply_or_api_errors_refuse(self):
+        for k in ("stuck", "pod_failed", "extra_line", "fail_apply", "fail_get"):
+            with self.subTest(k):
+                self.setUp(); self.refused(k, cleaned=(k != "fail_get"))
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_marker_mismatch_is_a_host_refusal(self):
+        self.knob("bad_marker")
+        rc, out = self.run_guest()
+        self.assertEqual(rc, 0)                                          # the guest only reports; the host compares with the boot2 digest
+        d = RUN.parse_persist(rc, out, RUN.KS_TAGS, ("KS-MARK",))
+        self.assertNotEqual(d["KS-MARK"], self.digest)
+        vm = self.VM(rc, out)
+        with self.assertRaises(AssertionError):
+            RUN.check_kubelet_slot_mount(self.Lab(), vm, "boot3", {"mark": self.digest, "ident": "a" * 64}, self.CRI, hexid=self.HEX)
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_home_change_during_probe_refuses_after_cleanup(self):
+        out = self.refused("touch_home", tail="KS-HOME-UNCHANGED")
+        self.assertIn("KS-CLEANED", out)
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_cleanup_failure_refuses_and_never_reports_cleaned(self):
+        for k in ("fail_delete_pod", "fail_delete_pv", "stick_ns"):
+            with self.subTest(k):
+                self.setUp()
+                self.refused(k, cleaned=False, tail="KS-CLEANED")
+                if k != "fail_delete_pod":                                    # (namespace deletion also removes the pod in the fake)
+                    self.assertNotEqual(self.state(), {})
+
+    @unittest.skipUnless(HAVE, "linux bash/timeout/find required")
+    def test_foreign_same_name_objects_are_neither_used_nor_deleted(self):
+        n = RUN.ks_names(self.HEX)
+        foreign = {"Namespace": {"kind": "Namespace", "metadata": {"name": n["ns"]}}}      # same name, no ownership label
+        json.dump(foreign, open(os.path.join(self.fake, "state.json"), "w"))
+        out = self.refused(cleaned=False)
+        self.assertEqual(self.tags(out), [])                              # refused before any effect
+        self.assertEqual(self.state(), foreign)                           # untouched
+
+    def test_no_unowned_delete_path_in_source(self):
+        c = RUN.kubelet_slot_cmd(self.HEX, self.CRI)
+        self.assertIn("del() { if own get", c)
+        self.assertNotIn("delete -A", c); self.assertNotIn("--all", c); self.assertNotIn("delete ns ", c)
+        self.assertNotIn(" -l ", c)
 
 
 def textwrap_dedent(s):

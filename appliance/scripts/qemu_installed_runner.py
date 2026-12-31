@@ -1133,6 +1133,7 @@ def jumpbox_archive_imported(lab, vm, tag, archive_sha):
              backend_cri_id=ids[JB_TAG], front_cri_id=ids[FRONT_TAG])
     rc, out = vm.run("sha256sum /var/lib/hoss/k3s/agent/images/hoss-jumpbox-image.tar", 120)
     lab.step(f"{tag}: persisted archive digest is the trusted one", rc == 0 and out.split()[:1] == [archive_sha])
+    return ids
 
 
 def compare_boots(lab, a, b):
@@ -1413,6 +1414,130 @@ def verify_service_view(lab, vm, tag, expect, when):
              "kubelet backend pod placement", d["SV-MARK"] == expect["mark"])
 
 
+# --- boot3 only: can KUBELET mount the SAME persisted slot read-only through a local PV/PVC using the actual imported backend image? ---
+# One bounded, one-shot, listener-less diagnostic Pod in a fresh uniquely labelled namespace. It uses the storage semantics of the installed
+# backend template (local PV at the slot path, Retain, Filesystem, RWO, 128Mi, linux node affinity, PVC bound by volumeName) with fresh names
+# and a private storage class. NOT the production backend: no entry script, no .tmp, no Secret/token/Service/port/hostPath/host namespace,
+# no capability, no credential, no SSH. Only fixed tags and one marker digest (compared in memory with the boot2 digest) leave the guest.
+KS_RUN = 420
+KS_KCT = 20                                     # per-kubectl bound inside the guest; every wait loop is additionally deadline-bounded
+KS_LABEL = "hoss.dev/a2ks"
+KS_TAGS = ("KS-PRECHECK", "KS-STORAGE", "KS-BOUND", "KS-POD-DONE", "KS-IMAGE", "KS-SPEC", "KS-RO", "KS-MARK", "KS-CLEANED",
+           "KS-HOME-UNCHANGED", "KS-DONE")
+KS_READER = ("set -e; f=/home/op/" + P_MARK + "; [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ \"$(stat -c %s \"$f\")\" = 36 ]; "
+             "[ \"$(awk '$2==\"/home/op\"{print $4}' /proc/mounts | wc -l)\" = 1 ]; "
+             "awk '$2==\"/home/op\"{print $4}' /proc/mounts | grep -q '^ro,'; echo KS-RO; "
+             "d=$(sha256sum < \"$f\"); echo \"KS-MARK ${d%% *}\"")
+KS_SPEC_PATH = ("{.spec.containers[0].image}|{.spec.containers[0].imagePullPolicy}|{.spec.automountServiceAccountToken}|{.spec.hostPID}|"
+                "{.spec.hostNetwork}|{.spec.hostIPC}|{.spec.restartPolicy}|{.spec.volumes[*].name}|"
+                "{.spec.volumes[0].persistentVolumeClaim.claimName}|{.spec.volumes[0].persistentVolumeClaim.readOnly}|"
+                "{.spec.containers[0].securityContext.privileged}|{.spec.containers[0].securityContext.allowPrivilegeEscalation}|"
+                "{.spec.containers[0].securityContext.readOnlyRootFilesystem}|{.spec.containers[0].securityContext.capabilities.drop[*]}|"
+                "{.spec.containers[0].ports}|{.spec.containers[0].volumeMounts[*].mountPath}|{.spec.containers[0].volumeMounts[0].readOnly}|"
+                "{.spec.securityContext.seccompProfile.type}|{.spec.containers[0].command[0]}")
+
+
+def ks_names(hexid):
+    if not MP_HEX_RX.fullmatch(hexid):
+        raise ValueError("id must be 12 lowercase hex characters")
+    return {"ns": f"a2ks-{hexid}", "pv": f"a2ks-{hexid}", "pvc": f"a2ks-{hexid}", "pod": f"a2ks-{hexid}", "sc": f"a2ks-{hexid}"}
+
+
+def ks_manifests(hexid, base=HOME_BASE):
+    """(storage_json, pod_json): the minimal objects. Fresh names, one ownership label, nothing but the one slot."""
+    n = ks_names(hexid)
+    lab = {KS_LABEL: hexid}
+    path = f"{base}/mnt/{A2_ID}"
+    storage = {"apiVersion": "v1", "kind": "List", "items": [
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": n["ns"], "labels": dict(lab)}},
+        {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": n["pv"], "labels": dict(lab)},
+         "spec": {"capacity": {"storage": f"{A2_MIB}Mi"}, "accessModes": ["ReadWriteOnce"], "persistentVolumeReclaimPolicy": "Retain",
+                  "storageClassName": n["sc"], "volumeMode": "Filesystem", "local": {"path": path},
+                  "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                      {"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]}]}]}}}},
+        {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": n["pvc"], "namespace": n["ns"], "labels": dict(lab)},
+         "spec": {"accessModes": ["ReadWriteOnce"], "storageClassName": n["sc"], "volumeName": n["pv"],
+                  "resources": {"requests": {"storage": f"{A2_MIB}Mi"}}}}]}
+    pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": n["pod"], "namespace": n["ns"], "labels": dict(lab)},
+           "spec": {"automountServiceAccountToken": False, "enableServiceLinks": False, "hostPID": False, "hostNetwork": False,
+                    "hostIPC": False, "restartPolicy": "Never", "activeDeadlineSeconds": 90,
+                    "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+                    "containers": [{"name": "reader", "image": JB_TAG, "imagePullPolicy": "Never", "command": ["/bin/sh", "-c", KS_READER],
+                                    "securityContext": {"privileged": False, "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                                        "runAsUser": 0, "capabilities": {"drop": ["ALL"]}},
+                                    "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"cpu": "100m", "memory": "64Mi"}},
+                                    "volumeMounts": [{"name": "home", "mountPath": "/home/op", "readOnly": True}]}],
+                    "volumes": [{"name": "home", "persistentVolumeClaim": {"claimName": n["pvc"], "readOnly": True}}]}}
+    return json.dumps(storage, sort_keys=True, separators=(",", ":")), json.dumps(pod, sort_keys=True, separators=(",", ":"))
+
+
+def ks_expected_spec(hexid):
+    n = ks_names(hexid)
+    return f"{JB_TAG}|Never|false|false|false|false|Never|home|{n['pvc']}|true|false|false|true|ALL||/home/op|true|RuntimeDefault|/bin/sh"
+
+
+_KS_TEMPLATE = r"""
+(set +e; export LC_ALL=C;
+HEX=@HEX@; NS=@NS@; PV=@PV@; PVC=@PVC@; POD=@POD@; SC=@SC@; CRI=@CRI@; K=@K3S@; MP=@BASE@/mnt/@ID@; M=$MP/@MARK@;
+kc() { timeout -k 5 @KCT@ $K kubectl "$@"; };
+own() { [ "$(kc get "$@" -o jsonpath='{.metadata.labels.hoss\.dev/a2ks}' --ignore-not-found)" = "$HEX" ]; };
+gone() { o=$(kc get "$@" -o name --ignore-not-found) && [ -z "$o" ]; };
+del() { if own get "$@"; then kc delete "$@" --wait=true --timeout=60s >/dev/null || return 1; fi; };
+homeh() { o=$(find $MP -mindepth 1 -printf '%p|%y|%s|%m|%u|%T@\n') && r=$(stat -c %u:%a:%Y $MP) && printf '%s\n%s\n' "$r" "$o" | sort | sha256sum | cut -d' ' -f1; };
+cleanup() { c=0; del pod $POD -n $NS || c=1; del pvc $PVC -n $NS || c=1; del pv $PV || c=1; del namespace $NS || c=1;
+ end=$((SECONDS+60)); while [ $SECONDS -lt $end ]; do gone namespace $NS && gone pv $PV && break; sleep 2; done;
+ gone namespace $NS && gone pv $PV && gone pod $POD -n $NS && gone pvc $PVC -n $NS || c=1; return $c; };
+main() {
+ [ -d $MP ] && [ ! -L $MP ] && [ -f $M ] && [ ! -L $M ] || return 1;
+ gone namespace $NS && gone pv $PV || return 1;
+ h1=$(homeh) && [[ $h1 =~ ^[0-9a-f]{64}$ ]] || return 1; echo KS-PRECHECK;
+ printf %s @STORAGE@ | kc apply -f - >/dev/null || return 1; echo KS-STORAGE;
+ end=$((SECONDS+60)); while [ $SECONDS -lt $end ]; do p=$(kc get pvc $PVC -n $NS -o jsonpath='{.status.phase}'); [ "$p" = Bound ] && break; sleep 2; done;
+ [ "$(kc get pvc $PVC -n $NS -o jsonpath='{.status.phase}|{.spec.volumeName}|{.spec.storageClassName}|{.spec.accessModes[0]}')" = "Bound|$PV|$SC|ReadWriteOnce" ] || return 1;
+ [ "$(kc get pv $PV -o jsonpath='{.status.phase}|{.spec.claimRef.namespace}|{.spec.claimRef.name}|{.spec.local.path}|{.spec.persistentVolumeReclaimPolicy}|{.spec.volumeMode}|{.spec.capacity.storage}|{.spec.storageClassName}')" = "Bound|$NS|$PVC|$MP|Retain|Filesystem|@MIB@Mi|$SC" ] || return 1; echo KS-BOUND;
+ printf %s @POD_JSON@ | kc apply -f - >/dev/null || return 1;
+ end=$((SECONDS+120)); while [ $SECONDS -lt $end ]; do p=$(kc get pod $POD -n $NS -o jsonpath='{.status.phase}'); case $p in Succeeded|Failed) break;; esac; sleep 2; done;
+ [ "$(kc get pod $POD -n $NS -o jsonpath='{.status.phase}|{.status.containerStatuses[0].state.terminated.exitCode}|{.status.containerStatuses[0].state.terminated.reason}')" = "Succeeded|0|Completed" ] || return 1; echo KS-POD-DONE;
+ iid=$(kc get pod $POD -n $NS -o jsonpath='{.status.containerStatuses[0].imageID}') && [ -n "$iid" ] && case $iid in *"$CRI") ;; *) return 1;; esac; echo KS-IMAGE;
+ [ "$(kc get pod $POD -n $NS -o jsonpath='@SPECPATH@')" = '@SPEC@' ] || return 1; echo KS-SPEC;
+ lg=$(kc logs $POD -n $NS --limit-bytes=512) && [ "$(printf '%s\n' "$lg" | wc -l)" = 2 ] && [ "$(printf '%s\n' "$lg" | sed -n 1p)" = KS-RO ] || return 1; echo KS-RO;
+ l2=$(printf '%s\n' "$lg" | sed -n 2p) && [[ $l2 =~ ^KS-MARK\ [0-9a-f]{64}$ ]] || return 1; echo "$l2"; return 0; };
+main; rc=$?; cleanup; crc=$?; [ $rc = 0 ] && [ $crc = 0 ] || exit 1; echo KS-CLEANED;
+h2=$(homeh) && [ "$h2" = "$h1" ] || exit 1; echo KS-HOME-UNCHANGED; echo KS-DONE)
+"""
+
+
+def kubelet_slot_cmd(hexid, cri_id, base=HOME_BASE, k3s=K3S_BIN):
+    n = ks_names(hexid)
+    if not isinstance(cri_id, str) or not CRI_ID_RX.fullmatch(cri_id):
+        raise ValueError("cri id must be a full sha256 image id")
+    for v in (base, k3s):
+        if not re.fullmatch(r"/[A-Za-z0-9._/-]+", v):
+            raise ValueError("unsafe path")
+    storage, pod = ks_manifests(hexid, base)
+    c = " ".join(l.strip() for l in _KS_TEMPLATE.strip().splitlines())
+    for k, v in (("@STORAGE@", shlex.quote(storage)), ("@POD_JSON@", shlex.quote(pod)), ("@SPECPATH@", KS_SPEC_PATH), ("@SPEC@", ks_expected_spec(hexid)),
+                 ("@HEX@", hexid), ("@NS@", n["ns"]), ("@PV@", n["pv"]), ("@PVC@", n["pvc"]), ("@POD@", n["pod"]), ("@SC@", n["sc"]),
+                 ("@CRI@", cri_id), ("@K3S@", k3s), ("@BASE@", base), ("@ID@", A2_ID), ("@MARK@", P_MARK), ("@KCT@", str(KS_KCT)),
+                 ("@MIB@", str(A2_MIB))):
+        c = c.replace(k, v)
+    return c
+
+
+def check_kubelet_slot_mount(lab, vm, tag, expect, cri_id, hexid=None):
+    """Boot3 only. One attempt: fail closed on mismatch, ambiguity, timeout or cleanup failure (the guest removes only objects carrying its
+    own ownership label and verifies absence; the remaining home/activation rechecks are the existing checks run right after)."""
+    rc, out = vm.run(kubelet_slot_cmd(hexid or secrets.token_hex(6), cri_id), KS_RUN + 60)
+    d = parse_persist(rc, out, KS_TAGS, ("KS-MARK",))
+    lab.ev.setdefault("kubelet_slot_mount", {})[tag] = {"id": A2_ID, "image_tag": JB_TAG, "cri_id": cri_id, "listener": False, "production_pod": False,
+                                                        "scope": "one-shot read-only diagnostic pod, fresh owned objects removed and verified absent"}
+    lab.step(f"{tag}: kubelet mounted the persisted {A2_ID} slot read-only through a fresh local PV/PVC (installed backend semantics, bound, owned "
+             "names) into a one-shot listener-less pod of the imported backend image (Never; image id matched; fixed spec: no token/Secret/Service/"
+             "port/host namespace/hostPath/capability, read-only root and home); owned objects removed and verified absent, home listing/metadata "
+             "digest unchanged", True)
+    lab.step(f"{tag}: the marker read by the kubelet-mounted pod has the same digest as the boot2 marker", d["KS-MARK"] == expect["mark"])
+
+
 # ------------------------------------------------------------------------------------------------------------------ orchestration
 def boot_disk_only(lab, name, disk, vars_fd, diskser, password, a):
     lab.cmd_override = disk_only_argv(name, lab.tmp, disk, vars_fd, diskser, kvm=lab.kvm, mem=a.mem)
@@ -1526,12 +1651,15 @@ def execute(lab, a):
     diagnose_home(lab, vm, tag, slot=True)
     verify_persisted_home(lab, vm, tag, persisted, "before any other check")
     O.verify_node(lab, vm, tag)
-    jumpbox_archive_imported(lab, vm, tag, a.sha256)
+    b3_ids = jumpbox_archive_imported(lab, vm, tag, a.sha256)
     facts.append(installed_facts(lab, vm, tag, dser, baseline=False))
     no_activation(lab, vm, tag)
     check_topology_seed(lab, vm, tag, "after the reboot, with the seed intact, and after")
     verify_persisted_home(lab, vm, tag, persisted, "after the other checks: still the same home, no recreation")
     verify_service_view(lab, vm, tag, persisted, "after readiness and persistence checks")
+    check_kubelet_slot_mount(lab, vm, tag, persisted, b3_ids[JB_TAG])
+    verify_persisted_home(lab, vm, tag, persisted, "after the kubelet read-only mount probe: unchanged home, no recreation")
+    no_activation(lab, vm, f"{tag} after the kubelet mount probe")
     O.check_no_failed_units(lab, vm, tag)
     O.check_no_secret_leaks(lab, vm, tag, seed)
     vm.kill()
