@@ -286,76 +286,66 @@ def evaluate_serial(text, nonce):
 TERM_WAIT, KILL_WAIT = 5.0, 10.0
 
 
-def group_members(pgid):
-    """Live (non-zombie) processes whose process group is pgid, from /proc. None when /proc cannot be read (=> unverifiable)."""
-    out = []
-    try:
-        names = os.listdir("/proc")
-    except OSError:
-        return None
-    for n in names:
-        if not n.isdigit():
-            continue
-        try:
-            with open(f"/proc/{n}/stat") as f:
-                fields = f.read().rsplit(")", 1)[1].split()
-        except (OSError, IndexError):
-            continue          # vanished between listdir and open
-        if fields[0] != "Z" and int(fields[2]) == pgid:
-            out.append(int(n))
-    return out
-
-
 def leader_exited(proc):
-    """Has the leader exited? Observed WITHOUT reaping: while it stays an unreaped zombie its pid (= the group id) cannot be reused."""
-    if proc.returncode is not None:
-        return True
+    """Observe exit without releasing the leader PID, which also pins its group ID."""
+    if sys.platform == "darwin" and not hasattr(os, "waitid"):
+        # macOS Python lacks waitid. Inspect only our unreaped child.
+        r = subprocess.run(["/bin/ps", "-o", "state=", "-p", str(proc.pid)],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2)
+        if r.returncode or not r.stdout.strip():
+            raise ChildProcessError("cannot establish owned leader status")
+        return r.stdout.strip().startswith(b"Z")
+    return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def group_gone(pgid):
     try:
-        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
-    except ChildProcessError:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
         return True
+    except PermissionError:
+        pass
+    return False
 
 
 def teardown(proc, term_wait=None, kill_wait=None):
-    """Drain ONLY the process group this run created, bounded. Leader exit does not prove the group drained, so the group is scanned
-    (/proc) and signalled while the leader is still unreaped; the leader is reaped only after the group is verified empty.
-    Idempotent. Returns True only when the group is verified gone (or there was never a process)."""
-    if proc is None:
-        return True
-    if getattr(proc, "_hoss_drained", False):
+    """Signal only while the leader PID is pinned. After reap only check for absence."""
+    if proc is None or getattr(proc, "_hoss_drained", False):
         return True
     if proc.returncode is not None:
-        return False          # leader already reaped by someone else: the pgid may be stale/reused, so never signal it
+        return False
     term_wait = TERM_WAIT if term_wait is None else term_wait
     kill_wait = KILL_WAIT if kill_wait is None else kill_wait
-    pgid = proc.pid
-    members = group_members(pgid)
-    for sig, wait in ((signal.SIGTERM, term_wait), (signal.SIGKILL, kill_wait)):
-        if members is not None and not members:
-            break
-        end = time.monotonic() + wait
-        while True:
-            try:
-                os.killpg(pgid, sig)     # leader unreaped => pgid still reserved for this run's group
-            except (ProcessLookupError, PermissionError):
-                pass
-            time.sleep(0.05)
-            members = group_members(pgid)
-            if members is None or not members or time.monotonic() >= end:
-                break
-    drained = members is not None and not members
-    if drained:
-        try:
-            _, st = os.waitpid(proc.pid, 0)    # only a zombie (or already gone) remains, so this cannot block
-            proc.returncode = os.waitstatus_to_exitcode(st)
-        except ChildProcessError:
-            proc.returncode = proc.returncode if proc.returncode is not None else -signal.SIGKILL
-        proc._hoss_drained = True
-    return drained
+    try:
+        exited = leader_exited(proc)
+        if not exited:
+            os.killpg(proc.pid, signal.SIGTERM)
+            end = time.monotonic() + term_wait
+            while time.monotonic() < end and not leader_exited(proc):
+                time.sleep(0.05)
+        # Even a naturally exited leader may have surviving descendants.
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        # Darwin may return EPERM for a zombie-only group. Never credit
+        # signal delivery as proof: require reaping and ESRCH below.
+        pass
+    except ChildProcessError:
+        return False
+    end = time.monotonic() + kill_wait
+    try:
+        proc.wait(timeout=kill_wait)
+    except subprocess.TimeoutExpired:
+        return False
+    while not group_gone(proc.pid):
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
+    proc._hoss_drained = True
+    return True
 
 
 def verified_gone(proc):
-    """True only if teardown verified the group empty and the leader was reaped."""
+    """True only after reaping and a positive process-group absence check."""
     return proc is not None and proc.returncode is not None and getattr(proc, "_hoss_drained", False) is True
 
 
@@ -372,19 +362,29 @@ def final_verdict(serial, nonce, timed_out, returncode, torn_down):
 
 
 def run_vm(argv, log, nonce, deadline_s, popen=subprocess.Popen, owner=None):
-    """Returns (timed_out, proc). Always drains the process group. `owner` (a list) receives the handle immediately after spawn so the
+    """Returns (timed_out, proc). Attempts bounded teardown even on interruption. `owner` (a list) receives the handle immediately after spawn so the
     caller can still tear the group down if run_vm is interrupted and never returns it."""
+    if sys.platform != "darwin" and not (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")):
+        raise OSError("state rehearsal requires non-reaping child observation")
     open(log, "wb").close()
     proc = None
     timed_out = False
+    pending = []
+    previous = {}
     try:
-        old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGALRM})
+        # Defer parent interruption through registration. Unlike a blocked mask,
+        # a caught disposition is reset on exec, so QEMU still receives TERM.
         try:
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM):
+                previous[sig] = signal.signal(sig, lambda n, frame: pending.append(n))
             proc = popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             if owner is not None:
                 owner.append(proc)
         finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, old)    # a pending signal is delivered here, after ownership is recorded
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        if pending:
+            raise Interrupted(f"signal {pending[0]}")
         end = time.monotonic() + deadline_s
         while True:
             if leader_exited(proc):

@@ -1906,14 +1906,6 @@ class StateRehearsalTests(unittest.TestCase):
         self.addCleanup(lambda: (p.poll() is None and os.killpg(p.pid, __import__("signal").SIGKILL), p.wait()))
         return p
 
-    def _reap_child(self, pidf):
-        def go():
-            try:
-                os.kill(int(open(pidf).read()), __import__("signal").SIGKILL)
-            except (OSError, ValueError):
-                pass
-        self.addCleanup(go)
-
     def test_term_ignoring_descendant_is_killed_after_leader_exit(self):
         old = (rehearsal.TERM_WAIT, rehearsal.KILL_WAIT)
         rehearsal.TERM_WAIT, rehearsal.KILL_WAIT = 1.0, 5.0
@@ -1921,7 +1913,6 @@ class StateRehearsalTests(unittest.TestCase):
         by = self._bystander()
         with tempfile.TemporaryDirectory() as d:
             pidf = os.path.join(d, "pid")
-            self._reap_child(pidf)
             t0 = time.monotonic()
             timed_out, proc = rehearsal.run_vm([sys.executable, "-c", self._stubborn(pidf, False)], os.path.join(d, "log"), self.NONCE, 30)
             self.assertLess(time.monotonic() - t0, 25)
@@ -1929,8 +1920,17 @@ class StateRehearsalTests(unittest.TestCase):
             self.assertTrue(os.path.exists(pidf))
             self.assertFalse(pid_alive(int(open(pidf).read())))
             self.assertTrue(rehearsal.verified_gone(proc))
-            self.assertEqual(rehearsal.group_members(proc.pid), [])
+            self.assertTrue(rehearsal.group_gone(proc.pid))
         self.assertIsNone(by.poll())                         # unrelated session untouched
+
+    def test_owned_leader_receives_term_and_retains_its_exit_status(self):
+        with tempfile.TemporaryDirectory() as d:
+            leader = ("import signal,sys,time; "
+                      "signal.signal(signal.SIGTERM, lambda *_: sys.exit(42)); time.sleep(60)")
+            timed_out, proc = rehearsal.run_vm([sys.executable, "-c", leader], os.path.join(d, "log"), self.NONCE, 2)
+            self.assertTrue(timed_out)
+            self.assertEqual(proc.returncode, 42)
+            self.assertTrue(rehearsal.verified_gone(proc))
 
     def test_interruption_keeps_ownership_and_drains_group(self):
         sg = __import__("signal")
@@ -1947,7 +1947,6 @@ class StateRehearsalTests(unittest.TestCase):
         owner = []
         with tempfile.TemporaryDirectory() as d:
             pidf = os.path.join(d, "pid")
-            self._reap_child(pidf)
             sg.setitimer(sg.ITIMER_REAL, 2.5)
             with self.assertRaises(rehearsal.Interrupted):
                 rehearsal.run_vm([sys.executable, "-c", self._stubborn(pidf, True)], os.path.join(d, "log"), self.NONCE, 60, owner=owner)
