@@ -5201,5 +5201,243 @@ for _n in dir(LifetimeSetRecovery):
         setattr(LifetimeSetSharedRelay, _n, None)           # only this class's own tests; the inherited suites run once, unchanged
 
 
+class GuardedTwoConnectionPilot(GuardedPilotEntry):
+    """hoss_front_entry._pilot_run_two (internal, disabled, explicit test override only): the REAL LifetimeSet (two one-slot lifetimes, one
+    shared outer budget of 2, one relay authority = the Broker main_front builds, one listener, one set-level orphan owner) driven through
+    the pilot. Real loopback TCP listener on an ephemeral port, benign fixture children only. UNRUN by the agent."""
+
+    def setUp(self):
+        super().setUp()
+        self.ls = None
+        self.sets = []
+        self.stepper = None
+
+    def new_set_class(self, fail=False):
+        outer_self = self
+
+        class Stepped(B.LifetimeSet):
+            def __init__(s, *a, **kw):
+                outer_self.ctor_kw = kw
+                if fail:
+                    raise ValueError("fixture construction failure")
+                super().__init__(*a, **kw)
+                outer_self.ls = s
+                outer_self.sets.append(s)
+
+            def poll(s, timeout=0.1):
+                super().poll(0.02)
+                if outer_self.stepper is not None:
+                    outer_self.stepper()
+        return Stepped
+
+    def starter_factory2(self):
+        def factory():
+            def spawn(res, conn, report):
+                self.spawned.append("spawn")
+                readers = [c.rfd for lt in self.ls.lifetimes() for c in lt.broker._rmap().values()] + \
+                          [c.rfd for c in self.b._rmap().values()]
+                pid, w = _handoff_child(conn, report, close_fds=self.writers, close_socks=self.socks + self.clients, close_readers=readers)
+                self.pids.append(pid)
+                self.writers.append(w)
+                return pid
+            return spawn
+        return factory
+
+    def drive2(self, scenario, fail=False, expect_done=True):
+        import io
+        self.new_broker()
+        self.b.reap_orphans = True                  # as main_front builds it
+        self.port = self.free_port()
+        gen = scenario() if scenario else None
+
+        def step():
+            if self.done or gen is None:
+                return
+            try:
+                next(gen)
+            except StopIteration:
+                self.done = True
+                self.b.stop()                       # the signal-handler path: main_front's handler calls b.stop()
+            except BaseException as e:
+                self.err = e
+                self.done = True
+                self.b.stop()
+        self.stepper = step
+        err = io.StringIO()
+        with mock.patch.object(E, "PILOT_PORT", self.port), mock.patch.object(B, "_candidate_inetd_starter", self.starter_factory2()), \
+                mock.patch.object(B, "LifetimeSet", self.new_set_class(fail)), mock.patch.object(sys, "stderr", err):
+            rc = E._pilot_run_two(self.b)
+        self.assertIsNone(self.err, repr(self.err))
+        self.assertEqual(rc, 70)
+        if expect_done:
+            self.assertTrue(self.done)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", self.port), timeout=2).close()      # pilot-owned listener closed on every exit
+        return err.getvalue()
+
+    def until2(self, cond, limit=400):
+        yield from self.until(cond, limit)
+
+    # ---- source / wiring -----------------------------------------------------------------------------------------------------------
+    def test_two_pilot_has_no_caller_no_switch_and_default_and_single_pilot_unchanged(self):
+        import ast
+        s = self.entry_src()
+        self.assertEqual(s[s.index('if __name__ == "__main__":'):].strip(), 'if __name__ == "__main__":\n    sys.exit(hoss_broker.main_front(sys.argv))')
+        tree = ast.parse(s)
+        called = set()
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+                called.add(n.func.id)
+        for name in ("_pilot_run_two", "_guarded_inet_two_pilot", "_guarded_inet_pilot", "_pilot_run"):
+            self.assertNotIn(name, called, name)
+        self.assertEqual(s.count("_pilot=_pilot_run_two"), 1)
+        for rel in ("Containerfile.front", "hoss_broker.py", "hoss_front_stage.py", "sshd_config.front", "entrypoint.sh"):
+            with open(os.path.join(JB, "image", rel)) as fh:
+                t = fh.read()
+            self.assertNotIn("_pilot_run_two", t, rel)
+            self.assertNotIn("_guarded_inet_two_pilot", t, rel)
+        self.assertEqual((E.PILOT2_LIFETIMES, E.PILOT_OUTER, E.PILOT_INNER), (2, 1, 1))     # single pilot constants untouched
+
+    def test_two_pilot_body_order_and_single_ownership_in_source(self):
+        s = self.entry_src()
+        body = s[s.index("def _pilot_run_two("):s.index("def _guarded_inet_two_pilot(")]
+        order = [body.index(x) for x in ("lsn.bind(", "lsn.listen(", "socket.socketpair()", "_candidate_inetd_starter()",
+                                         "b.reap_orphans = False", "hoss_broker.LifetimeSet(", "PILOT2_MARKER", "ls.poll()",
+                                         "_pilot2_shutdown(b, ls, lifetimes)", "s.close()")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("collect_orphans=True", body)
+        self.assertIn("relay=b", body)
+        self.assertEqual(body.count("_pilot2_shutdown("), 1)             # one shutdown path, never two reapers
+        self.assertEqual(body.count("SharedAdmission"), 0)               # the set owns the one shared outer budget
+        sd = s[s.index("def _pilot2_shutdown("):s.index("def _pilot_run_two(")]
+        self.assertIn("ls.shutdown()\n        return", sd)               # with a set: the set alone shuts everything
+        self.assertNotIn("AF_UNIX", s[s.index("def _pilot_run_two("):])   # no public relay socket; peers are unbound socketpairs
+
+    def test_two_pilot_refused_outside_pid1_and_with_arguments_before_it_is_called(self):
+        called = []
+        self.assertEqual(B.main_front(["x", "y"], _pilot=lambda b: called.append(b)), 64)
+        self.assertEqual(B.main_front(["x"], _pilot=lambda b: called.append(b)), 78)
+        self.assertEqual(called, [])
+        r = subprocess.run([sys.executable, "-E", "-s", "-c", "import sys; sys.path.insert(0, %r); import hoss_front_entry; "
+                            "sys.exit(hoss_front_entry._guarded_inet_two_pilot())" % os.path.join(JB, "image")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 78, r.stderr)
+        self.assertIn("PID 1", r.stderr)
+
+    # ---- behaviour through the pilot ------------------------------------------------------------------------------------------------
+    def test_two_admitted_third_refused_before_any_start_then_release_stop_and_cleanup(self):
+        def scenario():
+            self.connect()
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            ls = self.ls
+            self.assertEqual(ls.outer.capacity if hasattr(ls.outer, "capacity") else 2, 2)
+            self.assertEqual(ls.snapshot()["used"], 2)
+            self.assertEqual([lt.table.capacity for lt in ls.lifetimes()], [1, 1])
+            c3 = self.connect()
+            yield from self.until(lambda: self.refused(c3))
+            self.assertEqual(self.spawned, ["spawn", "spawn"])           # the third connection never started anything
+            self.assertEqual((ls.starts, ls.refused), (2, 1))
+            self.assertEqual(ls.snapshot()["used"], 2)
+            for w in self.writers[:1]:
+                os.write(w, b"R")
+                os.write(w, b"c")
+            yield from self.until(lambda: ls.snapshot()["used"] == 1)
+            self.connect()                                               # the released slot admits again
+            yield from self.until(lambda: len(self.spawned) == 3)
+            for w in self.writers:
+                for ch in (b"R", b"c"):
+                    try:
+                        os.write(w, ch)
+                    except OSError:
+                        pass
+            yield from self.until(lambda: ls.snapshot()["used"] == 0, 800)
+        out = self.drive2(scenario)
+        self.assertEqual(out.count(E.PILOT2_MARKER), 1)
+        self.assertIn(E.PILOT2_REFUSED % 1, out)
+        self.assertNotIn("two-connection pilot failed", out)
+        kw = self.ctor_kw
+        self.assertIs(kw["collect_orphans"], True)
+        self.assertIs(kw["relay"], self.b)
+        self.assertFalse(self.b.reap_orphans)                            # one orphan owner: the set
+        self.assertEqual(len(self.ls.lifetimes()), 2)
+        self.assertIsNone(self.b._stream)
+        self.assertTrue(self.ls._shut)
+        self.assertTrue(self.ls._orphan_owner is None or self.ls._orphan_owner() is not self.ls)   # ownership released on shutdown
+
+    def test_signal_stop_while_workers_are_live_shuts_down_once_and_bounded(self):
+        t0 = time.monotonic()
+
+        def scenario():
+            self.connect()
+            self.connect()
+            yield from self.until(lambda: len(self.spawned) == 2)
+            for w in self.writers:                                       # let the fixture children finish so shutdown can collect them
+                for ch in (b"R", b"c"):
+                    os.write(w, ch)
+            yield from self.until(lambda: self.ls.snapshot()["used"] == 0, 800)
+            yield                                                        # then the stop arrives (b.stop(), as the signal handler does)
+        calls = []
+        real = E._pilot2_shutdown
+        with mock.patch.object(E, "_pilot2_shutdown", lambda *a: (calls.append(a), real(*a))[1]):
+            self.drive2(scenario)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][1], self.ls)
+        self.assertLess(time.monotonic() - t0, 30)
+        self.assertEqual(self.ls.snapshot()["used"], 0)
+
+    def test_set_construction_failure_cleans_partial_setup_without_a_set_and_closes_everything(self):
+        calls = []
+        real = E._pilot2_shutdown
+        with mock.patch.object(E, "_pilot2_shutdown", lambda *a: (calls.append(a), real(*a))[1]):
+            out = self.drive2(None, fail=True, expect_done=False)
+        self.assertIn(E.PILOT2_FAILED % "ValueError", out)
+        self.assertNotIn(E.PILOT2_MARKER, out)
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(calls[0][1])                                    # no set: each built lifetime broker and the relay owner shut once
+        self.assertEqual(len(calls[0][2]), 2)
+        self.assertEqual(self.spawned, [])
+        for lb in calls[0][2]:
+            self.assertTrue(lb._shut)
+        self.assertTrue(self.b._shut)
+
+    def test_failure_before_any_lifetime_exists_still_shuts_the_relay_owner(self):
+        calls = []
+        real = E._pilot2_shutdown
+        with mock.patch.object(E, "_pilot2_shutdown", lambda *a: (calls.append(a), real(*a))[1]), \
+                mock.patch.object(B, "_candidate_inetd_starter", side_effect=OSError("fixture")):
+            import io
+            self.new_broker()
+            self.port = self.free_port()
+            err = io.StringIO()
+            with mock.patch.object(E, "PILOT_PORT", self.port), mock.patch.object(sys, "stderr", err):
+                rc = E._pilot_run_two(self.b)
+        self.assertEqual(rc, 70)
+        self.assertIn(E.PILOT2_FAILED % "OSError", err.getvalue())
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(self.b._shut)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", self.port), timeout=2).close()
+
+    def test_bind_failure_closes_the_listener_and_shuts_the_relay_owner(self):
+        import io
+        self.new_broker()
+        blocker = socket.socket()
+        self.socks.append(blocker)
+        blocker.bind(("0.0.0.0", 0))
+        blocker.listen(1)
+        err = io.StringIO()
+        with mock.patch.object(E, "PILOT_PORT", blocker.getsockname()[1]), mock.patch.object(sys, "stderr", err):
+            rc = E._pilot_run_two(self.b)
+        self.assertEqual(rc, 70)
+        self.assertIn(E.PILOT2_FAILED % "OSError", err.getvalue())
+        self.assertTrue(self.b._shut)
+
+
+for _n in dir(GuardedPilotEntry):
+    if _n.startswith("test") and _n not in GuardedTwoConnectionPilot.__dict__:
+        setattr(GuardedTwoConnectionPilot, _n, None)        # only this class's own tests; the single-pilot suite runs once, unchanged
+
+
 if __name__ == "__main__":
     unittest.main()

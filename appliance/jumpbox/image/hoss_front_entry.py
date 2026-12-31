@@ -209,5 +209,88 @@ def _guarded_inet_pilot():
     return hoss_broker.main_front(sys.argv, _pilot=_pilot_run)
 
 
+# ---- INTERNAL two-connection pilot (disabled; explicit test entrypoint override only) -----------------------------------------------------
+# Exactly TWO independent one-slot lifetimes (hoss_broker.LifetimeSet) under ONE shared outer budget (capacity 2, taken before any worker),
+# ONE real relay authority (the Broker main_front built: unchanged routes, per-UID rules, confinement, transport limits, signals), ONE
+# connection listener and ONE set-level orphan owner. No public relay socket is added (lifetime brokers get a private socketpair end that
+# the set unregisters), no authentication sshd, no config/environment switch. NOT activated, NOT installed, no sizing claim.
+PILOT2_LIFETIMES = 2
+PILOT2_BACKLOG = 2
+PILOT2_MARKER = "hoss-broker: guarded inet two-connection pilot active (single listener 2200; lifetimes=2 outer=2 inner=1 each; no authentication sshd)"
+PILOT2_REFUSED = "hoss-broker: guarded inet two-connection pilot admission refused capacity (%d) starts_unchanged"
+PILOT2_ADMITTED = "hoss-broker: guarded inet two-connection pilot admission admitted starts=%d"
+PILOT2_FAILED = "hoss-broker: guarded inet two-connection pilot failed: %s"
+
+
+def _pilot2_shutdown(b, ls, lifetimes):
+    """ONE bounded shutdown path, called at most once. With a constructed set the SET shuts everything (relay owner, every lifetime, one
+    shared deadline, its own orphan collection); without one (partial setup) each already-built broker is shut exactly once. Never both,
+    so two reapers can never overlap."""
+    if ls is not None:
+        ls.shutdown()
+        return
+    for lb in lifetimes:
+        try:
+            lb.shutdown(deadline=1)
+        except Exception:
+            pass
+    b.shutdown(deadline=1)
+
+
+def _pilot_run_two(b):
+    """Pilot body for main_front(_pilot=...): same position and guarantees as _pilot_run, with two connection lifetimes. `b` stays the sole
+    relay authority; its own orphan reaping is handed to the set (a wildcard wait in two places could consume each other's status)."""
+    lsn, ls = None, None
+    lifetimes, peers = [], []
+    rc = 70
+    try:
+        lsn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        lsn.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        lsn.bind(("0.0.0.0", PILOT_PORT))
+        lsn.listen(PILOT2_BACKLOG)
+        for _ in range(PILOT2_LIFETIMES):
+            mine, theirs = socket.socketpair()          # private, never bound: not a relay socket (the set unregisters it)
+            peers.append(theirs)
+            try:
+                lb = hoss_broker.Broker("unused", None, None, listener=mine,
+                                        collector=hoss_broker.SupervisorCollector(hoss_broker.ConnectionReservations(1)))
+            except BaseException:
+                mine.close()
+                raise
+            lifetimes.append(lb)
+        starter = hoss_broker._candidate_inetd_starter()
+        b.reap_orphans = False                          # ownership moves to the set; the set verifies it is a child reaper or consumes nothing
+        ls = hoss_broker.LifetimeSet(lifetimes, starter, lsn, collect_orphans=True, relay=b)
+        sys.stderr.write(PILOT2_MARKER + "\n")
+        sys.stderr.flush()
+        seen_refused = seen_starts = 0
+        while not b._stop and not ls._stop:
+            ls.poll()
+            if ls.starts > seen_starts:
+                seen_starts = ls.starts
+                _emit(PILOT2_ADMITTED, seen_starts)
+            if ls.refused > seen_refused:
+                seen_refused = ls.refused
+                _emit(PILOT2_REFUSED, seen_refused)
+    except Exception as e:
+        sys.stderr.write(PILOT2_FAILED % type(e).__name__ + "\n")
+    finally:
+        try:
+            _pilot2_shutdown(b, ls, lifetimes)
+        finally:
+            for s in peers + ([lsn] if lsn is not None else []):
+                try:
+                    s.close()                           # the pilot owns the listener and the private peer ends: closed on EVERY exit
+                except OSError:
+                    pass
+    return rc
+
+
+def _guarded_inet_two_pilot():
+    """INTERNAL. main_front staging/validation/relay lifecycle unchanged; only the post-setup step is _pilot_run_two. Called by nothing
+    except an explicit entrypoint override."""
+    return hoss_broker.main_front(sys.argv, _pilot=_pilot_run_two)
+
+
 if __name__ == "__main__":
     sys.exit(hoss_broker.main_front(sys.argv))
