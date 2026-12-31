@@ -4285,7 +4285,7 @@ class TopologyFixtureWiring(unittest.TestCase):
     def test_fixture_cleanup_retains_image_for_match_incomplete_malformed_and_failed_reaping(self):
         cases = []
         fx, t, p, i = self._staged_fixture()
-        cases.append((fx, t, p, lambda: {"complete": True, "entries": [i]}, None, "loop_backing_still_attached", 1))
+        cases.append((fx, t, p, lambda i=i: {"complete": True, "entries": [i]}, None, "loop_backing_still_attached", 1))
         fx, t, p, i = self._staged_fixture()
         cases.append((fx, t, p, lambda: {"complete": False, "entries": []}, None, "loop_observation_incomplete", 1))
         fx, t, p, i = self._staged_fixture()
