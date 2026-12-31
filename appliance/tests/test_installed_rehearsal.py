@@ -5263,7 +5263,12 @@ class KubeletSlotMount(unittest.TestCase):
 
     def test_command_validation_order_and_bounds(self):
         c = RUN.kubelet_slot_cmd(self.HEX, self.CRI, repo_digest=self.RD)
-        for bad in ("nsenter", "ssh ", "sshd", "chroot", "mount -", "umount", "mkdir", ".tmp", "create secret", "hostPath", "retry"):
+        # Only the comparison with the installed template may mention the production subpath.
+        expected = "        - {name: home, mountPath: /tmp, subPath: .tmp}"
+        self.assertIn(expected, RUN.RN_AWK)
+        self.assertEqual(c.count(RUN.RN_AWK), 1)
+        self.assertEqual(c.count(".tmp"), 1)
+        for bad in ("nsenter", "ssh ", "sshd", "chroot", "mount -", "umount", "mkdir", "create secret", "hostPath", "retry"):
             self.assertNotIn(bad, c, bad)
         pos = [c.index("echo " + t) for t in ("KS-PRECHECK", "KS-STORAGE", "KS-BOUND", "KS-POD-DONE", "KS-IMAGE", "KS-SPEC", "KS-CLEANED",
                                               "KS-HOME-UNCHANGED", "KS-DONE")]
