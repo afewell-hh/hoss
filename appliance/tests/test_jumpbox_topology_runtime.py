@@ -2785,7 +2785,7 @@ NODE_HELPER_INNER_SECS = "20"
 NODE_HELPER_PATH = CTL_HOME_PATH
 NODE_HELPER_PROBE_ARG = "refusal-probe"      # not a helper command: the shipped state check precedes the command switch, so nothing can run
 NODE_HELPER_DIAG = "hoss-jumpbox-home: state is not mounted"
-NODE_HELPER_EXIT = {10: "helper_identity", 11: "helper_layout", 12: "helper_isolation", 13: "helper_chroot_missing", 20: "helper_syntax",
+NODE_HELPER_EXIT = {10: "helper_identity", 11: "helper_layout", 12: "helper_isolation", 13: "helper_chroot_missing", 14: "helper_dev_setup", 20: "helper_syntax",
                     21: "helper_timeout", 22: "helper_refusal_mismatch"}
 NODE_HELPER_OUT = "SYNTAX ok\nHELPER state_not_mounted\nEND\n"
 # One bounded preflight INSIDE the owned privileged node (no new capability, mount or state). $1 = the private root. Order: identity,
@@ -2807,6 +2807,13 @@ NODE_HELPER_SCRIPT = (
     'mt=$(awk -v d="$d" \'$5 == d || index($5, d "/") == 1 {print 1}\' /proc/self/mountinfo) || exit 12\n'
     '[ -z "$mt" ] || exit 12\n'
     'command -v chroot >/dev/null || exit 13\n'
+    # The shipped helper/CLI redirect to /dev/null; the private root deliberately has no /dev, so after ALL isolation checks and before
+    # the first chroot exactly ONE exclusive directory and ONE real character device (null, 1:3) are created with fixed literals, then
+    # verified (type, owner, mode, device numbers). Nothing is adopted, bound, linked or deleted; any failure stops (exit 14).
+    'mkdir -m 0755 "$d/dev" || exit 14\n'
+    'mknod -m 0666 "$d/dev/null" c 1 3 || exit 14\n'
+    '[ -d "$d/dev" ] && [ ! -L "$d/dev" ] && [ "$(stat -c \'%u %g %a\' "$d/dev")" = "0 0 755" ] || exit 14\n'
+    '[ -c "$d/dev/null" ] && [ ! -L "$d/dev/null" ] && [ "$(stat -c \'%u %g %a %t %T\' "$d/dev/null")" = "0 0 666 1 3" ] || exit 14\n'
     'chroot "$d" /usr/bin/env -i PATH=$P /bin/bash -n "/$C" </dev/null >/dev/null 2>&1 || exit 20\n'
     'echo "SYNTAX ok"\n'
     'o=$(chroot "$d" /usr/bin/env -i PATH=$P /usr/bin/timeout -k 5 ' + NODE_HELPER_INNER_SECS + ' "/$H" ' + NODE_HELPER_PROBE_ARG + ' 2>&1 </dev/null); rc=$?\n'
@@ -3422,7 +3429,7 @@ class NodeControllerRootTests(unittest.TestCase):
 
     def test_helper_every_failure_failstops_with_one_attempt(self):
         for rc, cat in ((10, "helper_identity"), (11, "helper_layout"), (12, "helper_isolation"), (13, "helper_chroot_missing"),
-                        (20, "helper_syntax"), (21, "helper_timeout"), (22, "helper_refusal_mismatch"), (1, "helper_failed"), (127, "helper_failed")):
+                        (14, "helper_dev_setup"), (20, "helper_syntax"), (21, "helper_timeout"), (22, "helper_refusal_mismatch"), (1, "helper_failed"), (127, "helper_failed")):
             with self.subTest(rc=rc):
                 fd = self.hrefused(cat, rc=rc)
                 self.assertEqual(len(fd.exec_calls), 1)                       # zero retries
@@ -3461,9 +3468,26 @@ class NodeControllerRootTests(unittest.TestCase):
 
     def test_helper_script_posture_and_exact_contract_with_the_shipped_sources(self):
         s = NODE_HELPER_SCRIPT
-        for banned in ("cp ", "rm ", "rmdir", "mkdir", "mv ", "ln ", "mknod", "mkfifo", "mount ", "umount", "nsenter", "sudo", "su ", "curl", "wget",
+        for banned in ("cp ", "rm ", "rmdir", "mv ", "ln ", "mkfifo", "mount ", "umount", "nsenter", "sudo", "su ", "curl", "wget",
                        "tee", "touch", "chmod", "chown", "sed -i", "dd ", "kubectl", "ssh", "docker", "-exec", " > /", ">>", "unshare"):
             self.assertNotIn(banned, s, banned)
+        # the ONLY creation permitted: one exclusive dev dir and one real null device (1:3), fixed literals, after isolation, before chroot
+        self.assertEqual(s.count("mkdir"), 1)
+        self.assertEqual(s.count("mknod"), 1)
+        self.assertIn('mkdir -m 0755 "$d/dev" || exit 14\n', s)
+        self.assertIn('mknod -m 0666 "$d/dev/null" c 1 3 || exit 14\n', s)
+        self.assertEqual(len(re.findall(r"\bmknod\b[^\n]*", s)), 1)
+        self.assertIn('"0 0 755"', s)
+        self.assertIn('"0 0 666 1 3"', s)
+        self.assertIn('[ -c "$d/dev/null" ] && [ ! -L "$d/dev/null" ]', s)
+        self.assertNotIn("mount --bind", s)
+        self.assertNotIn("-p ", s.split("mkdir", 1)[1].split("\n", 1)[0])       # no parents, so creation is exclusive
+        self.assertLess(s.index("exit 12"), s.index("mkdir"))                   # after every isolation check
+        self.assertLess(s.index("exit 13"), s.index("mkdir"))
+        self.assertLess(s.index("mkdir"), s.index("mknod"))
+        self.assertLess(s.index("mknod"), s.index('chroot "$d"'))               # before the first chroot (parse and probe)
+        self.assertLess(s.index("exit 14"), s.index("exit 20"))
+        self.assertEqual(s.count("exit 14"), 4)
         self.assertEqual(s.count("command -v chroot "), 1)
         self.assertEqual(s.count('chroot "$d" '), 2)  # parse and probe, excluding the availability check
         self.assertEqual(s.count("/bin/bash -n"), 1)
