@@ -2593,6 +2593,172 @@ def node_toolset_observation(cid, run_id, fx, staged, runner=sh):
     node_toolset_judge_observation(text, staged)
 
 
+class NodeRootError(NodeToolsetError):
+    """Category only (finite set); never carries raw container output."""
+
+
+NODE_ROOT_TIMEOUT = 120
+NODE_ROOT_MAX_OUT = 1024 * 1024
+NODE_ROOT_DEST = CTL_ROOT
+NODE_ROOT_CLI_REL = "opt/bin/" + CTL_CLI_NAME
+NODE_ROOT_PATH_RE = re.compile(r"[A-Za-z0-9._/-]{1,200}")
+NODE_ROOT_EXIT = {10: "root_identity", 11: "root_source", 12: "root_parent", 13: "root_dest_present", 14: "root_dest_create", 15: "root_copy"}
+# In-node build of the PRIVATE controller root. Existing node utilities only (sh, find, sort, cp, mkdir, chmod, chown, stat, sha256sum, awk).
+# $1 = fixture dir (read-only bind), $2 = destination. Nothing from the staged tree is executed. No -p/-a (caller ownership is never
+# preserved), no symlinks or special files are copied (the source is re-checked), the destination is created with an exclusive mkdir and is
+# never deleted by this script: a partial result is left in place and the whole node is fail-stopped by the caller.
+NODE_ROOT_SCRIPT = (
+    'fx=$1; d=$2; s=$fx/ctl; p=${d%/*}\n'
+    'umask 077\n'
+    '[ "$(id -u)" = 0 ] && [ "$(id -g)" = 0 ] || exit 10\n'
+    '[ -d "$s" ] && [ ! -L "$s" ] && [ -d "$s/tree" ] && [ ! -L "$s/tree" ] || exit 11\n'
+    '[ -f "$s/' + CTL_CLI_NAME + '" ] && [ ! -L "$s/' + CTL_CLI_NAME + '" ] || exit 11\n'
+    'x=$(find "$s" ! -type f ! -type d) || exit 11\n'
+    '[ -z "$x" ] || exit 11\n'
+    'if [ -L "$p" ]; then exit 12; fi\n'
+    'if [ -e "$p" ]; then [ -d "$p" ] || exit 12; else mkdir "$p" || exit 12; chmod 0755 "$p" || exit 12; fi\n'
+    'o=$(stat -c %u "$p") && m=$(stat -c %a "$p") || exit 12\n'
+    '[ "$o" = 0 ] || exit 12\n'
+    'l=${m#"${m%??}"}\n'
+    'case $l in [2367]?|?[2367]) exit 12;; esac\n'
+    '[ ! -e "$d" ] && [ ! -L "$d" ] || exit 13\n'
+    'mt=$(awk -v d="$d" \'$5 == d {print 1}\' /proc/self/mountinfo) || exit 13\n'
+    '[ -z "$mt" ] || exit 13\n'
+    'mkdir "$d" || exit 14\n'
+    'chmod 0755 "$d" && chown 0:0 "$d" || exit 14\n'
+    'cd "$s/tree" || exit 15\n'
+    'dl=$(find . -type d | sort) || exit 15\n'
+    'printf \'%s\\n\' "$dl" | while IFS= read -r e; do [ "$e" = . ] && continue; mkdir "$d/$e" && chmod 0755 "$d/$e" && chown 0:0 "$d/$e" || exit 1; done || exit 15\n'
+    'fl=$(find . -type f | sort) || exit 15\n'
+    'printf \'%s\\n\' "$fl" | while IFS= read -r f; do cp -- "$f" "$d/$f" && chown 0:0 "$d/$f" || exit 1; '
+    'if [ -x "$f" ]; then chmod 0755 "$d/$f"; else chmod 0644 "$d/$f"; fi || exit 1; done || exit 15\n'
+    '[ -d "$d/opt/bin" ] && [ ! -L "$d/opt/bin" ] || exit 15\n'
+    '[ ! -e "$d/' + NODE_ROOT_CLI_REL + '" ] && [ ! -L "$d/' + NODE_ROOT_CLI_REL + '" ] || exit 15\n'
+    'cp -- "$s/' + CTL_CLI_NAME + '" "$d/' + NODE_ROOT_CLI_REL + '" && chown 0:0 "$d/' + NODE_ROOT_CLI_REL + '" && chmod 0755 "$d/' + NODE_ROOT_CLI_REL + '" || exit 15\n'
+    'echo BEGIN\n'
+    'find "$d" | sort | while IFS= read -r e; do\n'
+    '  if [ -L "$e" ]; then echo "L $e"\n'
+    '  elif [ -d "$e" ]; then echo "D $(stat -c \'%u %g %a\' "$e") $e"\n'
+    '  elif [ -f "$e" ]; then echo "F $(stat -c \'%u %g %a\' "$e") $(sha256sum "$e" | cut -d\' \' -f1) $e"\n'
+    '  else echo "O $e"; fi\n'
+    'done || exit 15\n'
+    'echo END\n')
+
+
+def node_root_argv(cid, fx, dest=NODE_ROOT_DEST):
+    return ("docker", "exec", cid, "sh", "-c", NODE_ROOT_SCRIPT, "sh", fx, dest)
+
+
+def _mode_safe(mode, is_dir):
+    """Three octal digits; no group/other write; regular files must not be setuid/setgid (3 digits already excludes that)."""
+    return bool(re.fullmatch(r"[0-7]{3}", mode)) and mode[1] not in "2367" and mode[2] not in "2367"
+
+
+def node_root_judge(text, staged, dest=NODE_ROOT_DEST):
+    """Exact comparison of the in-node result with the staged digests: every staged file once with its staged hash plus the CLI; root-owned,
+    safe modes, helper and CLI 0755, no symlink or special file, no unexpected file. Raises NodeRootError(category)."""
+    tree, helper, cli = staged.get("tree"), (staged.get("helper") or {}).get("sha256_private"), (staged.get("cli") or {}).get("sha256")
+    if (not isinstance(tree, dict) or not tree or not all(isinstance(v, str) and NODE_TOOLSET_SHA_RE.fullmatch(v) for v in tree.values())
+            or not all(isinstance(x, str) and NODE_TOOLSET_SHA_RE.fullmatch(x) for x in (helper, cli))):
+        raise NodeRootError("root_manifest_invalid")
+    if tree.get(CTL_HELPER_REL) != helper:
+        raise NodeRootError("root_helper_mismatch")
+    want = dict(tree)
+    if NODE_ROOT_CLI_REL in want:
+        raise NodeRootError("root_manifest_invalid")
+    want[NODE_ROOT_CLI_REL] = cli
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if len(lines) < 3 or lines[0] != "BEGIN" or lines[-1] != "END" or lines.count("BEGIN") != 1 or lines.count("END") != 1:
+        raise NodeRootError("root_incomplete")
+    seen, root = {}, False
+    for ln in lines[1:-1]:
+        p = ln.split(" ")
+        if p[0] == "D" and len(p) == 5:
+            _, u, g, mode, path = p
+        elif p[0] == "F" and len(p) == 6:
+            _, u, g, mode, sh_, path = p
+            if not NODE_TOOLSET_SHA_RE.fullmatch(sh_) or path in seen:
+                raise NodeRootError("root_malformed")
+        else:
+            raise NodeRootError("root_nonregular" if p[0] in ("L", "O") and len(p) == 2 else "root_malformed")
+        if not NODE_ROOT_PATH_RE.fullmatch(path) or "//" in path or "/./" in path or "/../" in path or not (path == dest or path.startswith(dest + "/")):
+            raise NodeRootError("root_malformed")
+        if u != "0" or g != "0":
+            raise NodeRootError("root_ownership")
+        if not _mode_safe(mode, p[0] == "D"):
+            raise NodeRootError("root_mode")
+        if p[0] == "F":
+            rel = path[len(dest) + 1:]
+            if rel in (CTL_HELPER_REL, NODE_ROOT_CLI_REL) and mode != "755":
+                raise NodeRootError("root_mode")
+            seen[rel] = sh_
+        elif path == dest:
+            root = True
+            if mode != "755":
+                raise NodeRootError("root_mode")
+    if not root:
+        raise NodeRootError("root_malformed")
+    if seen != want:
+        m, e = len(set(want) - set(seen)), len(set(seen) - set(want))
+        c = len([k for k in set(want) & set(seen) if want[k] != seen[k]])
+        raise NodeRootError("root_mismatch", (f"missing={m},extra={e},changed={c}",))
+
+
+def node_controller_root(cid, run_id, fx, staged, runner=sh, dest=NODE_ROOT_DEST):
+    """One attempt, zero retries. Builds the private controller root at /opt/hoss-ctl INSIDE the owned node from the verified staged tree
+    and CLI only, then verifies it. Input errors are refused before the node is touched. After that every step runs under a
+    ContainerCancelGuard registered on the exact full container ID: any failure, timeout, cancellation or uncertainty fail-stops the whole
+    node (nothing is deleted) and the guard stays blocked, so no child can be launched. Raises NodeRootError (category only)."""
+    if not isinstance(cid, str) or not FULL_CID_RE.fullmatch(cid):
+        raise NodeRootError("root_bad_id")
+    if (not isinstance(fx, str) or not NODE_TOOLSET_PATH_RE.fullmatch(fx) or "//" in fx or not isinstance(staged, dict)
+            or dest != NODE_ROOT_DEST or not RUN_ID_RE.fullmatch(run_id or "")):
+        raise NodeRootError("root_bad_input")
+    guard = ContainerCancelGuard(run_id, runner=runner)
+    try:
+        guard.register(cid)
+    except CancelBlocked:
+        raise NodeRootError("root_ownership") from None
+    fmt = ('{{.Id}} {{.State.Running}} {{index .Config.Labels "' + LABEL_KEY + '"}}'
+           '{{range .Mounts}}{{"\\n"}}{{.Type}}{{"\\t"}}{{.Source}}{{"\\t"}}{{.Destination}}{{"\\t"}}{{.RW}}{{end}}')
+
+    def attempt():
+        try:
+            r = runner("docker", "inspect", "--format", fmt, cid, timeout=NODE_PREFLIGHT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise NodeRootError("root_timeout") from None
+        except OSError:
+            raise NodeRootError("root_unavailable") from None
+        if r.returncode != 0 or not isinstance(r.stdout, bytes) or len(r.stdout) > NODE_PREFLIGHT_MAX_OUT:
+            raise NodeRootError("root_ownership")
+        try:
+            node_toolset_judge_mounts(r.stdout.decode("ascii"), cid, run_id, fx)
+        except UnicodeDecodeError:
+            raise NodeRootError("root_ownership") from None
+        except NodeToolsetError:
+            raise NodeRootError("root_source_mount") from None
+        try:
+            r = runner(*node_root_argv(cid, fx, dest), timeout=NODE_ROOT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise NodeRootError("root_timeout") from None
+        except OSError:
+            raise NodeRootError("root_unavailable") from None
+        if r.returncode != 0:
+            raise NodeRootError(NODE_ROOT_EXIT.get(r.returncode, "root_copy"))
+        if not isinstance(r.stdout, bytes) or len(r.stdout) > NODE_ROOT_MAX_OUT:
+            raise NodeRootError("root_malformed")
+        try:
+            text = r.stdout.decode("ascii")
+        except UnicodeDecodeError:
+            raise NodeRootError("root_malformed") from None
+        node_root_judge(text, staged, dest)
+
+    guard.guarded(attempt)
+    return guard
+
+
 _CTL_NAMES = {"stage_controller_toolset","ControllerToolset", "emit_private_helper", "ToolsetError", "judge_home_invocation", "judge_root_layout",
               "judge_tool_report", "judge_helper", "read_ctl_tree"}
 
@@ -2787,7 +2953,7 @@ class NodeToolsetObservationWiring(unittest.TestCase):
         self.assertEqual(e.exception.category, "toolset_mount_wrong")      # a different path string is not accepted; only fx or realpath(fx)
 
     # ---- real _bootstrap wiring (Docker-free): staged result flows in, observation precedes every child slot, refusal stops setup
-    def _drive(self, observe_effect):
+    def _drive(self, observe_effect, root_effect=lambda: None):
         import tempfile
         import types
         from unittest import mock
@@ -2812,6 +2978,10 @@ class NodeToolsetObservationWiring(unittest.TestCase):
             order.append(("observe", a, kw))
             return observe_effect()
 
+        def fake_root(*a, **kw):
+            order.append(("root", a, kw))
+            return root_effect()
+
         tmp = tempfile.mkdtemp(prefix="hossjb-ntd-")
         self.addCleanup(shutil.rmtree, tmp, True)
         for n in ("kubectl", "hhfctl"):
@@ -2828,7 +2998,7 @@ class NodeToolsetObservationWiring(unittest.TestCase):
         os.makedirs(cls.fx)
         g = TopologyRuntime._bootstrap.__func__.__globals__
         with mock.patch.dict(g, {"sh": fake_sh, "stage_controller_toolset": fake_stage, "node_suitability_preflight": fake_pre,
-                                 "node_toolset_observation": fake_obs}):
+                                 "node_toolset_observation": fake_obs, "node_controller_root": fake_root}):
             try:
                 TopologyRuntime._bootstrap.__func__(cls)
             except (NodeToolsetError, NodePreflightError) as e:
@@ -2861,6 +3031,39 @@ class NodeToolsetObservationWiring(unittest.TestCase):
         order, exc, cls, staged, cid = self._drive(lambda: None)
         names = [o[0] for o in order]
         self.assertLess(names.index("observe"), len(names) - 1)      # setup proceeded (to the inspect of the node IP) only after observation passed
+        self.assertEqual(names[names.index("observe") + 1], "root")  # the controller root is built immediately after, before anything else
+
+    def test_controller_root_gets_actual_arguments_once_and_refusal_blocks_every_child(self):
+        order, exc, cls, staged, cid = self._drive(lambda: None)
+        roots = [o for o in order if o[0] == "root"]
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(roots[0][1], (cid, "run-9", cls.fx, staged))
+        self.assertIs(roots[0][1][3], staged)
+        self.assertEqual(roots[0][2], {})                            # no runner/dest override
+        def refuse():
+            raise NodeRootError("root_copy")
+        order, exc, cls, staged, cid = self._drive(lambda: None, refuse)
+        self.assertIsInstance(exc, NodeRootError)
+        names = [o[0] for o in order]
+        self.assertEqual(names[-1], "root")                          # nothing after it: no ip query, slot, pod or kc
+        self.assertNotIn("slot", names)
+        self.assertNotIn("kc", names)
+        # an observation refusal never reaches the root build
+        def stop():
+            raise NodeToolsetError("toolset_mismatch")
+        order, exc, *_ = self._drive(stop)
+        self.assertNotIn("root", [o[0] for o in order])
+
+    def test_root_wiring_in_source_only_in_bootstrap(self):
+        import inspect
+        boot = inspect.getsource(TopologyRuntime._bootstrap)
+        self.assertEqual(boot.count("node_controller_root("), 1)
+        self.assertLess(boot.index("node_toolset_observation("), boot.index("node_controller_root("))
+        self.assertLess(boot.index("node_controller_root("), boot.index("cls._mount_slot(n, u)"))
+        self.assertLess(boot.index("node_controller_root("), boot.index("cls.ip ="))
+        for other in inspect.getmembers(TopologyRuntime, inspect.isroutine):
+            if other[0] in vars(TopologyRuntime) and other[0] != "_bootstrap":
+                self.assertNotIn("node_controller_root", inspect.getsource(other[1]), other[0])
 
     def test_source_wiring_and_no_new_privilege_or_mounts(self):
         import inspect
@@ -2876,6 +3079,230 @@ class NodeToolsetObservationWiring(unittest.TestCase):
         for other in inspect.getmembers(TopologyRuntime, inspect.isroutine):
             if other[0] in vars(TopologyRuntime) and other[0] != "_bootstrap":
                 self.assertNotIn("node_toolset_observation", inspect.getsource(other[1]), other[0])
+
+
+class NodeControllerRootTests(unittest.TestCase):
+    """Always runs, no Docker. The guard and the root builder run for real against a recording docker fake; the in-node script itself is
+    only run locally for its refusals (and fully when the test runner is root). Written unrun by the agent (no python in its job)."""
+    CID, RUN, FX = "a" * 64, "0123456789", "/tmp/hossjb-fx-test"
+    D = NODE_ROOT_DEST
+    H = lambda self, b: hashlib.sha256(b).hexdigest()
+
+    def setUp(self):
+        h = self.H
+        self.staged = {"tree": {"bin/bash": h(b"bash"), "etc/mke2fs.conf": h(b"conf"), CTL_HELPER_REL: h(b"helper")},
+                       "helper": {"sha256_private": h(b"helper")}, "cli": {"sha256": h(b"cli")}}
+
+    def good(self, **over):
+        rows = [("D", "0 0 755", self.D), ("D", "0 0 755", self.D + "/bin"), ("D", "0 0 755", self.D + "/opt"), ("D", "0 0 755", self.D + "/opt/bin"),
+                ("F", "0 0 755", self.D + "/bin/bash", self.staged["tree"]["bin/bash"]),
+                ("F", "0 0 644", self.D + "/etc/mke2fs.conf", self.staged["tree"]["etc/mke2fs.conf"]),
+                ("F", "0 0 755", self.D + "/" + CTL_HELPER_REL, self.staged["tree"][CTL_HELPER_REL]),
+                ("F", "0 0 755", self.D + "/" + NODE_ROOT_CLI_REL, self.staged["cli"]["sha256"])]
+        out = ["BEGIN"]
+        for r in rows:
+            if r[0] == "D":
+                out.append(f"D {r[1]} {r[2]}")
+            else:
+                out.append(f"F {r[1]} {r[3]} {r[2]}")
+        return "\n".join(out + ["END"]) + "\n"
+
+    def runner(self, out=None, rc=0, exec_raises=None, rw="false", **faults):
+        import types
+        fd = _FakeDocker({self.CID: {"label": self.RUN, "running": True}}, **faults)
+        fd.exec_calls = []
+
+        def run(*a, timeout=60, **kw):
+            if a[1] == "inspect" and a[3].startswith("{{.Id}} "):
+                fd.calls.append((a, timeout))
+                return types.SimpleNamespace(returncode=0, stdout=(f"{self.CID} true {self.RUN}\nbind\t{self.FX}\t{self.FX}\t{rw}\n").encode(), stderr=b"")
+            if a[1] == "exec":
+                fd.calls.append((a, timeout))
+                fd.exec_calls.append((a, timeout))
+                if exec_raises is not None:
+                    raise exec_raises
+                return types.SimpleNamespace(returncode=rc, stdout=(out if out is not None else self.good()).encode(), stderr=b"")
+            return fd(*a, timeout=timeout, **kw)
+        return run, fd
+
+    def build(self, **kw):
+        run, fd = self.runner(**kw)
+        return node_controller_root(self.CID, self.RUN, self.FX, self.staged, runner=run), fd
+
+    def refused(self, cat, stopped=True, **kw):
+        run, fd = self.runner(**kw)
+        with self.assertRaises(NodeRootError) as e:
+            node_controller_root(self.CID, self.RUN, self.FX, self.staged, runner=run)
+        self.assertEqual(e.exception.category, cat)
+        self.assertEqual(fd.stopped, stopped)                         # every failure after registration fail-stops the whole node
+        if stopped:
+            self.assertFalse(fd.c[self.CID]["running"])
+        self.assertNotIn(self.FX, str(e.exception))
+        return fd
+
+    def test_success_is_one_bounded_exec_by_exact_id_after_ownership_checks_and_stops_nothing(self):
+        guard, fd = self.build()
+        self.assertFalse(fd.stopped)
+        self.assertFalse(guard.blocked)
+        self.assertEqual(len(fd.exec_calls), 1)
+        a, t = fd.exec_calls[0]
+        self.assertEqual(a, node_root_argv(self.CID, self.FX))
+        self.assertEqual(t, NODE_ROOT_TIMEOUT)
+        self.assertEqual(a[:4], ("docker", "exec", self.CID, "sh"))
+        self.assertEqual(a[-2:], (self.FX, NODE_ROOT_DEST))
+        self.assertNotIn("--privileged", a)
+        self.assertEqual(fd.verbs()[0], "inspect")                    # guard registration first, then the mount inspect, then the exec
+        self.assertEqual(fd.verbs()[-1], "exec")
+        self.assertNotIn("stop", fd.verbs())
+
+    def test_bad_inputs_refused_before_any_docker_call(self):
+        run, fd = self.runner()
+        for kw in (dict(cid="a" * 12), dict(cid="A" * 64), dict(cid=None), dict(run_id="XYZ"), dict(run_id=""), dict(fx="relative"),
+                   dict(fx="/a//b"), dict(fx="/a b"), dict(staged=[]), dict(dest="/opt/other")):
+            args = dict(cid=self.CID, run_id=self.RUN, fx=self.FX, staged=self.staged, dest=NODE_ROOT_DEST)
+            args.update(kw)
+            with self.subTest(kw=kw), self.assertRaises(NodeRootError):
+                node_controller_root(args["cid"], args["run_id"], args["fx"], args["staged"], runner=run, dest=args["dest"])
+        self.assertEqual(fd.calls, [])
+
+    def test_wrong_label_or_absent_node_is_refused_without_stopping_foreign_containers(self):
+        run, fd = self.runner()
+        with self.assertRaises(NodeRootError) as e:
+            node_controller_root("b" * 64, self.RUN, self.FX, self.staged, runner=run)
+        self.assertEqual(e.exception.category, "root_ownership")
+        self.assertNotIn("stop", fd.verbs())
+        self.assertEqual(fd.exec_calls, [])
+
+    def test_in_node_failures_failstop_the_node_and_never_continue(self):
+        for rc, cat in ((10, "root_identity"), (11, "root_source"), (12, "root_parent"), (13, "root_dest_present"), (14, "root_dest_create"),
+                        (15, "root_copy"), (1, "root_copy"), (127, "root_copy")):
+            with self.subTest(rc=rc):
+                fd = self.refused(cat, rc=rc)
+                self.assertEqual(len(fd.exec_calls), 1)               # zero retries
+        fd = self.refused("root_timeout", exec_raises=subprocess.TimeoutExpired("x", 1))
+        self.assertEqual(len(fd.exec_calls), 1)
+        self.refused("root_unavailable", exec_raises=FileNotFoundError())
+        self.refused("root_source_mount", rw="true")                  # source bind must be verified read-only
+        fd = self.refused("root_mismatch", out=self.good().replace(self.staged["tree"]["bin/bash"], "0" * 64))
+        self.assertEqual(len(fd.exec_calls), 1)
+
+    def test_cancellation_failstops_before_cleanup_and_original_failure_propagates(self):
+        run, fd = self.runner(exec_raises=KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            node_controller_root(self.CID, self.RUN, self.FX, self.staged, runner=run)
+        self.assertTrue(fd.stopped)
+        self.assertFalse(fd.c[self.CID]["running"])
+
+    def test_unstoppable_node_keeps_teardown_forbidden(self):
+        run, fd = self.runner(rc=15, survivor=True)
+        guard_holder = []
+        orig = ContainerCancelGuard.__init__
+
+        def spy(g, *a, **kw):
+            orig(g, *a, **kw)
+            guard_holder.append(g)
+        ContainerCancelGuard.__init__ = spy
+        try:
+            with self.assertRaises(NodeRootError):
+                node_controller_root(self.CID, self.RUN, self.FX, self.staged, runner=run)
+        finally:
+            ContainerCancelGuard.__init__ = orig
+        g = guard_holder[0]
+        self.assertTrue(g.blocked)
+        self.assertFalse(g.teardown_allowed())                        # survivor: cleanup must not delete state under a possibly live node
+        with self.assertRaises(CancelBlocked):
+            g.guarded(lambda: None)                                   # and no child can be launched through the blocked guard
+
+    def test_judge_rejects_every_deviation(self):
+        node_root_judge(self.good(), self.staged)
+        g = self.good()
+        D = self.D
+        cases = {
+            "root_ownership": g.replace(f"F 0 0 644 {self.staged['tree']['etc/mke2fs.conf']}", f"F 1000 0 644 {self.staged['tree']['etc/mke2fs.conf']}"),
+            "root_mode": g.replace("0 0 644", "0 0 666"),
+            "root_nonregular": g.replace("END\n", f"L {D}/evil\nEND\n"),
+            "root_incomplete": g.replace("BEGIN\n", ""),
+            "root_malformed": g.replace("END\n", f"F 0 0 644 {'1' * 64} /etc/passwd\nEND\n"),
+            "root_mismatch": g.replace("END\n", f"F 0 0 644 {'1' * 64} {D}/extra\nEND\n"),
+        }
+        for cat, text in cases.items():
+            with self.subTest(cat), self.assertRaises(NodeRootError) as e:
+                node_root_judge(text, self.staged)
+            self.assertEqual(e.exception.category, cat)
+        for label, mutate in (("helper 0700", lambda t: t.replace(f"F 0 0 755 {self.staged['tree'][CTL_HELPER_REL]}", f"F 0 0 700 {self.staged['tree'][CTL_HELPER_REL]}")),
+                              ("cli 0555", lambda t: t.replace(f"F 0 0 755 {self.staged['cli']['sha256']}", f"F 0 0 555 {self.staged['cli']['sha256']}")),
+                              ("root dir 0775", lambda t: t.replace(f"D 0 0 755 {D}\n", f"D 0 0 775 {D}\n"))):
+            with self.subTest(label), self.assertRaises(NodeRootError):
+                node_root_judge(mutate(g), self.staged)
+        lines = g.splitlines()
+        with self.assertRaises(NodeRootError) as e:                   # a missing file (CLI) and a duplicated entry
+            node_root_judge("\n".join(l for l in lines if NODE_ROOT_CLI_REL not in l) + "\n", self.staged)
+        self.assertEqual(e.exception.category, "root_mismatch")
+        with self.assertRaises(NodeRootError) as e:
+            node_root_judge("\n".join(lines[:-1] + [lines[4], "END"]) + "\n", self.staged)
+        self.assertEqual(e.exception.category, "root_malformed")
+        bad = dict(self.staged, helper={"sha256_private": "2" * 64})
+        with self.assertRaises(NodeRootError) as e:
+            node_root_judge(g, bad)
+        self.assertEqual(e.exception.category, "root_helper_mismatch")
+
+    def test_script_posture_no_preserve_no_delete_no_privilege_no_execution(self):
+        s = NODE_ROOT_SCRIPT
+        for banned in ("cp -a", "cp -p", "--preserve", "rm ", "rmdir", "ln ", "mknod", "mkfifo", "chroot", "mount ", "umount", "nsenter", "sudo", "su ",
+                       "curl", "wget", "ip ", "iptables", "chmod -R", "chown -R", "-exec"):
+            self.assertNotIn(banned, s, banned)
+        self.assertIn('mkdir "$d" || exit 14', s)                     # exclusive creation of the destination
+        self.assertLess(s.index("exit 12"), s.index("exit 13"))
+        self.assertLess(s.index("exit 13"), s.index('mkdir "$d"'))
+        self.assertLess(s.index('mkdir "$d"'), s.index("cp --"))
+        self.assertIn('[ -L "$p" ]', s)                               # symlinked /opt refused
+        self.assertIn("/proc/self/mountinfo", s)                      # a mount at the destination is refused
+        self.assertEqual(NODE_ROOT_DEST, "/opt/hoss-ctl")
+        self.assertNotIn(NODE_ROOT_DEST, s)                           # the destination arrives only as an argument
+
+    @unittest.skipUnless(all(shutil.which(t) for t in ("sh", "find", "sort", "awk", "stat", "sha256sum", "cut", "cp", "chown")), "needs POSIX tools")
+    def test_real_script_refusals_and_full_run(self):
+        import tempfile
+        t = tempfile.mkdtemp(prefix="hossjb-nrs-")
+        self.addCleanup(shutil.rmtree, t, True)
+        os.chmod(t, 0o755)
+        fx = os.path.join(t, "fx")
+        files = {"bin/bash": (b"bash", 0o700), "etc/mke2fs.conf": (b"conf", 0o600), CTL_HELPER_REL: (b"helper", 0o500)}
+        for rel, (data, mode) in files.items():
+            p = os.path.join(fx, "ctl", "tree", rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+            os.chmod(p, mode)
+        with open(os.path.join(fx, "ctl", CTL_CLI_NAME), "wb") as f:
+            f.write(b"cli")
+        h = self.H
+        staged = {"tree": {k: h(v[0]) for k, v in files.items()}, "helper": {"sha256_private": h(b"helper")}, "cli": {"sha256": h(b"cli")}}
+        parent = os.path.join(t, "opt")
+        dest = parent + "/hoss-ctl"
+
+        def run():
+            return subprocess.run(["sh", "-c", NODE_ROOT_SCRIPT, "sh", fx, dest], capture_output=True, text=True, timeout=60)
+        if os.geteuid() != 0:
+            r = run()
+            self.assertEqual(r.returncode, 10)                        # not root: refused before anything is created
+            self.assertFalse(os.path.lexists(parent))
+            return
+        r = run()                                                     # fresh parent: created exclusively
+        self.assertEqual(r.returncode, 0, r.stderr)
+        node_root_judge(r.stdout, staged, dest)
+        self.assertEqual(run().returncode, 13)                        # destination exists
+        os.rename(dest, dest + ".old")
+        os.symlink(os.path.join(t, "nowhere"), dest)                  # dangling link
+        self.assertEqual(run().returncode, 13)
+        os.unlink(dest)
+        os.chmod(parent, 0o775)
+        self.assertEqual(run().returncode, 12)                        # untrusted (group-writable) parent
+        os.chmod(parent, 0o755)
+        shutil.rmtree(dest + ".old")
+        os.rename(parent, parent + "-real")
+        os.symlink(parent + "-real", parent)
+        self.assertEqual(run().returncode, 12)                        # symlinked parent
 
 
 class ControllerToolsetWiring(unittest.TestCase):
@@ -6609,6 +7036,9 @@ class TopologyRuntime(unittest.TestCase):
         node_suitability_preflight(k3s_run.stdout.decode().strip(), cls.run_id)
         # the owned node must see EXACTLY the staged controller payload (read-only, one attempt) before any child slot or pod exists
         node_toolset_observation(k3s_run.stdout.decode().strip(), cls.run_id, fx, staged)
+        # then build the private controller root INSIDE the owned node from the verified tree and CLI only (one attempt, guarded: a failure
+        # fail-stops the node and propagates; nothing after it runs). Nothing staged is executed.
+        node_controller_root(k3s_run.stdout.decode().strip(), cls.run_id, fx, staged)
         cls.ip = sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cls.k3s, check=True).stdout.decode().strip()
         assert cls.ip, "no k3s container IP"
         cls.until("k3s node Ready", lambda: b" Ready" in cls.kc("get", "nodes", "--no-headers").stdout, 300)
