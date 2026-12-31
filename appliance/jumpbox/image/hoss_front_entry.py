@@ -240,11 +240,13 @@ def _pilot2_shutdown(b, ls, lifetimes):
 class _PilotShape:
     """Fixed, module-internal shape of one multi-connection pilot (lifetime count, backlog, exact log lines). Only the two constants
     below exist; nothing is read from argv, environment or configuration."""
-    __slots__ = ("lifetimes", "backlog", "marker", "refused", "admitted", "failed")
+    __slots__ = ("lifetimes", "backlog", "marker", "refused", "admitted", "failed", "deferred", "released")
 
-    def __init__(self, lifetimes, backlog, marker, refused, admitted, failed):
+    def __init__(self, lifetimes, backlog, marker, refused, admitted, failed, deferred=None, released=None):
         self.lifetimes, self.backlog, self.marker = lifetimes, backlog, marker
         self.refused, self.admitted, self.failed = refused, admitted, failed
+        # optional fixed lines (two pilot: None, behaviour and log unchanged): shared-relay renewal deferral counter; outer slot release
+        self.deferred, self.released = deferred, released
 
 
 # The ORIGINAL two-connection pilot: markers and behaviour exactly as before.
@@ -259,7 +261,10 @@ PILOT8_MARKER = "hoss-broker: guarded inet eight-connection pilot active (single
 PILOT8_REFUSED = "hoss-broker: guarded inet eight-connection pilot admission refused capacity (%d) starts_unchanged"
 PILOT8_ADMITTED = "hoss-broker: guarded inet eight-connection pilot admission admitted starts=%d"
 PILOT8_FAILED = "hoss-broker: guarded inet eight-connection pilot failed: %s"
-_PILOT8_SHAPE = _PilotShape(PILOT8_LIFETIMES, PILOT8_BACKLOG, PILOT8_MARKER, PILOT8_REFUSED, PILOT8_ADMITTED, PILOT8_FAILED)
+PILOT8_DEFERRED = "hoss-broker: guarded inet eight-connection pilot relay renewal deferred (%d)"
+PILOT8_RELEASED = "hoss-broker: guarded inet eight-connection pilot outer slot released used=%d"
+_PILOT8_SHAPE = _PilotShape(PILOT8_LIFETIMES, PILOT8_BACKLOG, PILOT8_MARKER, PILOT8_REFUSED, PILOT8_ADMITTED, PILOT8_FAILED,
+                            PILOT8_DEFERRED, PILOT8_RELEASED)
 
 
 def _pilot_run_multi(b, shape):
@@ -289,9 +294,17 @@ def _pilot_run_multi(b, shape):
         ls = hoss_broker.LifetimeSet(lifetimes, starter, lsn, collect_orphans=True, relay=b)
         sys.stderr.write(shape.marker + "\n")
         sys.stderr.flush()
-        seen_refused = seen_starts = 0
+        seen_refused = seen_starts = seen_deferred = last_used = 0
         while not b._stop and not ls._stop:
             ls.poll()
+            if shape.released is not None:
+                used = ls.outer.used()
+                if used < last_used:
+                    _emit(shape.released, used)        # positive release evidence: the shared outer budget really dropped
+                last_used = used
+            if shape.deferred is not None and ls.relay_deferred > seen_deferred:
+                seen_deferred = ls.relay_deferred      # bounded: at most one line per lifetime per episode (the set counts episodes)
+                _emit(shape.deferred, seen_deferred)
             if ls.starts > seen_starts:
                 seen_starts = ls.starts
                 _emit(shape.admitted, seen_starts)

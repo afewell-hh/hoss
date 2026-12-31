@@ -125,6 +125,61 @@ def admission_counts(blob):
     return {"admitted": len(adm), "refused": len(ref), "last_start_count": adm[-1] if adm else 0}
 
 
+DEF_RE = re.compile(rb"hoss-broker: guarded inet eight-connection pilot relay renewal deferred \(([0-9]{1,3})\)")
+REL_RE = re.compile(rb"hoss-broker: guarded inet eight-connection pilot outer slot released used=([0-9]{1,3})")
+RELEASE_POLLS = 20                  # bounded observation window (one poll per second) for ONE user's release after its master is closed
+RELEASE_USER = 1
+
+
+def release_counts(blob):
+    """Cumulative release/deferral evidence from the pilot's own fixed lines: relay-deferred episodes (1..n, in order) and outer-slot releases
+    (their `used` values, each in 0..8). No gap/repeat/cap; anything else fails closed."""
+    if not isinstance(blob, (bytes, bytearray)):
+        raise EightPilotError("release_evidence_invalid")
+    if len(blob) > T.MAX_LOG:
+        raise EightPilotError("release_evidence_too_large")
+    dfr, rel = [], []
+    for l in T._lines(blob):
+        m = DEF_RE.fullmatch(l)
+        if m:
+            dfr.append(int(m.group(1)))
+            continue
+        m = REL_RE.fullmatch(l)
+        if m:
+            rel.append(int(m.group(1)))
+    if dfr != list(range(1, len(dfr) + 1)) or len(dfr) >= T.EVENT_CAP or len(rel) >= T.EVENT_CAP or any(u > LIFETIMES for u in rel):
+        raise EightPilotError("release_evidence_gap_or_capped")
+    return {"relay_deferred": len(dfr), "released": len(rel)}
+
+
+def judge_release(c_ref, r_before, r_after, c_after):
+    """After user 1's four channels completed and its master was closed (other 28 channels / 7 masters live): the pilot must show a positive
+    outer-slot release and NO relay deferral, with admissions/refusals unchanged. A deferral or a missing release is a fixed-code failure:
+    the caller then makes NO new transport attempt."""
+    if c_after["admitted"] != c_ref["admitted"] or c_after["refused"] != c_ref["refused"] or c_after["last_start_count"] != c_ref["last_start_count"]:
+        raise EightPilotError("counts_changed_while_awaiting_release")
+    if r_after["relay_deferred"] > r_before["relay_deferred"]:
+        raise EightPilotError("release_relay_deferred_held")
+    if r_after["released"] != r_before["released"] + 1:
+        raise EightPilotError("release_not_positively_evidenced")
+    return {"released_once": True, "relay_deferred_delta": 0, "window_polls": RELEASE_POLLS}
+
+
+def judge_reconnect(c_before, c_after, rc, out, alive_other, masters_checked):
+    """ONE new transport attempt by the released user (other 28 channels + 7 masters live): exact route, exactly one new start, no refusal."""
+    if rc != 0 or out != expected_fresh():
+        raise EightPilotError("reconnect_failed_or_wrong_route")
+    if c_after["admitted"] != c_before["admitted"] + 1 or c_after["last_start_count"] != c_before["last_start_count"] + 1 \
+            or c_after["refused"] != c_before["refused"]:
+        raise EightPilotError("reconnect_not_positively_admitted_once")
+    if alive_other != [True] * (TOTAL_CHANNELS - len(CHANNELS)):
+        raise EightPilotError("other_channels_lost_during_reconnect")
+    if masters_checked != len(MASTERS) - 1:
+        raise EightPilotError("remaining_masters_not_checked")
+    return {"ok": True, "user": RELEASE_USER, "new_starts": 1, "exact_route": True, "refused_unchanged": True, "other_channels_alive": len(alive_other),
+            "other_masters_stable": masters_checked, "fallback": False, "attempts": 1}
+
+
 def ctl_path8(run_id, i):
     p = "/tmp/hosseight-%s/m%d" % (run_id, i)
     if i not in MASTERS or not CTL_RE.fullmatch(p) or len(p) > 80:
@@ -272,7 +327,21 @@ def judge_cgroup(obs, largest_sample, st_start, st_before, st_after):
             "scope": "high-water of this private workload only; not worst case, no production sizing claim"}
 
 
-def judge_case8(c_load, c_ref, c_drained, c_fresh, third_rc, alive_after_refusal, fresh):
+def judge_refusal_step(c_load, c_ref, third_rc, alive):
+    """The refusal part of judge_case8 (same codes), applied BEFORE the release/reconnect step so nothing further is attempted after it."""
+    if c_load["admitted"] != LIFETIMES or c_load["last_start_count"] != LIFETIMES or c_load["refused"] != 0:
+        raise EightPilotError("exactly_eight_admissions_not_evidenced")
+    if third_rc == 0:
+        raise EightPilotError("ninth_transport_unexpectedly_succeeded")
+    if c_ref["refused"] != c_load["refused"] + 1:
+        raise EightPilotError("refusal_not_positively_evidenced")
+    if c_ref["admitted"] != c_load["admitted"] or c_ref["last_start_count"] != c_load["last_start_count"]:
+        raise EightPilotError("start_during_refusal")
+    if alive != [True] * TOTAL_CHANNELS:
+        raise EightPilotError("original_lost_during_refusal")
+
+
+def judge_case8(c_load, c_ref, c_drained, c_fresh, third_rc, alive_after_refusal, fresh, c_rec=None):
     """A client failure/timeout is NEVER evidence of refusal: only the pilot's counters are."""
     if c_load["admitted"] != LIFETIMES or c_load["last_start_count"] != LIFETIMES or c_load["refused"] != 0:
         raise EightPilotError("exactly_eight_admissions_not_evidenced")
@@ -284,7 +353,7 @@ def judge_case8(c_load, c_ref, c_drained, c_fresh, third_rc, alive_after_refusal
         raise EightPilotError("start_during_refusal")
     if alive_after_refusal != [True] * TOTAL_CHANNELS:
         raise EightPilotError("original_lost_during_refusal")
-    if c_drained != c_ref:
+    if c_drained != (c_ref if c_rec is None else c_rec):
         raise EightPilotError("count_changed_during_drain")
     if fresh[0] != 0 or fresh[1] != expected_fresh():
         raise EightPilotError("fresh_session_failed_after_drain")
@@ -393,11 +462,41 @@ def run_case8(io, state):
     alive = [io.alive(c) for c in chans]
     for i in MASTERS:
         pids[i].append(io.check_master(i))
+    state["counts_ref"] = c_ref
+    judge_refusal_step(c_load, c_ref, third_rc, alive)                     # fail fast: no release/reconnect step after a misleading refusal
+    # --- one user's release and ONE reconnect while the other 28 channels / 7 masters stay live. Fail closed, never a second attempt.
+    rl = state.setdefault("release", {"user": RELEASE_USER, "window_polls": RELEASE_POLLS, "reconnect_attempted": False})
+    r_before = io.release_counts()
+    rl["before"] = r_before
     for c in chans:
+        if c["i"] == RELEASE_USER:
+            tick()
+            io.finish_channel(c)                                           # that user's four channels complete exactly
+    io.close_master(RELEASE_USER)                                          # then its master is closed and verified gone
+    r_after, c_hold = r_before, c_ref
+    for _ in range(RELEASE_POLLS):                                         # bounded observation window, pilot's own lines only
+        r_after, c_hold = io.release_counts(), io.counts()
+        if r_after["released"] > r_before["released"] or r_after["relay_deferred"] > r_before["relay_deferred"]:
+            break
+        io.sleep(1.0)
+    rl["after"], rl["counts_after_window"] = r_after, c_hold
+    release = judge_release(c_ref, r_before, r_after, c_hold)
+    tick()
+    rl["reconnect_attempted"] = True                                       # set BEFORE the single attempt: a failure can never be retried
+    rc_r, out_r = io.reconnect(RELEASE_USER)
+    c_rec = settled(io, lambda c: c["admitted"] >= c_hold["admitted"] + 1)
+    rl["counts_after_reconnect"] = c_rec
+    alive_other = [io.alive(c) for c in chans if c["i"] != RELEASE_USER]
+    for i in MASTERS[1:]:
+        pids[i].append(io.check_master(i))
+    reconnect = judge_reconnect(c_hold, c_rec, rc_r, out_r, alive_other, len(MASTERS) - 1)
+    for c in chans:
+        if c["i"] == RELEASE_USER:
+            continue
         tick()
         io.finish_channel(c)
     masters = judge_masters8(pids, chans)
-    for i in MASTERS:
+    for i in MASTERS[1:]:
         io.close_master(i)
     base_max = t["baseline"]["sampled_max"]
     T.wait_stable_idle(io, base_max, drain.setdefault("before_fresh", {}))
@@ -406,7 +505,8 @@ def run_case8(io, state):
     T.wait_stable_idle(io, base_max, drain.setdefault("after_fresh", {}))
     t["recovery"] = T.sample_phase(io.pids, sleep=io.sleep)
     c_fresh = settled(io, lambda c: c["admitted"] >= c_dr["admitted"] + 1)
-    res = judge_case8(c_load, c_ref, c_dr, c_fresh, third_rc, alive, fresh)
+    res = judge_case8(c_load, c_ref, c_dr, c_fresh, third_rc, alive, fresh, c_rec)
+    res["release"], res["reconnect"] = release, reconnect
     res["masters"] = masters
     res["tasks"] = judge_tasks8(t)
     st_before = io.front_state()                                           # ONE observation, after recovery
@@ -415,7 +515,7 @@ def run_case8(io, state):
     res["cgroup"] = judge_cgroup(parse_cgroup_pids(raw), res["tasks"]["highest_sampled"], st_start, st_before, st_after)
     res["tasks"]["samples"] = {p: list(t[p]["samples"]) for p in PHASES}   # the four actual sanitized sample arrays
     res["drain"] = drain
-    res["counts"] = {"load": c_load, "after_refusal": c_ref, "after_drain": c_dr, "after_fresh": c_fresh}
+    res["counts"] = {"load": c_load, "after_refusal": c_ref, "after_reconnect": c_rec, "after_drain": c_dr, "after_fresh": c_fresh}
     return res
 
 
@@ -503,6 +603,13 @@ class EightPilotRuntime(T.TwoPilotRuntime):
 
     def counts(self):
         return admission_counts(self._logs())
+
+    def release_counts(self):
+        return release_counts(self._logs())
+
+    def reconnect(self, user):
+        """The ONE new transport attempt of the released user: the inherited single-shot fresh session (exact route be<user>, no fallback)."""
+        return self.fresh(user)
 
     def front_state(self):
         cls = type(self)
@@ -621,7 +728,8 @@ class EightPilotRuntime(T.TwoPilotRuntime):
         except Exception as e:                                # the ORIGINAL failure is recorded as a fixed code; partial samples are kept
             reason = str(e) if isinstance(e, KNOWN_ERRORS) else "unexpected_" + type(e).__name__
             cls.ev["eight_pilot"] = {"ok": False, "reason": reason, "tasks_sampled_so_far": state.get("tasks", {}),
-                                     "counts_load": state.get("counts_load"), "drain_partial": state.get("drain", {}),
+                                     "counts_load": state.get("counts_load"), "counts_after_refusal": state.get("counts_ref"),
+                                     "release_partial": state.get("release"), "drain_partial": state.get("drain", {}),
                                      "masters_started": len(state.get("masters", [])), "channels_opened": len(state.get("chans", [])),
                                      "limits": T.SAMPLING_LIMITS}
             self.fail("eight-connection pilot case failed: %s" % reason)
@@ -666,6 +774,7 @@ class FakeIO8:
         self.started, self.opened, self.finished, self.closed = [], [], [], []
         self.third_calls = self.fresh_calls = self.after_finish_reads = self.live = 0
         self.refusal_seen = False
+        self.deferred, self.released, self.reconnect_calls = 0, 0, 0
 
     def now(self):
         self.clock += self.k.get("step", 0.01)
@@ -737,7 +846,25 @@ class FakeIO8:
         return ch
 
     def alive(self, ch):
+        if self.k.get("lose_other") and self.reconnect_calls and ch["i"] != RELEASE_USER:
+            return False
         return not self.k.get("lose_original")
+
+    def release_counts(self):
+        return {"relay_deferred": self.deferred, "released": self.released}
+
+    def reconnect(self, user):
+        self.reconnect_calls += 1
+        if self.k.get("reconnect_refused"):
+            self.refused += 1
+            return 255, b""
+        if self.k.get("reconnect_fail"):
+            return 255, b""
+        if self.k.get("reconnect_wrong"):
+            self.admitted += 1
+            return 0, b"FRESH\nbe2\n"
+        self.admitted += 0 if self.k.get("reconnect_unadmitted") else 1
+        return 0, expected_fresh()
 
     def finish_channel(self, ch):
         ch["close_at"] = self.now()
@@ -751,6 +878,13 @@ class FakeIO8:
         if self.k.get("close_fail") == i:
             raise EightPilotError("teardown_master_not_verified_gone")
         self.closed.append(i)
+        if i == RELEASE_USER:
+            if self.k.get("relay_held"):
+                self.deferred += 1                    # pilot reports the lifetime held behind a busy shared relay: no release
+            elif not self.k.get("no_release"):
+                self.released += 1
+            if self.k.get("double_release"):
+                self.released += 1
 
     def third_transport(self):
         self.third_calls += 1
@@ -907,7 +1041,13 @@ class EightPilotLogic(unittest.TestCase):
         io, state, res, err = self.run_fake()
         self.assertIsNone(err)
         self.assertEqual((io.third_calls, io.fresh_calls, len(io.started), len(io.opened), len(io.closed)), (1, 1, 8, 32, 8))
-        self.assertEqual(res["counts"]["after_fresh"], {"admitted": 9, "refused": 1, "last_start_count": 9})
+        self.assertEqual(res["counts"]["after_fresh"], {"admitted": 10, "refused": 1, "last_start_count": 10})
+        self.assertEqual(res["counts"]["after_reconnect"], {"admitted": 9, "refused": 1, "last_start_count": 9})
+        self.assertEqual(io.reconnect_calls, 1)
+        self.assertEqual(io.closed[0], RELEASE_USER)                      # that master closed first, the other seven only after the reconnect
+        self.assertEqual(res["release"], {"released_once": True, "relay_deferred_delta": 0, "window_polls": RELEASE_POLLS})
+        self.assertEqual(res["reconnect"]["attempts"], 1)
+        self.assertEqual(state["release"]["reconnect_attempted"], True)
         self.assertEqual(res["admissions_under_load"], 8)
         self.assertEqual(res["tasks"]["kind"], "samples_not_true_peaks")
         self.assertEqual(sorted(res["tasks"]["samples"]), sorted(PHASES))
@@ -956,6 +1096,66 @@ class EightPilotLogic(unittest.TestCase):
                 if label in ("silent_refusal", "ninth_succeeds", "start_on_refusal", "spare_breach"):
                     self.assertLessEqual(io.fresh_calls, 0 if label == "spare_breach" else 1)
                 self.assertLessEqual(io.third_calls, 0 if label == "spare_breach" else 1)     # never retried; fail-fast spares the ninth
+
+    # ---- release / reconnect step (one attempt, fail closed, no second try)
+    def test_release_and_reconnect_failures_are_fixed_codes_with_one_attempt_at_most(self):
+        cases = {
+            "relay_held": ({"relay_held": True}, "release_relay_deferred_held", 0),
+            "no_release": ({"no_release": True}, "release_not_positively_evidenced", 0),
+            "double_release": ({"double_release": True}, "release_not_positively_evidenced", 0),
+            "reconnect_fail": ({"reconnect_fail": True}, "reconnect_failed_or_wrong_route", 1),
+            "reconnect_refused": ({"reconnect_refused": True}, "reconnect_failed_or_wrong_route", 1),
+            "reconnect_wrong_route": ({"reconnect_wrong": True}, "reconnect_failed_or_wrong_route", 1),
+            "reconnect_unadmitted": ({"reconnect_unadmitted": True}, "reconnect_not_positively_admitted_once", 1),
+            "lose_other": ({"lose_other": True}, "other_channels_lost_during_reconnect", 1),
+        }
+        for label, (kw, code, attempts) in cases.items():
+            with self.subTest(label):
+                io, state, res, err = self.run_fake(**kw)
+                self.assertIsNone(res)
+                self.assertEqual(err, code)
+                self.assertEqual(io.reconnect_calls, attempts)            # blocked release: NO new transport attempt; otherwise exactly one
+                self.assertEqual(io.fresh_calls, 0)                       # the post-drain session is never reached
+                self.assertEqual(io.closed, [RELEASE_USER])               # only the released user's master was closed
+                self.assertEqual(state["release"]["reconnect_attempted"], bool(attempts))
+                self.assertIn("before", state["release"])
+                json.dumps(state["release"])                              # sanitized counts only: serialisable, no raw output
+        io, state, res, err = self.run_fake(relay_held=True)
+        self.assertEqual(state["release"]["after"], {"relay_deferred": 1, "released": 0})
+
+    def test_release_log_parsing_is_exact(self):
+        pre = b"hoss-broker: guarded inet eight-connection pilot relay renewal deferred (%d)"
+        rel = b"hoss-broker: guarded inet eight-connection pilot outer slot released used=%d"
+        self.assertEqual(release_counts(b""), {"relay_deferred": 0, "released": 0})
+        self.assertEqual(release_counts(b"\n".join([rel % 7, pre % 1, pre % 2, rel % 7]) + b"\n"), {"relay_deferred": 2, "released": 2})
+        self.refuses("release_evidence_gap_or_capped", release_counts, pre % 2 + b"\n")
+        self.refuses("release_evidence_gap_or_capped", release_counts, b"\n".join([pre % 1, pre % 1]) + b"\n")
+        self.refuses("release_evidence_gap_or_capped", release_counts, rel % 9 + b"\n")
+        self.refuses("release_evidence_invalid", release_counts, "text")
+        self.assertEqual(release_counts(b"hoss-broker: guarded inet two-connection pilot outer slot released used=1\n"),
+                         {"relay_deferred": 0, "released": 0})              # other pilot's wording is never counted
+        self.assertEqual(admission_counts(_log(8, 1) + rel % 7 + b"\n"), {"admitted": 8, "refused": 1, "last_start_count": 8})
+
+    def test_judge_release_and_reconnect_directly(self):
+        c = {"admitted": 8, "refused": 1, "last_start_count": 8}
+        b = {"relay_deferred": 0, "released": 0}
+        self.assertTrue(judge_release(c, b, {"relay_deferred": 0, "released": 1}, c)["released_once"])
+        self.refuses("counts_changed_while_awaiting_release", judge_release, c, b, {"relay_deferred": 0, "released": 1}, dict(c, admitted=9))
+        self.refuses("release_relay_deferred_held", judge_release, c, b, {"relay_deferred": 1, "released": 1}, c)
+        c2 = {"admitted": 9, "refused": 1, "last_start_count": 9}
+        self.assertTrue(judge_reconnect(c, c2, 0, expected_fresh(), [True] * 28, 7)["ok"])
+        self.refuses("reconnect_not_positively_admitted_once", judge_reconnect, c, dict(c2, refused=2), 0, expected_fresh(), [True] * 28, 7)
+        self.refuses("remaining_masters_not_checked", judge_reconnect, c, c2, 0, expected_fresh(), [True] * 28, 6)
+
+    def test_release_step_source_order_and_single_attempt(self):
+        s = self.src(run_case8)
+        order = [s.index(x) for x in ("judge_refusal_step(", "io.release_counts()", "io.finish_channel(c)", "io.close_master(RELEASE_USER)",
+                                      "for _ in range(RELEASE_POLLS)", "judge_release(", 'rl["reconnect_attempted"] = True', "io.reconnect(RELEASE_USER)",
+                                      "judge_reconnect(", "io.close_master(i)", "io.fresh(")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual((s.count("io.reconnect("), s.count("io.third_transport()"), s.count("io.fresh(")), (1, 1, 1))
+        self.assertIn("EightPilotRuntime.reconnect", "EightPilotRuntime.reconnect")
+        self.assertIn("return self.fresh(user)", self.src(EightPilotRuntime.reconnect))
 
     def test_wrong_admission_count_under_load(self):
         io, state, res, err = self.run_fake(prior_admitted=0, fail_master=None)
@@ -1110,7 +1310,7 @@ class EightPilotLogic(unittest.TestCase):
         self.assertIn('"unexpected_" + type(e).__name__', s)               # unknown exceptions are reduced to a type name, never their text
         self.assertEqual(set(res), {"ok", "outer_budget", "admissions_under_load", "ninth_transport_refused", "refusals_observed",
                                     "starts_unchanged_across_refusal", "originals_alive", "fresh_after_drain", "fresh_admitted_once",
-                                    "total_starts", "scope", "masters", "tasks", "drain", "counts", "cgroup"})
+                                    "total_starts", "scope", "masters", "tasks", "drain", "counts", "cgroup", "release", "reconnect"})
         cg = res["cgroup"]
         self.assertEqual(set(cg), {"ok", "pids_max", "pids_peak", "limit_hits", "largest_sample", "spare_at_peak", "observer_overhead_subtracted",
                                    "observations", "scope"})
