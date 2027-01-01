@@ -7967,7 +7967,7 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
             env["PATH"] = self.gnu_timeout_dir(F) + os.pathsep + env["PATH"]
         self.t0 = time.monotonic()
         try:
-            r = subprocess.run(["bash", "-c", c + "; echo rc=$?"], capture_output=True, text=True, timeout=timeout, env=env)
+            r = self.capture(["bash", "-c", c + "; echo rc=$?"], timeout=timeout, env=env)
         finally:
             self.wall = time.monotonic() - self.t0
         self.assertEqual(self.unexpected_stderr(r.stderr, allow_kill), "")
@@ -7979,6 +7979,13 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
     #   `bash: line 3:  2924 Killed                  timeout -k 1 $BKC $K3S kubectl "$@" 2> /dev/null\n`
     # The whole output (final LF included) must match exactly; nothing else is removed or ignored.
     KILL_DIAG = re.compile(r'bash: line [0-9]+: +[0-9]+ Killed +timeout -k %d \$BKC \$K3S kubectl "\$@" 2> /dev/null\n' % RUN.SC_BK_GRACE)
+
+    @staticmethod
+    def capture(argv, **kw):
+        """Binary capture, then STRICT UTF-8 decoding with NO newline translation (text=True would turn CR/CRLF into LF before validation).
+        Undecodable bytes raise UnicodeDecodeError, so they can never reach the matcher."""
+        r = subprocess.run(argv, capture_output=True, **kw)
+        return subprocess.CompletedProcess(r.args, r.returncode, r.stdout.decode("utf-8", "strict"), r.stderr.decode("utf-8", "strict"))
 
     def gnu_timeout_dir(self, F):
         """PATH shim directory whose `timeout` is GNU coreutils (uutils prints no diagnostic, so the witness would be vacuous)."""
@@ -8188,6 +8195,31 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
             self.assertNotEqual(self.unexpected_stderr(bad, True), "", repr(bad))
 
     @unittest.skipUnless(shutil.which("bash"), "bash required")
+    def test_shared_capture_preserves_bytes_and_only_exact_lf_passes(self):
+        """The ACTUAL capture path (self.capture, as used by run_cmd and the probe) with a short real subprocess emitting the witnessed
+        diagnostic. Only the exact LF-terminated form is accepted; CR, CRLF, extra LF and invalid bytes are not."""
+        ok = 'bash: line 12:  3456 Killed                  timeout -k 5 $BKC $K3S kubectl "$@" 2> /dev/null\n'
+        emit = 'printf %s "$1" >&2'
+        for end, passes in (("\n", True), ("\r", False), ("\r\n", False), ("\n\n", False)):
+            data = ok[:-1] + end
+            r = self.capture(["bash", "-c", emit, "bash", data], timeout=30)
+            self.assertEqual(r.stderr, data, repr(end))                                   # bytes unchanged by capture
+            self.assertEqual(self.unexpected_stderr(r.stderr, True) == "", passes, repr(end))
+            self.assertNotEqual(self.unexpected_stderr(r.stderr, False), "")                  # never allowed outside the witnessed case
+        raw = self.capture(["bash", "-c", ":"], timeout=30)                                 # raw empty stays allowed
+        self.assertEqual(self.unexpected_stderr(raw.stderr, False), "")
+        self.assertEqual(self.unexpected_stderr(raw.stderr, True), "")
+        # invalid bytes (lone 0xff, overlong/truncated sequences) are refused by strict decoding before any matching
+        for hexs in ("ff", "c0af", "e282"):
+            with self.assertRaises(UnicodeDecodeError, msg=hexs):
+                self.capture(["bash", "-c", 'printf "%b" "' + "".join("\\x" + hexs[i:i + 2] for i in range(0, len(hexs), 2)) + '" >&2'], timeout=30)
+        with self.assertRaises(UnicodeDecodeError):                                         # valid diagnostic followed by an invalid byte
+            self.capture(["bash", "-c", 'printf %s "$1" >&2; printf "\\xff" >&2', "bash", ok], timeout=30)
+        with self.assertRaises(UnicodeDecodeError):                                         # invalid bytes on stdout are refused too
+            self.capture(["bash", "-c", 'printf "\\xff"'], timeout=30)
+        self.assertEqual(self.capture(["bash", "-c", "printf 'a\\r\\nb'"], timeout=30).stdout, "a\r\nb")
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required")
     def test_kill_diagnostic_format_is_the_real_bash_gnu_timeout_output(self):
         """Disposable probe with the EXACT bkk syntax and GNU timeout: bash's output must be empty or match KILL_DIAG exactly."""
         F = self.env()
@@ -8196,7 +8228,7 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         os.chmod(hk, 0o755)
         prog = 'BKC=1; K3S=%s\nbkk() { timeout -k %d $BKC $K3S kubectl "$@" 2>/dev/null; }\nbkk delete; echo rc=$?\n' % (hk, RUN.SC_BK_GRACE)
         env = dict(os.environ, PATH=self.gnu_timeout_dir(F) + os.pathsep + os.environ["PATH"])
-        r = subprocess.run(["bash", "-c", prog], capture_output=True, text=True, env=env, timeout=30)
+        r = self.capture(["bash", "-c", prog], env=env, timeout=30)
         self.assertEqual(r.stdout.strip(), "rc=137")
         self.assertNotEqual(r.stderr, "")                                              # with GNU timeout the diagnostic IS emitted
         self.assertEqual(self.unexpected_stderr(r.stderr, True), "", repr(r.stderr))
