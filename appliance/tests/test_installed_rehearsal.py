@@ -5968,7 +5968,10 @@ class InstalledSeedCommitStage(unittest.TestCase):
         post = c[c.index("\npost() {"):c.index("\nclean() {")]
         emitted = [m for m in re.findall(r"echo (SC-[A-Z0-9-]+)", body)]
         self.assertEqual(emitted, ["SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-DONE"])
-        self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", post), list(RUN.SC_LINES[3:11]) + ["SC-EXISTING-UNCHANGED"])
+        self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", post), list(RUN.SC_LINES[4:12]) + ["SC-EXISTING-UNCHANGED"])
+        runfn = re.search(r"\nrun\(\) \{.*?\n\}\n", c, re.S).group(0)
+        self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", runfn), ["SC-GATE-DELIVERED"])
+        self.assertEqual(RUN.SC_LINES[3], "SC-GATE-DELIVERED")
         self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", c[c.index("\nclean() {"):c.index("\nbody() {")]),
                          ["SC-REVOKED", "SC-CLEANED-API", "SC-CLEANED-LOCAL"])
 
@@ -6584,6 +6587,124 @@ exit 3
             i = lines.index("REVOKE")
             self.assertTrue(any(l.startswith("delete clusterrolebinding") for l in lines[:i]))
             self.assertTrue(any(l.startswith("delete serviceaccount") for l in lines[i:]))
+
+    # --- installed delivery gate (topo_deliver_gate) inside the first locked invocation ---
+    def child_script(self):
+        return re.search(r"\nrun\(\) \{.*?bash -c '([^']*)'", self.cmd(), re.S).group(1)
+
+    def test_gate_runs_once_inside_the_first_locked_invocation_after_the_seed_pass_and_before_any_publication(self):
+        c, child = self.cmd(), self.child_script()
+        self.assertEqual(c.count("topo_deliver_gate"), 1)
+        self.assertEqual(re.findall(r"(\w+)\(\) \{", child), ["sc"])                 # still no override of any controller function
+        order = [child.index(x) for x in ("topo_guard ||", "topo_seed_pass ||", "topo_ident_mode", "topo_rot_cur_epoch", "mkdir -m 0700 \"$1\"",
+                                          "topo_deliver_gate \"$1\" \"$2\"", "find \"$1\" -mindepth 1 -delete", "rmdir \"$1\"")]
+        self.assertEqual(order, sorted(order))
+        self.assertLess(child.index("topo_deliver_gate"), child.index("topo_locked sc"))
+        # prod is confirmed BEFORE the gate (the gate itself returns 0 for a fixture-only snapshot): mode, cred.state, no fixture marker, epoch 1
+        for needle in ('[ "$m" = prod ]', '[ -f "$dd/cred.state" ]', '[ ! -e "$dd/fixture" ]', '"$(topo_rot_cur_epoch "$dd")" = 1', "|| return 93"):
+            self.assertIn(needle, child, needle)
+        # scratch: brand-new root-private directory under the private stage, passed as an argument, never an env/argv credential
+        self.assertIn("topo_locked sc \"$2\" \"$3\"'", c)                                   # topo_locked forwards only what it is given
+        self.assertIn("x $TOPO $D/dlv $N >$D/out 2>&1 </dev/null", c)
+        self.assertIn("D=/run/hoss-seedcommit-" + self.HEX, c)
+        for bad in ("export", "KUBECONFIG", "kubeconfig", "token", "--as", "HOSS_TOPO_VALIDATE_WAIT", "HOSS_KC_TIMEOUT", "HOSS_TOPO_API_SERVER",
+                    "NOAPPLY", "topo_apply_all", "topo_add_prod", "kc ", "uc "):
+            self.assertNotIn(bad, child, bad)
+        self.assertEqual(c.count("timeout -k 5 " + str(RUN.SC_RUN)), 1)              # no new bound: the gate is inside the existing run
+        self.assertEqual(c.count("SC-GATE-DELIVERED"), 1)                            # only the run() echo
+        for tag in ("GATE-PROD", "GATE-RUN", "GATE-SCRATCH"):
+            self.assertIn("fail " + tag, c)
+            self.assertIn(tag, RUN.SC_FAIL_TAGS)
+        run = re.search(r"\nrun\(\) \{.*?\n\}\n", c, re.S).group(0)
+        self.assertLess(run.index("fail RUN-TIMEOUT"), run.index("case $rc in"))
+        self.assertLess(run.index("absent $D/dlv"), run.index("echo SC-GATE-DELIVERED"))
+        self.assertEqual(run.count("echo SC-GATE-DELIVERED"), 1)
+
+    def test_gate_budget_adds_nothing_and_every_deadline_is_unchanged(self):
+        self.assertEqual((RUN.SC_TOTAL, RUN.SC_RUN, RUN.SC_REPLAY_RUN), (1400, 940, 120))
+        # the gate's own bounds (60 s validation window + 60 s per call, within the controller's 900 s post-lock ceiling) live inside SC_RUN
+        self.assertGreaterEqual(RUN.SC_TOTAL - (RUN.SC_RUN + 5 + RUN.SC_REPLAY_RUN + 5 + 2 * RUN.SC_POLLS + RUN.SC_RPOLLS), 200)
+
+    def gate_run(self, gate_rc=0, epoch="1", mode="prod", cred_state=True, fixture=False, preexisting=False, gate_body="", leak=True):
+        """Runs the REAL guest run() (clean env, real child script) against a fake sourceable controller in a temp tree."""
+        d = tempfile.mkdtemp(prefix="hossjb-sc-gate-")
+        self.addCleanup(shutil.rmtree, d, True)
+        S = Path(d, "state")
+        ident = S / "ident/seedcommit"
+        ident.mkdir(parents=True)
+        if cred_state:
+            (ident / "cred.state").write_text("epoch=1\n")
+        if fixture:
+            (ident / "fixture").write_text("1")
+        Path(d, "nu").write_text("%d\n" % RUN.A2_UID)
+        Path(d, "topo").write_text(
+            'TOPO_STATE=$HOSS_TOPO_STATE\n'
+            'topo_locked() { "$@"; }\n'
+            'topo_ledger_init() { :; }\n'
+            'topo_next_uid() { cat %(d)s/nu; }\n'
+            'topo_counter_advance() { echo $(( $1 + 1 )) > %(d)s/nu; }\n'
+            'topo_guard() { :; }\n'
+            'topo_seed_pass() { :; }\n'
+            'topo_ident_mode() { echo %(mode)s; }\n'
+            'topo_rot_cur_epoch() { echo %(epoch)s; }\n'
+            'topo_deliver_gate() { echo "$@" >> %(d)s/gatelog; touch "$1/token" "$1/deliver.kubeconfig"; %(leak)s %(body)s return %(rc)d; }\n'
+            % dict(d=d, mode=mode, epoch=epoch, rc=gate_rc, body=gate_body, leak="echo SECRETTOKENVALUE;" if leak else ""))
+        if preexisting:
+            Path(d, "dlv").mkdir()
+        c = self.cmd(run=str(d), topo=str(Path(d, "topo")))
+        funcs = c[c.index("\nabsent() {"):c.index("\npre() {")]
+        run = re.search(r"\nrun\(\) \{.*?\n\}\n", c, re.S).group(0)
+        pre = "set +e; D=%s; S=%s; TOPO=%s/topo; N=seedcommit\n" % (d, S, d)
+        pre = pre.replace(d + "; S=", d + "; S=")
+        # $D/dlv is the scratch: the fixture's D is the temp dir itself
+        return d, subprocess.run(["bash", "-c", pre + funcs + run + "\nrun; echo rc=$?"], capture_output=True, text=True, timeout=60)
+
+    @unittest.skipUnless(shutil.which("flock") and shutil.which("timeout") and shutil.which("find"), "needs timeout and find")
+    def test_gate_guest_step_positive_and_refusals_with_a_fake_controller(self):
+        d, r = self.gate_run()
+        self.assertEqual(r.stdout.strip().splitlines(), ["SC-GATE-DELIVERED", "rc=0"], (r.stdout, r.stderr))
+        self.assertEqual(Path(d, "gatelog").read_text().splitlines(), [f"{d}/dlv seedcommit"])           # once, exact scratch and identity
+        self.assertFalse(Path(d, "dlv").exists())                                                            # scratch (with its token/kubeconfig) removed
+        self.assertNotIn("SECRETTOKENVALUE", r.stdout + r.stderr)                                           # gate output goes to the private file only
+        self.assertIn("SECRETTOKENVALUE", Path(d, "out").read_text())
+        cases = (("fixture identity (gate would return 0 and skip)", dict(mode="fixture"), "SC-FAIL GATE-PROD", False),
+                 ("no confirmed production mode", dict(mode=""), "SC-FAIL GATE-PROD", False),
+                 ("production state missing", dict(cred_state=False), "SC-FAIL GATE-PROD", False),
+                 ("fixture marker present", dict(fixture=True), "SC-FAIL GATE-PROD", False),
+                 ("wrong epoch identity", dict(epoch="2"), "SC-FAIL GATE-PROD", False),
+                 ("unreadable epoch", dict(epoch=""), "SC-FAIL GATE-PROD", False),
+                 ("gate failure", dict(gate_rc=1), "SC-FAIL GATE-RUN", True),
+                 ("gate failure with leftover files", dict(gate_rc=1, gate_body='echo x > "$1/leftover"; mkdir "$1/sub";'), "SC-FAIL GATE-RUN", True),
+                 ("scratch already exists (never adopted)", dict(preexisting=True), "SC-FAIL GATE-SCRATCH", False),
+                 ("scratch replaced by a link during the gate", dict(gate_body='rm -rf "$1"; ln -s /nonexistent-target "$1";'), "SC-FAIL GATE-SCRATCH", True))
+        for label, kw, tag, called in cases:
+            with self.subTest(label):
+                d, r = self.gate_run(**kw)
+                self.assertEqual(r.stdout.strip().splitlines(), [tag, "rc=1"], (label, r.stdout, r.stderr))
+                self.assertNotIn("SC-GATE-DELIVERED", r.stdout)
+                self.assertNotIn("SECRETTOKENVALUE", r.stdout + r.stderr)
+                self.assertEqual(Path(d, "gatelog").exists(), called, label)
+                if kw.get("preexisting"):
+                    self.assertTrue(Path(d, "dlv").is_dir())                                                   # foreign scratch untouched
+                elif not kw.get("gate_body", "").startswith("rm -rf"):
+                    self.assertFalse(Path(d, "dlv").exists(), label)                                           # removed on the failure path too
+
+    @unittest.skipUnless(shutil.which("flock") and shutil.which("timeout") and shutil.which("find"), "needs timeout and find")
+    def test_gate_failure_tags_never_echo_guest_text_and_evaluator_accepts_the_new_marker_only_in_order(self):
+        for tag in ("GATE-PROD", "GATE-RUN", "GATE-SCRATCH"):
+            with self.assertRaises(RUN.O.InstrumentationError) as c:
+                RUN.evaluate_seed_commit(1, "SC-PRECONDITIONS\nSC-FAIL %s\nSC-FAIL token=SECRETVALUE\n" % tag)
+            self.assertIn(tag, str(c.exception))
+            self.assertNotIn("SECRETVALUE", str(c.exception))
+        lines = list(RUN.SC_LINES)
+        lines.remove("SC-GATE-DELIVERED")
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.evaluate_seed_commit(0, "\n".join(lines) + "\n")                                            # marker missing
+        swapped = list(RUN.SC_LINES)
+        i = swapped.index("SC-GATE-DELIVERED")
+        swapped[i], swapped[i + 1] = swapped[i + 1], swapped[i]
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.evaluate_seed_commit(0, "\n".join(swapped) + "\n")                                          # out of order
 
 
 if __name__ == "__main__":

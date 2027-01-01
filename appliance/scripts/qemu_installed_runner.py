@@ -1779,10 +1779,10 @@ SC_REPLAY_RUN = 120                              # outer bound on the ONE replay
 SC_TOTAL = 1400                                  # one absolute deadline for transport + run + replay run + cleanup
 SC_POLLS = 30                                    # bounded fresh reads (2 s apart) of the namespace reading absent
 SC_RPOLLS = 10                                   # bounded fresh reads (1 s apart) while the node-list permission still reads exactly "yes" after the binding is gone
-SC_LINES = ("SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-RAN", "SC-A6-COMMITTED", "SC-SEED-CONSUMED", "SC-SLOT-FRESH",
+SC_LINES = ("SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-GATE-DELIVERED", "SC-RAN", "SC-A6-COMMITTED", "SC-SEED-CONSUMED", "SC-SLOT-FRESH",
             "SC-OBJECT-RECEIPTS", "SC-AUTHZ", "SC-REPLAY", "SC-NO-PUBLICATION", "SC-EXISTING-UNCHANGED", "SC-REVOKED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE")
 SC_FAIL_TAGS = ("PRE-SEED", "PRE-SLOTS", "PRE-MNT", "PRE-FRESH", "PRE-A2", "PRE-SHIPPED", "PRE-API", "PRE-API-PRESENT", "FRESH-DIR", "PREREQ-NS",
-                "PREREQ-ROLE", "STAGE", "RUN-TIMEOUT", "RUN-REFUSED", "POST-LEDGER", "POST-A6", "POST-IDENT", "POST-SEED", "POST-SLOT", "POST-SA",
+                "PREREQ-ROLE", "STAGE", "RUN-TIMEOUT", "RUN-REFUSED", "GATE-PROD", "GATE-RUN", "GATE-SCRATCH", "POST-LEDGER", "POST-A6", "POST-IDENT", "POST-SEED", "POST-SLOT", "POST-SA",
                 "POST-CRB", "POST-SECRET", "AUTHZ-SA", "AUTHZ-CM", "AUTHZ-NODES", "AUTHZ-SECRETS", "AUTHZ-CMCREATE", "AUTHZ-FORBIDDEN",
                 "REPLAY-PRE", "REPLAY-RUN", "REPLAY-RETIRED", "REPLAY-KEY", "REPLAY-MARKER", "REPLAY-IDENT", "REPLAY-OBJECTS",
                 "POST-PUBLISHED", "POST-DEFAULT", "POST-A2", "CLEAN-REVOKE", "CLEAN-API", "CLEAN-LOCAL")
@@ -1926,10 +1926,12 @@ stage() {
 }
 run() {
   timeout -k 5 @RUNLIM@ env -i PATH="$PATH" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S \
-    bash -c 'source "$1" || exit 90; sc() { topo_ledger_init && [ "$(topo_next_uid)" = @OLDUID@ ] && topo_counter_advance @OLDUID@ && [ "$(topo_next_uid)" = @UID@ ] || return 89; topo_guard || return 91; topo_seed_pass || return 92; }; topo_locked sc' x $TOPO >$D/out 2>&1 </dev/null
+    bash -c 'source "$1" || exit 90; sc() { topo_ledger_init && [ "$(topo_next_uid)" = @OLDUID@ ] && topo_counter_advance @OLDUID@ && [ "$(topo_next_uid)" = @UID@ ] || return 89; topo_guard || return 91; topo_seed_pass || return 92; dd="$TOPO_STATE/ident/$2"; m=$(topo_ident_mode "$dd") && [ "$m" = prod ] && [ -f "$dd/cred.state" ] && [ ! -e "$dd/fixture" ] && [ "$(topo_rot_cur_epoch "$dd")" = 1 ] || return 93; [ ! -e "$1" ] && [ ! -L "$1" ] && mkdir -m 0700 "$1" || return 95; topo_deliver_gate "$1" "$2"; g=$?; find "$1" -mindepth 1 -delete; rmdir "$1"; [ ! -e "$1" ] && [ ! -L "$1" ] || return 96; [ $g = 0 ] || return 94; }; topo_locked sc "$2" "$3"' x $TOPO $D/dlv $N >$D/out 2>&1 </dev/null
   rc=$?
   [ $rc != 124 ] && [ $rc != 137 ] || { fail RUN-TIMEOUT; return 1; }
-  [ $rc = 0 ] || { fail RUN-REFUSED; return 1; }
+  case $rc in 0) ;; 93) fail GATE-PROD; return 1;; 94) fail GATE-RUN; return 1;; 95|96) fail GATE-SCRATCH; return 1;; *) fail RUN-REFUSED; return 1;; esac
+  absent $D/dlv || { fail GATE-SCRATCH; return 1; }
+  echo SC-GATE-DELIVERED
 }
 post() {
   led=$(cat $S/ledger.id) && [[ $led =~ ^[0-9a-f]{32}$ ]] || { fail POST-LEDGER; return 1; }
@@ -2122,6 +2124,11 @@ def check_seed_commit_stage(lab, vm, tag):
              "on one fresh private /run ledger with one synthetic seed and really committed A0..A6 (a fresh exclusively owned home slot distinct "
              "from the existing A2 slot, ServiceAccount, binding and credential Secret with owner-label and server-UID receipts, seed "
              "consumption marker, seed entry retired); only the absent namespace and node-read-only role were created (create-only, labelled); "
+             "inside that same first locked invocation, after the seed pass and before any publication (none permitted), the UNCHANGED installed "
+             "topo_deliver_gate ran once for the exact committed identity (confirmed production state, no fixture marker, epoch 1) on a new "
+             "root-private scratch under the private stage, and confirmed the delivered Secret ownership, token/CA well-formedness, the exact "
+             "epoch-qualified ServiceAccount identity and an own Ready node read (this is not delivery to an actual pod and not a login); the "
+             "scratch was removed and verified absent; "
              "no pod, frontend, deployment, publication, reconcile or SSH; the persistent seed-only tree and the existing A2 home were "
              "unchanged; before cleanup, control-side kubectl --as this exact ServiceAccount (with its SA groups) was allowed to list nodes and was "
              "denied get Secrets and create ConfigMaps, with the exact Forbidden outcome on one fixed absent ConfigMap create --dry-run=server "
