@@ -7127,7 +7127,20 @@ case $1 in
     if [ ! -e $f ]; then exit 0; fi
     case $o in
       name) echo $kd/x;;
-      *readinessProbe*) if [ "$M" = listenerspec ]; then echo "/usr/local/bin/hoss-backend-entry|[{\"containerPort\":2200}]|||"; else echo "/bin/bash||||/bin/bash|"; fi;;
+      *readinessProbe*)
+        # derived from the SERIALIZED created Pod (doc.pod) with typed core/v1 omission semantics: explicit privileged survives, hostNetwork=false and absent ports are omitted
+        d=$F/doc.pod
+        cm=$(awk '/^      command:/{f=1;next} f&&/^ *- /{sub(/^ *- /,"");print;exit}' $d)
+        pt=; grep -q '^      ports:' $d && pt='[{"containerPort":2200}]'
+        pv=$(sed -n 's/^        privileged: \(true\|false\)$/\1/p' $d | head -1)
+        tc=; grep -q 'tcpSocket' $d && tc='{"port":"ssh"}'
+        ec=$(awk '/^        exec:/{f=1;next} f&&/^ *- /{sub(/^ *- /,"");print;exit}' $d)
+        hn=; grep -q '^  hostNetwork: true' $d && hn=true
+        case $M in
+          listenerspec) cm=/usr/local/bin/hoss-backend-entry; pt='[{"containerPort":2200}]'; pv=; tc=; ec=;;
+          noprivilege) pv=;; privtrue) pv=true;; hostnet) hn=true;; withports) pt='[{"containerPort":2200}]';; withtcp) tc='{"port":"ssh"}';;
+        esac
+        echo "$cm|$pt|$pv|$tc|$ec|$hn";;
       *Ready*) if [ "$M" = notready ]; then echo "$(cat $f)/False"; else echo "$(cat $f)/True"; fi;;
       *containerStatuses*) if [ "$M" = badimageid ]; then echo sha256:bad; else echo "$CRI"; fi;;
       *runAsUser*) if [ "$M" = badspec ]; then echo "localhost/hoss-jumpbox:appliance|IfNotPresent|0|false"; else echo "$KS"; fi;;
@@ -7436,6 +7449,25 @@ esac
         self.assertNotIn("SC-BK-IDENTITY", r.stdout)
         self.assertIn("SC-BK-CLEANED", r.stdout)
         self.assertEqual(self.order(F).count("IDENT"), 0)
+
+    def test_positive_output_is_derived_from_the_serialized_pod_and_requires_explicit_false(self):
+        F = self.env()
+        r = self.run_bk(F)
+        self.assertIn("SC-BK-PREPARED", r.stdout.split("\n"), r.stdout)
+        doc = (F / "doc.pod").read_text()
+        self.assertIn("        privileged: false\n", doc)          # the shipped explicit false survives in the derivative
+        self.assertNotIn("  hostNetwork: true", doc)
+        self.assertIn('"/bin/bash||false||/bin/bash|"', (Path(RUN.__file__).read_text()))
+
+    def test_missing_or_true_privilege_hostnet_ports_or_tcp_readiness_stop_before_operator_probes(self):
+        for mode in ("noprivilege", "privtrue", "hostnet", "withports", "withtcp"):
+            with self.subTest(mode):
+                F, r = self.fails(mode, "BK-LISTENER")
+                for bad in ("SC-BK-PREPARED", "SC-BK-IDENTITY", "SC-BK-API"):
+                    self.assertNotIn(bad, r.stdout)
+                self.assertTrue({"IDENT", "WHOAMI", "NODES", "MUTATE"}.isdisjoint(self.order(F)), self.order(F))
+                self.assertIn("SC-BK-CLEANED", r.stdout)
+                self.assert_no_violations(F)
 
     def test_notready_is_preparation_failure_not_production_ready(self):
         F, r = self.fails("notready", "BK-PREPARE")

@@ -2293,9 +2293,10 @@ bkrun() {
   done
   [ -n "$ok" ] || { fail BK-PREPARE; return 1; }
   # Ready here means ONLY that the marker probe passed (preparation through write_kubeconfig succeeded), never a production Ready. The live object must
-  # still be the derivative: the test command, no ports, no tcpSocket probe, not privileged, no host network.
+  # still be the derivative: the test command, no ports, EXPLICIT privileged=false (typed core/v1 serialization keeps an explicit false), no tcpSocket probe,
+  # the exec marker probe, and hostNetwork omitted (typed serialization omits false; an explicit true is refused).
   o=$(bkget Pod 'jsonpath={.spec.containers[0].command[0]}|{.spec.containers[0].ports}|{.spec.containers[0].securityContext.privileged}|{.spec.containers[0].readinessProbe.tcpSocket}|{.spec.containers[0].readinessProbe.exec.command[0]}|{.spec.hostNetwork}') &&
-    [ "$o" = "/bin/bash||||/bin/bash|" ] || { fail BK-LISTENER; return 1; }
+    [ "$o" = "/bin/bash||false||/bin/bash|" ] || { fail BK-LISTENER; return 1; }
   echo SC-BK-PREPARED
   o=$(bkget Pod 'jsonpath={.spec.containers[0].image}|{.spec.containers[0].imagePullPolicy}|{.spec.containers[0].securityContext.runAsUser}|{.spec.automountServiceAccountToken}') &&
     [ "$o" = "@BKSPEC@" ] || { fail BK-IMAGE; return 1; }
