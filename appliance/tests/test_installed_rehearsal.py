@@ -5996,7 +5996,7 @@ class InstalledSeedCommitStage(unittest.TestCase):
         self.assertNotIn("HOSS_TOPO_FIXTURE_SEAM", c)
         # the child shell defines exactly one function (the locked wrapper); no kc/helper/NOAPPLY override anywhere
         child = re.search(r"bash -c '([^']*)'", run).group(1)
-        self.assertEqual(re.findall(r"(\w+)\(\) \{", child), ["sc"])
+        self.assertEqual(re.findall(r"(\w+)\(\) \{", child), ["ph", "sc"])
         for bad in ("kc()", "kc ()", "NOAPPLY", "topo_home_prepare", "hoss-jumpbox-home", "topo_add_prod", "topo_seed_consume", "export -f",
                     "topo_apply_all", "reconcile", "ssh ", "ssh-keygen", "purge", "umount", "chown", "mount ", "scp", "curl", "create deployment",
                     "create pod", "apply -f", "create token", "create secret", "get secret -o", "-o yaml", "-o json", "--raw", "logs "):
@@ -6595,7 +6595,7 @@ exit 3
     def test_gate_runs_once_inside_the_first_locked_invocation_after_the_seed_pass_and_before_any_publication(self):
         c, child = self.cmd(), self.child_script()
         self.assertEqual(c.count("topo_deliver_gate"), 1)
-        self.assertEqual(re.findall(r"(\w+)\(\) \{", child), ["sc"])                 # still no override of any controller function
+        self.assertEqual(re.findall(r"(\w+)\(\) \{", child), ["ph", "sc"])             # breadcrumb writer + locked wrapper; still no override of any controller function
         order = [child.index(x) for x in ("topo_guard ||", "topo_seed_pass ||", "topo_ident_mode", "topo_rot_cur_epoch", "mkdir -m 0700 \"$1\"",
                                           "topo_deliver_gate \"$1\" \"$2\"", "find \"$1\" -mindepth 1 -delete", "rmdir \"$1\"")]
         self.assertEqual(order, sorted(order))
@@ -6604,8 +6604,8 @@ exit 3
         for needle in ('[ "$m" = prod ]', '[ -f "$dd/cred.state" ]', '[ ! -e "$dd/fixture" ]', '"$(topo_rot_cur_epoch "$dd")" = 1', "|| return 93"):
             self.assertIn(needle, child, needle)
         # scratch: brand-new root-private directory under the private stage, passed as an argument, never an env/argv credential
-        self.assertIn("topo_locked sc \"$2\" \"$3\"'", c)                                   # topo_locked forwards only what it is given
-        self.assertIn("x $TOPO $D/dlv $N >$D/out 2>&1 </dev/null", c)
+        self.assertIn("topo_locked sc \"$2\" \"$3\" \"$4\"'", c)                                   # topo_locked forwards only what it is given
+        self.assertIn("x $TOPO $D/dlv $N $D/phase >$D/out 2>&1 </dev/null", c)
         self.assertIn("D=/run/hoss-seedcommit-" + self.HEX, c)
         for bad in ("export", "KUBECONFIG", "kubeconfig", "token", "--as", "HOSS_TOPO_VALIDATE_WAIT", "HOSS_KC_TIMEOUT", "HOSS_TOPO_API_SERVER",
                     "NOAPPLY", "topo_apply_all", "topo_add_prod", "kc ", "uc "):
@@ -6625,7 +6625,8 @@ exit 3
         # the gate's own bounds (60 s validation window + 60 s per call, within the controller's 900 s post-lock ceiling) live inside SC_RUN
         self.assertGreaterEqual(RUN.SC_TOTAL - (RUN.SC_RUN + 5 + RUN.SC_REPLAY_RUN + 5 + 2 * RUN.SC_POLLS + RUN.SC_RPOLLS), 200)
 
-    def gate_run(self, gate_rc=0, epoch="1", mode="prod", cred_state=True, fixture=False, preexisting=False, gate_body="", leak=True):
+    def gate_run(self, gate_rc=0, epoch="1", mode="prod", cred_state=True, fixture=False, preexisting=False, gate_body="", leak=True, guard_body=":", runlim=None,
+                 phase_pre=None):
         """Runs the REAL guest run() (clean env, real child script) against a fake sourceable controller in a temp tree."""
         d = tempfile.mkdtemp(prefix="hossjb-sc-gate-")
         self.addCleanup(shutil.rmtree, d, True)
@@ -6643,17 +6644,19 @@ exit 3
             'topo_ledger_init() { :; }\n'
             'topo_next_uid() { cat %(d)s/nu; }\n'
             'topo_counter_advance() { echo $(( $1 + 1 )) > %(d)s/nu; }\n'
-            'topo_guard() { :; }\n'
+            'topo_guard() { %(guard)s; }\n'
             'topo_seed_pass() { :; }\n'
             'topo_ident_mode() { echo %(mode)s; }\n'
             'topo_rot_cur_epoch() { echo %(epoch)s; }\n'
             'topo_deliver_gate() { echo "$@" >> %(d)s/gatelog; touch "$1/token" "$1/deliver.kubeconfig"; %(leak)s %(body)s return %(rc)d; }\n'
-            % dict(d=d, mode=mode, epoch=epoch, rc=gate_rc, body=gate_body, leak="echo SECRETTOKENVALUE;" if leak else ""))
+            % dict(d=d, mode=mode, epoch=epoch, rc=gate_rc, body=gate_body, guard=guard_body, leak="echo SECRETTOKENVALUE;" if leak else ""))
+        if phase_pre is not None:
+            Path(d, "phase").write_text(phase_pre)
         if preexisting:
             Path(d, "dlv").mkdir()
-        c = self.cmd(run=str(d), topo=str(Path(d, "topo")))
+        c = self.cmd(run=str(d), topo=str(Path(d, "topo")), **({"runlim": runlim} if runlim else {}))
         funcs = c[c.index("\nabsent() {"):c.index("\npre() {")]
-        run = re.search(r"\nrun\(\) \{.*?\n\}\n", c, re.S).group(0)
+        run = c[c.index("\nphase_label() {"):c.index("\npost() {")]
         pre = "set +e; D=%s; S=%s; TOPO=%s/topo; N=seedcommit\n" % (d, S, d)
         pre = pre.replace(d + "; S=", d + "; S=")
         # $D/dlv is the scratch: the fixture's D is the temp dir itself
@@ -6665,22 +6668,24 @@ exit 3
         self.assertEqual(r.stdout.strip().splitlines(), ["SC-GATE-DELIVERED", "rc=0"], (r.stdout, r.stderr))
         self.assertEqual(Path(d, "gatelog").read_text().splitlines(), [f"{d}/dlv seedcommit"])           # once, exact scratch and identity
         self.assertFalse(Path(d, "dlv").exists())                                                            # scratch (with its token/kubeconfig) removed
+        self.assertEqual(Path(d, "phase").read_text().split(), list(RUN.SC_PHASES))                           # every breadcrumb once, in order, outside dlv
         self.assertNotIn("SECRETTOKENVALUE", r.stdout + r.stderr)                                           # gate output goes to the private file only
         self.assertIn("SECRETTOKENVALUE", Path(d, "out").read_text())
-        cases = (("fixture identity (gate would return 0 and skip)", dict(mode="fixture"), "SC-FAIL GATE-PROD", False),
-                 ("no confirmed production mode", dict(mode=""), "SC-FAIL GATE-PROD", False),
-                 ("production state missing", dict(cred_state=False), "SC-FAIL GATE-PROD", False),
-                 ("fixture marker present", dict(fixture=True), "SC-FAIL GATE-PROD", False),
-                 ("wrong epoch identity", dict(epoch="2"), "SC-FAIL GATE-PROD", False),
-                 ("unreadable epoch", dict(epoch=""), "SC-FAIL GATE-PROD", False),
-                 ("gate failure", dict(gate_rc=1), "SC-FAIL GATE-RUN", True),
-                 ("gate failure with leftover files", dict(gate_rc=1, gate_body='echo x > "$1/leftover"; mkdir "$1/sub";'), "SC-FAIL GATE-RUN", True),
-                 ("scratch already exists (never adopted)", dict(preexisting=True), "SC-FAIL GATE-SCRATCH", False),
-                 ("scratch replaced by a link during the gate", dict(gate_body='rm -rf "$1"; ln -s /nonexistent-target "$1";'), "SC-FAIL GATE-SCRATCH", True))
-        for label, kw, tag, called in cases:
+        P, R, S_ = "SC-PHASE PROD", "SC-PHASE RETURN", "SC-PHASE SCRATCH"
+        cases = (("fixture identity (gate would return 0 and skip)", dict(mode="fixture"), "SC-FAIL GATE-PROD", False, P),
+                 ("no confirmed production mode", dict(mode=""), "SC-FAIL GATE-PROD", False, P),
+                 ("production state missing", dict(cred_state=False), "SC-FAIL GATE-PROD", False, P),
+                 ("fixture marker present", dict(fixture=True), "SC-FAIL GATE-PROD", False, P),
+                 ("wrong epoch identity", dict(epoch="2"), "SC-FAIL GATE-PROD", False, P),
+                 ("unreadable epoch", dict(epoch=""), "SC-FAIL GATE-PROD", False, P),
+                 ("gate failure", dict(gate_rc=1), "SC-FAIL GATE-RUN", True, R),
+                 ("gate failure with leftover files", dict(gate_rc=1, gate_body='echo x > "$1/leftover"; mkdir "$1/sub";'), "SC-FAIL GATE-RUN", True, R),
+                 ("scratch already exists (never adopted)", dict(preexisting=True), "SC-FAIL GATE-SCRATCH", False, P),
+                 ("scratch replaced by a link during the gate", dict(gate_body='rm -rf "$1"; ln -s /nonexistent-target "$1";'), "SC-FAIL GATE-SCRATCH", True, S_))
+        for label, kw, tag, called, phase in cases:
             with self.subTest(label):
                 d, r = self.gate_run(**kw)
-                self.assertEqual(r.stdout.strip().splitlines(), [tag, "rc=1"], (label, r.stdout, r.stderr))
+                self.assertEqual(r.stdout.strip().splitlines(), [tag, phase, "rc=1"], (label, r.stdout, r.stderr))
                 self.assertNotIn("SC-GATE-DELIVERED", r.stdout)
                 self.assertNotIn("SECRETTOKENVALUE", r.stdout + r.stderr)
                 self.assertEqual(Path(d, "gatelog").exists(), called, label)
@@ -6705,6 +6710,123 @@ exit 3
         swapped[i], swapped[i + 1] = swapped[i + 1], swapped[i]
         with self.assertRaises(RUN.O.InstrumentationError):
             RUN.evaluate_seed_commit(0, "\n".join(swapped) + "\n")                                          # out of order
+
+
+    # --- phase breadcrumbs, refusal facts (pre-lock/callback ... callback return) ---
+    def test_phase_breadcrumbs_are_fixed_ordered_outside_dlv_and_only_on_failure_output(self):
+        c, child = self.cmd(), self.child_script()
+        self.assertEqual(RUN.SC_PHASES, ("PRELOCK", "CALLBACK", "GUARD", "SEED", "PROD", "GATE", "SCRATCH", "RETURN"))
+        self.assertEqual(re.findall(r"\bph (\w+)", child), [p for p in RUN.SC_PHASES if p != "PRELOCK"])
+        order = [child.index("ph " + p) for p in RUN.SC_PHASES[1:]]
+        self.assertEqual(order, sorted(order))
+        for before, needle in (("ph GUARD", "topo_guard ||"), ("ph SEED", "topo_seed_pass ||"), ("ph PROD", "topo_ident_mode"),
+                               ("ph GATE", "topo_deliver_gate"), ("ph SCRATCH", "find \"$1\" -mindepth 1 -delete"), ("ph RETURN", "[ $g = 0 ]")):
+            self.assertLess(child.index(before), child.index(needle), before)
+        self.assertLess(child.index("rmdir"), child.index("ph RETURN"))
+        self.assertIn("$D/phase", c)
+        self.assertNotIn("dlv/phase", c)                                                    # outside the scratch
+        self.assertEqual(c.count("SC-PHASE"), 1)                                           # emitted only by rfail (refusal paths)
+        self.assertEqual(c.count("topo_locked sc"), 1)
+        self.assertEqual(c.count("topo_deliver_gate"), 1)
+
+    @unittest.skipUnless(shutil.which("flock") and shutil.which("timeout") and shutil.which("find"), "needs timeout and find")
+    def test_injected_timeout_before_and_during_gate_reports_the_last_started_phase(self):
+        for label, kw, phase in (("during guard (before seed/gate)", dict(guard_body="sleep 6"), "GUARD"),
+                                 ("during gate", dict(gate_body="sleep 6;"), "GATE")):
+            with self.subTest(label):
+                d, r = self.gate_run(runlim=1, **kw)
+                self.assertEqual(r.stdout.strip().splitlines(), ["SC-FAIL RUN-TIMEOUT", "SC-PHASE " + phase, "rc=1"], (r.stdout, r.stderr))
+                self.assertNotIn("SECRETTOKENVALUE", r.stdout + r.stderr)
+                text = Path(d, "phase").read_text().split()
+                self.assertEqual(text, list(RUN.SC_PHASES[:RUN.SC_PHASES.index(phase) + 1]))
+                if phase == "GATE":
+                    self.assertTrue(Path(d, "gatelog").exists())
+                else:
+                    self.assertFalse(Path(d, "gatelog").exists())                           # the gate was never reached
+
+    @unittest.skipUnless(shutil.which("flock") and shutil.which("timeout") and shutil.which("find"), "needs timeout and find")
+    def test_missing_malformed_or_conflicting_breadcrumbs_are_unknown_and_never_success(self):
+        cases = (("preexisting phase file is never adopted", dict(phase_pre="PRELOCK\n"), ["SC-FAIL PHASE-FILE", "rc=1"]),
+                 ("duplicate breadcrumb", dict(gate_body='echo GATE >> "${1%/dlv}/phase";'), ["SC-FAIL RUN-REFUSED", "SC-PHASE UNKNOWN", "rc=1"]),
+                 ("foreign text appended", dict(gate_body='echo SECRETTOKENVALUE >> "${1%/dlv}/phase";'), ["SC-FAIL RUN-REFUSED", "SC-PHASE UNKNOWN", "rc=1"]),
+                 ("out of order", dict(gate_body='echo RETURN >> "${1%/dlv}/phase";'), ["SC-FAIL RUN-REFUSED", "SC-PHASE UNKNOWN", "rc=1"]),
+                 ("file removed", dict(gate_body='rm -f "${1%/dlv}/phase";'), ["SC-FAIL RUN-REFUSED", "SC-PHASE UNKNOWN", "rc=1"]),
+                 ("oversized file", dict(gate_body='head -c 4096 /dev/zero | tr "\\0" a >> "${1%/dlv}/phase";'), ["SC-FAIL RUN-REFUSED", "SC-PHASE UNKNOWN", "rc=1"]),
+                 ("replaced by a link", dict(gate_body='p="${1%/dlv}/phase"; rm -f "$p"; ln -s /nonexistent "$p";'), ["SC-FAIL RUN-REFUSED", "SC-PHASE UNKNOWN", "rc=1"]))
+        for label, kw, want in cases:
+            with self.subTest(label):
+                d, r = self.gate_run(**kw)
+                self.assertEqual(r.stdout.strip().splitlines(), want, (label, r.stdout, r.stderr))
+                self.assertNotIn("SC-GATE-DELIVERED", r.stdout)
+                self.assertNotIn("SECRETTOKENVALUE", r.stdout + r.stderr)
+
+    def refusal(self, rc, out):
+        with self.assertRaises(RUN.O.InstrumentationError) as c:
+            RUN.evaluate_seed_commit(rc, out)
+        return str(c.exception), RUN.sc_refusal_facts(out)
+
+    def test_refusal_reports_phase_and_separate_cleanup_only_from_verified_ordered_markers(self):
+        base = "SC-PRECONDITIONS\nSC-FAIL RUN-TIMEOUT\nSC-PHASE GATE\n"
+        m, f = self.refusal(1, base + "SC-CLEANED-API\nSC-CLEANED-LOCAL\n")
+        self.assertEqual(f, {"phase": "GATE", "cleanup_api": "verified", "cleanup_local": "verified"})
+        self.assertIn("last started run phase: GATE", m)
+        self.assertIn("cleanup API: verified, local: verified", m)
+        # API and local are separate
+        self.assertEqual(self.refusal(1, base + "SC-CLEANED-API\nSC-FAIL CLEAN-LOCAL\n")[1]["cleanup_local"], "failed")
+        self.assertEqual(self.refusal(1, base + "SC-CLEANED-API\nSC-FAIL CLEAN-LOCAL\n")[1]["cleanup_api"], "verified")
+        self.assertEqual(self.refusal(1, base + "SC-FAIL CLEAN-API\nSC-CLEANED-LOCAL\n")[1],
+                         {"phase": "GATE", "cleanup_api": "failed", "cleanup_local": "verified"})
+        # no markers / timeout without evidence: unverified, phase unknown
+        self.assertEqual(self.refusal(7, "garbage\n")[1], {"phase": "UNKNOWN", "cleanup_api": "unverified", "cleanup_local": "unverified"})
+        bad = {"duplicate": base + "SC-CLEANED-API\nSC-CLEANED-API\nSC-CLEANED-LOCAL\n",
+               "before the failure": "SC-CLEANED-API\nSC-CLEANED-LOCAL\n" + base,
+               "local before api": base + "SC-CLEANED-LOCAL\nSC-CLEANED-API\n",
+               "conflicting done": base + "SC-CLEANED-API\nSC-CLEANED-LOCAL\nSC-DONE\n",
+               "conflicting api failure": base + "SC-CLEANED-API\nSC-FAIL CLEAN-API\nSC-CLEANED-LOCAL\n"}
+        for label, out in bad.items():
+            f = self.refusal(1, out)[1]
+            self.assertNotEqual((f["cleanup_api"], f["cleanup_local"]), ("verified", "verified"), label)
+        self.assertEqual(self.refusal(1, bad["conflicting api failure"])[1]["cleanup_api"], "failed")
+        self.assertEqual(self.refusal(1, bad["local before api"])[1]["cleanup_local"], "unverified")
+        self.assertEqual(self.refusal(1, bad["duplicate"])[1]["cleanup_api"], "unverified")
+        # a refusal with every success marker and exit 0 is still a refusal (tag present), never success
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.evaluate_seed_commit(0, self.ok_out() + "SC-FAIL CLEAN-API\n")
+
+    def test_phase_line_must_be_unique_allowlisted_and_follow_a_run_stage_tag(self):
+        ok = "SC-FAIL GATE-RUN\nSC-PHASE RETURN\n"
+        self.assertEqual(self.refusal(1, ok)[1]["phase"], "RETURN")
+        for label, out in (("two lines", ok + "SC-PHASE GATE\n"), ("not allowlisted", "SC-FAIL GATE-RUN\nSC-PHASE BOGUS\n"),
+                           ("lowercase", "SC-FAIL GATE-RUN\nSC-PHASE gate\n"), ("before the tag", "SC-PHASE GATE\nSC-FAIL GATE-RUN\n"),
+                           ("no run-stage tag", "SC-FAIL POST-A6\nSC-PHASE GATE\n"), ("UNKNOWN label itself", "SC-FAIL GATE-RUN\nSC-PHASE UNKNOWN\n"),
+                           ("trailing text", "SC-FAIL GATE-RUN\nSC-PHASE GATE token=SECRETVALUE\n")):
+            m, f = self.refusal(1, out)
+            self.assertEqual(f["phase"], "UNKNOWN", label)
+            self.assertNotIn("SECRETVALUE", m)
+            self.assertNotIn("BOGUS", m)
+
+    def test_refusal_never_echoes_guest_text_and_record_carries_only_fixed_labels(self):
+        out = "SC-FAIL RUN-TIMEOUT\nSC-PHASE GATE\nSC-CLEANED-API\ntoken=SECRETVALUE eyJabc\nSC-CLEANED-LOCAL\n"
+        m, f = self.refusal(1, out)
+        for leak in ("SECRETVALUE", "eyJ", "token="):
+            self.assertNotIn(leak, m)
+        self.assertLessEqual(set(f.values()), set(RUN.SC_PHASES) | {"UNKNOWN", "verified", "failed", "unverified"})
+        lab = self.Lab()
+        vm = self.VM(rc=1, out=out)
+        import unittest.mock as mock
+        with mock.patch.object(RUN, "run_placed", lambda v, cmd, t, clock=None: (1, out)):
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.check_seed_commit_stage(lab, vm, "boot3")
+        rec = lab.ev["seed_commit"]["boot3"]
+        self.assertEqual((rec["outcome"], rec["phase"], rec["cleanup_api"], rec["cleanup_local"]), ("refused", "GATE", "verified", "verified"))
+        self.assertNotIn("SECRETVALUE", repr(rec))
+
+    def test_success_sequence_unchanged_and_no_phase_marker_on_success(self):
+        RUN.evaluate_seed_commit(0, self.ok_out())
+        self.assertNotIn("SC-PHASE", RUN.SC_LINES)
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.evaluate_seed_commit(0, self.ok_out().replace("SC-DONE\n", "SC-PHASE RETURN\nSC-DONE\n"))
+        self.assertEqual((RUN.SC_TOTAL, RUN.SC_RUN, RUN.SC_REPLAY_RUN), (1400, 940, 120))
 
 
 if __name__ == "__main__":

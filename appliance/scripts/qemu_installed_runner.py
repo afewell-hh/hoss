@@ -1785,7 +1785,14 @@ SC_FAIL_TAGS = ("PRE-SEED", "PRE-SLOTS", "PRE-MNT", "PRE-FRESH", "PRE-A2", "PRE-
                 "PREREQ-ROLE", "STAGE", "RUN-TIMEOUT", "RUN-REFUSED", "GATE-PROD", "GATE-RUN", "GATE-SCRATCH", "POST-LEDGER", "POST-A6", "POST-IDENT", "POST-SEED", "POST-SLOT", "POST-SA",
                 "POST-CRB", "POST-SECRET", "AUTHZ-SA", "AUTHZ-CM", "AUTHZ-NODES", "AUTHZ-SECRETS", "AUTHZ-CMCREATE", "AUTHZ-FORBIDDEN",
                 "REPLAY-PRE", "REPLAY-RUN", "REPLAY-RETIRED", "REPLAY-KEY", "REPLAY-MARKER", "REPLAY-IDENT", "REPLAY-OBJECTS",
-                "POST-PUBLISHED", "POST-DEFAULT", "POST-A2", "CLEAN-REVOKE", "CLEAN-API", "CLEAN-LOCAL")
+                "POST-PUBLISHED", "POST-DEFAULT", "POST-A2", "CLEAN-REVOKE", "CLEAN-API", "CLEAN-LOCAL", "PHASE-FILE")
+# Fixed phase breadcrumbs of the ONE locked run (appended by the guest to a private file in the stage, outside dlv, readable after a timeout).
+# The label is the LAST phase STARTED; its completion is never claimed. Anything but an exact ordered prefix is UNKNOWN.
+SC_PHASES = ("PRELOCK", "CALLBACK", "GUARD", "SEED", "PROD", "GATE", "SCRATCH", "RETURN")
+SC_PHASE_TEXT = {"PRELOCK": "before the lock callback started (source/lock)", "CALLBACK": "locked callback entered, before the guard (ledger init)",
+                 "GUARD": "topo_guard", "SEED": "topo_seed_pass", "PROD": "production-identity checks", "GATE": "topo_deliver_gate",
+                 "SCRATCH": "scratch removal", "RETURN": "callback return (after scratch verified absent)", "UNKNOWN": "unknown"}
+SC_RUN_TAGS = ("RUN-TIMEOUT", "RUN-REFUSED", "GATE-PROD", "GATE-RUN", "GATE-SCRATCH", "PHASE-FILE")
 SC_TOPOLOGY_YAML = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(R.__file__))), "jumpbox", "host", "topology.yaml")
 SC_GUEST_TOPOLOGY_YAML = "/etc/hoss/jumpbox/topology.yaml"
 SC_WANT_BYTES = A2_BYTES
@@ -1924,13 +1931,23 @@ stage() {
   mkdir -m 0700 $S $S/seed $S/seed/$N && printf '%s\n' '@KEY@' > $S/seed/$N/authorized_keys && chmod 0600 $S/seed/$N/authorized_keys &&
   [ "$(sha256sum < $S/seed/$N/authorized_keys | cut -c1-64)" = @SEEDDIGEST@ ] || { fail STAGE; return 1; }
 }
+phase_label() {
+  local f=$D/phase c acc='' l last=''
+  { [ -f $f ] && [ ! -L $f ] && [ "$(stat -c %s $f)" -le 128 ]; } || { echo UNKNOWN; return; }
+  c=$(cat $f) || { echo UNKNOWN; return; }
+  for l in PRELOCK CALLBACK GUARD SEED PROD GATE SCRATCH RETURN; do acc="${acc:+$acc$'\n'}$l"; [ "$c" = "$acc" ] && last=$l; done
+  echo "${last:-UNKNOWN}"
+}
+rfail() { fail "$1"; echo "SC-PHASE $(phase_label)"; return 1; }
 run() {
+  { [ ! -e $D/phase ] && [ ! -L $D/phase ] && printf 'PRELOCK\n' > $D/phase; } || { fail PHASE-FILE; return 1; }
   timeout -k 5 @RUNLIM@ env -i PATH="$PATH" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S \
-    bash -c 'source "$1" || exit 90; sc() { topo_ledger_init && [ "$(topo_next_uid)" = @OLDUID@ ] && topo_counter_advance @OLDUID@ && [ "$(topo_next_uid)" = @UID@ ] || return 89; topo_guard || return 91; topo_seed_pass || return 92; dd="$TOPO_STATE/ident/$2"; m=$(topo_ident_mode "$dd") && [ "$m" = prod ] && [ -f "$dd/cred.state" ] && [ ! -e "$dd/fixture" ] && [ "$(topo_rot_cur_epoch "$dd")" = 1 ] || return 93; [ ! -e "$1" ] && [ ! -L "$1" ] && mkdir -m 0700 "$1" || return 95; topo_deliver_gate "$1" "$2"; g=$?; find "$1" -mindepth 1 -delete; rmdir "$1"; [ ! -e "$1" ] && [ ! -L "$1" ] || return 96; [ $g = 0 ] || return 94; }; topo_locked sc "$2" "$3"' x $TOPO $D/dlv $N >$D/out 2>&1 </dev/null
+    bash -c 'source "$1" || exit 90; ph() { printf "%s\n" "$1" >> "$PF"; }; sc() { PF=$3; ph CALLBACK || return 97; topo_ledger_init && [ "$(topo_next_uid)" = @OLDUID@ ] && topo_counter_advance @OLDUID@ && [ "$(topo_next_uid)" = @UID@ ] || return 89; ph GUARD || return 97; topo_guard || return 91; ph SEED || return 97; topo_seed_pass || return 92; ph PROD || return 97; dd="$TOPO_STATE/ident/$2"; m=$(topo_ident_mode "$dd") && [ "$m" = prod ] && [ -f "$dd/cred.state" ] && [ ! -e "$dd/fixture" ] && [ "$(topo_rot_cur_epoch "$dd")" = 1 ] || return 93; [ ! -e "$1" ] && [ ! -L "$1" ] && mkdir -m 0700 "$1" || return 95; ph GATE || return 97; topo_deliver_gate "$1" "$2"; g=$?; ph SCRATCH || return 97; find "$1" -mindepth 1 -delete; rmdir "$1"; [ ! -e "$1" ] && [ ! -L "$1" ] || return 96; ph RETURN || return 97; [ $g = 0 ] || return 94; }; topo_locked sc "$2" "$3" "$4"' x $TOPO $D/dlv $N $D/phase >$D/out 2>&1 </dev/null
   rc=$?
-  [ $rc != 124 ] && [ $rc != 137 ] || { fail RUN-TIMEOUT; return 1; }
-  case $rc in 0) ;; 93) fail GATE-PROD; return 1;; 94) fail GATE-RUN; return 1;; 95|96) fail GATE-SCRATCH; return 1;; *) fail RUN-REFUSED; return 1;; esac
-  absent $D/dlv || { fail GATE-SCRATCH; return 1; }
+  [ $rc != 124 ] && [ $rc != 137 ] || { rfail RUN-TIMEOUT; return 1; }
+  case $rc in 0) ;; 93) rfail GATE-PROD; return 1;; 94) rfail GATE-RUN; return 1;; 95|96) rfail GATE-SCRATCH; return 1;; *) rfail RUN-REFUSED; return 1;; esac
+  absent $D/dlv || { rfail GATE-SCRATCH; return 1; }
+  [ "$(phase_label)" = RETURN ] || { rfail RUN-REFUSED; return 1; }
   echo SC-GATE-DELIVERED
 }
 post() {
@@ -2089,6 +2106,41 @@ def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var
     return c
 
 
+def sc_refusal_facts(out):
+    """Allowlisted facts of a REFUSED guest run; never guest text. phase: the fixed label of the last STARTED phase of the one locked run, taken
+    only from exactly ONE `SC-PHASE <label>` line that follows a run-stage failure tag; otherwise UNKNOWN. cleanup_api / cleanup_local:
+    'verified' only from exactly one success marker, ordered after the first non-cleanup failure tag (and local after api), with no conflicting
+    cleanup failure tag, no SC-DONE and no duplicate; 'failed' when the guest reported the failure tag; else 'unverified'."""
+    lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
+    fails = [(i, l.split(" ", 1)[1]) for i, l in enumerate(lines) if re.fullmatch(r"SC-FAIL [A-Z0-9-]+", l)]
+    tags = [t for _i, t in fails]
+    run_idx = [i for i, t in fails if t in SC_RUN_TAGS]
+    ph = [(i, l.split(" ", 1)[1]) for i, l in enumerate(lines) if re.fullmatch(r"SC-PHASE [A-Z]+", l)]
+    phase = "UNKNOWN"
+    if len(ph) == 1 and ph[0][1] in SC_PHASES and len(run_idx) == 1 and ph[0][0] > run_idx[0]:
+        phase = ph[0][1]
+    body = [i for i, t in fails if t not in ("CLEAN-API", "CLEAN-LOCAL", "CLEAN-REVOKE")]
+    first = min(body) if body else None
+    conflict = "SC-DONE" in lines or first is None
+
+    def pos(m):
+        return [i for i, l in enumerate(lines) if l == m]
+    api, loc = pos("SC-CLEANED-API"), pos("SC-CLEANED-LOCAL")
+    if "CLEAN-API" in tags:
+        a = "failed"
+    elif not conflict and len(api) == 1 and api[0] > first:
+        a = "verified"
+    else:
+        a = "unverified"
+    if "CLEAN-LOCAL" in tags:
+        loc_s = "failed"
+    elif not conflict and len(loc) == 1 and loc[0] > first and (not api or (len(api) == 1 and loc[0] > api[0])):
+        loc_s = "verified"
+    else:
+        loc_s = "unverified"
+    return {"phase": phase, "cleanup_api": a, "cleanup_local": loc_s}
+
+
 def evaluate_seed_commit(rc, out):
     """Fail closed: exactly the fixed ordered markers and exit 0. A fixed reason tag from the guest is surfaced; nothing else is ever echoed."""
     lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
@@ -2096,8 +2148,10 @@ def evaluate_seed_commit(rc, out):
     known = [t for t in tags if t in SC_FAIL_TAGS]
     if rc != 0 or tags:
         why = ",".join(known) if known else "unspecified"
-        raise O.InstrumentationError(f"installed seed-commit component proof refused (exit {rc}; reason tags: {why}); "
-                                     "guest cleanup status is in the tags, the disposable guest is destroyed afterwards")
+        f = sc_refusal_facts(out)
+        raise O.InstrumentationError(f"installed seed-commit component proof refused (exit {rc}; reason tags: {why}; last started run phase: {f['phase']} "
+                                     f"({SC_PHASE_TEXT[f['phase']]}); guest cleanup API: {f['cleanup_api']}, local: {f['cleanup_local']}); "
+                                     "the disposable guest is destroyed afterwards")
     if tuple(lines) != SC_LINES:
         raise O.InstrumentationError("installed seed-commit component proof incomplete or malformed")
 
@@ -2115,7 +2169,8 @@ def check_seed_commit_stage(lab, vm, tag):
     try:
         evaluate_seed_commit(rc, out)
     except BaseException:
-        rec[tag] = {"outcome": "refused", "exit": rc, "reason_tags": [t for t in re.findall(r"SC-FAIL ([A-Z0-9-]+)", out) if t in SC_FAIL_TAGS]}
+        rec[tag] = {"outcome": "refused", "exit": rc, "reason_tags": [t for t in re.findall(r"SC-FAIL ([A-Z0-9-]+)", out) if t in SC_FAIL_TAGS],
+                    **sc_refusal_facts(out)}
         raise
     rec[tag] = {"outcome": "passed", "slot": SC_ID, "scope": "component proof only: topo_guard + topo_seed_pass under topo_locked on one private "
                 "/run ledger, disposable offline guest; not the public CLI, no publication, no SSH"}
