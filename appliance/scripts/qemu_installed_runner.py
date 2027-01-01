@@ -1777,15 +1777,17 @@ SC_ID = f"{SC_NAME}.{SC_UID}"
 SC_RUN = 940                                     # outer bound on the one controller run (the controller's own ceiling is 900 s)
 SC_REPLAY_RUN = 120                              # outer bound on the ONE replay run (guard + a seed pass that must only retire the entry)
 SC_TOTAL = 1400                                  # one absolute deadline for transport + run + replay run + cleanup
+SC_RM_PROVE_RUN = 25                             # outer bound on the ONE locked tombstone-stage + topo_rm_prove run (inside the existing >=200 s margin)
+SC_RM_FINISH_RUN = 25                            # outer bound on the ONE locked topo_rot_finish_removed run (same margin)
 SC_POLLS = 30                                    # bounded fresh reads (2 s apart) of the namespace reading absent
 SC_RPOLLS = 10                                   # bounded fresh reads (1 s apart) while the node-list permission still reads exactly "yes" after the binding is gone
 SC_LINES = ("SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-GATE-DELIVERED", "SC-RAN", "SC-A6-COMMITTED", "SC-SEED-CONSUMED", "SC-SLOT-FRESH",
-            "SC-OBJECT-RECEIPTS", "SC-AUTHZ", "SC-REPLAY", "SC-NO-PUBLICATION", "SC-EXISTING-UNCHANGED", "SC-REVOKED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE")
+            "SC-OBJECT-RECEIPTS", "SC-AUTHZ", "SC-REPLAY", "SC-NO-PUBLICATION", "SC-EXISTING-UNCHANGED", "SC-RM-PROVED", "SC-REVOKED", "SC-RM-FINISHED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE")
 SC_FAIL_TAGS = ("PRE-SEED", "PRE-SLOTS", "PRE-MNT", "PRE-FRESH", "PRE-A2", "PRE-SHIPPED", "PRE-API", "PRE-API-PRESENT", "FRESH-DIR", "PREREQ-NS",
                 "PREREQ-ROLE", "STAGE", "RUN-TIMEOUT", "RUN-REFUSED", "GATE-PROD", "GATE-RUN", "GATE-SCRATCH", "POST-LEDGER", "POST-A6", "POST-IDENT", "POST-SEED", "POST-SLOT", "POST-SA",
                 "POST-CRB", "POST-SECRET", "AUTHZ-SA", "AUTHZ-CM", "AUTHZ-NODES", "AUTHZ-SECRETS", "AUTHZ-CMCREATE", "AUTHZ-FORBIDDEN",
                 "REPLAY-PRE", "REPLAY-RUN", "REPLAY-RETIRED", "REPLAY-KEY", "REPLAY-MARKER", "REPLAY-IDENT", "REPLAY-OBJECTS",
-                "POST-PUBLISHED", "POST-DEFAULT", "POST-A2", "CLEAN-REVOKE", "CLEAN-API", "CLEAN-LOCAL", "PHASE-FILE")
+                "POST-PUBLISHED", "POST-DEFAULT", "POST-A2", "RMP-TIMEOUT", "RMP-STAGE", "RMP-PROVE", "RMP-STATE", "CLEAN-RMFIN", "CLEAN-RMRECEIPT", "CLEAN-REVOKE", "CLEAN-API", "CLEAN-LOCAL", "PHASE-FILE")
 # Fixed phase breadcrumbs of the ONE locked run (appended by the guest to a private file in the stage, outside dlv, readable after a timeout).
 # The label is the LAST phase STARTED; its completion is never claimed. Anything but an exact ordered prefix is UNKNOWN.
 SC_PHASES = ("PRELOCK", "CALLBACK", "GUARD", "SEED", "PROD", "GATE", "SCRATCH", "RETURN")
@@ -1908,6 +1910,47 @@ replay() {
     v1=$(k get secret $SEC -n $NSB -o "$JPR") && [ "$v1" = "$v0" ]; } || { fail REPLAY-IDENT; return 1; }
   s1=$(snap) && [ "$s1" = "$s0" ] || { fail REPLAY-OBJECTS; return 1; }
 }
+rmprove() {
+  local t f rop sa2
+  absent $D/tomb || { fail RMP-STAGE; return 1; }
+  timeout -k 5 @RMPLIM@ env -i PATH="$PATH" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S \
+    bash -c 'source "$1" || exit 90; rp() { n=$1; i="$TOPO_STATE/ident/$n"; t="$TOPO_STATE/ident/.removed-$n.$$.$(date +%s%N).$RANDOM"; { [ ! -e "$t" ] && [ ! -L "$t" ]; } || return 91; { mv -T -n "$i" "$t" && [ ! -e "$i" ] && [ -f "$t/uid" ] && sync; } || return 91; printf "%s\n" "$t" > "$2" || return 91; [ -f "$TOPO_STATE/pending/$n.add" ] && [ -f "$t/op" ] && [ "$(pend_get "$TOPO_STATE/pending/$n.add" op 2>/dev/null)" = "$(cat "$t/op")" ] && topo_absorb_add "$n" "$t" || return 92; topo_rm_prove "$n" "$t" || return 93; }; topo_locked rp "$2" "$3"' x $TOPO $N $D/tomb >$D/outp 2>&1 </dev/null
+  rc=$?
+  [ $rc != 124 ] && [ $rc != 137 ] || { fail RMP-TIMEOUT; return 1; }
+  case $rc in 0) ;; 91|92) fail RMP-STAGE; return 1;; *) fail RMP-PROVE; return 1;; esac
+  t=$(cat $D/tomb) && [[ ${t##*/} =~ ^\.removed-$N\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$t" = "$S/ident/${t##*/}" ] && [ -d $t ] && [ ! -L $t ] || { fail RMP-STATE; return 1; }
+  f=$S/pending/$N.rot
+  { [ -f $f ] && [ ! -L $f ] && rop=$(pv $f rop) && [[ $rop =~ ^[0-9a-f]{24}$ ]] && [ "$(pv $f phase)" = R1 ] && [ "$(pv $f ledger)" = $led ] && [ "$(pv $f op)" = $op ] &&
+    [ "$(pv $f name)" = $N ] && [ "$(pv $f uid)" = $U ] && [ "$(pv $f gen)" = $gen ] && [ "$(pv $f from)" = 1 ] && [ "$(pv $f to)" = 2 ] &&
+    [ "$(pv $f from_sa_uid)" = "$sau" ] && [ "$(pv $f from_crb_uid)" = "$cru" ]; } || { fail RMP-STATE; return 1; }
+  { [ "$(cat $t/uid)" = $U ] && [ "$(cat $t/op)" = $op ] && [ "$(cat $t/gen)" = $gen ] && [ "$(cat $t/ledger)" = $led ] && [ "$(cat $t/sa.uid)" = "$sau" ] &&
+    [ "$(cat $t/crb.uid)" = "$cru" ] && [ -f $t/absorbed-add ] && [ ! -L $t/absorbed-add ] && absent $P && absent $I && absent $t/cleaned && absent $t/rm.receipt &&
+    [ "$(LC_ALL=C ls -A $S/ident)" = "${t##*/}" ] && [ "$(LC_ALL=C ls -A $S/pending)" = $N.rot ] && [ "$(LC_ALL=C ls -A $S/pending-private)" = $rop ]; } || { fail RMP-STATE; return 1; }
+  d=$S/pending-private/$rop
+  { [ -d $d ] && [ ! -L $d ] && [ -f $d/old-epoch.token ] && [ ! -L $d/old-epoch.token ] && [ -s $d/old-epoch.token ] && [ "$(stat -c %a $d/old-epoch.token)" = 600 ] &&
+    [ -f $d/rm-cur.same ] && [ ! -L $d/rm-cur.same ] && [ "$(stat -c %s $d/rm-cur.same)" = 5 ] && [ "$(cat $d/rm-cur.same)" = same ] && absent $d/rm-cur.token &&
+    absent $d/rm-cur.ckpt && absent $d/revoked.ckpt; } || { fail RMP-STATE; return 1; }
+  { [ -f $M ] && [ ! -L $M ] && [ "$(pv $M ledger)" = $led ] && [ "$(pv $M op)" = $op ] && [ "$(pv $M uid)" = $U ] && [ "$(LC_ALL=C ls -A $S/seed.consumed)" = $N ]; } || { fail RMP-STATE; return 1; }
+  sa2=$(snap) && [ "$sa2" = "$s0" ] || { fail RMP-STATE; return 1; }
+  RMROP=$rop
+  echo SC-RM-PROVED
+}
+rmfinish() {
+  local t rop f d
+  t=$(cat $D/tomb) && [[ ${t##*/} =~ ^\.removed-$N\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$t" = "$S/ident/${t##*/}" ] && [ -d $t ] && [ ! -L $t ] && absent $t/rm.receipt &&
+    [ -f $S/pending/$N.rot ] && rop=$(pv $S/pending/$N.rot rop) && [[ $rop =~ ^[0-9a-f]{24}$ ]] || return 1
+  [ -z "$RMROP" ] || [ "$RMROP" = "$rop" ] || return 1
+  timeout -k 5 @RMFLIM@ env -i PATH="$PATH" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S \
+    bash -c 'source "$1" || exit 90; rf() { topo_rot_finish_removed "$1" "$2" || return 93; topo_rm_receipt_ok "$1" "$2" || return 94; }; topo_locked rf "$2" "$3"' x $TOPO $N $t >$D/outf 2>&1 </dev/null
+  rc=$?
+  [ $rc = 0 ] || return 1
+  f=$t/rm.receipt; d=$S/pending-private/$rop
+  { [ -f $f ] && [ ! -L $f ] && [ "$(pv $f ledger)" = $led ] && [ "$(pv $f op)" = $op ] && [ "$(pv $f name)" = $N ] && [ "$(pv $f uid)" = $U ] && [ "$(pv $f rop)" = $rop ] &&
+    [ "$(pv $f from_epoch)" = 1 ] && [ "$(pv $f verified_epoch)" = 1 ] && absent $S/pending/$N.rot && absent $d && absent $t/cleaned &&
+    [ -z "$(LC_ALL=C ls -A $S/pending)" ] && [ -z "$(LC_ALL=C ls -A $S/pending-private)" ] && [ "$(LC_ALL=C ls -A $S/ident)" = "${t##*/}" ] &&
+    [ "$(cat $t/uid)" = $U ] && [ "$(cat $t/op)" = $op ]; } || return 2
+  seedok && fp1=$(a2fp) && [ "$fp1" = "$fp0" ] || return 2
+}
 pre() {
   seedok || { fail PRE-SEED; return 1; }
   [ "$(LC_ALL=C ls -A $B/slots | sort)" = "$(printf '%s\n%s' $A2.img $A2.size)" ] || { fail PRE-SLOTS; return 1; }
@@ -1999,6 +2042,7 @@ post() {
   seedok || { fail POST-DEFAULT; return 1; }
   fp1=$(a2fp) && [ "$fp1" = "$fp0" ] || { fail POST-A2; return 1; }
   echo SC-EXISTING-UNCHANGED
+  rmprove || return 1
 }
 clean() {
   [ -n "$DMADE" ] || return 0
@@ -2013,11 +2057,18 @@ clean() {
     for v in "secret -n $NSB" "serviceaccount -n $NSB"; do
       k delete $v -l hoss.dev/ledger=$l --ignore-not-found --wait=true --timeout=60s >/dev/null || ca=1
     done
+    sg=1
     for v in "secret,serviceaccount -n $NSB" "clusterrolebinding"; do
-      o=$(k get $v -l hoss.dev/ledger=$l -o name) && [ -z "$o" ] || ca=1
+      o=$(k get $v -l hoss.dev/ledger=$l -o name) && [ -z "$o" ] || { ca=1; sg=0; }
     done
+    if [ -s $D/tomb ]; then
+      fr=1
+      if [ $bg = 1 ] && [ $sg = 1 ]; then rmfinish; fr=$?; fi
+      case $fr in 0) echo SC-RM-FINISHED;; 2) fail CLEAN-RMRECEIPT; rv=1;; *) fail CLEAN-RMFIN; rv=1;; esac
+    fi
   fi
   if [ -n "$REV" ] && [ -z "$l" ]; then fail CLEAN-REVOKE; rv=1; fi
+  if [ -s $D/tomb ] && [ -z "$l" ]; then fail CLEAN-RMFIN; rv=1; fi
   o=$(k get clusterrole -l hossjb-seedcommit=@HEX@ -o name) || ca=1
   if [ -n "$o" ]; then
     if [ "$o" = clusterrole.rbac.authorization.k8s.io/hoss-operator ]; then
@@ -2056,6 +2107,7 @@ FORB="configmaps is forbidden: User \"$SAU\" cannot create resource \"configmaps
 FORBN="Error from server (Forbidden): nodes is forbidden: User \"$SAU\" cannot list resource \"nodes\" in API group \"\" at the cluster scope"
 REV=
 DMADE=
+RMROP=
 '''
 _SC_TAIL = r'''
 body() {
@@ -2077,7 +2129,7 @@ _SC_TEMPLATE = _SC_HEAD + _SC_FUNCS + _SC_TAIL
 
 
 def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var/lib/hoss/topology", base=HOME_BASE, stateroot="/var/lib/hoss",
-                    runlim=SC_RUN, replaylim=SC_REPLAY_RUN, polls=SC_POLLS, rpolls=SC_RPOLLS, owner="0", topology_yaml=None, minfo="/proc/self/mountinfo", sysroot="/sys",
+                    runlim=SC_RUN, replaylim=SC_REPLAY_RUN, rmplim=SC_RM_PROVE_RUN, rmflim=SC_RM_FINISH_RUN, polls=SC_POLLS, rpolls=SC_RPOLLS, owner="0", topology_yaml=None, minfo="/proc/self/mountinfo", sysroot="/sys",
                     kubeconfig="/etc/rancher/k3s/k3s.yaml", tyaml=SC_GUEST_TOPOLOGY_YAML, want=SC_WANT_BYTES):
     if not MP_HEX_RX.fullmatch(hexid):
         raise ValueError("id must be 12 lowercase hex characters")
@@ -2086,7 +2138,7 @@ def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var
             raise ValueError("unsafe path")
     if not isinstance(owner, str) or not re.fullmatch(r"[0-9]+", owner):
         raise ValueError("owner must be a numeric uid")
-    for v in (runlim, replaylim, polls, rpolls, want):
+    for v in (runlim, replaylim, rmplim, rmflim, polls, rpolls, want):
         if type(v) is not int or v < 1:
             raise ValueError("bounds must be positive integers")
     if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]{20,100} [A-Za-z0-9@._-]{1,64}", AD_SEED_KEY):
@@ -2096,7 +2148,7 @@ def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var
     c = _SC_TEMPLATE
     for key, v in (("@RUN@", run), ("@HEX@", hexid), ("@TOPO@", topo), ("@K3S@", k3s), ("@DEFSTATE@", defstate), ("@BASE@", base), ("@STATEROOT@", stateroot),
                    ("@ID@", SC_ID), ("@OLDUID@", str(A2_UID)), ("@A2ID@", A2_ID), ("@NAME@", SC_NAME), ("@UID@", str(SC_UID)), ("@OWNER@", "0 0"), ("@OWN@", owner),
-                   ("@RUNLIM@", str(runlim)), ("@REPLAYLIM@", str(replaylim)), ("@RKEY@", SC_REPLAY_KEY), ("@RDIGEST@", SC_REPLAY_DIGEST),
+                   ("@RUNLIM@", str(runlim)), ("@REPLAYLIM@", str(replaylim)), ("@RMPLIM@", str(rmplim)), ("@RMFLIM@", str(rmflim)), ("@RKEY@", SC_REPLAY_KEY), ("@RDIGEST@", SC_REPLAY_DIGEST),
                    ("@POLLS@", str(polls)), ("@RPOLLS@", str(rpolls)), ("@MINFO@", minfo), ("@SYS@", sysroot), ("@WANT@", str(want)),
                    ("@KUBECONFIG@", kubeconfig), ("@TYAML@", tyaml), ("@KEY@", AD_SEED_KEY), ("@SEEDDIGEST@", AD_SEED_DIGEST),
                    ("@NSDIG@", nsdig), ("@ROLEDIG@", roledig), ("@MARK@", P_MARK)):
@@ -2119,7 +2171,7 @@ def sc_refusal_facts(out):
     phase = "UNKNOWN"
     if len(ph) == 1 and ph[0][1] in SC_PHASES and len(run_idx) == 1 and ph[0][0] > run_idx[0]:
         phase = ph[0][1]
-    body = [i for i, t in fails if t not in ("CLEAN-API", "CLEAN-LOCAL", "CLEAN-REVOKE")]
+    body = [i for i, t in fails if t not in ("CLEAN-API", "CLEAN-LOCAL", "CLEAN-REVOKE", "CLEAN-RMFIN", "CLEAN-RMRECEIPT")]
     first = min(body) if body else None
     conflict = "SC-DONE" in lines or first is None
 
@@ -2193,7 +2245,13 @@ def check_seed_commit_stage(lab, vm, tag):
              "binding and Secret identities, the Secret resourceVersion and every owned object, slot and mount were unchanged (component evidence for a "
              "consumed-name replay of the committed identity only; not a removed-identity replay, public login, test_06b/06c or real revocation); "
              "during cleanup, after only the owned binding was removed and with the same SA UID "
-             "still live, node list was denied (authorization only: no token read, no public access, login or revocation claim); every created API object and the private scratch were removed by ownership and verified absent (the new slot stays "
+             "still live, node list was denied (authorization only: no token read, no public access, login or revocation claim); "
+             "before that, after all earlier proofs, the harness staged an exact no-clobber tombstone of the committed identity in the owned private "
+             "ledger only (absorbing the matching pending add) and the unchanged shipped topo_rm_prove captured the delivered credential proof "
+             "(controller-only token handling; objects untouched); after the owned ServiceAccount, binding and Secret were proven absent, the unchanged "
+             "shipped topo_rot_finish_removed ran under the lock on that tombstone and verified actual rejection of the deleted credential, leaving a "
+             "matching terminal receipt with proof/record disposed and the persistent tree and A2 unchanged (component evidence only: no public "
+             "remove/apply/reconcile, CLI, SSH or end-to-end claim); every created API object and the private scratch were removed by ownership and verified absent (the new slot stays "
              "on the disposable disk, no purge)", True)
 
 

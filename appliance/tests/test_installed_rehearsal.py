@@ -5969,11 +5969,13 @@ class InstalledSeedCommitStage(unittest.TestCase):
         emitted = [m for m in re.findall(r"echo (SC-[A-Z0-9-]+)", body)]
         self.assertEqual(emitted, ["SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-DONE"])
         self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", post), list(RUN.SC_LINES[4:12]) + ["SC-EXISTING-UNCHANGED"])
+        self.assertEqual(RUN.SC_LINES[12:17], ("SC-EXISTING-UNCHANGED", "SC-RM-PROVED", "SC-REVOKED", "SC-RM-FINISHED", "SC-CLEANED-API"))
+        self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", c[c.index("\nrmprove() {"):c.index("\nrmfinish() {")]), ["SC-RM-PROVED"])
         runfn = re.search(r"\nrun\(\) \{.*?\n\}\n", c, re.S).group(0)
         self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", runfn), ["SC-GATE-DELIVERED"])
         self.assertEqual(RUN.SC_LINES[3], "SC-GATE-DELIVERED")
         self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", c[c.index("\nclean() {"):c.index("\nbody() {")]),
-                         ["SC-REVOKED", "SC-CLEANED-API", "SC-CLEANED-LOCAL"])
+                         ["SC-REVOKED", "SC-RM-FINISHED", "SC-CLEANED-API", "SC-CLEANED-LOCAL"])
 
     # --- command contract ---
     def test_command_is_valid_bash_and_template_fully_substituted(self):
@@ -5988,7 +5990,7 @@ class InstalledSeedCommitStage(unittest.TestCase):
         self.assertEqual(c.count("topo_guard ||"), 2)
         self.assertEqual(c.count("topo_seed_pass ||"), 2)
         self.assertEqual(c.count("topo_locked sc"), 1)
-        self.assertEqual(c.count("env -i "), 2)
+        self.assertEqual(c.count("env -i "), 4)                   # committing run, replay, and the two removal-proof runs (see the removal tests)
         self.assertIn("HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S", c)
         self.assertIn("timeout -k 5 " + str(RUN.SC_RUN), c)
         run = re.search(r"run\(\) \{.*?\n\}\n", c, re.S).group(0)
@@ -6006,7 +6008,7 @@ class InstalledSeedCommitStage(unittest.TestCase):
         c = self.cmd()
         self.assertIn("D=/run/hoss-seedcommit-" + self.HEX, c)
         self.assertIn("S=$D/state", c)
-        self.assertEqual(c.count("HOSS_TOPO_STATE="), 2)          # the committing run and the replay run, both on the same private ledger
+        self.assertEqual(c.count("HOSS_TOPO_STATE="), 4)          # committing, replay, removal-prove and removal-finish runs, all on the same private ledger
         self.assertNotRegex(c, r"HOSS_TOPO_STATE=(/var|\$DS)")
         for m in re.finditer(r"\$DS\b", c):
             line = c[c.rfind("\n", 0, m.start()) + 1:c.find("\n", m.end())]
@@ -6077,7 +6079,7 @@ class InstalledSeedCommitStage(unittest.TestCase):
         self.assertNotIn("$D/out |", c)
         # the controller output is only redirected to a private file that is removed by cleanup
         self.assertIn(">$D/out 2>&1 </dev/null", c)
-        self.assertEqual(c.count("$D/out"), 2)                    # the committing run and the replay run: private files removed by cleanup, never read
+        self.assertEqual(c.count("$D/out"), 4)                    # committing, replay, prove, finish: private files removed by cleanup, never read
         self.assertNotIn("cat $S/seed", c)
 
     def test_cleanup_is_ownership_scoped_ordered_and_runs_on_all_paths(self):
@@ -6101,7 +6103,7 @@ class InstalledSeedCommitStage(unittest.TestCase):
 
     def test_existing_home_seed_and_a2_slot_are_only_read(self):
         c = self.cmd()
-        self.assertEqual(c.count("a2fp)"), 2)
+        self.assertEqual(c.count("a2fp)"), 3)                     # pre, post-replay, and after the removal finish
         self.assertIn("fail POST-A2", c)
         self.assertIn("fail POST-DEFAULT", c)
         for line in c.split("\n"):
@@ -6587,6 +6589,221 @@ exit 3
             i = lines.index("REVOKE")
             self.assertTrue(any(l.startswith("delete clusterrolebinding") for l in lines[:i]))
             self.assertTrue(any(l.startswith("delete serviceaccount") for l in lines[i:]))
+
+    # --- removal-rejection proof: tombstone stage + topo_rm_prove (post), topo_rot_finish_removed (cleanup) ---
+    FAKE_TOPO = r"""
+TOPO_STATE=$HOSS_TOPO_STATE
+tlog() { :; }
+pend_get() { local n; n=$(grep -c "^$2=" "$1") && [ "$n" = 1 ] && sed -n "s/^$2=//p" "$1"; }
+topo_locked() { "$@"; }
+topo_absorb_add() { mv -T -n "$TOPO_STATE/pending/$1.add" "$2/absorbed-add"; }
+MODE=$(cat "$TOPO_STATE/../mode"); FMODE=$(cat "$TOPO_STATE/../fmode")
+topo_rm_prove() {
+  local n=$1 d=$2 r=aaaaaaaaaaaaaaaaaaaaaaaa ph=R1
+  [ "$MODE" != hang ] || sleep 30
+  [ "$MODE" != proverefuse ] || return 1
+  [ "$MODE" != badphase ] || ph=R0
+  mkdir -p "$TOPO_STATE/pending" "$TOPO_STATE/pending-private/$r"
+  printf 'ledger=%s\nop=%s\nrop=%s\nname=%s\nuid=%s\ngen=%s\nfrom=1\nto=2\nphase=%s\nfrom_sa_uid=%s\nfrom_crb_uid=%s\nto_started=0\nto_sa_uid=-\nto_crb_uid=-\n' \
+    "$(cat $d/ledger)" "$(cat $d/op)" $r $n "$(cat $d/uid)" "$(cat $d/gen)" $ph "$(cat $d/sa.uid)" "$(cat $d/crb.uid)" > "$TOPO_STATE/pending/$n.rot"
+  [ "$MODE" = noproof ] || { echo PROOFBYTES > "$TOPO_STATE/pending-private/$r/old-epoch.token"; chmod 600 "$TOPO_STATE/pending-private/$r/old-epoch.token"; }
+  if [ "$MODE" = notsame ]; then echo tokenbytes > "$TOPO_STATE/pending-private/$r/rm-cur.token"; else printf 'same\n' > "$TOPO_STATE/pending-private/$r/rm-cur.same"; fi
+  [ "$MODE" != noobjects ] || echo changed > "$TOPO_STATE/../objs"
+}
+topo_rot_finish_removed() {
+  local n=$1 d=$2 r ev=1
+  [ "$FMODE" != finrefuse ] || return 1
+  [ "$FMODE" != finhang ] || sleep 30
+  r=$(sed -n 's/^rop=//p' "$TOPO_STATE/pending/$n.rot")
+  [ "$FMODE" != badepoch ] || ev=2
+  printf 'ledger=%s\nop=%s\nname=%s\nuid=%s\nrop=%s\nfrom_epoch=1\nverified_epoch=%s\n' "$(cat $d/ledger)" "$(cat $d/op)" $n "$(cat $d/uid)" $r $ev > "$d/rm.receipt"
+  [ "$FMODE" = keeprecord ] || rm -f "$TOPO_STATE/pending/$n.rot"
+  [ "$FMODE" = keepdir ] || rm -rf "$TOPO_STATE/pending-private/$r"
+}
+topo_rm_receipt_ok() { [ "$FMODE" != rcptrefuse ]; }
+"""
+
+    def rm_env(self, mode="ok", fmode="ok", rmplim=None, rmflim=None, **kw):
+        """Real guest rmprove/rmfinish against a fake sourceable controller + fake state tree."""
+        d = tempfile.mkdtemp(prefix="hossjb-sc-rm-")
+        self.addCleanup(shutil.rmtree, d, True)
+        D = Path(d, "d")
+        S = D / "state"
+        (S / "ident/seedcommit").mkdir(parents=True)
+        (S / "pending").mkdir()
+        (S / "seed.consumed").mkdir()
+        led, op, gen = "a" * 32, "b" * 24, "c" * 24
+        for f, v in (("uid", "20002"), ("op", op), ("gen", gen), ("ledger", led), ("sa.uid", "sa-1"), ("crb.uid", "crb-1")):
+            (S / "ident/seedcommit" / f).write_text(v + "\n")
+        (S / "pending/seedcommit.add").write_text("op=%s\nname=seedcommit\n" % op)
+        (S / "seed.consumed/seedcommit").write_text("ledger=%s\nname=seedcommit\nop=%s\nuid=20002\n" % (led, op))
+        Path(D, "mode").write_text(mode)
+        Path(D, "fmode").write_text(fmode)
+        Path(d, "topo").write_text(self.FAKE_TOPO)
+        c = self.cmd(**({} if rmplim is None else {"rmplim": rmplim}), **({} if rmflim is None else {"rmflim": rmflim}))
+        funcs = c[c.index("\nabsent() {"):c.index("\nseedok() {")] + c[c.index("\nrmprove() {"):c.index("\npre() {")]
+        pre = ("set +e; D=%s; S=$D/state; TOPO=%s/topo; N=seedcommit; U=20002; I=$S/ident/$N; P=$S/pending/$N.add; M=$S/seed.consumed/$N\n%s\n"
+               "led=%s; op=%s; gen=%s; sau=sa-1; cru=crb-1; s0=snap0; fp0=fp0; RMROP=; FMODE=%s; export FMODE\n"
+               'snap() { cat %s/objs 2>/dev/null || echo snap0; }\nseedok() { return ${SEEDBAD:-0}; }\na2fp() { echo ${A2:-fp0}; }\n') % (D, d, funcs, led, op, gen, fmode, D)
+        return d, D, S, pre
+
+    def rm_run(self, pre, body):
+        return subprocess.run(["bash", "-c", pre + body], capture_output=True, text=True, timeout=60, env={**os.environ, "FMODE": "x"})
+
+    def tomb(self, S):
+        t = sorted(p for p in (S / "ident").iterdir() if p.name.startswith(".removed-seedcommit."))
+        return t
+
+    def test_rmprove_positive_stages_exact_tombstone_and_verifies_metadata_only(self):
+        d, D, S, pre = self.rm_env()
+        r = self.rm_run(pre, "rmprove; echo rc=$?")
+        self.assertEqual(r.stdout.strip(), "SC-RM-PROVED\nrc=0", r.stderr)
+        t = self.tomb(S)
+        self.assertEqual(len(t), 1)
+        self.assertEqual([p.name for p in (S / "ident").iterdir()], [t[0].name])
+        self.assertTrue((t[0] / "absorbed-add").is_file())
+        self.assertFalse((S / "pending/seedcommit.add").exists())
+        self.assertEqual(Path(D, "tomb").read_text().strip(), str(t[0]))
+        self.assertNotIn("PROOFBYTES", r.stdout + r.stderr)
+
+    def test_rmprove_refuses_on_every_bad_state_with_fixed_tags_and_no_token_output(self):
+        for mode, tag in (("proverefuse", "RMP-PROVE"), ("badphase", "RMP-STATE"), ("noproof", "RMP-STATE"), ("notsame", "RMP-STATE"), ("noobjects", "RMP-STATE")):
+            d, D, S, pre = self.rm_env(mode=mode)
+            r = self.rm_run(pre, "rmprove; echo rc=$?")
+            self.assertEqual(r.stdout.strip(), "SC-FAIL %s\nrc=1" % tag, (mode, r.stdout))
+            self.assertNotIn("PROOFBYTES", r.stdout + r.stderr)
+            self.assertNotIn("tokenbytes", r.stdout + r.stderr)
+        # missing/garbled pending add (nothing to absorb) or a pre-existing tomb record is refused before anything is proven
+        d, D, S, pre = self.rm_env()
+        (S / "pending/seedcommit.add").write_text("op=%s\nname=seedcommit\n" % ("d" * 24))
+        self.assertEqual(self.rm_run(pre, "rmprove; echo rc=$?").stdout.strip(), "SC-FAIL RMP-STAGE\nrc=1")
+        d, D, S, pre = self.rm_env()
+        (S / "pending/seedcommit.add").unlink()
+        self.assertEqual(self.rm_run(pre, "rmprove; echo rc=$?").stdout.strip(), "SC-FAIL RMP-STAGE\nrc=1")
+        d, D, S, pre = self.rm_env()
+        D.joinpath("tomb").write_text("x\n")
+        self.assertEqual(self.rm_run(pre, "rmprove; echo rc=$?").stdout.strip(), "SC-FAIL RMP-STAGE\nrc=1")
+        d, D, S, pre = self.rm_env()
+        self.assertEqual(self.rm_run(pre.replace("snap0; }", "snap0; }\n"), "snap() { echo other; }; rmprove; echo rc=$?").stdout.strip(), "SC-FAIL RMP-STATE\nrc=1")
+
+    def test_rmprove_timeout_is_bounded_and_tagged(self):
+        d, D, S, pre = self.rm_env(mode="hang", rmplim=1)
+        r = self.rm_run(pre, "rmprove; echo rc=$?")
+        self.assertEqual(r.stdout.strip(), "SC-FAIL RMP-TIMEOUT\nrc=1")
+
+    def test_rmfinish_positive_and_negative(self):
+        d, D, S, pre = self.rm_env()
+        self.assertEqual(self.rm_run(pre, "rmprove >/dev/null; rmfinish; echo rc=$?").stdout.strip(), "rc=0")
+        t = self.tomb(S)[0]
+        self.assertTrue((t / "rm.receipt").is_file())
+        self.assertFalse((S / "pending/seedcommit.rot").exists())
+        self.assertEqual(list((S / "pending-private").iterdir()), [])
+        for fm, rc in (("finrefuse", 1), ("rcptrefuse", 1), ("badepoch", 2), ("keeprecord", 2), ("keepdir", 2)):
+            d, D, S, pre = self.rm_env(fmode=fm)
+            self.assertEqual(self.rm_run(pre, "rmprove >/dev/null; rmfinish; echo rc=$?").stdout.strip(), "rc=%d" % rc, fm)
+        # persistent tree or A2 changed by the finish, a missing tomb file, or no recorded proof are refused
+        d, D, S, pre = self.rm_env()
+        self.assertEqual(self.rm_run(pre, "rmprove >/dev/null; SEEDBAD=1; rmfinish; echo rc=$?").stdout.strip(), "rc=2")
+        d, D, S, pre = self.rm_env()
+        self.assertEqual(self.rm_run(pre, "rmprove >/dev/null; A2=other; rmfinish; echo rc=$?").stdout.strip(), "rc=2")
+        d, D, S, pre = self.rm_env()
+        self.assertEqual(self.rm_run(pre, "rmfinish; echo rc=$?").stdout.strip(), "rc=1")
+        d, D, S, pre = self.rm_env()
+        self.assertEqual(self.rm_run(pre, "rmprove >/dev/null; RMROP=zzz; rmfinish; echo rc=$?").stdout.strip(), "rc=1")
+        d, D, S, pre = self.rm_env(fmode="finhang", rmflim=1)
+        self.assertEqual(self.rm_run(pre, "rmprove >/dev/null; rmfinish; echo rc=$?").stdout.strip(), "rc=1")
+
+    def clean_run(self, prove=True, rmfin_rc=0, sa_left=False, rev="1"):
+        cmd = self.cmd()
+        clean = cmd[cmd.index("clean() {"):cmd.index("body() {")]
+        funcs = cmd[cmd.index("\nabsent() {"):cmd.index("\npre() {")]
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "ledger.id").write_text("a" * 32)
+            (Path(d) / "x").mkdir()
+            if prove:
+                (Path(d) / "x/tomb").write_text("/t\n")
+            stub = ('k() { echo "$*" >> %s/log; case "$1 $2 $3" in\n'
+                    '"get secret,serviceaccount -n") %s;;\n'
+                    '"get clusterrole -l") if [ -e %s/crdel ]; then :; else echo clusterrole.rbac.authorization.k8s.io/hoss-operator; fi;;\n'
+                    '"delete clusterrole -l") touch %s/crdel;;\n'
+                    '"get namespace -l") echo namespace/hoss-backend;;\n'
+                    '"get serviceaccount,configmap,secret,pod,deployment,service -n") printf "configmap/kube-root-ca.crt\\nserviceaccount/default\\n";;\n'
+                    'esac; return 0; }\n'
+                    'revoke() { echo REVOKE >> %s/log; return 0; }\nrmfinish() { echo RMFINISH >> %s/log; return %d; }\n') % (
+                        d, 'echo serviceaccount/x' if sa_left else 'true', d, d, d, d, rmfin_rc)
+            script = (funcs + "\n" + clean + "\n" + stub + 'NSB=hoss-backend; DMADE=1; S=%s; D=%s/x; REV=%s; clean; echo rc=$?' % (d, d, rev)).replace(
+                "sleep 2", "true")
+            r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=20)
+            return r.stdout, Path(d, "log").read_text().splitlines()
+
+    def test_clean_finishes_removal_only_after_sa_binding_secret_proven_absent_and_before_namespace_delete(self):
+        out, log = self.clean_run()
+        self.assertIn("SC-RM-FINISHED", out)
+        self.assertTrue(out.strip().endswith("rc=0") or "rc=1" in out.splitlines()[-1])
+        i = log.index("RMFINISH")
+        self.assertEqual(log.count("RMFINISH"), 1)
+        self.assertLess(log.index("REVOKE"), i)
+        last_delete = max(n for n, l in enumerate(log) if l.startswith("delete serviceaccount") or l.startswith("delete secret"))
+        self.assertLess(last_delete, i)
+        self.assertTrue(any(l.startswith("get secret,serviceaccount") for l in log[last_delete:i]))
+        self.assertTrue(any(l.startswith("get clusterrolebinding") for l in log[:i]))
+        self.assertLess(i, min(n for n, l in enumerate(log) if l.startswith("delete namespace")))
+        self.assertLess(out.index("SC-REVOKED"), out.index("SC-RM-FINISHED"))
+        self.assertLess(out.index("SC-RM-FINISHED"), out.index("SC-CLEANED-API"))
+
+    def test_clean_never_finishes_without_a_staged_tombstone_or_with_objects_left(self):
+        out, log = self.clean_run(prove=False)
+        self.assertNotIn("RMFINISH", log)
+        self.assertNotIn("SC-RM-FINISHED", out)
+        out, log = self.clean_run(sa_left=True)
+        self.assertNotIn("RMFINISH", log)
+        self.assertIn("SC-FAIL CLEAN-RMFIN", out)
+        self.assertNotIn("SC-RM-FINISHED", out)
+        self.assertNotIn("SC-CLEANED-API", out)
+        self.assertIn("SC-CLEANED-LOCAL", out)              # unconditional cleanup continues
+
+    def test_clean_finish_failures_are_tagged_and_do_not_skip_remaining_cleanup(self):
+        for rc, tag in ((1, "CLEAN-RMFIN"), (2, "CLEAN-RMRECEIPT")):
+            out, log = self.clean_run(rmfin_rc=rc)
+            self.assertIn("SC-FAIL " + tag, out)
+            self.assertNotIn("SC-RM-FINISHED", out)
+            self.assertTrue(out.strip().endswith("rc=1"))
+            self.assertTrue(any(l.startswith("delete clusterrole") for l in log))
+            self.assertTrue(any(l.startswith("delete namespace") for l in log))
+            self.assertIn("SC-CLEANED-API", out)
+            self.assertIn("SC-CLEANED-LOCAL", out)
+
+    def test_removal_proof_uses_only_shipped_functions_and_fixed_bounds(self):
+        c = self.cmd()
+        rp, rf = c[c.index("\nrmprove() {"):c.index("\nrmfinish() {")], c[c.index("\nrmfinish() {"):c.index("\npre() {")]
+        for fn in ("topo_rm_prove", "topo_absorb_add", "topo_rot_finish_removed", "topo_rm_receipt_ok"):
+            self.assertIn(fn, rp + rf)
+        for bad in ("topo_remove", "topo_apply_all", "topo_reconcile", "topo_finish_pending", "topo_rot_confirm",
+                    "base64", "export", "kubeconfig", "--as", "rot_put", "topo_rm_cur", "< $d/old-epoch", "cat $d/old-epoch"):
+            self.assertNotIn(bad, rp + rf, bad)
+        self.assertNotIn("$(cat $d/rm-cur.token", rp)
+        self.assertEqual((RUN.SC_RM_PROVE_RUN, RUN.SC_RM_FINISH_RUN), (25, 25))
+        self.assertIn("timeout -k 5 %d env -i" % RUN.SC_RM_PROVE_RUN, rp)
+        self.assertIn("timeout -k 5 %d env -i" % RUN.SC_RM_FINISH_RUN, rf)
+        self.assertEqual((RUN.SC_TOTAL, RUN.SC_RUN, RUN.SC_REPLAY_RUN), (1400, 940, 120))
+        used = RUN.SC_RUN + 5 + RUN.SC_REPLAY_RUN + 5 + RUN.SC_RM_PROVE_RUN + 5 + RUN.SC_RM_FINISH_RUN + 5 + 2 * RUN.SC_POLLS + RUN.SC_RPOLLS
+        self.assertGreaterEqual(RUN.SC_TOTAL - used, 200)
+        post = c[c.index("\npost() {"):c.index("\nclean() {")]
+        self.assertLess(post.index("echo SC-EXISTING-UNCHANGED"), post.index("rmprove || return 1"))
+        self.assertLess(post.index("replay || return 1"), post.index("rmprove || return 1"))
+        for tag in ("RMP-TIMEOUT", "RMP-STAGE", "RMP-PROVE", "RMP-STATE", "CLEAN-RMFIN", "CLEAN-RMRECEIPT"):
+            self.assertIn(tag, RUN.SC_FAIL_TAGS)
+
+    def test_refusal_facts_treat_removal_cleanup_tags_as_cleanup_class(self):
+        out = "SC-PRECONDITIONS\nSC-FAIL POST-A2\nSC-FAIL CLEAN-RMFIN\nSC-CLEANED-API\nSC-CLEANED-LOCAL\n"
+        f = RUN.sc_refusal_facts(out)
+        self.assertEqual((f["cleanup_api"], f["cleanup_local"]), ("verified", "verified"))
+        f = RUN.sc_refusal_facts("SC-FAIL CLEAN-RMRECEIPT\nSC-CLEANED-API\n")
+        self.assertEqual(f["cleanup_api"], "unverified")
+        with self.assertRaises(RUN.O.InstrumentationError) as c:
+            RUN.evaluate_seed_commit(1, "SC-FAIL RMP-STATE\nSC-FAIL token=SECRET\n")
+        self.assertIn("RMP-STATE", str(c.exception))
+        self.assertNotIn("SECRET", str(c.exception))
 
     # --- installed delivery gate (topo_deliver_gate) inside the first locked invocation ---
     def child_script(self):
