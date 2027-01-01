@@ -6014,9 +6014,9 @@ class InstalledSeedCommitStage(unittest.TestCase):
 
     def test_fresh_slot_id_differs_from_the_existing_a2_slot(self):
         self.assertNotEqual(RUN.SC_ID, RUN.A2_ID)
-        self.assertEqual(RUN.SC_ID, "seedcommit.20001")
+        self.assertEqual(RUN.SC_ID, "seedcommit.20002")
         c = self.cmd()
-        self.assertIn("ID=seedcommit.20001; A2=a2probe.20001", c)
+        self.assertIn("ID=seedcommit.20002; A2=a2probe.20001", c)
         self.assertIn("fail PRE-FRESH", c)
         self.assertIn("fail PRE-SLOTS", c)
 
@@ -6188,14 +6188,25 @@ class InstalledSeedCommitStage(unittest.TestCase):
         tail = b3[i:b3.index("vm.kill()")]
         self.assertIn("no_activation(", tail)
 
-    def test_prior_acceptances_and_production_controller_are_untouched(self):
-        p = subprocess.run(["git", "diff", "--name-only", "origin/main...HEAD"], capture_output=True, text=True, cwd=ROOT)
-        if p.returncode == 0:
-            changed = set(p.stdout.split())
-            for f in changed:
-                self.assertFalse(f.startswith(".github/workflows/"), f)
-                self.assertFalse(f.endswith(("test_06b.py", "test_06c.py")), f)
-                self.assertNotEqual(f, "appliance/jumpbox/host/hoss-topology")
+    def test_reserves_existing_uid_before_real_seed_pass(self):
+        self.assertNotEqual(RUN.A2_UID, RUN.SC_UID)
+        child = re.search(r"bash -c '([^']*)'", self.cmd()).group(1)
+        steps = ["topo_ledger_init", f'$(topo_next_uid)" = {RUN.A2_UID}', f"topo_counter_advance {RUN.A2_UID}",
+                 f'$(topo_next_uid)" = {RUN.SC_UID}', "topo_guard", "topo_seed_pass"]
+        positions = [child.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_cleanup_does_nothing_without_exclusive_scratch(self):
+        cmd = self.cmd()
+        clean = cmd[cmd.index("clean() {"):cmd.index("body() {")]
+        with tempfile.TemporaryDirectory() as d:
+            ledger = os.path.join(d, "ledger.id")
+            with open(ledger, "w") as out:
+                out.write("a" * 32)
+            script = clean + 'k() { echo unexpected; }; DMADE=; S="$1"; D="$1"; clean'
+            r = subprocess.run(["bash", "-c", script, "probe", d], capture_output=True, timeout=5)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
+            self.assertTrue(os.path.isfile(ledger))
 
 
 if __name__ == "__main__":

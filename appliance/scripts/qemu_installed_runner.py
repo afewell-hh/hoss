@@ -1772,7 +1772,7 @@ def check_kubelet_slot_mount(lab, vm, tag, expect, cri_id, repo_digest=None, hex
 # hoss-operator) are created, create-only, labelled with a fresh random tag; everything the run creates is removed by ownership labels
 # (the private ledger id / the random tag), never by name. Nothing is ever printed from a Secret, token, key or controller log: only fixed tags.
 SC_NAME = "seedcommit"
-SC_UID = 20001                                   # the fresh private ledger's first uid; the slot id differs from the existing A2 slot by NAME
+SC_UID = A2_UID + 1  # reserve the existing synthetic slot's UID before seed processing
 SC_ID = f"{SC_NAME}.{SC_UID}"
 SC_RUN = 940                                     # outer bound on the one controller run (the controller's own ceiling is 900 s)
 SC_TOTAL = 1400                                  # one absolute deadline for transport + run + cleanup
@@ -1816,7 +1816,8 @@ seedok() { o=$(find $DS -printf '%y %U %G %m %p\n' 2>/dev/null) || return 1;
   w=$(printf 'd @OWNER@ 700 %s\nd @OWNER@ 700 %s/seed\nd @OWNER@ 700 %s/seed/adaptertest\nf @OWNER@ 600 %s/seed/adaptertest/authorized_keys' $DS $DS $DS $DS);
   [ "$(printf '%s\n' "$o" | LC_ALL=C sort)" = "$w" ] && [ -f $KS ] && [ ! -L $KS ] && [ "$(stat -c %h -- $KS)" = 1 ] &&
   d=$(sha256sum < $KS) && [ "${d%% *}" = @SEEDDIGEST@ ]; }
-a2fp() { o=$( { stat -c '%i:%s:%Y:%u:%a' $B/slots/$A2.img $B/slots/$A2.size $B/mnt/$A2 $B/mnt/$A2/@MARK@; LC_ALL=C ls -A $B/mnt/$A2;
+a2fp() { o=$( { stat -c '%i:%s:%Y:%u:%a' $B/slots/$A2.img $B/slots/$A2.size $B/mnt/$A2 $B/mnt/$A2/@MARK@ &&
+  sha256sum < $B/mnt/$A2/@MARK@ && LC_ALL=C ls -A $B/mnt/$A2 &&
   awk -v mp=$B/mnt/$A2 '$5 == mp' /proc/self/mountinfo; } ) || return 1; printf '%s\n' "$o" | sha256sum | cut -c1-64; }
 docdig() { awk -v k="kind: $1" -v n="  name: $2" 'function f() { if (index("\n" d, "\n" k "\n") && index("\n" d, "\n" n "\n")) printf "%s", d; d = "" }
   /^---$/ { f(); next } /^#/ { next } { d = d $0 "\n" } END { f() }' $TY | sha256sum | cut -c1-64; }
@@ -1845,7 +1846,7 @@ stage() {
 }
 run() {
   timeout -k 5 @RUNLIM@ env -i PATH="$PATH" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S \
-    bash -c 'source "$1" || exit 90; sc() { topo_guard || return 91; topo_seed_pass || return 92; }; topo_locked sc' x $TOPO >$D/out 2>&1 </dev/null
+    bash -c 'source "$1" || exit 90; sc() { topo_ledger_init && [ "$(topo_next_uid)" = @OLDUID@ ] && topo_counter_advance @OLDUID@ && [ "$(topo_next_uid)" = @UID@ ] || return 89; topo_guard || return 91; topo_seed_pass || return 92; }; topo_locked sc' x $TOPO >$D/out 2>&1 </dev/null
   rc=$?
   [ $rc != 124 ] && [ $rc != 137 ] || { fail RUN-TIMEOUT; return 1; }
   [ $rc = 0 ] || { fail RUN-REFUSED; return 1; }
@@ -1897,6 +1898,7 @@ post() {
   echo SC-EXISTING-UNCHANGED
 }
 clean() {
+  [ -n "$DMADE" ] || return 0
   ca=0; l=
   if [ -f $S/ledger.id ] && [ ! -L $S/ledger.id ]; then l=$(cat $S/ledger.id) && [[ $l =~ ^[0-9a-f]{32}$ ]] || { ca=1; l=; }; fi
   if [ -n "$l" ]; then
@@ -1978,12 +1980,12 @@ def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var
     nsdig, roledig = sc_doc_digest(text, "Namespace", "hoss-backend"), sc_doc_digest(text, "ClusterRole", "hoss-operator")
     c = _SC_TEMPLATE
     for key, v in (("@RUN@", run), ("@HEX@", hexid), ("@TOPO@", topo), ("@K3S@", k3s), ("@DEFSTATE@", defstate), ("@BASE@", base), ("@STATEROOT@", stateroot),
-                   ("@ID@", SC_ID), ("@A2ID@", A2_ID), ("@NAME@", SC_NAME), ("@UID@", str(SC_UID)), ("@OWNER@", "0 0"), ("@OWN@", owner),
+                   ("@ID@", SC_ID), ("@OLDUID@", str(A2_UID)), ("@A2ID@", A2_ID), ("@NAME@", SC_NAME), ("@UID@", str(SC_UID)), ("@OWNER@", "0 0"), ("@OWN@", owner),
                    ("@RUNLIM@", str(runlim)), ("@POLLS@", str(polls)), ("@MINFO@", minfo), ("@SYS@", sysroot), ("@WANT@", str(want)),
                    ("@KUBECONFIG@", kubeconfig), ("@TYAML@", tyaml), ("@KEY@", AD_SEED_KEY), ("@SEEDDIGEST@", AD_SEED_DIGEST),
                    ("@NSDIG@", nsdig), ("@ROLEDIG@", roledig), ("@MARK@", P_MARK)):
         c = c.replace(key, v)
-    if "@" in c.replace("@", "", 0) and re.search(r"@[A-Z0-9]+@", c):
+    if re.search(r"@[A-Z0-9]+@", c):
         raise ValueError("unreplaced placeholder")
     return c
 
