@@ -2562,7 +2562,16 @@ def raw_wrap(line, tag):
     """Shell text that runs `line` between the tagged BEGIN and END lines. Each line is emitted from two words so the echo holds neither."""
     if not isinstance(tag, str) or not RAW_TAG_RX.fullmatch(tag):
         raise ValueError("bad raw capture tag")
-    return (f"printf '%s%s\\n' HOSSRAW- {tag}-B; {{ {line}; }}; printf '%s%s rc=%s\\n' HOSSRAW- {tag}-E \"$?\"")
+    # the placed command's own status is saved IMMEDIATELY after the group (nothing runs in between) and is what the END line reports
+    return (f"printf '%s%s\\n' HOSSRAW- {tag}-B; {{ {line}; }}; HOSSRC{tag}=$?; printf '%s%s rc=%s\\n' HOSSRAW- {tag}-E \"$HOSSRC{tag}\"")
+
+
+def raw_challenge(tag, nonce):
+    """Second command, sent only after the provisional END. The same foreground shell runs it after the real END, and it reports the
+    status saved by raw_wrap (split-printed like the tokens, so neither the echo nor the guest payload can contain the response)."""
+    if not isinstance(tag, str) or not RAW_TAG_RX.fullmatch(tag) or not isinstance(nonce, str) or not RAW_TAG_RX.fullmatch(nonce):
+        raise ValueError("bad raw capture tag")
+    return f"printf '%s%s rc=%s\\n' HOSSCF- {nonce} \"${{HOSSRC{tag}:-}}\"; unset HOSSRC{tag}"
 
 
 class RawFramer:
@@ -2613,28 +2622,125 @@ class RawFramer:
         return int(e.group(1)), text
 
 
-def raw_capture_run(vm, line, timeout, clock=time.monotonic, cap=RAW_CAP, chunk=4096):
-    """Send `line` wrapped in the tagged frame and read the raw socket until the END line, the byte bound or the deadline. Bypasses
-    vm.ingest entirely. Raises only fixed messages."""
-    import select
-    tag = secrets.token_hex(6)
-    fr = RawFramer(tag, cap)
-    end = clock() + timeout
-    vm.send(raw_wrap(line, tag))
-    while not fr.done:
-        rem = end - clock()
-        if rem <= 0:
-            raise TimeoutError("raw serial capture deadline exhausted")
-        r, _, _ = select.select([vm.s], [], [], min(rem, 0.5))
-        if not r:
-            continue
+class RawChallengeFramer(RawFramer):
+    """RawFramer plus a challenge confirmation. The first complete END line is only PROVISIONAL (`provisional`); after expect(nonce) the
+    framer keeps buffering (same byte bound) until the fresh challenge response arrives. result() requires the WHOLE buffer to hold exactly
+    one BEGIN, one END, one response and no other token occurrence (so a later/duplicate/conflicting END is refused), the response after the
+    END, and both statuses equal. No quiet-time drain: nothing is judged from bytes that were never read."""
+
+    def __init__(self, tag, cap=RAW_CAP):
+        super().__init__(tag, cap)
+        self.provisional, self.confirmed, self.nonce, self.rx_c = False, False, None, None
+
+    def expect(self, nonce):
+        if not isinstance(nonce, str) or not RAW_TAG_RX.fullmatch(nonce) or self.nonce is not None or not self.provisional:
+            raise ValueError("bad raw challenge")
+        self.nonce = nonce
+        self.rx_c = re.compile(rb"(?<![^\n])HOSSCF-" + nonce.encode() + rb" rc=(0|[1-9][0-9]{0,2})\r?\n")
+        self._scan_c()
+
+    def feed(self, data):
+        self.buf += data
+        if len(self.buf) > self.cap:
+            raise O.InstrumentationError("raw serial capture exceeded its byte bound")
+        if b"\n" in data:
+            if not self.provisional:
+                self._scan()
+                self.provisional = self.done
+            if self.rx_c is not None:
+                self._scan_c()
+        return self.confirmed
+
+    def _scan_c(self):
+        if self.rx_c.search(bytes(self.buf)) is not None:
+            self.confirmed = True
+
+    def result(self):
+        if not self.provisional:
+            raise O.InstrumentationError("raw serial capture incomplete (no complete END line)")
+        if not self.confirmed:
+            raise O.InstrumentationError("raw serial capture incomplete (no challenge confirmation)")
+        b = bytes(self.buf)
+        es, bs, cs = list(self.rx_e.finditer(b)), list(self.rx_b.finditer(b)), list(self.rx_c.finditer(b))
+        if b.count(self.pre) != 2 or len(re.findall(rb"HOSSCF-[0-9a-f]{12}", b)) != 1 or len(es) != 1 or len(bs) != 1 or len(cs) != 1:
+            raise O.InstrumentationError("raw serial framing ambiguous")
+        e, bg, c = es[0], bs[0], cs[0]
+        if bg.end() > e.start() or c.start() < e.end():
+            raise O.InstrumentationError("raw serial framing ambiguous")
+        if int(e.group(1)) != int(c.group(1)):
+            raise O.InstrumentationError("raw serial status confirmation conflicts")
         try:
-            d = vm.s.recv(chunk)
+            text = b[bg.end():e.start()].decode("utf-8")
+        except UnicodeDecodeError:
+            raise O.InstrumentationError("raw serial payload is not valid text") from None
+        return int(e.group(1)), text
+
+
+def _raw_io(vm, end, clock, feed, chunk, data=None):
+    """One select step on the raw socket: read what is available into `feed`; write at most `chunk` bytes of `data` with MSG_DONTWAIT
+    (never changes the socket's blocking mode; a stalled or partial write simply waits under the same deadline). Returns bytes written."""
+    import select
+    import socket
+    rem = end - clock()
+    if rem <= 0:
+        raise TimeoutError("raw serial capture deadline exhausted")
+    r, w, _ = select.select([vm.s], [vm.s] if data else [], [], min(rem, 0.5))
+    if r:
+        try:
+            d = vm.s.recv(chunk, socket.MSG_DONTWAIT)
         except (BlockingIOError, InterruptedError):
-            continue
-        if not d:
+            d = None
+        if d == b"":
             raise O.InstrumentationError("serial closed during raw capture")
-        fr.feed(d)
+        if d:
+            feed(d)
+    if w and data:
+        try:
+            return vm.s.send(data[:min(chunk, 256)], socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+            return 0
+    return 0
+
+
+def _raw_ready(vm, end, clock, feed, chunk):
+    """After the confirmation: judge bytes ALREADY delivered to the socket (never waits for more; no quiet-time drain). Same byte cap."""
+    import socket
+    while True:
+        if end - clock() <= 0:
+            raise TimeoutError("raw serial capture deadline exhausted")
+        try:
+            d = vm.s.recv(chunk, socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+            return
+        if not d:
+            return
+        feed(d)
+
+
+def _raw_send(vm, text, end, clock, feed, chunk):
+    if "\n" in text or "\r" in text or len(text) + 32 >= PL_MAX_LINE:
+        raise O.InstrumentationError("raw serial line exceeds the physical line bound")
+    view = memoryview(text.encode() + b"\n")
+    while len(view):
+        view = view[_raw_io(vm, end, clock, feed, chunk, view):]
+
+
+def raw_capture_run(vm, line, timeout, clock=time.monotonic, cap=RAW_CAP, chunk=4096):
+    """Send `line` in the tagged frame, read the raw socket until the provisional END, then a fresh challenge whose response (same shell,
+    saved status) must confirm it. Bypasses vm.ingest and VM.send. Every write and read is bounded by the ONE remaining deadline, physical
+    lines and the byte cap. Raises only fixed messages."""
+    tag = secrets.token_hex(6)
+    fr = RawChallengeFramer(tag, cap)
+    end = clock() + timeout
+    _raw_send(vm, raw_wrap(line, tag), end, clock, fr.feed, chunk)
+    while not fr.provisional:
+        _raw_io(vm, end, clock, fr.feed, chunk)
+    nonce = secrets.token_hex(6)
+    fr.expect(nonce)
+    _raw_send(vm, raw_challenge(tag, nonce), end, clock, fr.feed, chunk)
+    while not fr.confirmed:
+        _raw_io(vm, end, clock, fr.feed, chunk)
+    _raw_ready(vm, end, clock, fr.feed, chunk)
     return fr.result()
 
 

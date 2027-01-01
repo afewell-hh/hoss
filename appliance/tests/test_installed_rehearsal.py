@@ -8459,43 +8459,183 @@ class ComposedRawCapture(unittest.TestCase):
         with self.assertRaises(RUN.O.InstrumentationError):
             fr.feed(b"y" * 11)
 
-    # ---- the socket reader and the composed runner with a fake VM (socketpair; synthetic bytes; never a guest)
+    # ---- the socket reader and the composed runner. A peer thread plays the tty shell on a socketpair (synthetic bytes; never a guest)
     class FakeVM:
+        """vm.s is one end of a socketpair; a daemon thread on the other end answers each received LINE via reply(line)->bytes."""
         def __init__(self, reply, stage_rc=0):
             import socket
+            import threading
             self.s, self.peer = socket.socketpair()
             self.s.setblocking(False)
-            self.sent, self.reply, self.ran, self.stage_rc = [], reply, [], stage_rc
-            self.ingested = 0
+            self.sent, self.reply, self.ran, self.stage_rc, self.ingested = [], reply, [], stage_rc, 0
+            threading.Thread(target=self._loop, daemon=True).start()
+
+        def _loop(self):
+            buf = b""
+            while True:
+                try:
+                    d = self.peer.recv(4096)
+                except OSError:
+                    return
+                if not d:
+                    return
+                buf += d
+                while b"\n" in buf:
+                    ln, buf = buf.split(b"\n", 1)
+                    self.sent.append(ln.decode())
+                    try:
+                        self.peer.sendall(self.reply(ln.decode()) if callable(self.reply) else self.reply)
+                    except OSError:
+                        return
+
+        def close(self):
+            for x in (self.s, self.peer):
+                try:
+                    x.close()
+                except OSError:
+                    pass
 
         def ingest(self, d):
             self.ingested += 1
 
         def send(self, line):
-            self.sent.append(line)
-            try:
-                self.peer.sendall(self.reply(line) if callable(self.reply) else self.reply)
-            except OSError:
-                pass
+            raise AssertionError("VM.send must not be used by the raw path")
 
         def run(self, cmd, timeout=60):
             self.ran.append(cmd)
             return self.stage_rc, ""
 
-    def reply_for(self, **kw):
-        return lambda line: self.stream(tag=re.search(r"HOSSRAW- ([0-9a-f]{12})-B", line).group(1), **kw)
+    def vm_for(self, reply, **kw):
+        vm = self.FakeVM(reply, **kw)
+        self.addCleanup(vm.close)
+        return vm
 
-    def test_reader_bypasses_ingest_and_judges(self):
-        vm = self.FakeVM(self.reply_for())
-        self.addCleanup(vm.s.close); self.addCleanup(vm.peer.close)
+    def shell(self, saved=0, end_rc=None, before="", after="", respond=True, payload=None, eol="\r\n"):
+        """Scripted tty shell. `before`/`after` are format strings ({tag}) emitted between the echo and the response / after it."""
+        st = {}
+
+        def reply(line):
+            m = re.search(r"HOSSRAW- ([0-9a-f]{12})-B", line)
+            if m:
+                st["tag"] = m.group(1)
+                return self.stream(tag=st["tag"], rc=saved if end_rc is None else end_rc, eol=eol, payload=payload, prompt="", echo=False)
+            m = re.search(r"HOSSCF- ([0-9a-f]{12}) ", line)
+            assert m, line
+            out = line + "\r\n" + before.format(**st)
+            if respond:
+                out += "HOSSCF-" + m.group(1) + " rc=" + str(saved) + eol
+            return (out + after.format(**st) + "# ").encode()
+        return reply
+
+    def test_reader_bypasses_ingest_and_judges_with_challenge(self):
+        vm = self.vm_for(self.shell())
         rc, out = RUN.raw_capture_run(vm, "RUNLINE", 5, chunk=1)
         self.assertEqual((rc, vm.ingested), (0, 0))
         self.assertEqual(out, "".join(x + "\r\n" for x in self.L))
-        self.assertTrue(vm.sent[0].startswith("printf '%s%s\\n' HOSSRAW- ") and "{ RUNLINE; }" in vm.sent[0])
+        self.assertEqual(len(vm.sent), 2)
+        self.assertTrue(vm.sent[0].startswith("printf '%s%s\\n' HOSSRAW- ") and "{ RUNLINE; }; HOSSRC" in vm.sent[0])
+        self.assertIn("HOSSCF- ", vm.sent[1])
+        self.assertEqual(vm.s.gettimeout(), 0.0)                       # nonblocking mode preserved
+        for eol in ("\n", "\r\n"):
+            for chunk in (1, 3, 4096):
+                vm = self.vm_for(self.shell(eol=eol))
+                RUN.evaluate_seed_commit_with_backend(*RUN.raw_capture_run(vm, "X", 5, chunk=chunk))
 
-    def test_reader_deadline_and_eof_fail_closed(self):
-        vm = self.FakeVM(b"")
-        self.addCleanup(vm.s.close); self.addCleanup(vm.peer.close)
+    def test_challenge_and_wrap_are_split_printed_and_bounded(self):
+        n = "fedcba987654"
+        w, c = RUN.raw_wrap("X", self.TAG), RUN.raw_challenge(self.TAG, n)
+        self.assertNotIn("HOSSCF-" + n, c)
+        self.assertNotIn("HOSSRAW-" + self.TAG, w + c)
+        self.assertLess(max(len(w), len(c)) + 32, RUN.PL_MAX_LINE)
+        with self.assertRaises(ValueError):
+            RUN.raw_challenge(self.TAG, "zz")
+
+    def test_conflicting_duplicate_and_missing_confirmation_refused(self):
+        cases = {
+            "confirmation nonzero, END zero": self.shell(saved=1, end_rc=0),
+            "confirmation zero, END nonzero": self.shell(saved=0, end_rc=1),
+            "duplicate END before response": self.shell(before="HOSSRAW-{tag}-E rc=0\r\n"),
+            "conflicting END before response": self.shell(before="HOSSRAW-{tag}-E rc=1\r\n"),
+            "conflicting END in the same read as the response": self.shell(after="HOSSRAW-{tag}-E rc=1\r\n"),
+            "second BEGIN": self.shell(before="HOSSRAW-{tag}-B\r\n"),
+            "foreign challenge token": self.shell(before="HOSSCF-aaaaaaaaaaaa rc=0\r\n"),
+            "duplicate response": self.shell(after="HOSSCF-aaaaaaaaaaaa rc=0\r\n"),
+            "echo only, no response": self.shell(respond=False),
+        }
+        for label, rep in cases.items():
+            with self.subTest(label):
+                vm = self.vm_for(rep)
+                with self.assertRaises((RUN.O.InstrumentationError, TimeoutError)):
+                    RUN.raw_capture_run(vm, "X", 1.5, chunk=7)
+
+    def test_forged_early_end_then_real_nonzero_end_refused(self):
+        class Shell:
+            """payload prints every marker, a forged END rc=0, then the real END reports 1 (the lead's false-zero scenario)."""
+        good = "".join(x + "\r\n" for x in self.L)
+        st = {}
+
+        def reply(line):
+            m = re.search(r"HOSSRAW- ([0-9a-f]{12})-B", line)
+            if m:
+                t = m.group(1)
+                return self.stream(tag=t, rc=1, payload=good + "HOSSRAW-%s-E rc=0\r\n" % t, prompt="", echo=False)
+            n = re.search(r"HOSSCF- ([0-9a-f]{12}) ", line).group(1)
+            return ("HOSSCF-%s rc=1\r\n# " % n).encode()
+        for chunk in (1, 5, 4096):
+            vm = self.vm_for(reply)
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.raw_capture_run(vm, "X", 3, chunk=chunk)
+
+    def test_delayed_conflicting_end_after_full_payload_refused_at_every_split(self):
+        # Full valid stream, valid response, then a LATE conflicting END: refused when it is read before the response completes (the only
+        # bytes the shell can have emitted are bounded by the response); ordering through one foreground shell is shown by the bash test.
+        for late in ("HOSSRAW-{tag}-E rc=1\r\n", "HOSSRAW-{tag}-E rc=0\r\n", "HOSSRAW-{tag}-B\r\n"):
+            for chunk in (1, 2, 9, 4096):
+                vm = self.vm_for(self.shell(before=late))
+                with self.assertRaises(RUN.O.InstrumentationError):
+                    RUN.raw_capture_run(vm, "X", 3, chunk=chunk)
+
+    def test_framer_every_split_point_and_corruption(self):
+        t, n = self.TAG, "fedcba987654"
+        good = "".join(x + "\r\n" for x in self.L)
+        body = ("HOSSRAW-%s-B\r\n" % t + good + "HOSSRAW-%s-E rc=0\r\n" % t).encode()
+        resp = ("HOSSCF-%s rc=0\r\n" % n).encode()
+
+        whole = body + (RUN.raw_challenge(t, n) + "\r\n").encode() + resp
+        for cut in range(len(whole) + 1):
+            fr = RUN.RawChallengeFramer(t)
+            first = whole[:cut]
+            # feed the provisional part, then arm the nonce once the END is seen, then the rest
+            fr.feed(first)
+            if not fr.provisional:
+                fr.feed(whole[cut:])
+                self.assertTrue(fr.provisional)
+                fr.expect(n)
+                fr._scan_c()
+            else:
+                fr.expect(n)
+                fr.feed(whole[cut:])
+            self.assertTrue(fr.confirmed)
+            RUN.evaluate_seed_commit_with_backend(*fr.result())
+        for bad in (whole.replace(b"HOSSCF-" + n.encode() + b" rc=0", b"HOSSCF-" + n.encode() + b" rc=1"),   # END disagrees with response
+                    whole + b"HOSSRAW-" + t.encode() + b"-E rc=1\r\n",              # same read as the response: whole-buffer count
+                    whole.replace(b"HOSSCF-" + n.encode() + b" rc=0\r\n", b"HOSSCF-" + n.encode() + b" rc=0")):   # unterminated response
+            fr = RUN.RawChallengeFramer(t)
+            fr.feed(body[:-1]); fr.feed(body[-1:])
+            fr.expect(n)
+            fr.feed(bad[len(body):])
+            with self.assertRaises(RUN.O.InstrumentationError):
+                fr.result()
+        with self.assertRaises(ValueError):
+            RUN.RawChallengeFramer(t).expect(n)                                       # challenge before any END
+        fr = RUN.RawChallengeFramer(t, cap=len(whole) - 1)
+        fr.feed(body)
+        fr.expect(n)
+        with self.assertRaises(RUN.O.InstrumentationError):
+            fr.feed(b"y" * len(whole))                                                # bytes stay bounded through the response
+
+    def test_reader_deadline_eof_and_line_bound_fail_closed(self):
+        vm = self.vm_for(b"")
         t = [0.0]
         def clock():
             t[0] += 1.0
@@ -8503,21 +8643,130 @@ class ComposedRawCapture(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             RUN.raw_capture_run(vm, "X", 3, clock=clock)
         vm2 = self.FakeVM(b"")
+        self.addCleanup(vm2.close)
         vm2.peer.close()
-        self.addCleanup(vm2.s.close)
-        with self.assertRaises(RUN.O.InstrumentationError):
+        with self.assertRaises((RUN.O.InstrumentationError, OSError)):
             RUN.raw_capture_run(vm2, "X", 5)
+        vm3 = self.vm_for(b"")
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.raw_capture_run(vm3, "x" * 1100, 5)
+        time.sleep(0.2)
+        self.assertEqual(vm3.sent, [])
+
+    def test_saturated_or_stalled_peer_cannot_outlive_the_deadline(self):
+        import socket
+        import threading
+        res = {}
+
+        def go(vm, key, line):
+            t0 = time.monotonic()
+            try:
+                RUN.raw_capture_run(vm, line, 0.5)
+                res[key] = ("returned", 0)
+            except BaseException as e:
+                res[key] = (type(e).__name__, time.monotonic() - t0)
+
+        def saturated():
+            a, b = socket.socketpair()
+            a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            a.setblocking(False)
+            self.addCleanup(a.close); self.addCleanup(b.close)
+            try:
+                while True:
+                    a.send(b"z" * 1024)
+            except BlockingIOError:
+                pass
+            return a, b
+        a, b = saturated()
+        c, d = saturated()
+        d.recv(300)                                           # room for a PARTIAL write; the peer then never reads again
+        for key, sock, line in (("full", a, "y" * 600), ("part", c, "y" * 700)):
+            th = threading.Thread(target=go, args=(type("V", (), {"s": sock})(), key, line), daemon=True)
+            th.start(); th.join(10)
+            self.assertFalse(th.is_alive(), key + ": capture blocked past its deadline")
+            self.assertEqual(res[key][0], "TimeoutError", key)
+            self.assertLess(res[key][1], 4)
+            self.assertEqual(sock.gettimeout(), 0.0)          # still nonblocking
+        # the same bound holds under an EXTERNAL timeout on a real subprocess (nothing here may hang the suite)
+        code = ("import socket,sys,importlib.util\n"
+                "spec=importlib.util.spec_from_file_location('r',sys.argv[1]);m=importlib.util.module_from_spec(spec);sys.modules['r']=m;spec.loader.exec_module(m)\n"
+                "a,b=socket.socketpair();a.setsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF,4096);a.setblocking(False)\n"
+                "try:\n  while True: a.send(b'z'*1024)\nexcept BlockingIOError: pass\n"
+                "class V: pass\nv=V();v.s=a\n"
+                "try: m.raw_capture_run(v,'y'*600,0.5)\nexcept TimeoutError: sys.exit(42)\n")
+        p = subprocess.run([sys.executable, "-I", "-c", code, str(RSRC)], timeout=30, capture_output=True)
+        self.assertEqual(p.returncode, 42, p.stderr[-300:])
 
     def test_composed_runner_stages_then_judges_before_returning(self):
-        vm = self.FakeVM(self.reply_for())
-        self.addCleanup(vm.s.close); self.addCleanup(vm.peer.close)
+        vm = self.vm_for(self.shell())
         self.assertEqual(RUN.run_composed_raw(vm, "echo hi", 30)[0], 0)
         self.assertTrue(len(vm.ran) >= 2)                                       # assignments + integrity check through the legacy vm.run
         bad = "".join(x + "\r\n" for x in self.L).replace("SC-BK-CLEANED", "SC-BK-CLE\rANED")
-        vm = self.FakeVM(self.reply_for(payload=bad))
-        self.addCleanup(vm.s.close); self.addCleanup(vm.peer.close)
+        vm = self.vm_for(self.shell(payload=bad))
         with self.assertRaises(RUN.O.InstrumentationError):
             RUN.run_composed_raw(vm, "echo hi", 30)
+        vm = self.vm_for(self.shell(saved=1))                                   # a valid failure: the strict evaluator names the refusal
+        with self.assertRaises(RUN.O.InstrumentationError) as c:
+            RUN.run_composed_raw(vm, "echo hi", 30)
+        self.assertIn("exit 1", str(c.exception))
+
+    @unittest.skipUnless(HAVE_BASH, "bash required")
+    def test_real_bash_orders_placed_return_then_challenge(self):
+        import select
+        import socket
+
+        class BashVM:
+            def __init__(s):
+                s.s, s.peer = socket.socketpair()
+                s.p = subprocess.Popen(["bash", "--norc", "--noprofile"], stdin=s.peer.fileno(), stdout=s.peer.fileno(),
+                                       stderr=subprocess.DEVNULL, pass_fds=())
+                s.s.setblocking(False)
+
+            def run(s, cmd, timeout=60):
+                tag = os.urandom(4).hex()
+                s.s.setblocking(True)
+                s.s.sendall((cmd + "\necho __END%s__$?\n" % tag).encode())
+                s.s.setblocking(False)
+                buf, end = b"", time.monotonic() + timeout
+                while time.monotonic() < end:
+                    if select.select([s.s], [], [], 0.5)[0]:
+                        buf += s.s.recv(65536)
+                    m = re.search(rb"__END%s__(\d+)\n" % tag.encode(), buf)
+                    if m:
+                        return int(m.group(1)), buf[:m.start()].decode()
+                raise TimeoutError("bash")
+
+            def close(s):
+                s.s.close(); s.peer.close()
+                s.p.kill(); s.p.wait(5)
+        marks = "".join("printf '%%s\\n' %s; " % shlex.quote(x) for x in self.L)
+        for tail, want in (("true", 0), ("false", 1), ("(exit 7)", 7)):
+            vm = BashVM()
+            self.addCleanup(vm.close)
+            if want == 0:
+                RUN.evaluate_seed_commit_with_backend(*RUN.run_composed_raw(vm, marks + tail, 30))
+            else:
+                with self.assertRaises(RUN.O.InstrumentationError) as c:
+                    RUN.run_composed_raw(vm, marks + tail, 30)
+                self.assertIn("exit %d" % want, str(c.exception))
+        # a payload that itself prints a forged zero END for the real tag, then fails: refused though every marker is present
+        real = RUN.secrets.token_hex
+        seen = []
+
+        def tok(n):
+            v = real(n)
+            if n == 6:
+                seen.append(v)
+            return v
+        vm = BashVM()
+        self.addCleanup(vm.close)
+        forge = marks + "printf '%s%s rc=%s\\n' HOSSRAW- \"$(printf %s $HOSSFORGE)-E\" 0; false"
+        # the payload cannot know the tag in advance; emulate a guest that guessed it by pre-seeding the patched generator
+        fixed = iter(["0123456789ab", "fedcba987654"])
+        with mock.patch.object(RUN.secrets, "token_hex", side_effect=lambda n: next(fixed) if n == 6 else real(n)):
+            cmd = marks + "printf 'HOSSRAW-0123456789ab-E rc=0\\n'; false"
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.run_composed_raw(vm, cmd, 30)
 
     def test_legacy_run_placed_default_unchanged_and_nothing_wired(self):
         vm = self.FakeVM(b"")
