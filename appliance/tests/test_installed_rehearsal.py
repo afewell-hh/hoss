@@ -7948,7 +7948,7 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         return RUN.seed_commit_cmd_with_backend_offline(self.HEX, self.CRI, self.DIG, bk=b, run=str(F / "run"), topo=str(F / "topo"), k3s=str(F / "bin/k3s"),
                                                         base=str(F / "B"), owner=str(os.getuid()), kubeconfig=str(F / "kc"))
 
-    def run_cmd(self, F, bk=None, prebody="", timeout=150):
+    def run_cmd(self, F, bk=None, prebody="", timeout=150, allow_kill=False):
         c = self.variant(F, bk)
         m = re.search(r"\n  echo SC-EXISTING-UNCHANGED\n(.*?)\n\}\nclean\(\)", c, re.S)
         tail = m.group(1)                                   # the variant's REAL post() tail: backend, gate, rmprove
@@ -7968,8 +7968,23 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
             r = subprocess.run(["bash", "-c", c + "; echo rc=$?"], capture_output=True, text=True, timeout=timeout, env=env)
         finally:
             self.wall = time.monotonic() - self.t0
-        self.assertEqual(r.stderr, "")
+        self.assertEqual(self.unexpected_stderr(r.stderr, allow_kill), "")
         return r
+
+    # The ONLY shell-level output tolerated: the enclosing bash's own job-status diagnostic for GNU `timeout -k` after the hangdel fake ignored
+    # TERM and timeout delivered KILL. The whole line must match (optional PID/"line N" prefix, "Killed", the exact bkk timeout command text).
+    KILL_DIAG = re.compile(r"^(?:\S+: line \d+: +)?\d+ Killed +timeout -k \d+ \S+ \S*k3s kubectl .*$")
+
+    def unexpected_stderr(self, err, allow_kill):
+        """stderr with at most ONE whole-line kill diagnostic removed (only when allow_kill); anything else, extra lines included, is returned."""
+        lines = err.splitlines()
+        if allow_kill:
+            hits = [i for i, l in enumerate(lines) if self.KILL_DIAG.match(l)]
+            if len(hits) > 1:
+                return err
+            if hits:
+                del lines[hits[0]]
+        return "\n".join(lines)
 
     def order(self, F):
         p = F / "order"
@@ -8079,7 +8094,7 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         self.assertFalse(self.scratch(F).exists())
 
     # ---- absence cannot be established: stop before removal proof, binding/identity/namespace deletion, scratch destruction; no clean/done claim ----
-    def assert_held(self, F, r, tags):
+    def assert_held(self, F, r, tags, allow_kill=False):
         L = self.lines(r)
         fails = [l for l in r.stdout.split("\n") if l.startswith("SC-FAIL")]
         self.assertEqual(fails, ["SC-FAIL " + t for t in tags], r.stdout)                  # the ORIGINAL failure is first and survives
@@ -8093,7 +8108,7 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         self.assertTrue(self.scratch(F).is_dir())                                          # the scratch is NOT destroyed
         self.assertTrue((self.scratch(F) / "state/ledger.id").is_file())
         self.assertFalse((self.scratch(F) / "tomb").exists())
-        self.assertEqual(r.stderr, "")
+        self.assertEqual(self.unexpected_stderr(r.stderr, allow_kill), "")
         self.assert_safe(F)
 
     def test_uncertain_create_holds_everything(self):
@@ -8123,10 +8138,19 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
 
     def test_deletion_timeout_holds_everything_within_the_bound(self):
         F = self.env("hangdel")
-        r = self.run_cmd(F, bk={"lim": 20, "clean": 8, "op": 4})
-        self.assert_held(F, r, ["BK-CLEAN-POD"])
+        r = self.run_cmd(F, bk={"lim": 20, "clean": 8, "op": 4}, allow_kill=True)
+        self.assert_held(F, r, ["BK-CLEAN-POD"], allow_kill=True)
         self.assertLess(self.wall, 20 + 10)
         self.assertIn("pod", os.listdir(F / "obj"))
+
+    def test_kill_diagnostic_allowance_is_narrow(self):
+        ok = "bash: line 12: 3456 Killed                  timeout -k 5 4 /x/bin/k3s kubectl delete --raw /api/v1/x\n"
+        self.assertEqual(self.unexpected_stderr(ok, True), "")
+        self.assertEqual(self.unexpected_stderr("", True), "")
+        self.assertNotEqual(self.unexpected_stderr(ok, False), "")                       # not allowed elsewhere
+        for bad in (ok + ok, ok + "extra\n", "extra\n" + ok, ok.strip() + " 11111111-1111-1111-1111-111111111111 \n\nfoo",
+                    "bash: line 1: 3 Terminated timeout -k 5 4 /x/k3s kubectl get\n", "Killed\n", "garbage\n"):
+            self.assertNotEqual(self.unexpected_stderr(bad, True), "", bad)
 
     def test_probe_timeout_then_unreadable_cleanup_holds_everything(self):
         F = self.env("hangget")
