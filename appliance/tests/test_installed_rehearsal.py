@@ -6425,6 +6425,58 @@ exit 0
                 self.assertNotRegex(r.stdout, r"[0-9a-f]{64}")
         self.assertNotEqual(ok, "")
 
+    @unittest.skipUnless(shutil.which("flock") and shutil.which("timeout") and shutil.which("mkfifo"), "needs flock, timeout, mkfifo")
+    def test_apisnap_ignores_private_ledger_changes_never_reads_proof_and_detects_external_drift(self):
+        d = tempfile.mkdtemp(prefix="hossjb-sc-apisnap-")
+        self.addCleanup(shutil.rmtree, d, True)
+        S = Path(d, "state"); (S / "seed").mkdir(parents=True); (S / "ident/seedcommit").mkdir(parents=True); (S / "pending").mkdir()
+        B = Path(d, "base"); (B / "slots").mkdir(parents=True); (B / "mnt").mkdir()
+        (B / "slots/seedcommit.20002.img").write_text("img"); (B / "slots/seedcommit.20002.size").write_text("1\n")
+        Path(d, "sys/block/loop0/loop").mkdir(parents=True); Path(d, "sys/block/loop0/loop/backing_file").write_text("/x\n")
+        Path(d, "mi").write_text(""); Path(d, "rv").write_text("rv1\n")
+        k = Path(d, "k3s")
+        k.write_text("#!/bin/bash\nshift\ncase \"$*\" in\n  \"get serviceaccount,secret,clusterrolebinding\"*) echo row;;\n"
+                     "  \"get secret\"*) cat %s/rv;;\n  \"get serviceaccount,secret,configmap\"*) echo row;;\nesac\nexit 0\n" % d)
+        k.chmod(0o755)
+        c = self.cmd(run=str(d), k3s=str(k), base=str(B), minfo=str(Path(d, "mi")), sysroot=str(Path(d, "sys")))
+        head = c[c.index("NSB=hoss-backend"):c.index("DMADE=\n")]
+        funcs = c[c.index("\nabsent() {"):c.index("\npre() {")]
+        fn = funcs[funcs.index("\napisnap() ("):funcs.index("\nsecond() {")]
+        self.assertNotRegex(fn, r"\$\{?S(?![A-Za-z0-9_])")                      # the dedicated snapshot never names the private tree
+        self.assertNotIn("old-epoch", fn)
+        pre = ("set +e; D=%s; S=%s; K3S=%s; B=%s; ID=seedcommit.20002; SEC=s; led=l; " % (d, S, k, B)
+               + head.replace("NSB=hoss-backend; SA=op-20002-e1; CRB=hoss-op-20002-e1; SEC=hjb-cred-20002;", "NSB=hoss-backend;") + "\n" + funcs + "\n")
+        def go():
+            r = subprocess.run(["bash", "-c", pre + 's=$(apisnap); echo "rc=$? [$s]"'], capture_output=True, text=True, timeout=30)
+            return r
+        r0 = go()
+        self.assertRegex(r0.stdout.strip(), r"^rc=0 \[[0-9a-f]{64}\]$", (r0.stdout, r0.stderr))
+        # intentional local ledger changes: tombstone, absorbed add, R1 journal, private proof (a FIFO: any read would hang and time out)
+        t = S / "ident/.removed-seedcommit.1.2.3"; t.mkdir(); (t / "absorbed-add").write_text("x")
+        (S / "pending/seedcommit.rot").write_text("phase=R1\n")
+        pd = S / "pending-private/aaaa"; pd.mkdir(parents=True)
+        os.mkfifo(pd / "old-epoch.token")
+        (S / "ident/seedcommit/uid").write_text("20002\n")
+        r1 = go()
+        self.assertEqual(r1.stdout, r0.stdout, (r1.stdout, r1.stderr))
+        self.assertEqual(r1.stderr, "")
+        self.assertNotIn("PROOF", r1.stdout + r1.stderr)
+        # external drift is detected: Secret resourceVersion, slot storage, loop backing, mount table, API inventory
+        drifts = {
+            "secret resourceVersion": lambda: Path(d, "rv").write_text("rv2\n"),
+            "slot size": lambda: (B / "slots/seedcommit.20002.size").write_text("22\n"),
+            "extra slot": lambda: (B / "slots/other.img").write_text("x"),
+            "loop backing": lambda: Path(d, "sys/block/loop0/loop/backing_file").write_text("/y\n"),
+            "mount table": lambda: Path(d, "mi").write_text("1 2 3:4 / %s/mnt/x rw - ext4 /dev/loop1 rw\n" % B),
+        }
+        for label, mutate in drifts.items():
+            with self.subTest(label):
+                mutate()
+                r = go()
+                self.assertRegex(r.stdout.strip(), r"^rc=0 \[[0-9a-f]{64}\]$", (label, r.stdout, r.stderr))
+                self.assertNotEqual(r.stdout, r0.stdout, label)
+                r0 = r
+
     def test_replay_budget_restores_original_total_and_shortens_only_the_retirement_run(self):
         self.assertEqual(RUN.SC_TOTAL, 1400)
         self.assertEqual(RUN.SC_RUN, 940)
@@ -6644,7 +6696,7 @@ topo_rm_receipt_ok() { [ "$FMODE" != rcptrefuse ]; }
         funcs = c[c.index("\nabsent() {"):c.index("\nseedok() {")] + c[c.index("\nrmprove() {"):c.index("\npre() {")]
         pre = ("set +e; D=%s; S=$D/state; TOPO=%s/topo; N=seedcommit; U=20002; I=$S/ident/$N; P=$S/pending/$N.add; M=$S/seed.consumed/$N\n%s\n"
                "led=%s; op=%s; gen=%s; sau=sa-1; cru=crb-1; s0=snap0; fp0=fp0; RMROP=; FMODE=%s; export FMODE\n"
-               'snap() { cat %s/objs 2>/dev/null || echo snap0; }\nseedok() { return ${SEEDBAD:-0}; }\na2fp() { echo ${A2:-fp0}; }\n') % (D, d, funcs, led, op, gen, fmode, D)
+               'apisnap() { cat %s/objs 2>/dev/null || echo 0000000000000000000000000000000000000000000000000000000000000000; }\nseedok() { return ${SEEDBAD:-0}; }\na2fp() { echo ${A2:-fp0}; }\n') % (D, d, funcs, led, op, gen, fmode, D)
         return d, D, S, pre
 
     def rm_run(self, pre, body):
@@ -6684,7 +6736,11 @@ topo_rm_receipt_ok() { [ "$FMODE" != rcptrefuse ]; }
         D.joinpath("tomb").write_text("x\n")
         self.assertEqual(self.rm_run(pre, "rmprove; echo rc=$?").stdout.strip(), "SC-FAIL RMP-STAGE\nrc=1")
         d, D, S, pre = self.rm_env()
-        self.assertEqual(self.rm_run(pre.replace("snap0; }", "snap0; }\n"), "snap() { echo other; }; rmprove; echo rc=$?").stdout.strip(), "SC-FAIL RMP-STATE\nrc=1")
+        self.assertEqual(self.rm_run(pre, 'apisnap() { n=$(cat $D/cnt 2>/dev/null || echo 0); echo $((n+1)) > $D/cnt; echo $n$n | sha256sum | cut -c1-64; }; rmprove; echo rc=$?').stdout.strip(), "SC-FAIL RMP-STATE\nrc=1")
+        # an unreadable pre-snapshot is refused before anything is staged
+        d, D, S, pre = self.rm_env()
+        self.assertEqual(self.rm_run(pre, "apisnap() { return 1; }; rmprove; echo rc=$?").stdout.strip(), "SC-FAIL RMP-STAGE\nrc=1")
+        self.assertFalse(self.tomb(S))
 
     def test_rmprove_timeout_is_bounded_and_tagged(self):
         d, D, S, pre = self.rm_env(mode="hang", rmplim=1)

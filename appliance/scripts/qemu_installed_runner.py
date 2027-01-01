@@ -1881,6 +1881,19 @@ snap() (
   g=$(for lf in @SYS@/block/loop*/loop/backing_file; do [ -e "$lf" ] || continue; v=$(cat "$lf") || exit 1; printf '%s %s\n' "${lf#@SYS@/block/}" "$v"; done | LC_ALL=C sort) || return 1
   printf '%s\n--\n%s\n--\n%s\n--\n%s\n--\n%s\n--\n%s\n--\n%s\n' "$a" "$b" "$c" "$d" "$e" "$f" "$g" | sha256sum | cut -c1-64
 )
+apisnap() (
+  # API + storage state ONLY. Never names the private state tree (ledger, journal, proof), so intentional local ledger changes cannot affect it
+  # and no private file is ever traversed or read. Every read must succeed before anything is hashed.
+  set -o pipefail
+  local c d e f g
+  c=$(k get serviceaccount,secret,clusterrolebinding -A -l hoss.dev/ledger=$led -o "$JPL" | LC_ALL=C sort) && [ -n "$c" ] || return 1
+  d=$(k get secret $SEC -n $NSB -o "$JPR") && [ -n "$d" ] || return 1
+  e=$(k get serviceaccount,secret,configmap,pod,deployment,service -n $NSB -o name | LC_ALL=C sort) && [ -n "$e" ] || return 1
+  f=$( { ls -A $B/slots | LC_ALL=C sort && ls -A $B/mnt | LC_ALL=C sort && awk -v p=$B/mnt/ 'index($5, p) == 1' @MINFO@ | LC_ALL=C sort &&
+    stat -c '%i:%s:%u:%a:%h' $B/slots/$ID.img $B/slots/$ID.size; } ) || return 1
+  g=$(for lf in @SYS@/block/loop*/loop/backing_file; do [ -e "$lf" ] || continue; v=$(cat "$lf") || exit 1; printf '%s %s\n' "${lf#@SYS@/block/}" "$v"; done | LC_ALL=C sort) || return 1
+  printf '%s\n--\n%s\n--\n%s\n--\n%s\n--\n%s\n' "$c" "$d" "$e" "$f" "$g" | sha256sum | cut -c1-64
+)
 second() {
   timeout -k 5 @REPLAYLIM@ env -i PATH="$PATH" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S \
     bash -c 'source "$1" || exit 90; sr() { topo_guard || return 91; topo_seed_pass || return 92; }; topo_locked sr' x $TOPO >$D/out2 2>&1 </dev/null
@@ -1911,8 +1924,9 @@ replay() {
   s1=$(snap) && [ "$s1" = "$s0" ] || { fail REPLAY-OBJECTS; return 1; }
 }
 rmprove() {
-  local t f rop sa2
+  local t f rop ax0 ax1
   absent $D/tomb || { fail RMP-STAGE; return 1; }
+  ax0=$(apisnap) && [[ $ax0 =~ ^[0-9a-f]{64}$ ]] || { fail RMP-STAGE; return 1; }
   timeout -k 5 @RMPLIM@ env -i PATH="$PATH" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S \
     bash -c 'source "$1" || exit 90; rp() { n=$1; i="$TOPO_STATE/ident/$n"; t="$TOPO_STATE/ident/.removed-$n.$$.$(date +%s%N).$RANDOM"; { [ ! -e "$t" ] && [ ! -L "$t" ]; } || return 91; { mv -T -n "$i" "$t" && [ ! -e "$i" ] && [ -f "$t/uid" ] && sync; } || return 91; printf "%s\n" "$t" > "$2" || return 91; [ -f "$TOPO_STATE/pending/$n.add" ] && [ -f "$t/op" ] && [ "$(pend_get "$TOPO_STATE/pending/$n.add" op 2>/dev/null)" = "$(cat "$t/op")" ] && topo_absorb_add "$n" "$t" || return 92; topo_rm_prove "$n" "$t" || return 93; }; topo_locked rp "$2" "$3"' x $TOPO $N $D/tomb >$D/outp 2>&1 </dev/null
   rc=$?
@@ -1931,7 +1945,7 @@ rmprove() {
     [ -f $d/rm-cur.same ] && [ ! -L $d/rm-cur.same ] && [ "$(stat -c %s $d/rm-cur.same)" = 5 ] && [ "$(cat $d/rm-cur.same)" = same ] && absent $d/rm-cur.token &&
     absent $d/rm-cur.ckpt && absent $d/revoked.ckpt; } || { fail RMP-STATE; return 1; }
   { [ -f $M ] && [ ! -L $M ] && [ "$(pv $M ledger)" = $led ] && [ "$(pv $M op)" = $op ] && [ "$(pv $M uid)" = $U ] && [ "$(LC_ALL=C ls -A $S/seed.consumed)" = $N ]; } || { fail RMP-STATE; return 1; }
-  sa2=$(snap) && [ "$sa2" = "$s0" ] || { fail RMP-STATE; return 1; }
+  ax1=$(apisnap) && [ "$ax1" = "$ax0" ] || { fail RMP-STATE; return 1; }
   RMROP=$rop
   echo SC-RM-PROVED
 }
