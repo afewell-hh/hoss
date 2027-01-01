@@ -1739,16 +1739,41 @@ topo_rm_cur_ckpt_ok() {
     && [ "$(pend_get "$c" name 2>/dev/null)" = "$R_nm" ] && [ "$(pend_get "$c" uid 2>/dev/null)" = "$R_uid" ] \
     && [ "$(pend_get "$c" verified_epoch 2>/dev/null)" = "$cur" ] && [[ $(pend_get "$c" verified_at 2>/dev/null) =~ ^[0-9]+$ ]]
 }
-topo_rm_cur_covered() {
-  local t s; t=$(rm_cur_tok); s=$(rm_cur_same)
+# Saved delivered-credential evidence (requires SCR). Returns 0 = one intact token proof, 3 = one intact "same" marker (exact bytes),
+# 1 = no evidence at all, 2 = damaged/conflicting evidence (symlink, non-regular, malformed token, altered marker, or both present).
+# Shape alone proves only well-formedness, not provenance; the evidence is never modified here.
+topo_rm_cur_state() {
+  local t s te=0 se=0 ok=0
+  t=$(rm_cur_tok); s=$(rm_cur_same)
+  { [ -e "$t" ] || [ -L "$t" ]; } && te=1
+  { [ -e "$s" ] || [ -L "$s" ]; } && se=1
+  [ "$te$se" = 00 ] && return 1
+  [ "$te$se" = 11 ] && return 2
+  if [ "$te" = 1 ]; then
+    { [ -f "$t" ] && [ ! -L "$t" ] && topo_token_wellformed "$t" "$SCR/cur.chk"; } && ok=1
+    rm -f "$SCR/cur.chk"
+    [ "$ok" = 1 ] && return 0
+    return 2
+  fi
+  { [ -f "$s" ] && [ ! -L "$s" ] && cmp -s "$s" <(printf 'same\n'); } && return 3
+  return 2
+}
+topo_rm_cur_covered() {   # 0 covered, 1 not covered (capture), 2 damaged evidence kept intact (refuse)
+  local st=0
   topo_rm_cur_ckpt_ok && return 0
-  { [ -f "$t" ] && [ ! -L "$t" ] && [ -s "$t" ]; } && return 0
-  { [ -f "$s" ] && [ ! -L "$s" ]; }
+  topo_rm_cur_state || st=$?
+  case $st in
+    0|3) return 0 ;;
+    1) return 1 ;;
+    *) tlog "saved delivered-credential proof is damaged or conflicting (kept intact, not overwritten); removal refused before any deletion"; return 2 ;;
+  esac
 }
 topo_rm_cur_capture() {   # R_* loaded, SCR set; read-only on the cluster
-  local pd p t b64
+  local pd p t b64 cv=0
   [ "$R_phase" != R7 ] || return 0   # terminal state already durable: evidence is only being disposed
-  topo_rm_cur_covered && return 0
+  topo_rm_cur_covered || cv=$?
+  [ "$cv" -eq 0 ] && return 0
+  [ "$cv" -eq 1 ] || return 1        # damaged/conflicting evidence: keep it, never recapture over it
   pd=$(rot_pdir "$R_rop"); p=$(rot_proof); t=$SCR/cur.token
   mkdir -p "$TOPO_STATE/pending-private" && chmod 0700 "$TOPO_STATE/pending-private" && mkdir -p "$pd" && chmod 0700 "$pd" || return 1
   topo_secret_provenance "$R_uid" "$R_led" "$R_op" || return 1
@@ -1758,7 +1783,7 @@ topo_rm_cur_capture() {   # R_* loaded, SCR set; read-only on the cluster
     && topo_token_wellformed "$t" "$SCR/cur.chk" \
     || { rm -f "$t" "$SCR/cur.chk"; tlog "delivered credential is not a usable token; removal pending"; return 1; }
   if [ -f "$p" ] && [ ! -L "$p" ] && cmp -s "$t" "$p"; then
-    printf 'same\n' | durable_write "$(rm_cur_same)" || { rm -f "$t"; return 1; }
+    printf 'same\n' | durable_write "$(rm_cur_same)" || { rm -f "$t" "$SCR/cur.chk" "$(rm_cur_same)"; return 1; }
   else
     durable_write "$(rm_cur_tok)" < "$t" || { rm -f "$t" "$SCR/cur.chk" "$(rm_cur_tok)"; return 1; }
   fi
@@ -1766,14 +1791,19 @@ topo_rm_cur_capture() {   # R_* loaded, SCR set; read-only on the cluster
 }
 # After every epoch's objects are deleted: the delivered credential must be explicitly rejected (own checkpoint), never inferred.
 topo_rm_cur_confirm() {   # R_* loaded, SCR set
-  local t c; t=$(rm_cur_tok); c=$(rm_cur_ckpt)
+  local t c st=0; t=$(rm_cur_tok); c=$(rm_cur_ckpt)
   if topo_rm_cur_ckpt_ok; then { rm -f "$t" && sync; } || return 1; return 0; fi
   if [ -e "$c" ] || [ -L "$c" ]; then tlog "current-credential checkpoint does not match this committed epoch: BLOCKED"; return 1; fi
-  if [ -f "$(rm_cur_same)" ] && [ ! -L "$(rm_cur_same)" ]; then
-    topo_rot_ckpt_ok || { tlog "delivered credential equals the rotation proof but its rejection checkpoint is missing: BLOCKED"; return 1; }
-    return 0
-  fi
-  { [ -f "$t" ] && [ ! -L "$t" ] && [ -s "$t" ]; } || { tlog "delivered-credential proof missing and no matching checkpoint: BLOCKED (removal pending)"; return 1; }
+  # Relied-upon evidence must be intact: whole-token validation of the saved proof or the exact marker bytes. Damage blocks, kept intact.
+  topo_rm_cur_state || st=$?
+  case $st in
+    2) tlog "saved delivered-credential proof is damaged or conflicting (kept intact): BLOCKED"; return 1 ;;
+    3)
+      topo_rot_ckpt_ok || { tlog "delivered credential equals the rotation proof but its rejection checkpoint is missing: BLOCKED"; return 1; }
+      return 0 ;;
+    0) ;;
+    *) tlog "delivered-credential proof missing and no matching checkpoint: BLOCKED (removal pending)"; return 1 ;;
+  esac
   topo_fetch_ca || return 1
   topo_old_rejected "$t" || return 1
   printf 'ledger=%s\noperation=%s\nname=%s\nuid=%s\nverified_epoch=%s\nverified_at=%s\n' "$R_led" "$R_rop" "$R_nm" "$R_uid" "$(topo_rot_cur_epoch "$R_dir")" "$(topo_now)" \

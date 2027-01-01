@@ -1575,5 +1575,151 @@ class CaptureTokenValidation(unittest.TestCase):
         self.assertNotIn("{20,8192}", src)
 
 
+@unittest.skipUnless(shutil.which("bash"), "bash required")
+class RemovalRecoveryEvidence(unittest.TestCase):
+    """Resumed removal evidence (rm-cur.token / rm-cur.same) is validated before capture skips, before confirmation and before any deletion.
+    topo_rm_cur_covered is NOT stubbed here. Synthetic tokens only."""
+    TOK = b"eyJhbGciOi.synthetic-" + b"C" * 60
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-rmr-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.st, self.scr = os.path.join(self.t, "st"), os.path.join(self.t, "scr")
+        os.makedirs(self.scr)
+        self.pd = os.path.join(self.st, "pending-private", "a" * 24)
+        os.makedirs(self.pd)
+        self.cur, self.same = os.path.join(self.pd, "rm-cur.token"), os.path.join(self.pd, "rm-cur.same")
+
+    def run_fn(self, fn, b64="", rot_ckpt=True):
+        import base64
+        env = dict(os.environ, HOSS_TOPO_SOURCE_ONLY="1", HOSS_TOPO_STATE=self.st, HOSS_JUMPBOX_ASSETS=HOST)
+        script = (f'source "{TOPO}"\nSCR="{self.scr}"; R_rop={"a" * 24}; R_uid=20001; R_led=x; R_op=y; R_from=1; R_phase=R6; R_nm=n\n'
+                  f'tlog() {{ :; }}; topo_secret_provenance() {{ return 0; }}; topo_fetch_ca() {{ echo CA >&2; return 0; }}\n'
+                  f'topo_rot_ckpt_ok() {{ return {0 if rot_ckpt else 1}; }}\n'
+                  f'topo_old_rejected() {{ echo REJECT-CHECK >&2; return 1; }}\n'
+                  f'kc() {{ echo KC >&2; printf %s "{base64.b64encode(self.TOK).decode()}"; }}\n{fn}\n')
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, timeout=60)
+
+    def clean(self, r):
+        self.assertEqual(os.listdir(self.scr), [])
+        self.assertNotIn(b"synthetic", r.stdout + r.stderr)
+
+    def put(self, path, data):
+        with open(path, "wb") as out:
+            out.write(data)
+
+    def damaged_cases(self):
+        yield "short token", {self.cur: b"abc"}
+        yield "empty token", {self.cur: b""}
+        yield "newline token", {self.cur: b"a" * 30 + b"\n"}
+        yield "oversized token", {self.cur: b"a" * 8193}
+        yield "nul token", {self.cur: b"a" * 30 + b"\0"}
+        yield "empty marker", {self.same: b""}
+        yield "altered marker", {self.same: b"sane\n"}
+        yield "marker no newline", {self.same: b"same"}
+        yield "marker extra", {self.same: b"same\nsame\n"}
+        yield "both present", {self.cur: self.TOK, self.same: b"same\n"}
+
+    def test_valid_token_and_marker_are_recognized_without_recapture(self):
+        self.put(self.cur, self.TOK)
+        r = self.run_fn("topo_rm_cur_capture")
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn(b"KC", r.stderr)                      # no cluster read: existing valid evidence is kept
+        self.assertEqual(open(self.cur, "rb").read(), self.TOK)
+        self.clean(r)
+        os.unlink(self.cur)
+        self.put(self.same, b"same\n")
+        r = self.run_fn("topo_rm_cur_capture")
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn(b"KC", r.stderr)
+        self.clean(r)
+
+    def test_damaged_evidence_refused_before_capture_and_kept_intact(self):
+        for label, files in self.damaged_cases():
+            with self.subTest(label):
+                for p in (self.cur, self.same):
+                    if os.path.lexists(p):
+                        os.unlink(p)
+                for p, data in files.items():
+                    self.put(p, data)
+                r = self.run_fn("topo_rm_cur_capture")
+                self.assertEqual(r.returncode, 1)
+                self.assertNotIn(b"KC", r.stderr)              # never reaches the cluster read / recapture
+                for p, data in files.items():
+                    self.assertEqual(open(p, "rb").read(), data)
+                self.clean(r)
+
+    def test_symlink_evidence_refused_and_not_followed(self):
+        good = os.path.join(self.t, "target")
+        self.put(good, self.TOK)
+        for link, target in ((self.cur, good), (self.same, good), (self.cur, os.path.join(self.t, "dangling"))):
+            with self.subTest(link=os.path.basename(link)):
+                for p in (self.cur, self.same):
+                    if os.path.lexists(p):
+                        os.unlink(p)
+                os.symlink(target, link)
+                r = self.run_fn("topo_rm_cur_capture")
+                self.assertEqual(r.returncode, 1)
+                self.assertNotIn(b"KC", r.stderr)
+                self.assertTrue(os.path.islink(link))
+                self.assertEqual(open(good, "rb").read(), self.TOK)
+                self.clean(r)
+                r = self.run_fn("topo_rm_cur_confirm")
+                self.assertEqual(r.returncode, 1)
+                self.assertNotIn(b"REJECT-CHECK", r.stderr)
+
+    def test_confirm_refuses_damaged_proof_before_any_rejection_check_or_deletion(self):
+        for label, files in self.damaged_cases():
+            with self.subTest(label):
+                for p in (self.cur, self.same):
+                    if os.path.lexists(p):
+                        os.unlink(p)
+                for p, data in files.items():
+                    self.put(p, data)
+                r = self.run_fn("topo_rm_cur_confirm")
+                self.assertEqual(r.returncode, 1)
+                self.assertNotIn(b"REJECT-CHECK", r.stderr)    # no network rejection attempt with a damaged proof
+                self.assertNotIn(b"CA", r.stderr)
+                for p, data in files.items():
+                    self.assertEqual(open(p, "rb").read(), data)
+                self.assertFalse(os.path.exists(os.path.join(self.pd, "rm-cur.ckpt")))   # no revocation claim
+                self.clean(r)
+
+    def test_confirm_valid_token_proceeds_to_rejection_check_and_valid_marker_needs_rotation_checkpoint(self):
+        self.put(self.cur, self.TOK)
+        r = self.run_fn("topo_rm_cur_confirm")
+        self.assertEqual(r.returncode, 1)                       # rejection stub fails: the proof is judged, nothing claimed
+        self.assertIn(b"REJECT-CHECK", r.stderr)
+        self.assertEqual(open(self.cur, "rb").read(), self.TOK)
+        self.assertFalse(os.path.exists(os.path.join(self.pd, "rm-cur.ckpt")))
+        self.clean(r)
+        os.unlink(self.cur)
+        self.put(self.same, b"same\n")
+        self.assertEqual(self.run_fn("topo_rm_cur_confirm", rot_ckpt=True).returncode, 0)
+        r = self.run_fn("topo_rm_cur_confirm", rot_ckpt=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(open(self.same, "rb").read(), b"same\n")
+
+    def test_r7_terminal_state_skips_capture_even_with_damaged_evidence(self):
+        self.put(self.cur, b"abc")
+        r = self.run_fn('R_phase=R7; topo_rm_cur_capture')
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(open(self.cur, "rb").read(), b"abc")
+
+    def test_scratch_cleaned_when_check_fails(self):
+        b = os.path.join(self.t, "bin")
+        os.makedirs(b)
+        with open(os.path.join(b, "tr"), "w") as out:
+            out.write("#!/bin/sh\necho partial\nexit 2\n")
+        os.chmod(os.path.join(b, "tr"), 0o755)
+        self.put(self.cur, self.TOK)
+        env_path = b + os.pathsep + os.environ["PATH"]
+        script_fn = f'PATH="{env_path}"; topo_rm_cur_capture'
+        r = self.run_fn(script_fn)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(open(self.cur, "rb").read(), self.TOK)
+        self.clean(r)
+
+
 if __name__ == "__main__":
     unittest.main()
