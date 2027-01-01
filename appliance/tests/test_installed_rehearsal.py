@@ -5900,5 +5900,303 @@ def textwrap_dedent(s):
     return textwrap.dedent(s)
 
 
+class InstalledSeedCommitStage(unittest.TestCase):
+    """Boot3 seed-commit COMPONENT proof: offline static/contract tests only (no live run, no cloud/VM)."""
+    HEX = "0123456789ab"
+    YAML = (Path(ROOT) / "jumpbox" / "host" / "topology.yaml").read_text()
+
+    def cmd(self, **k):
+        return RUN.seed_commit_cmd(self.HEX, **k)
+
+    def ok_out(self):
+        return "\n".join(RUN.SC_LINES) + "\n"
+
+    class Lab:
+        def __init__(self):
+            self.steps, self.ev = [], {}
+
+        def step(self, n, ok, **k):
+            self.steps.append((n, bool(ok)))
+            if not ok:
+                raise AssertionError(n)
+
+    class VM:
+        def __init__(self, rc=0, out=None, fail_at=None):
+            self.calls, self.rc, self.out, self.fail_at = [], rc, out, fail_at
+
+        def run(self, cmd, timeout=60):
+            self.calls.append((cmd, timeout))
+            if self.fail_at is not None and len(self.calls) == self.fail_at:
+                return 1, ""
+            if cmd.startswith("eval") or "eval " in cmd:
+                return self.rc, self.out
+            return 0, ""
+
+    # --- evaluator ---
+    def test_evaluator_accepts_only_exact_ordered_markers_and_rc0(self):
+        RUN.evaluate_seed_commit(0, self.ok_out())
+        RUN.evaluate_seed_commit(0, self.ok_out().replace("\n", "\r\n"))
+        bad = [(1, self.ok_out()), (0, ""), (0, "\n".join(RUN.SC_LINES[:-1])), (0, "\n".join(reversed(RUN.SC_LINES))),
+               (0, self.ok_out() + "extra\n"), (0, "noise\n" + self.ok_out()), (0, self.ok_out() + "SC-DONE\n"),
+               (0, self.ok_out() + "SC-FAIL CLEAN-API\n")]
+        for rc, out in bad:
+            with self.assertRaises(RUN.O.InstrumentationError, msg=(rc, out)):
+                RUN.evaluate_seed_commit(rc, out)
+
+    def test_evaluator_surfaces_only_allowlisted_tags_never_guest_text(self):
+        with self.assertRaises(RUN.O.InstrumentationError) as c:
+            RUN.evaluate_seed_commit(1, "SC-PRECONDITIONS\nSC-FAIL POST-SECRET\nSC-FAIL token=SECRETVALUE\nSC-FAIL BOGUS\n")
+        m = str(c.exception)
+        self.assertIn("POST-SECRET", m)
+        for leak in ("SECRETVALUE", "BOGUS", "token="):
+            self.assertNotIn(leak, m)
+        with self.assertRaises(RUN.O.InstrumentationError) as c:
+            RUN.evaluate_seed_commit(7, "random guest text with eyJtoken\n")
+        self.assertNotIn("eyJ", str(c.exception))
+        self.assertIn("unspecified", str(c.exception))
+
+    def test_marker_order_and_tags_are_fixed(self):
+        self.assertEqual(RUN.SC_LINES[0], "SC-PRECONDITIONS")
+        self.assertEqual(RUN.SC_LINES[-1], "SC-DONE")
+        self.assertEqual(len(set(RUN.SC_LINES)), len(RUN.SC_LINES))
+        for tag in re.findall(r"fail ([A-Z0-9-]+)", self.cmd()):
+            self.assertIn(tag, RUN.SC_FAIL_TAGS)
+        for tag in RUN.SC_FAIL_TAGS:
+            self.assertIn("fail " + tag, self.cmd())
+        c = self.cmd()
+        body = c[c.index("\nbody() {"):]
+        post = c[c.index("\npost() {"):c.index("\nclean() {")]
+        emitted = [m for m in re.findall(r"echo (SC-[A-Z0-9-]+)", body)]
+        self.assertEqual(emitted, ["SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-DONE"])
+        self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", post), list(RUN.SC_LINES[3:10]))
+        self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", c[c.index("\nclean() {"):c.index("\nbody() {")]),
+                         ["SC-CLEANED-API", "SC-CLEANED-LOCAL"])
+
+    # --- command contract ---
+    def test_command_is_valid_bash_and_template_fully_substituted(self):
+        c = self.cmd()
+        self.assertIsNone(re.search(r"@[A-Z0-9]+@", c))
+        p = subprocess.run(["bash", "-n"], input=c, text=True, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_one_clean_env_run_of_the_same_public_pair_under_topo_locked(self):
+        c = self.cmd()
+        self.assertEqual(c.count("topo_guard ||"), 1)
+        self.assertEqual(c.count("topo_seed_pass ||"), 1)
+        self.assertEqual(c.count("topo_locked sc"), 1)
+        self.assertEqual(c.count("env -i "), 1)
+        self.assertIn("HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S", c)
+        self.assertIn("timeout -k 5 " + str(RUN.SC_RUN), c)
+        run = re.search(r"run\(\) \{.*?\n\}\n", c, re.S).group(0)
+        self.assertLess(run.index("topo_guard"), run.index("topo_seed_pass"))
+        self.assertNotIn("HOSS_TOPO_FIXTURE_SEAM", c)
+        # the child shell defines exactly one function (the locked wrapper); no kc/helper/NOAPPLY override anywhere
+        child = re.search(r"bash -c '([^']*)'", run).group(1)
+        self.assertEqual(re.findall(r"(\w+)\(\) \{", child), ["sc"])
+        for bad in ("kc()", "kc ()", "NOAPPLY", "topo_home_prepare", "hoss-jumpbox-home", "topo_add_prod", "topo_seed_consume", "export -f",
+                    "topo_apply_all", "reconcile", "ssh ", "ssh-keygen", "purge", "umount", "chown", "mount ", "scp", "curl", "create deployment",
+                    "create pod", "apply -f", "create token", "create secret", "get secret -o", "-o yaml", "-o json", "--raw", "logs "):
+            self.assertNotIn(bad, c, bad)
+
+    def test_state_is_the_fresh_private_run_ledger_and_default_state_is_read_only(self):
+        c = self.cmd()
+        self.assertIn("D=/run/hoss-seedcommit-" + self.HEX, c)
+        self.assertIn("S=$D/state", c)
+        self.assertEqual(c.count("HOSS_TOPO_STATE="), 1)
+        self.assertNotRegex(c, r"HOSS_TOPO_STATE=(/var|\$DS)")
+        for m in re.finditer(r"\$DS\b", c):
+            line = c[c.rfind("\n", 0, m.start()) + 1:c.find("\n", m.end())]
+            self.assertNotRegex(line, r"(rm|mv|cp|mkdir|chmod|>\s*\$DS|touch|tee)\b.*\$DS", line)
+        self.assertIn("mkdir -m 0700 $D", c)
+        self.assertLess(c.index("mkdir -m 0700 $D"), c.index("prereq || return 1"))
+        self.assertLess(c.index("prereq || return 1"), c.index("stage || return 1"))
+        self.assertLess(c.index("stage || return 1"), c.index("run || return 1"))
+
+    def test_fresh_slot_id_differs_from_the_existing_a2_slot(self):
+        self.assertNotEqual(RUN.SC_ID, RUN.A2_ID)
+        self.assertEqual(RUN.SC_ID, "seedcommit.20001")
+        c = self.cmd()
+        self.assertIn("ID=seedcommit.20001; A2=a2probe.20001", c)
+        self.assertIn("fail PRE-FRESH", c)
+        self.assertIn("fail PRE-SLOTS", c)
+
+    def test_only_the_two_absent_prerequisites_are_created_create_only(self):
+        c = self.cmd()
+        self.assertEqual(c.count("k create -f"), 2)
+        self.assertIn("kind: Namespace", c)
+        self.assertIn("kind: ClusterRole\\n", c)
+        self.assertNotIn("k apply", c)
+        self.assertNotIn("replace", c)
+        self.assertNotIn("patch", c)
+        self.assertNotIn("kind: Pod", c)
+        self.assertNotIn("kind: Deployment", c)
+        self.assertIn('"get", "list", "watch"', c)
+        self.assertIn('resources: ["nodes"]', c)
+        # preconditions refuse (never adopt) existing namespace/role/binding
+        self.assertIn("fail PRE-API-PRESENT", c)
+
+    def test_prerequisite_digests_pin_the_shipped_topology_documents(self):
+        ns = RUN.sc_doc_digest(self.YAML, "Namespace", "hoss-backend")
+        role = RUN.sc_doc_digest(self.YAML, "ClusterRole", "hoss-operator")
+        self.assertEqual(len(ns), 64)
+        self.assertEqual(len(role), 64)
+        self.assertNotEqual(ns, role)
+        c = self.cmd()
+        self.assertIn(ns, c)
+        self.assertIn(role, c)
+        with self.assertRaises(ValueError):
+            RUN.sc_doc_digest(self.YAML.replace("name: hoss-operator", "name: other"), "ClusterRole", "hoss-operator")
+        # any drift of the shipped document changes the pinned digest
+        drift = self.YAML.replace('verbs: ["get", "list", "watch"]', 'verbs: ["get", "list", "watch", "delete"]')
+        if drift != self.YAML:
+            self.assertNotEqual(RUN.sc_doc_digest(drift, "ClusterRole", "hoss-operator"), role)
+
+    def test_guest_docdig_matches_the_host_mirror_on_the_shipped_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            y = Path(d) / "topology.yaml"
+            y.write_text(self.YAML)
+            c = self.cmd(tyaml=str(y))
+            fn = re.search(r"docdig\(\) \{.*?\n  /\^---.*?\| cut -c1-64; \}", c, re.S).group(0)
+            for kind, name in (("Namespace", "hoss-backend"), ("ClusterRole", "hoss-operator")):
+                p = subprocess.run(["bash", "-c", f"TY={y}; {fn}\ndocdig {kind} {name}"], capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(p.stdout.strip(), RUN.sc_doc_digest(self.YAML, kind, name))
+
+    def test_no_secret_or_token_is_ever_read_back(self):
+        c = self.cmd()
+        # Secrets are queried only for metadata and key NAMES (go-template over keys), never their values
+        self.assertIn("{{range $k, $v := .data}}{{$k}} {{end}}", c)
+        self.assertNotIn(".data.token", c)
+        self.assertNotIn("base64", c)
+        self.assertNotIn("jsonpath={.data", c)
+        self.assertNotIn("cat $D/out", c)
+        self.assertNotIn("$D/out |", c)
+        # the controller output is only redirected to a private file that is removed by cleanup
+        self.assertIn(">$D/out 2>&1 </dev/null", c)
+        self.assertEqual(c.count("$D/out"), 1)
+        self.assertNotIn("cat $S/seed", c)
+
+    def test_cleanup_is_ownership_scoped_ordered_and_runs_on_all_paths(self):
+        c = self.cmd()
+        self.assertIn("body; brc=$?\nclean; crc=$?", c)
+        cl = re.search(r"clean\(\) \{.*?\n\}\n", c, re.S).group(0)
+        for v in re.findall(r"k delete ([^\n]*)", cl):
+            self.assertRegex(v, r"-l (hoss\.dev/ledger=\$l|hossjb-seedcommit=" + self.HEX + r")", v)
+            self.assertNotRegex(v, r"\b--all\b|-A\b|--all-namespaces", v)
+        self.assertNotIn("delete -f", cl)
+        self.assertLess(cl.index("clusterrolebinding"), cl.index("delete clusterrole"))
+        self.assertLess(cl.index("delete clusterrole"), cl.index("delete namespace"))
+        # the namespace is deleted only after its contents are verified to be exactly the two kube defaults
+        self.assertLess(cl.index("configmap/kube-root-ca.crt"), cl.index("delete namespace"))
+        self.assertIn("rm -rf $D", cl)
+        self.assertIn('[ -n "$DMADE" ]', cl)
+        self.assertEqual(c.count("rm -rf"), 1)
+        self.assertNotRegex(c, r"rm -rf (/var|\$DS|\$B|\$SR)")
+        self.assertIn("SC-DONE", c)
+        self.assertLess(c.index("clean; crc=$?"), c.rindex("echo SC-DONE"))
+
+    def test_existing_home_seed_and_a2_slot_are_only_read(self):
+        c = self.cmd()
+        self.assertEqual(c.count("a2fp)"), 2)
+        self.assertIn("fail POST-A2", c)
+        self.assertIn("fail POST-DEFAULT", c)
+        for line in c.split("\n"):
+            if "$A2" in line or "$B/slots/$A2" in line:
+                self.assertNotRegex(line, r"\b(rm|mv|cp|truncate|dd|mkfs|losetup|chmod|chown)\b", line)
+
+    def test_post_checks_cover_a6_seed_consumption_uid_receipts_and_no_publication(self):
+        c = self.cmd()
+        for needle in ('"$(pv $P phase)" = A6', '"$(pv $M source)" = commit', '"$(pv $M key_sha256)" = ' + RUN.AD_SEED_DIGEST,
+                       "sa_uid", "crb_uid", "{.metadata.uid}", "{.roleRef.name}", "fail POST-SLOT", "fail POST-PUBLISHED",
+                       "absent $S/front", "secret/$SEC", "authorized_keys ca.crt hostkey relay.pub token ",
+                       "deployment,daemonset,statefulset,job,cronjob,service", 'k get pods'.replace("k get pods", "for q in \"pods\"")):
+            self.assertIn(needle, c, needle)
+
+    # --- input validation ---
+    def test_input_validation_fails_closed(self):
+        for bad in ("", "xyz", "0123456789AB", "0123456789abc", "0123456789a;", "../../etc/pa"):
+            with self.assertRaises(ValueError):
+                RUN.seed_commit_cmd(bad)
+        for kw in ({"run": "/run;x"}, {"topo": "/opt/$(id)"}, {"k3s": "rel/k3s"}, {"owner": "0;id"}, {"runlim": 0}, {"polls": -1}, {"want": 0},
+                   {"runlim": True}, {"runlim": "5"}, {"kubeconfig": "/x y"}):
+            with self.assertRaises(ValueError, msg=kw):
+                self.cmd(**kw)
+
+    def test_run_bound_stays_below_the_controller_ceiling_and_total_covers_it(self):
+        self.assertGreater(RUN.SC_RUN, 900)          # the controller's own post-lock ceiling is 900 s (+ reserve/kill); this is only the outer net
+        self.assertLess(RUN.SC_RUN, RUN.SC_TOTAL)
+        self.assertGreater(RUN.SC_TOTAL, RUN.SC_RUN + 2 * RUN.SC_POLLS + 200)
+
+    # --- check wrapper ---
+    def test_check_runs_once_through_the_bounded_digest_verified_transport(self):
+        lab = self.Lab()
+        cmd_holder = {}
+
+        def fake_placed(vm, cmd, timeout, clock=None):
+            cmd_holder.update(cmd=cmd, timeout=timeout)
+            return 0, self.ok_out()
+        with mock.patch.object(RUN, "run_placed", fake_placed):
+            RUN.check_seed_commit_stage(lab, object(), "boot3")
+        self.assertEqual(cmd_holder["timeout"], RUN.SC_TOTAL)
+        self.assertIn("topo_seed_pass", cmd_holder["cmd"])
+        self.assertEqual(lab.ev["seed_commit"]["boot3"]["outcome"], "passed")
+        self.assertEqual(len(lab.steps), 1)
+        self.assertTrue(lab.steps[0][1])
+        self.assertIn("COMPONENT proof", lab.steps[0][0])
+        self.assertIn("not the public CLI", lab.steps[0][0])
+        self.assertNotIn("public CLI success", lab.steps[0][0])
+
+    def test_check_fails_closed_records_only_fixed_tags_and_never_retries(self):
+        for rc, out in ((1, "SC-FAIL CLEAN-API\nSC-FAIL token=SECRET\n"), (0, "SC-PRECONDITIONS\n"), (137, "")):
+            lab, n = self.Lab(), []
+
+            def fake_placed(vm, cmd, timeout, clock=None):
+                n.append(1)
+                return rc, out
+            with mock.patch.object(RUN, "run_placed", fake_placed):
+                with self.assertRaises(RUN.O.InstrumentationError):
+                    RUN.check_seed_commit_stage(lab, object(), "boot3")
+            self.assertEqual(len(n), 1)
+            self.assertEqual(lab.steps, [])
+            self.assertEqual(lab.ev["seed_commit"]["boot3"]["outcome"], "refused")
+            self.assertNotIn("SECRET", json.dumps(lab.ev))
+
+    def test_transport_failure_is_recorded_as_unknown_outcome_and_reraised_once(self):
+        lab, n = self.Lab(), []
+
+        def boom(vm, cmd, timeout, clock=None):
+            n.append(1)
+            raise TimeoutError("placement deadline exhausted")
+        with mock.patch.object(RUN, "run_placed", boom):
+            with self.assertRaises(TimeoutError):
+                RUN.check_seed_commit_stage(lab, object(), "boot3")
+        self.assertEqual(len(n), 1)
+        self.assertEqual(lab.ev["seed_commit"]["boot3"]["outcome"], "interrupted")
+        self.assertIn("not observed", lab.ev["seed_commit"]["boot3"]["guest_cleanup"])
+
+    # --- wiring ---
+    def test_stage_runs_only_in_boot3_last_after_every_earlier_proof_and_before_kill(self):
+        ex = inspect.getsource(RUN.execute)
+        self.assertEqual(ex.count("check_seed_commit_stage("), 1)
+        b3 = ex[ex.index("rehearsal-boot3"):]
+        self.assertIn("check_seed_commit_stage(", b3)
+        i = b3.index("check_seed_commit_stage(")
+        for earlier in ("verify_persisted_home(", "check_kubelet_slot_mount(", "O.check_no_failed_units(", "O.check_no_secret_leaks("):
+            self.assertLess(b3.rindex(earlier, 0, i), i, earlier)
+        self.assertLess(i, b3.index("vm.kill()"))
+        self.assertNotIn("verify_persisted_home(", b3[i:b3.index("vm.kill()")])   # the A2-only-slot proof must not run after the second slot
+        tail = b3[i:b3.index("vm.kill()")]
+        self.assertIn("no_activation(", tail)
+
+    def test_prior_acceptances_and_production_controller_are_untouched(self):
+        p = subprocess.run(["git", "diff", "--name-only", "origin/main...HEAD"], capture_output=True, text=True, cwd=ROOT)
+        if p.returncode == 0:
+            changed = set(p.stdout.split())
+            for f in changed:
+                self.assertFalse(f.startswith(".github/workflows/"), f)
+                self.assertFalse(f.endswith(("test_06b.py", "test_06c.py")), f)
+                self.assertNotEqual(f, "appliance/jumpbox/host/hoss-topology")
+
+
 if __name__ == "__main__":
     unittest.main()

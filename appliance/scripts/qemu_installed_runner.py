@@ -26,6 +26,7 @@ Not a product, activation, SSH, operator, topology or two-instance acceptance.
 Exit: 0 pass, 1 failed, 2 refused (nothing created). Python 3 standard library plus the repo's own modules.
 """
 import argparse
+from pathlib import Path
 import hashlib
 import json
 import os
@@ -1762,6 +1763,271 @@ def check_kubelet_slot_mount(lab, vm, tag, expect, cri_id, repo_digest=None, hex
     lab.step(f"{tag}: the marker read by the kubelet-mounted pod has the same digest as the boot2 marker", d["KS-MARK"] == expect["mark"])
 
 
+# --- boot3-only installed seed-commit COMPONENT proof (test-only; never a claim about the public CLI) -----------------------------------
+# After every earlier boot3 proof, in the disposable offline guest, the shipped controller is SOURCED in a clean environment (no override of
+# kc, the home helper, NOAPPLY or any other function) and, under topo_locked, the same topo_guard and then topo_seed_pass run ONCE on one fresh
+# private /run ledger holding ONE synthetic seed. topo_seed_pass does the real A0..A6 commit for it (fresh exclusively owned home slot via the
+# shipped helper, ServiceAccount, binding, TokenRequest, identity gate, credential Secret, commit, seed-consumption marker) and stops before any
+# publication. Only the two absent prerequisites of the installed topology (namespace hoss-backend and the node-read-only ClusterRole
+# hoss-operator) are created, create-only, labelled with a fresh random tag; everything the run creates is removed by ownership labels
+# (the private ledger id / the random tag), never by name. Nothing is ever printed from a Secret, token, key or controller log: only fixed tags.
+SC_NAME = "seedcommit"
+SC_UID = 20001                                   # the fresh private ledger's first uid; the slot id differs from the existing A2 slot by NAME
+SC_ID = f"{SC_NAME}.{SC_UID}"
+SC_RUN = 940                                     # outer bound on the one controller run (the controller's own ceiling is 900 s)
+SC_TOTAL = 1400                                  # one absolute deadline for transport + run + cleanup
+SC_POLLS = 30                                    # bounded fresh reads (2 s apart) of the namespace reading absent
+SC_LINES = ("SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-RAN", "SC-A6-COMMITTED", "SC-SEED-CONSUMED", "SC-SLOT-FRESH",
+            "SC-OBJECT-RECEIPTS", "SC-NO-PUBLICATION", "SC-EXISTING-UNCHANGED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE")
+SC_FAIL_TAGS = ("PRE-SEED", "PRE-SLOTS", "PRE-MNT", "PRE-FRESH", "PRE-A2", "PRE-SHIPPED", "PRE-API", "PRE-API-PRESENT", "FRESH-DIR", "PREREQ-NS",
+                "PREREQ-ROLE", "STAGE", "RUN-TIMEOUT", "RUN-REFUSED", "POST-LEDGER", "POST-A6", "POST-IDENT", "POST-SEED", "POST-SLOT", "POST-SA",
+                "POST-CRB", "POST-SECRET", "POST-PUBLISHED", "POST-DEFAULT", "POST-A2", "CLEAN-API", "CLEAN-LOCAL")
+SC_TOPOLOGY_YAML = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(R.__file__))), "jumpbox", "host", "topology.yaml")
+SC_GUEST_TOPOLOGY_YAML = "/etc/hoss/jumpbox/topology.yaml"
+SC_WANT_BYTES = A2_BYTES
+
+
+def sc_doc_digest(text, kind, name):
+    """Python mirror of the guest `docdig`: documents split on '---' lines, comment lines dropped, the ONE document holding the line
+    `kind: <kind>` and the line `  name: <name>` is hashed. Exactly one document must match."""
+    docs, d = [], ""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    for line in lines:
+        if line == "---":
+            docs.append(d)
+            d = ""
+        elif not line.startswith("#"):
+            d += line + "\n"
+    docs.append(d)
+    hit = [x for x in docs if ("\n" + x).find(f"\n  name: {name}\n") >= 0 and ("\n" + x).find(f"\nkind: {kind}\n") >= 0]
+    if len(hit) != 1:
+        raise ValueError("shipped topology document not found exactly once")
+    return hashlib.sha256(hit[0].encode()).hexdigest()
+
+
+_SC_FUNCS = r'''
+absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+k() { timeout -k 5 60 $K3S kubectl "$@" 2>/dev/null; }
+fail() { echo "SC-FAIL $1"; return 1; }
+pv() { n=$(grep -c "^$2=" "$1") && [ "$n" = 1 ] && sed -n "s/^$2=//p" "$1"; }
+seedok() { o=$(find $DS -printf '%y %U %G %m %p\n' 2>/dev/null) || return 1;
+  w=$(printf 'd @OWNER@ 700 %s\nd @OWNER@ 700 %s/seed\nd @OWNER@ 700 %s/seed/adaptertest\nf @OWNER@ 600 %s/seed/adaptertest/authorized_keys' $DS $DS $DS $DS);
+  [ "$(printf '%s\n' "$o" | LC_ALL=C sort)" = "$w" ] && [ -f $KS ] && [ ! -L $KS ] && [ "$(stat -c %h -- $KS)" = 1 ] &&
+  d=$(sha256sum < $KS) && [ "${d%% *}" = @SEEDDIGEST@ ]; }
+a2fp() { o=$( { stat -c '%i:%s:%Y:%u:%a' $B/slots/$A2.img $B/slots/$A2.size $B/mnt/$A2 $B/mnt/$A2/@MARK@; LC_ALL=C ls -A $B/mnt/$A2;
+  awk -v mp=$B/mnt/$A2 '$5 == mp' /proc/self/mountinfo; } ) || return 1; printf '%s\n' "$o" | sha256sum | cut -c1-64; }
+docdig() { awk -v k="kind: $1" -v n="  name: $2" 'function f() { if (index("\n" d, "\n" k "\n") && index("\n" d, "\n" n "\n")) printf "%s", d; d = "" }
+  /^---$/ { f(); next } /^#/ { next } { d = d $0 "\n" } END { f() }' $TY | sha256sum | cut -c1-64; }
+pre() {
+  seedok || { fail PRE-SEED; return 1; }
+  [ "$(LC_ALL=C ls -A $B/slots | sort)" = "$(printf '%s\n%s' $A2.img $A2.size)" ] || { fail PRE-SLOTS; return 1; }
+  r=$(ls -A $B/mnt) && [ "$(printf '%s\n' "$r" | grep -vx lost+found)" = "$A2" ] || { fail PRE-MNT; return 1; }
+  for v in $B/slots/$ID.img $B/slots/$ID.img.new $B/slots/$ID.size $B/mnt/$ID; do absent $v || { fail PRE-FRESH; return 1; }; done
+  fp0=$(a2fp) && [[ $fp0 =~ ^[0-9a-f]{64}$ ]] || { fail PRE-A2; return 1; }
+  [ "$(docdig Namespace $NSB)" = @NSDIG@ ] && [ "$(docdig ClusterRole hoss-operator)" = @ROLEDIG@ ] || { fail PRE-SHIPPED; return 1; }
+  for q in "namespace hoss-backend" "namespace hoss-front" "clusterrole hoss-operator" "clusterrolebinding $CRB"; do
+    o=$(k get $q --ignore-not-found -o name) || { fail PRE-API; return 1; }
+    [ -z "$o" ] || { fail PRE-API-PRESENT; return 1; }
+  done
+}
+prereq() {
+  printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: hoss-backend\n  labels:\n    hossjb-seedcommit: "@HEX@"\n' > $D/ns.yaml || { fail PREREQ-NS; return 1; }
+  printf 'apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: hoss-operator\n  labels:\n    hossjb-seedcommit: "@HEX@"\nrules:\n- apiGroups: [""]\n  resources: ["nodes"]\n  verbs: ["get", "list", "watch"]\n' > $D/role.yaml || { fail PREREQ-ROLE; return 1; }
+  k create -f $D/ns.yaml >/dev/null && o=$(k get namespace $NSB -o 'jsonpath={.metadata.labels.hossjb-seedcommit}/{.status.phase}') && [ "$o" = "@HEX@/Active" ] || { fail PREREQ-NS; return 1; }
+  k create -f $D/role.yaml >/dev/null && o=$(k get clusterrole hoss-operator -o 'jsonpath={.metadata.labels.hossjb-seedcommit}/{.rules}') &&
+    [ "$o" = '@HEX@/[{"apiGroups":[""],"resources":["nodes"],"verbs":["get","list","watch"]}]' ] || { fail PREREQ-ROLE; return 1; }
+}
+stage() {
+  mkdir -m 0700 $S $S/seed $S/seed/$N && printf '%s\n' '@KEY@' > $S/seed/$N/authorized_keys && chmod 0600 $S/seed/$N/authorized_keys &&
+  [ "$(sha256sum < $S/seed/$N/authorized_keys | cut -c1-64)" = @SEEDDIGEST@ ] || { fail STAGE; return 1; }
+}
+run() {
+  timeout -k 5 @RUNLIM@ env -i PATH="$PATH" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S \
+    bash -c 'source "$1" || exit 90; sc() { topo_guard || return 91; topo_seed_pass || return 92; }; topo_locked sc' x $TOPO >$D/out 2>&1 </dev/null
+  rc=$?
+  [ $rc != 124 ] && [ $rc != 137 ] || { fail RUN-TIMEOUT; return 1; }
+  [ $rc = 0 ] || { fail RUN-REFUSED; return 1; }
+}
+post() {
+  led=$(cat $S/ledger.id) && [[ $led =~ ^[0-9a-f]{32}$ ]] || { fail POST-LEDGER; return 1; }
+  P=$S/pending/$N.add; I=$S/ident/$N
+  { [ -f $P ] && [ ! -L $P ]; } || { fail POST-A6; return 1; }
+  op=$(pv $P op) && gen=$(pv $P gen) && sau=$(pv $P sa_uid) && cru=$(pv $P crb_uid) && [[ $op =~ ^[0-9a-f]{24}$ ]] && [[ $gen =~ ^[0-9a-f]{24}$ ]] &&
+    [ -n "$sau" ] && [ -n "$cru" ] && [ "$(pv $P phase)" = A6 ] && [ "$(pv $P mode)" = prod ] && [ "$(pv $P uid)" = $U ] &&
+    [ "$(pv $P seed_src)" = $N ] && [ "$(pv $P ledger)" = $led ] && [ "$(pv $P name)" = $N ] || { fail POST-A6; return 1; }
+  echo SC-RAN
+  [ -d $I ] && [ ! -L $I ] && [ "$(cat $I/uid)" = $U ] && [ "$(cat $I/op)" = $op ] && [ "$(cat $I/gen)" = $gen ] && [ "$(cat $I/ledger)" = $led ] &&
+    [ "$(cat $I/sa.uid)" = "$sau" ] && [ "$(cat $I/crb.uid)" = "$cru" ] && [ "$(LC_ALL=C ls -A $S/ident)" = $N ] || { fail POST-IDENT; return 1; }
+  echo SC-A6-COMMITTED
+  M=$S/seed.consumed/$N
+  { [ -f $M ] && [ ! -L $M ] && [ "$(pv $M ledger)" = $led ] && [ "$(pv $M name)" = $N ] && [ "$(pv $M key_sha256)" = @SEEDDIGEST@ ] &&
+    [ "$(pv $M uid)" = $U ] && [ "$(pv $M gen)" = $gen ] && [ "$(pv $M op)" = $op ] && [ "$(pv $M source)" = commit ] &&
+    [[ $(pv $M consumed_at) =~ ^[0-9]+$ ]] && [ "$(LC_ALL=C ls -A $S/seed.consumed)" = $N ] && absent $S/seed/$N && [ -z "$(find $S/seed -mindepth 1)" ]; } ||
+    { fail POST-SEED; return 1; }
+  echo SC-SEED-CONSUMED
+  IMG=$B/slots/$ID.img; MP=$B/mnt/$ID
+  mi=$(awk -v mp=$MP '$5 == mp {c++; for (i = 1; i <= NF; i++) if ($i == "-") t = $(i + 1)} END {print c + 0, t}' @MINFO@) && [ "$mi" = "1 ext4" ] &&
+    mm=$(awk -v mp=$MP '$5 == mp {print $3}' @MINFO@) && [[ $mm =~ ^7:[0-9]+$ ]] && bf=$(cat @SYS@/dev/block/$mm/loop/backing_file) && [ "$bf" = "$IMG" ] || { fail POST-SLOT; return 1; }
+  c=0; for f in @SYS@/block/loop*/loop/backing_file; do [ -e "$f" ] || continue; v=$(cat "$f") || { fail POST-SLOT; return 1; }; [ "$v" = "$IMG" ] && c=$((c + 1)); done
+  [ $c = 1 ] || { fail POST-SLOT; return 1; }
+  { [ -f $IMG ] && [ ! -L $IMG ] && [ "$(stat -c %u:%a:%h $IMG)" = @OWN@:600:1 ] && [ "$(stat -c %s $IMG)" = @WANT@ ] && [ "$(cat $B/slots/$ID.size)" = @WANT@ ] &&
+    bl=$(stat -c '%b %B' $IMG) && [ $(( ${bl% *} * ${bl#* } )) -ge @WANT@ ]; } || { fail POST-SLOT; return 1; }
+  cd=$(stat -c %d $MP) && cm=$(stat -c %d $B/mnt) && cs=$(stat -c %d $SR) && ca=$(stat -c %d $B/mnt/$A2) && [ -n "$cd" ] && [ "$cd" != "$cm" ] && [ "$cd" != "$cs" ] &&
+    [ "$cd" != "$ca" ] && [ "$(stat -c %u:%a $MP)" = @OWN@:700 ] || { fail POST-SLOT; return 1; }
+  [ "$(LC_ALL=C ls -A $B/slots | sort)" = "$(printf '%s\n%s\n%s\n%s' $A2.img $A2.size $ID.img $ID.size | sort)" ] &&
+    r=$(ls -A $B/mnt) && [ "$(printf '%s\n' "$r" | grep -vx lost+found | sort)" = "$(printf '%s\n%s' $A2 $ID | sort)" ] || { fail POST-SLOT; return 1; }
+  echo SC-SLOT-FRESH
+  o=$(k get serviceaccount $SA -n $NSB -o "$JPS") && [ "$o" = "$sau/$led/$op/$U/1" ] || { fail POST-SA; return 1; }
+  o=$(k get clusterrolebinding $CRB -o "$JPB") && [ "$o" = "$cru/$led/$op/$U/1/hoss-operator/ClusterRole/$SA/$NSB" ] || { fail POST-CRB; return 1; }
+  o=$(k get secret $SEC -n $NSB -o "$JPK") && [[ $o =~ ^[0-9a-f-]{36}/$led/$op/$U/Opaque$ ]] &&
+    o=$(k get secret $SEC -n $NSB -o "$GTK") && [ "$o" = "authorized_keys ca.crt hostkey relay.pub token " ] &&
+    o=$(k get secret -n $NSB -o name) && [ "$o" = "secret/$SEC" ] || { fail POST-SECRET; return 1; }
+  echo SC-OBJECT-RECEIPTS
+  for q in "pods" "deployment,daemonset,statefulset,job,cronjob,service"; do
+    o=$(k get $q -n $NSB -o name) || { fail POST-PUBLISHED; return 1; }
+    [ -z "$o" ] || { fail POST-PUBLISHED; return 1; }
+  done
+  o=$(k get namespace hoss-front --ignore-not-found -o name) || { fail POST-PUBLISHED; return 1; }
+  [ -z "$o" ] && absent $S/front || { fail POST-PUBLISHED; return 1; }
+  echo SC-NO-PUBLICATION
+  seedok || { fail POST-DEFAULT; return 1; }
+  fp1=$(a2fp) && [ "$fp1" = "$fp0" ] || { fail POST-A2; return 1; }
+  echo SC-EXISTING-UNCHANGED
+}
+clean() {
+  ca=0; l=
+  if [ -f $S/ledger.id ] && [ ! -L $S/ledger.id ]; then l=$(cat $S/ledger.id) && [[ $l =~ ^[0-9a-f]{32}$ ]] || { ca=1; l=; }; fi
+  if [ -n "$l" ]; then
+    for v in "secret -n $NSB" "serviceaccount -n $NSB" "clusterrolebinding"; do
+      k delete $v -l hoss.dev/ledger=$l --ignore-not-found --wait=true --timeout=60s >/dev/null || ca=1
+    done
+    for v in "secret,serviceaccount -n $NSB" "clusterrolebinding"; do
+      o=$(k get $v -l hoss.dev/ledger=$l -o name) && [ -z "$o" ] || ca=1
+    done
+  fi
+  o=$(k get clusterrole -l hossjb-seedcommit=@HEX@ -o name) || ca=1
+  if [ -n "$o" ]; then
+    if [ "$o" = clusterrole.rbac.authorization.k8s.io/hoss-operator ]; then
+      k delete clusterrole -l hossjb-seedcommit=@HEX@ --ignore-not-found --wait=true --timeout=60s >/dev/null || ca=1
+    else ca=1; fi
+  fi
+  o=$(k get clusterrole -l hossjb-seedcommit=@HEX@ -o name) && [ -z "$o" ] || ca=1
+  o=$(k get namespace -l hossjb-seedcommit=@HEX@ -o name) || ca=1
+  if [ -n "$o" ]; then
+    c=$(k get serviceaccount,configmap,secret,pod,deployment,service -n $NSB -o name) && [ "$(printf '%s\n' "$c" | sort)" = "$(printf 'configmap/kube-root-ca.crt\nserviceaccount/default')" ] || ca=1
+    if [ "$o" = namespace/hoss-backend ] && [ $ca = 0 ]; then
+      k delete namespace -l hossjb-seedcommit=@HEX@ --ignore-not-found --wait=true --timeout=90s >/dev/null || ca=1
+    else ca=1; fi
+  fi
+  n=0; while [ $n -lt @POLLS@ ]; do o=$(k get namespace $NSB --ignore-not-found -o name) && [ -z "$o" ] && break; n=$((n + 1)); sleep 2; done
+  [ $n -lt @POLLS@ ] || ca=1
+  if [ $ca = 0 ]; then echo SC-CLEANED-API; else fail CLEAN-API; fi
+  cl=0
+  if [ -n "$DMADE" ]; then rm -rf $D; absent $D || cl=1; fi
+  if [ $cl = 0 ]; then echo SC-CLEANED-LOCAL; else fail CLEAN-LOCAL; fi
+  [ $ca = 0 ] && [ $cl = 0 ]
+}
+'''
+_SC_HEAD = r'''(set +e; export LC_ALL=C KUBECONFIG=@KUBECONFIG@
+D=@RUN@/hoss-seedcommit-@HEX@; S=$D/state; TOPO=@TOPO@; K3S=@K3S@; DS=@DEFSTATE@; B=@BASE@; SR=@STATEROOT@; TY=@TYAML@
+ID=@ID@; A2=@A2ID@; N=@NAME@; U=@UID@; NSB=hoss-backend; SA=op-@UID@-e1; CRB=hoss-op-@UID@-e1; SEC=hjb-cred-@UID@; KS=$DS/seed/adaptertest/authorized_keys
+LB='{.metadata.labels.hoss\.dev/ledger}/{.metadata.labels.hoss\.dev/op}/{.metadata.labels.hoss\.dev/uid}'
+JPS='jsonpath={.metadata.uid}/{.metadata.labels.hoss\.dev/ledger}/{.metadata.labels.hoss\.dev/op}/{.metadata.labels.hoss\.dev/uid}/{.metadata.labels.hoss\.dev/epoch}'
+JPB="${JPS}/{.roleRef.name}/{.roleRef.kind}/{.subjects[*].name}/{.subjects[*].namespace}"
+JPK="jsonpath={.metadata.uid}/${LB}/{.type}"
+GTK='go-template={{range $k, $v := .data}}{{$k}} {{end}}'
+DMADE=
+'''
+_SC_TAIL = r'''
+body() {
+  pre || return 1
+  echo SC-PRECONDITIONS
+  mkdir -m 0700 $D && DMADE=1 && [ "$(stat -c %u:%a $D)" = @OWN@:700 ] || { fail FRESH-DIR; return 1; }
+  echo SC-FRESH-DIR
+  prereq || return 1
+  echo SC-PREREQS-CREATED
+  stage || return 1
+  run || return 1
+  post || return 1
+}
+body; brc=$?
+clean; crc=$?
+[ $brc = 0 ] && [ $crc = 0 ] || exit 1
+echo SC-DONE)'''
+_SC_TEMPLATE = _SC_HEAD + _SC_FUNCS + _SC_TAIL
+
+
+def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var/lib/hoss/topology", base=HOME_BASE, stateroot="/var/lib/hoss",
+                    runlim=SC_RUN, polls=SC_POLLS, owner="0", topology_yaml=None, minfo="/proc/self/mountinfo", sysroot="/sys",
+                    kubeconfig="/etc/rancher/k3s/k3s.yaml", tyaml=SC_GUEST_TOPOLOGY_YAML, want=SC_WANT_BYTES):
+    if not MP_HEX_RX.fullmatch(hexid):
+        raise ValueError("id must be 12 lowercase hex characters")
+    for v in (run, topo, k3s, defstate, base, stateroot, minfo, sysroot, kubeconfig, tyaml):
+        if not re.fullmatch(r"/[A-Za-z0-9._/-]+", v):
+            raise ValueError("unsafe path")
+    if not isinstance(owner, str) or not re.fullmatch(r"[0-9]+", owner):
+        raise ValueError("owner must be a numeric uid")
+    for v in (runlim, polls, want):
+        if type(v) is not int or v < 1:
+            raise ValueError("bounds must be positive integers")
+    if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]{20,100} [A-Za-z0-9@._-]{1,64}", AD_SEED_KEY):
+        raise ValueError("unsafe seed key")
+    text = topology_yaml if topology_yaml is not None else Path(SC_TOPOLOGY_YAML).read_text()
+    nsdig, roledig = sc_doc_digest(text, "Namespace", "hoss-backend"), sc_doc_digest(text, "ClusterRole", "hoss-operator")
+    c = _SC_TEMPLATE
+    for key, v in (("@RUN@", run), ("@HEX@", hexid), ("@TOPO@", topo), ("@K3S@", k3s), ("@DEFSTATE@", defstate), ("@BASE@", base), ("@STATEROOT@", stateroot),
+                   ("@ID@", SC_ID), ("@A2ID@", A2_ID), ("@NAME@", SC_NAME), ("@UID@", str(SC_UID)), ("@OWNER@", "0 0"), ("@OWN@", owner),
+                   ("@RUNLIM@", str(runlim)), ("@POLLS@", str(polls)), ("@MINFO@", minfo), ("@SYS@", sysroot), ("@WANT@", str(want)),
+                   ("@KUBECONFIG@", kubeconfig), ("@TYAML@", tyaml), ("@KEY@", AD_SEED_KEY), ("@SEEDDIGEST@", AD_SEED_DIGEST),
+                   ("@NSDIG@", nsdig), ("@ROLEDIG@", roledig), ("@MARK@", P_MARK)):
+        c = c.replace(key, v)
+    if "@" in c.replace("@", "", 0) and re.search(r"@[A-Z0-9]+@", c):
+        raise ValueError("unreplaced placeholder")
+    return c
+
+
+def evaluate_seed_commit(rc, out):
+    """Fail closed: exactly the fixed ordered markers and exit 0. A fixed reason tag from the guest is surfaced; nothing else is ever echoed."""
+    lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
+    tags = [l.split(" ", 1)[1] for l in lines if re.fullmatch(r"SC-FAIL [A-Z0-9-]+", l)]
+    known = [t for t in tags if t in SC_FAIL_TAGS]
+    if rc != 0 or tags:
+        why = ",".join(known) if known else "unspecified"
+        raise O.InstrumentationError(f"installed seed-commit component proof refused (exit {rc}; reason tags: {why}); "
+                                     "guest cleanup status is in the tags, the disposable guest is destroyed afterwards")
+    if tuple(lines) != SC_LINES:
+        raise O.InstrumentationError("installed seed-commit component proof incomplete or malformed")
+
+
+def check_seed_commit_stage(lab, vm, tag):
+    cmd = seed_commit_cmd(secrets.token_hex(6))
+    rec = lab.ev.setdefault("seed_commit", {})
+    rec[tag] = {"outcome": "started"}
+    try:
+        rc, out = run_placed(vm, cmd, SC_TOTAL)
+    except BaseException as e:      # transport/deadline failure: the guest outcome is UNKNOWN; only the class is recorded
+        rec[tag] = {"outcome": "interrupted", "exception": type(e).__name__,
+                    "guest_cleanup": "not observed; the disposable guest and its disk are destroyed by the runner"}
+        raise
+    try:
+        evaluate_seed_commit(rc, out)
+    except BaseException:
+        rec[tag] = {"outcome": "refused", "exit": rc, "reason_tags": [t for t in re.findall(r"SC-FAIL ([A-Z0-9-]+)", out) if t in SC_FAIL_TAGS]}
+        raise
+    rec[tag] = {"outcome": "passed", "slot": SC_ID, "scope": "component proof only: topo_guard + topo_seed_pass under topo_locked on one private "
+                "/run ledger, disposable offline guest; not the public CLI, no publication, no SSH"}
+    lab.step(f"{tag}: installed seed-commit COMPONENT proof (test-only, after every earlier boot3 proof; not the public CLI): the shipped "
+             "controller sourced in a clean environment with no overrides; under topo_locked the same topo_guard then topo_seed_pass ran once "
+             "on one fresh private /run ledger with one synthetic seed and really committed A0..A6 (a fresh exclusively owned home slot distinct "
+             "from the existing A2 slot, ServiceAccount, binding and credential Secret with owner-label and server-UID receipts, seed "
+             "consumption marker, seed entry retired); only the absent namespace and node-read-only role were created (create-only, labelled); "
+             "no pod, frontend, deployment, publication, reconcile or SSH; the persistent seed-only tree and the existing A2 home were "
+             "unchanged; every created API object and the private scratch were removed by ownership and verified absent (the new slot stays "
+             "on the disposable disk, no purge)", True)
+
+
 # ------------------------------------------------------------------------------------------------------------------ orchestration
 def boot_disk_only(lab, name, disk, vars_fd, diskser, password, a):
     lab.cmd_override = disk_only_argv(name, lab.tmp, disk, vars_fd, diskser, kvm=lab.kvm, mem=a.mem)
@@ -1886,6 +2152,8 @@ def execute(lab, a):
     no_activation(lab, vm, f"{tag} after the kubelet mount probe")
     O.check_no_failed_units(lab, vm, tag)
     O.check_no_secret_leaks(lab, vm, tag, seed)
+    check_seed_commit_stage(lab, vm, tag)                                  # boot3 only, once, LAST: it commits a second (disposable) slot
+    no_activation(lab, vm, f"{tag} after the seed-commit stage")
     vm.kill()
     lab.save_log(vm)
     compare_boots(lab, facts[0], facts[1])
