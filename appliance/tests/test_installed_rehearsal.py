@@ -7124,18 +7124,42 @@ case $1 in
       *Ready*) if [ "$M" = notready ]; then echo "$(cat $f)/False"; else echo "$(cat $f)/True"; fi;;
       *containerStatuses*) if [ "$M" = badimageid ]; then echo sha256:bad; else echo "$CRI"; fi;;
       *runAsUser*) if [ "$M" = badspec ]; then echo "localhost/hoss-jumpbox:appliance|IfNotPresent|0|false"; else echo "$KS"; fi;;
-      *uid*) if [ "$M" = swapped ] && [ "$kd" = pod ] && grep -q MUTATE $F/order 2>/dev/null; then echo 99999999-9999-9999-9999-999999999999; else cat $f; fi;;
+      *uid*) if [ "$M" = swapped ] && [ "$kd" = pod ] && grep -q MUTATE $F/order 2>/dev/null; then echo 99999999-9999-9999-9999-999999999999
+        elif [ "$M" = racepod ] && [ "$kd" = pod ] && grep -q MUTATE $F/order 2>/dev/null; then cat $f; echo 99999999-9999-9999-9999-999999999999 > $f   # answers the true UID, then is replaced before the DELETE
+        else cat $f; fi;;
     esac;;
   create)
-    kd=$(sed -n 's/^kind: //p' "$3"); case $kd in PersistentVolume) kd=persistentvolume;; PersistentVolumeClaim) kd=persistentvolumeclaim;; Pod) kd=pod;; Service) echo SERVICE >> $F/violations;; esac
+    kd=$(sed -n 's/^kind: //p' "$3"); K=$kd; case $kd in PersistentVolume) kd=persistentvolume; nm=hjb-home-20002; u=11111111-1111-1111-1111-111111111111;; PersistentVolumeClaim) kd=persistentvolumeclaim; nm=hjb-home-20002; u=22222222-2222-2222-2222-222222222222;; Pod) kd=pod; nm=hjb-seedcommit-20002; u=33333333-3333-3333-3333-333333333333;; Service) echo SERVICE >> $F/violations;; esac
+    [ "$2" = -f ] && [ "$4" = -o ] && [ "$5" = 'jsonpath={.kind}/{.metadata.name}/{.metadata.uid}' ] || echo NORECEIPTFLAGS >> $F/violations
     [ "$M" != createfail ] || exit 1
     [ "$M" != slow ] || sleep 2
-    case $kd in persistentvolume) echo 11111111-1111-1111-1111-111111111111;; persistentvolumeclaim) echo 22222222-2222-2222-2222-222222222222;; pod) echo 33333333-3333-3333-3333-333333333333; touch $F/created;; esac > $(obj $kd);;
+    stored=$u; [ "$(cat $F/swap 2>/dev/null)" = "$kd" ] && stored=99999999-9999-9999-9999-999999999999
+    [ "$kd" = pod ] && touch $F/created
+    case $M:$kd in
+      createfail_stored:persistentvolume) echo $stored > $(obj $kd); exit 1;;
+      noreceipt:persistentvolume) echo $stored > $(obj $kd); exit 0;;
+      badname:persistentvolumeclaim) echo $stored > $(obj $kd); echo "$K/other-name/$u"; exit 0;;
+      badkind:persistentvolumeclaim) echo $stored > $(obj $kd); echo "Pod/$nm/$u"; exit 0;;
+      baduid:pod) echo $stored > $(obj $kd); echo "$K/$nm/not-a-uid"; exit 0;;
+    esac
+    echo $stored > $(obj $kd); echo "$K/$nm/$u";;
   delete)
-    echo "DEL $2" >> $F/order; touch $F/deleting
+    # only a raw DELETE whose body carries preconditions.uid is ever accepted; anything else is a violation
+    [ "$2" = --raw ] && [ "$4" = -f ] || { echo PLAINDELETE >> $F/violations; exit 97; }
+    case $3 in
+      /api/v1/namespaces/hoss-backend/pods/hjb-seedcommit-20002) kd=pod;;
+      /api/v1/namespaces/hoss-backend/persistentvolumeclaims/hjb-home-20002) kd=persistentvolumeclaim;;
+      /api/v1/persistentvolumes/hjb-home-20002) kd=persistentvolume;;
+      *) echo BADPATH >> $F/violations; exit 97;;
+    esac
+    want=$(sed -n 's/^{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"\([0-9a-f-]*\)"}}$/\1/p' "$5")
+    [ -n "$want" ] || { echo NOUIDPRECONDITION >> $F/violations; exit 96; }
+    echo "DEL $kd" >> $F/order; touch $F/deleting
     [ "$M" != delfail ] || exit 1
-    [ "$M" = stuck ] && [ "$2" = pod ] && exit 0
-    rm -f $(obj $2);;
+    [ -e $(obj $kd) ] || exit 1
+    if [ "$(cat $(obj $kd))" != "$want" ]; then echo "$kd" >> $F/conflicts; exit 1; fi   # server-side 409: the replacement survives
+    [ "$M" = stuck ] && [ "$kd" = pod ] && exit 0
+    echo "$kd $want" >> $F/deleted; rm -f $(obj $kd);;
   exec)
     MP=$MPATH
     [ "$7" = -- ] && [ "$8" = su ] && [ "$9" = -s ] && [ "${10}" = /bin/bash ] && [ "${11}" = op ] && [ "${12}" = -c ] || { echo ROOTEXEC >> $F/violations; exit 99; }
@@ -7337,6 +7361,103 @@ esac
     def test_cleanup_deletes_only_recorded_uid_never_a_replacement(self):
         F, r = self.fails("swapped", "BK-CLEAN-POD")
         self.assertEqual(self.order(F).count("DEL"), 0)
+
+    FOREIGN = "99999999-9999-9999-9999-999999999999"
+
+    def deleted(self, F):
+        p = F / "deleted"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def test_delete_is_raw_with_server_enforced_uid_precondition_from_the_create_receipt(self):
+        F = self.env()
+        r = self.run_bk(F)
+        self.assertEqual(r.stdout.split()[-1], "rc=0")
+        self.assert_no_violations(F)
+        calls = (F / "calls").read_text().splitlines()
+        self.assertEqual([c for c in calls if c.startswith("delete ") and " --raw " not in c], [])
+        self.assertEqual(len([c for c in calls if c.startswith("delete --raw ")]), 3)
+        self.assertEqual(self.deleted(F), ["pod 33333333-3333-3333-3333-333333333333", "persistentvolumeclaim 22222222-2222-2222-2222-222222222222",
+                                           "persistentvolume 11111111-1111-1111-1111-111111111111"])
+        self.assertFalse((F / "conflicts").exists())
+        self.assertEqual(sorted(p for p in os.listdir(F / "D")), [])      # receipts and delete bodies are removed
+
+    def test_receipt_comes_from_the_create_response_not_a_later_get(self):
+        src = RUN._SC_BACKEND_FUNCS
+        self.assertIn("k create -f $D/bk.$kd -o 'jsonpath={.kind}/{.metadata.name}/{.metadata.uid}'", src)
+        self.assertNotIn("k create -f $D/bk.$kd >/dev/null", src)
+        self.assertNotIn("k delete $(bkkind", src)
+        self.assertEqual(src.count("k delete "), 1)
+        self.assertEqual(src.count("k delete --raw"), 1)
+        self.assertIn("preconditions", src)
+
+    def test_replacement_immediately_after_create_is_never_deleted_or_adopted(self):
+        for kd, tag in (("pod", "BK-CLEAN-POD"), ("persistentvolumeclaim", "BK-CLEAN-PVC"), ("persistentvolume", "BK-CLEAN-PV")):
+            with self.subTest(kd):
+                F = self.env()
+                (F / "swap").write_text(kd)
+                r = self.run_bk(F)
+                out = r.stdout.split("\n")
+                self.assertIn("SC-FAIL " + tag, out, r.stdout)
+                self.assertNotIn("SC-BK-CLEANED", out)
+                if kd == "pod":
+                    self.assertNotIn("SC-BK-API", out)        # the Ready poll is bound to the create receipt, not to whatever holds the name
+                self.assertTrue((F / "obj" / kd).exists())
+                self.assertEqual((F / "obj" / kd).read_text().strip(), self.FOREIGN)   # foreign object untouched
+                self.assertNotIn(kd, [l.split()[0] for l in self.deleted(F)])
+                self.assertFalse((F / "conflicts").exists())                           # no delete was even attempted on it
+                self.assert_no_violations(F)
+                g = self.run_bk(self.env(), body="backend; bkgate; echo gate=$?", extra="")
+                self.assertIn("gate=0", g.stdout)
+                F2 = self.env()
+                (F2 / "swap").write_text(kd)
+                g = self.run_bk(F2, body="backend; bkgate; echo gate=$?")
+                self.assertIn("gate=1", g.stdout)
+
+    def test_replacement_between_check_and_delete_is_rejected_by_the_server_precondition(self):
+        F, r = self.fails("racepod", "BK-CLEAN-POD")
+        self.assertEqual((F / "conflicts").read_text().split(), ["pod"])            # the DELETE was sent with the stale UID and refused
+        self.assertEqual((F / "obj" / "pod").read_text().strip(), self.FOREIGN)     # the replacement survived
+        self.assertEqual(self.deleted(F), [])
+        self.assertEqual(self.order(F).count("DEL"), 1)                              # stops: PVC/PV behind it untouched
+        self.assertEqual(sorted(os.listdir(F / "obj")), ["persistentvolume", "persistentvolumeclaim", "pod"])
+        self.assertNotIn("SC-BK-CLEANED", r.stdout)
+        g = self.run_bk(self.env("racepod"), body="backend; bkgate; echo gate=$?")
+        self.assertIn("gate=1", g.stdout)
+
+    def test_missing_or_ambiguous_receipt_fails_closed_and_the_object_is_never_deleted(self):
+        cases = (("noreceipt", "BK-CREATE", "persistentvolume", "BK-CLEAN-PV"), ("createfail_stored", "BK-CREATE", "persistentvolume", "BK-CLEAN-PV"),
+                 ("badname", "BK-CREATE", "persistentvolumeclaim", "BK-CLEAN-PVC"), ("badkind", "BK-CREATE", "persistentvolumeclaim", "BK-CLEAN-PVC"),
+                 ("baduid", "BK-CREATE", "pod", "BK-CLEAN-POD"))
+        for m, tag, kd, ctag in cases:
+            with self.subTest(m):
+                F = self.env(m)
+                r = self.run_bk(F)
+                out = r.stdout.split("\n")
+                self.assertIn("SC-FAIL " + tag, out, r.stdout)
+                self.assertIn("SC-FAIL " + ctag, out, r.stdout)
+                self.assertNotIn("SC-BK-CLEANED", out)
+                self.assertTrue((F / "obj" / kd).exists())
+                self.assertNotIn(kd, [l.split()[0] for l in self.deleted(F)])
+                self.assertFalse((F / "conflicts").exists())
+                self.assert_no_violations(F)
+                g = self.run_bk(self.env(m), body="backend; bkgate; echo gate=$?")
+                self.assertIn("gate=1", g.stdout)
+
+    def test_failed_create_with_nothing_stored_opens_the_gate_only_when_absence_is_verified(self):
+        F = self.env("createfail")
+        r = self.run_bk(F, body="backend; bkgate; echo gate=$?")
+        self.assertIn("SC-FAIL BK-CREATE", r.stdout)
+        self.assertIn("SC-BK-CLEANED", r.stdout)
+        self.assertIn("gate=0", r.stdout)
+
+    def test_a_malformed_receipt_file_is_never_used_for_a_delete(self):
+        F = self.env()
+        body = 'BKX=1; BKPOD=hjb-seedcommit-20002; echo "x; rm -rf /" > $D/bk.uid.Pod; echo 33333333-3333-3333-3333-333333333333 > %s/obj/pod; bkclean; echo rc=$? gate=$(bkgate; echo $?)' % F
+        r = self.run_bk(F, body=body)
+        self.assertIn("SC-FAIL BK-CLEAN-POD", r.stdout)
+        self.assertIn("gate=1", r.stdout)
+        self.assertEqual(self.deleted(F), [])
+        self.assertTrue((F / "obj" / "pod").exists())
 
     def test_evaluator_is_fixed_vocabulary_only(self):
         ok = "\n".join(RUN.SC_BK_LINES) + "\n"

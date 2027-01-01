@@ -2160,7 +2160,7 @@ bkkind() { case $1 in PersistentVolume) echo "persistentvolume hjb-home-$U";; Pe
 bkget() { k get $(bkkind $1) --ignore-not-found -o "$2"; }
 bksu() { XOUT=$(k exec -n $NSB $BKPOD -c backend -- su -s /bin/bash op -c "$1" 2>&1 </dev/null); XRC=$?; }
 bkrun() {
-  local kd o i ok
+  local kd o i ok en bku
   BKPOD=hjb-$N-$U
   [[ $gen =~ ^[0-9a-f]{24}$ ]] || { fail BK-GEN; return 1; }
   for kd in PersistentVolume PersistentVolumeClaim Pod; do
@@ -2177,9 +2177,12 @@ bkrun() {
   bkdl || return 1
   BKX=1
   for kd in PersistentVolume PersistentVolumeClaim Pod; do
-    k create -f $D/bk.$kd >/dev/null || { fail BK-CREATE; return 1; }
-    o=$(bkget $kd 'jsonpath={.metadata.uid}') && [[ $o =~ ^[0-9a-f-]{36}$ ]] || { fail BK-CREATE; return 1; }
-    printf '%s\n' "$o" > $D/bk.uid.$kd
+    case $kd in Pod) en=$BKPOD;; *) en=hjb-home-$U;; esac
+    # the ownership receipt is the UID in THIS create's own response (kind/name/uid); a later GET is never a receipt. A failed or
+    # ambiguous create records nothing: whatever exists under that name is then unproven and is never deleted (bkclean gates revocation).
+    o=$(k create -f $D/bk.$kd -o 'jsonpath={.kind}/{.metadata.name}/{.metadata.uid}') || { fail BK-CREATE; return 1; }
+    [ "${o%/*}" = "$kd/$en" ] && bku=${o##*/} && [[ $bku =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { fail BK-CREATE; return 1; }
+    printf '%s\n' "$bku" > $D/bk.uid.$kd || { fail BK-CREATE; return 1; }
   done
   o=$(k get service -n $NSB -o name) && [ -z "$o" ] || { fail BK-CREATE; return 1; }
   echo SC-BK-CREATED
@@ -2225,21 +2228,34 @@ bkgone() {   # kind: bounded fresh reads until THAT object reads absent
   while [ $i -lt @BKPOLLS@ ]; do o=$(bkget $1 name) && [ -z "$o" ] && return 0; i=$((i + 1)); sleep 2; done
   return 1
 }
-bkclean() {   # Pod, then PVC, then PV; only objects whose creation this run recorded (UID must still match); absence verified before returning
-  local kd tag cu bad=0
+bkpath() {
+  case $1 in
+    PersistentVolume) echo /api/v1/persistentvolumes/hjb-home-$U;;
+    PersistentVolumeClaim) echo /api/v1/namespaces/$NSB/persistentvolumeclaims/hjb-home-$U;;
+    Pod) echo /api/v1/namespaces/$NSB/pods/$BKPOD;;
+  esac
+}
+bkclean() {   # Pod, then PVC, then PV. Deletes ONLY an object whose live UID equals the UID receipt from this run's own create response, and the
+              # DELETE itself carries preconditions.uid (server-enforced: a replacement answers 409 and nothing is removed). No receipt + object present
+              # = unproven ownership: never deleted, gate stays closed. Absence is verified before returning.
+  local kd tag cu ru bad=0
   BKLEFT=
   [ -n "$BKX" ] || return 0
   for kd in Pod PersistentVolumeClaim PersistentVolume; do
     case $kd in Pod) tag=BK-CLEAN-POD;; PersistentVolumeClaim) tag=BK-CLEAN-PVC;; *) tag=BK-CLEAN-PV;; esac
+    ru=
+    if [ -e $D/bk.uid.$kd ]; then
+      ru=$(cat $D/bk.uid.$kd) && [[ $ru =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { fail $tag; bad=1; break; }
+    fi
     cu=$(bkget $kd 'jsonpath={.metadata.uid}') || { fail $tag; bad=1; break; }
     if [ -n "$cu" ]; then
-      if [ -s $D/bk.uid.$kd ] && [ "$cu" = "$(cat $D/bk.uid.$kd)" ]; then
-        k delete $(bkkind $kd) --ignore-not-found --wait=true --timeout=45s >/dev/null || { fail $tag; bad=1; break; }
-      else fail $tag; bad=1; break; fi
+      [ -n "$ru" ] && [ "$cu" = "$ru" ] || { fail $tag; bad=1; break; }
+      printf '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"%s"}}\n' "$ru" > $D/bk.del || { fail $tag; bad=1; break; }
+      k delete --raw "$(bkpath $kd)" -f $D/bk.del >/dev/null || { fail $tag; bad=1; break; }
     fi
     bkgone $kd || { fail $tag; bad=1; break; }
   done
-  rm -f $D/bk.PersistentVolume $D/bk.PersistentVolumeClaim $D/bk.Pod $D/bk.uid.*
+  rm -f $D/bk.PersistentVolume $D/bk.PersistentVolumeClaim $D/bk.Pod $D/bk.uid.* $D/bk.del
   if [ $bad = 0 ]; then echo SC-BK-CLEANED; else BKLEFT=1; return 1; fi
 }
 bkgate() { [ -z "$BKLEFT" ]; }   # the caller MUST NOT revoke / delete the identity while this fails (an owned backend object may still exist)
