@@ -1777,11 +1777,13 @@ SC_ID = f"{SC_NAME}.{SC_UID}"
 SC_RUN = 940                                     # outer bound on the one controller run (the controller's own ceiling is 900 s)
 SC_TOTAL = 1400                                  # one absolute deadline for transport + run + cleanup
 SC_POLLS = 30                                    # bounded fresh reads (2 s apart) of the namespace reading absent
+SC_RPOLLS = 10                                   # bounded fresh reads (1 s apart) while the node-list permission still reads exactly "yes" after the binding is gone
 SC_LINES = ("SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-RAN", "SC-A6-COMMITTED", "SC-SEED-CONSUMED", "SC-SLOT-FRESH",
-            "SC-OBJECT-RECEIPTS", "SC-NO-PUBLICATION", "SC-EXISTING-UNCHANGED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE")
+            "SC-OBJECT-RECEIPTS", "SC-AUTHZ", "SC-NO-PUBLICATION", "SC-EXISTING-UNCHANGED", "SC-REVOKED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE")
 SC_FAIL_TAGS = ("PRE-SEED", "PRE-SLOTS", "PRE-MNT", "PRE-FRESH", "PRE-A2", "PRE-SHIPPED", "PRE-API", "PRE-API-PRESENT", "FRESH-DIR", "PREREQ-NS",
                 "PREREQ-ROLE", "STAGE", "RUN-TIMEOUT", "RUN-REFUSED", "POST-LEDGER", "POST-A6", "POST-IDENT", "POST-SEED", "POST-SLOT", "POST-SA",
-                "POST-CRB", "POST-SECRET", "POST-PUBLISHED", "POST-DEFAULT", "POST-A2", "CLEAN-API", "CLEAN-LOCAL")
+                "POST-CRB", "POST-SECRET", "AUTHZ-SA", "AUTHZ-CM", "AUTHZ-NODES", "AUTHZ-SECRETS", "AUTHZ-CMCREATE", "AUTHZ-FORBIDDEN",
+                "POST-PUBLISHED", "POST-DEFAULT", "POST-A2", "CLEAN-REVOKE", "CLEAN-API", "CLEAN-LOCAL")
 SC_TOPOLOGY_YAML = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(R.__file__))), "jumpbox", "host", "topology.yaml")
 SC_GUEST_TOPOLOGY_YAML = "/etc/hoss/jumpbox/topology.yaml"
 SC_WANT_BYTES = A2_BYTES
@@ -1821,6 +1823,36 @@ a2fp() { o=$( { stat -c '%i:%s:%Y:%u:%a' $B/slots/$A2.img $B/slots/$A2.size $B/m
   awk -v mp=$B/mnt/$A2 '$5 == mp' /proc/self/mountinfo; } ) || return 1; printf '%s\n' "$o" | sha256sum | cut -c1-64; }
 docdig() { awk -v k="kind: $1" -v n="  name: $2" 'function f() { if (index("\n" d, "\n" k "\n") && index("\n" d, "\n" n "\n")) printf "%s", d; d = "" }
   /^---$/ { f(); next } /^#/ { next } { d = d $0 "\n" } END { f() }' $TY | sha256sum | cut -c1-64; }
+kx() { XOUT=$(timeout -k 5 60 $K3S kubectl --as=$SAU $GR "$@" 2>&1 </dev/null); XRC=$?; }
+want() { [ "$XRC" = "$1" ] && [ "$XOUT" = "$2" ]; }
+sauid() { o=$(k get serviceaccount $SA -n $NSB -o 'jsonpath={.metadata.uid}') && [ -n "$o" ] && [ "$o" = "$1" ]; }
+cmabsent() { o=$(k get configmap $CM -n $NSB --ignore-not-found -o name) && [ -z "$o" ]; }
+nodesok() { [ "$XRC" = 0 ] && [ -n "$XOUT" ] && [ -z "$(printf '%s\n' "$XOUT" | grep -Ev '^node/[a-z0-9][a-z0-9.-]*$')" ]; }
+authz() {
+  sauid "$sau" || { fail AUTHZ-SA; return 1; }
+  cmabsent || { fail AUTHZ-CM; return 1; }
+  kx auth can-i list nodes; want 0 yes || { fail AUTHZ-NODES; return 1; }
+  kx get nodes -o name; nodesok || { fail AUTHZ-NODES; return 1; }
+  REV=1
+  kx auth can-i get secrets -n $NSB; want 1 no || { fail AUTHZ-SECRETS; return 1; }
+  kx auth can-i create configmaps -n $NSB; want 1 no || { fail AUTHZ-CMCREATE; return 1; }
+  kx create configmap $CM -n $NSB --dry-run=server; want 1 "$FORB" || { fail AUTHZ-FORBIDDEN; return 1; }
+  cmabsent || { fail AUTHZ-CM; return 1; }
+  sauid "$sau" || { fail AUTHZ-SA; return 1; }
+}
+revoke() {
+  sauid "$sau" || return 1
+  n=0
+  while [ $n -lt @RPOLLS@ ]; do
+    kx auth can-i list nodes
+    if want 1 no; then break; fi
+    want 0 yes || return 1
+    n=$((n + 1)); sleep 1
+  done
+  [ $n -lt @RPOLLS@ ] || return 1
+  kx get nodes -o name; want 1 "$FORBN" || return 1
+  sauid "$sau"
+}
 pre() {
   seedok || { fail PRE-SEED; return 1; }
   [ "$(LC_ALL=C ls -A $B/slots | sort)" = "$(printf '%s\n%s' $A2.img $A2.size)" ] || { fail PRE-SLOTS; return 1; }
@@ -1886,6 +1918,8 @@ post() {
     o=$(k get secret $SEC -n $NSB -o "$GTK") && [ "$o" = "authorized_keys ca.crt hostkey relay.pub token " ] &&
     o=$(k get secret -n $NSB -o name) && [ "$o" = "secret/$SEC" ] || { fail POST-SECRET; return 1; }
   echo SC-OBJECT-RECEIPTS
+  authz || return 1
+  echo SC-AUTHZ
   for q in "pods" "deployment,daemonset,statefulset,job,cronjob,service"; do
     o=$(k get $q -n $NSB -o name) || { fail POST-PUBLISHED; return 1; }
     [ -z "$o" ] || { fail POST-PUBLISHED; return 1; }
@@ -1899,16 +1933,22 @@ post() {
 }
 clean() {
   [ -n "$DMADE" ] || return 0
-  ca=0; l=
+  ca=0; rv=0; bg=0; l=
   if [ -f $S/ledger.id ] && [ ! -L $S/ledger.id ]; then l=$(cat $S/ledger.id) && [[ $l =~ ^[0-9a-f]{32}$ ]] || { ca=1; l=; }; fi
   if [ -n "$l" ]; then
-    for v in "secret -n $NSB" "serviceaccount -n $NSB" "clusterrolebinding"; do
+    k delete clusterrolebinding -l hoss.dev/ledger=$l --ignore-not-found --wait=true --timeout=60s >/dev/null || ca=1
+    o=$(k get clusterrolebinding -l hoss.dev/ledger=$l -o name) && [ -z "$o" ] && bg=1 || ca=1
+    if [ -n "$REV" ]; then
+      if [ $bg = 1 ] && revoke; then echo SC-REVOKED; else fail CLEAN-REVOKE; rv=1; fi
+    fi
+    for v in "secret -n $NSB" "serviceaccount -n $NSB"; do
       k delete $v -l hoss.dev/ledger=$l --ignore-not-found --wait=true --timeout=60s >/dev/null || ca=1
     done
     for v in "secret,serviceaccount -n $NSB" "clusterrolebinding"; do
       o=$(k get $v -l hoss.dev/ledger=$l -o name) && [ -z "$o" ] || ca=1
     done
   fi
+  if [ -n "$REV" ] && [ -z "$l" ]; then fail CLEAN-REVOKE; rv=1; fi
   o=$(k get clusterrole -l hossjb-seedcommit=@HEX@ -o name) || ca=1
   if [ -n "$o" ]; then
     if [ "$o" = clusterrole.rbac.authorization.k8s.io/hoss-operator ]; then
@@ -1929,7 +1969,7 @@ clean() {
   cl=0
   if [ -n "$DMADE" ]; then rm -rf $D; absent $D || cl=1; fi
   if [ $cl = 0 ]; then echo SC-CLEANED-LOCAL; else fail CLEAN-LOCAL; fi
-  [ $ca = 0 ] && [ $cl = 0 ]
+  [ $ca = 0 ] && [ $cl = 0 ] && [ $rv = 0 ]
 }
 '''
 _SC_HEAD = r'''(set +e; export LC_ALL=C KUBECONFIG=@KUBECONFIG@
@@ -1940,6 +1980,10 @@ JPS='jsonpath={.metadata.uid}/{.metadata.labels.hoss\.dev/ledger}/{.metadata.lab
 JPB="${JPS}/{.roleRef.name}/{.roleRef.kind}/{.subjects[*].name}/{.subjects[*].namespace}"
 JPK="jsonpath={.metadata.uid}/${LB}/{.type}"
 GTK='go-template={{range $k, $v := .data}}{{$k}} {{end}}'
+SAU=system:serviceaccount:$NSB:$SA; CM=hossjb-seedcommit-absent; GR="--as-group=system:serviceaccounts --as-group=system:serviceaccounts:$NSB --as-group=system:authenticated"
+FORB="Error from server (Forbidden): configmaps is forbidden: User \"$SAU\" cannot create resource \"configmaps\" in API group \"\" in the namespace \"$NSB\""
+FORBN="Error from server (Forbidden): nodes is forbidden: User \"$SAU\" cannot list resource \"nodes\" in API group \"\" at the cluster scope"
+REV=
 DMADE=
 '''
 _SC_TAIL = r'''
@@ -1962,7 +2006,7 @@ _SC_TEMPLATE = _SC_HEAD + _SC_FUNCS + _SC_TAIL
 
 
 def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var/lib/hoss/topology", base=HOME_BASE, stateroot="/var/lib/hoss",
-                    runlim=SC_RUN, polls=SC_POLLS, owner="0", topology_yaml=None, minfo="/proc/self/mountinfo", sysroot="/sys",
+                    runlim=SC_RUN, polls=SC_POLLS, rpolls=SC_RPOLLS, owner="0", topology_yaml=None, minfo="/proc/self/mountinfo", sysroot="/sys",
                     kubeconfig="/etc/rancher/k3s/k3s.yaml", tyaml=SC_GUEST_TOPOLOGY_YAML, want=SC_WANT_BYTES):
     if not MP_HEX_RX.fullmatch(hexid):
         raise ValueError("id must be 12 lowercase hex characters")
@@ -1971,7 +2015,7 @@ def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var
             raise ValueError("unsafe path")
     if not isinstance(owner, str) or not re.fullmatch(r"[0-9]+", owner):
         raise ValueError("owner must be a numeric uid")
-    for v in (runlim, polls, want):
+    for v in (runlim, polls, rpolls, want):
         if type(v) is not int or v < 1:
             raise ValueError("bounds must be positive integers")
     if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]{20,100} [A-Za-z0-9@._-]{1,64}", AD_SEED_KEY):
@@ -1981,7 +2025,7 @@ def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var
     c = _SC_TEMPLATE
     for key, v in (("@RUN@", run), ("@HEX@", hexid), ("@TOPO@", topo), ("@K3S@", k3s), ("@DEFSTATE@", defstate), ("@BASE@", base), ("@STATEROOT@", stateroot),
                    ("@ID@", SC_ID), ("@OLDUID@", str(A2_UID)), ("@A2ID@", A2_ID), ("@NAME@", SC_NAME), ("@UID@", str(SC_UID)), ("@OWNER@", "0 0"), ("@OWN@", owner),
-                   ("@RUNLIM@", str(runlim)), ("@POLLS@", str(polls)), ("@MINFO@", minfo), ("@SYS@", sysroot), ("@WANT@", str(want)),
+                   ("@RUNLIM@", str(runlim)), ("@POLLS@", str(polls)), ("@RPOLLS@", str(rpolls)), ("@MINFO@", minfo), ("@SYS@", sysroot), ("@WANT@", str(want)),
                    ("@KUBECONFIG@", kubeconfig), ("@TYAML@", tyaml), ("@KEY@", AD_SEED_KEY), ("@SEEDDIGEST@", AD_SEED_DIGEST),
                    ("@NSDIG@", nsdig), ("@ROLEDIG@", roledig), ("@MARK@", P_MARK)):
         c = c.replace(key, v)
@@ -2026,7 +2070,10 @@ def check_seed_commit_stage(lab, vm, tag):
              "from the existing A2 slot, ServiceAccount, binding and credential Secret with owner-label and server-UID receipts, seed "
              "consumption marker, seed entry retired); only the absent namespace and node-read-only role were created (create-only, labelled); "
              "no pod, frontend, deployment, publication, reconcile or SSH; the persistent seed-only tree and the existing A2 home were "
-             "unchanged; every created API object and the private scratch were removed by ownership and verified absent (the new slot stays "
+             "unchanged; before cleanup, control-side kubectl --as this exact ServiceAccount (with its SA groups) was allowed to list nodes and was "
+             "denied get Secrets and create ConfigMaps, with the exact Forbidden outcome on one fixed absent ConfigMap create --dry-run=server "
+             "(absent before and after, SA UID unchanged); during cleanup, after only the owned binding was removed and with the same SA UID "
+             "still live, node list was denied (authorization only: no token read, no public access, login or revocation claim); every created API object and the private scratch were removed by ownership and verified absent (the new slot stays "
              "on the disposable disk, no purge)", True)
 
 

@@ -5968,9 +5968,9 @@ class InstalledSeedCommitStage(unittest.TestCase):
         post = c[c.index("\npost() {"):c.index("\nclean() {")]
         emitted = [m for m in re.findall(r"echo (SC-[A-Z0-9-]+)", body)]
         self.assertEqual(emitted, ["SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-DONE"])
-        self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", post), list(RUN.SC_LINES[3:10]))
+        self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", post), list(RUN.SC_LINES[3:10]) + ["SC-EXISTING-UNCHANGED"])
         self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", c[c.index("\nclean() {"):c.index("\nbody() {")]),
-                         ["SC-CLEANED-API", "SC-CLEANED-LOCAL"])
+                         ["SC-REVOKED", "SC-CLEANED-API", "SC-CLEANED-LOCAL"])
 
     # --- command contract ---
     def test_command_is_valid_bash_and_template_fully_substituted(self):
@@ -6084,8 +6084,8 @@ class InstalledSeedCommitStage(unittest.TestCase):
             self.assertRegex(v, r"-l (hoss\.dev/ledger=\$l|hossjb-seedcommit=" + self.HEX + r")", v)
             self.assertNotRegex(v, r"\b--all\b|-A\b|--all-namespaces", v)
         self.assertNotIn("delete -f", cl)
-        self.assertLess(cl.index("clusterrolebinding"), cl.index("delete clusterrole"))
-        self.assertLess(cl.index("delete clusterrole"), cl.index("delete namespace"))
+        self.assertLess(cl.index("delete clusterrolebinding"), cl.index("delete clusterrole -l"))
+        self.assertLess(cl.index("delete clusterrole -l"), cl.index("delete namespace"))
         # the namespace is deleted only after its contents are verified to be exactly the two kube defaults
         self.assertLess(cl.index("configmap/kube-root-ca.crt"), cl.index("delete namespace"))
         self.assertIn("rm -rf $D", cl)
@@ -6207,6 +6207,154 @@ class InstalledSeedCommitStage(unittest.TestCase):
             r = subprocess.run(["bash", "-c", script, "probe", d], capture_output=True, timeout=5)
             self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
             self.assertTrue(os.path.isfile(ledger))
+
+    # --- authorization (control-side kubectl --as) and revocation-loss proof ---
+    FAKE_K3S = r"""#!/bin/bash
+# deterministic fake `k3s kubectl`: state dir in $FK; admin calls (no --as) and impersonated calls are told apart
+shift   # 'kubectl'
+as=; args=()
+for a in "$@"; do case "$a" in --as=*) as=${a#--as=};; --as-group=*) echo "${a#--as-group=}" >> $FK/groups;; *) args+=("$a");; esac; done
+set -- "${args[@]}"
+echo "${as:+AS }$*" >> $FK/log
+j=$*
+if [ -z "$as" ]; then
+  case "$j" in
+    "get serviceaccount "*"-o jsonpath={.metadata.uid}") cat $FK/sauid; exit 0;;
+    "get configmap "*) [ -f $FK/cm ] && echo configmap/hossjb-seedcommit-absent; exit 0;;
+    "delete clusterrolebinding"*) rm -f $FK/binding; exit 0;;
+    "get clusterrolebinding"*) [ -f $FK/binding ] && [ -z "$(cat $FK/crbstuck 2>/dev/null)" ] && echo clusterrolebinding/x; [ -f $FK/binding ] && [ -f $FK/crbstuck ] && echo clusterrolebinding/x; exit 0;;
+  esac
+  exit 0
+fi
+[ -f $FK/mode_generic ] && { echo "Error: something odd"; exit 1; }
+[ -f $FK/mode_timeout ] && exit 124
+case "$j" in
+  "auth can-i list nodes") if [ -f $FK/binding ]; then echo yes; exit 0; else echo no; exit 1; fi;;
+  "get nodes -o name") if [ -f $FK/binding ]; then echo node/n1; exit 0; else echo "Error from server (Forbidden): nodes is forbidden: User \"$as\" cannot list resource \"nodes\" in API group \"\" at the cluster scope"; exit 1; fi;;
+  "auth can-i get secrets -n hoss-backend") if [ -f $FK/secrets_ok ]; then echo yes; exit 0; else echo no; exit 1; fi;;
+  "auth can-i create configmaps -n hoss-backend") echo no; exit 1;;
+  "create configmap hossjb-seedcommit-absent -n hoss-backend --dry-run=server") if [ -f $FK/cm_bad ]; then echo "Error from server (Forbidden): something else"; else echo "Error from server (Forbidden): configmaps is forbidden: User \"$as\" cannot create resource \"configmaps\" in API group \"\" in the namespace \"hoss-backend\""; fi; exit 1;;
+esac
+exit 3
+"""
+
+    def authz_env(self, **flags):
+        """Temp dir with the fake kubectl; returns (dir, bash prelude running the REAL guest functions against it)."""
+        d = tempfile.mkdtemp(prefix="hossjb-sc-authz-")
+        self.addCleanup(shutil.rmtree, d, True)
+        fake = Path(d) / "k3s"
+        fake.write_text(self.FAKE_K3S)
+        fake.chmod(0o755)
+        Path(d, "sauid").write_text("uid-1\n")
+        Path(d, "binding").write_text("")
+        for f in flags:
+            if flags[f]:
+                Path(d, f).write_text("1")
+        c = self.cmd(k3s=str(fake))
+        head = c[c.index("NSB=hoss-backend"):c.index("DMADE=\n")]
+        funcs = c[c.index("\nabsent() {"):c.index("\npre() {")]
+        pre = "set +e; FK=%s; export FK; K3S=%s; %s\n%s\nsau=uid-1\nfail() { echo \"SC-FAIL $1\"; return 1; }\n" % (d, fake, "ID=x; U=20002; N=x; SA=op-20002-e1; " + head.replace("NSB=hoss-backend; SA=op-20002-e1;", "NSB=hoss-backend;"), funcs)
+        return d, pre
+
+    def run_bash(self, pre, body):
+        return subprocess.run(["bash", "-c", pre + body], capture_output=True, text=True, timeout=30)
+
+    def test_authz_passes_with_exact_groups_and_fixed_order(self):
+        d, pre = self.authz_env()
+        r = self.run_bash(pre, "authz; echo rc=$? REV=$REV")
+        self.assertEqual((r.stdout.strip(), r.stderr), ("rc=0 REV=1", ""), r.stdout)
+        log = Path(d, "log").read_text().splitlines()
+        self.assertEqual([l for l in log if l.startswith("AS ")], [
+            "AS auth can-i list nodes", "AS get nodes -o name", "AS auth can-i get secrets -n hoss-backend",
+            "AS auth can-i create configmaps -n hoss-backend", "AS create configmap hossjb-seedcommit-absent -n hoss-backend --dry-run=server"])
+        self.assertEqual(set(Path(d, "groups").read_text().split()), {"system:serviceaccounts", "system:serviceaccounts:hoss-backend", "system:authenticated"})
+        # absence and SA UID are read before and after the impersonated calls (admin, un-impersonated)
+        self.assertEqual(log[0].startswith("get serviceaccount"), True)
+        self.assertTrue(log[1].startswith("get configmap"))
+        self.assertTrue(log[-2].startswith("get configmap") and log[-1].startswith("get serviceaccount"))
+
+    def test_authz_refuses_wrong_missing_and_generic_outcomes_with_fixed_tags(self):
+        cases = (("missing binding", dict(), "rm -f $FK/binding", "AUTHZ-NODES"),
+                 ("secrets allowed", dict(secrets_ok=1), "", "AUTHZ-SECRETS"),
+                 ("generic failure", dict(mode_generic=1), "", "AUTHZ-NODES"),
+                 ("timeout", dict(mode_timeout=1), "", "AUTHZ-NODES"),
+                 ("non-specific forbidden", dict(cm_bad=1), "", "AUTHZ-FORBIDDEN"),
+                 ("configmap already present", dict(cm=1), "", "AUTHZ-CM"),
+                 ("different SA uid", dict(), "echo other > $FK/sauid", "AUTHZ-SA"))
+        for label, flags, pre_cmd, tag in cases:
+            with self.subTest(label):
+                d, pre = self.authz_env(**flags)
+                r = self.run_bash(pre, pre_cmd + "\nauthz; echo rc=$? REV=$REV")
+                self.assertIn("SC-FAIL " + tag, r.stdout)
+                self.assertIn("rc=1", r.stdout)
+                self.assertEqual(r.stderr, "")
+        # no permission claim is recorded before node-list was positively observed
+        d, pre = self.authz_env(mode_generic=1)
+        self.assertIn("REV=\n", self.run_bash(pre, "authz; echo REV=$REV").stdout + "\n")
+        d, pre = self.authz_env(secrets_ok=1)
+        self.assertIn("REV=1", self.run_bash(pre, "authz; echo REV=$REV").stdout)
+
+    def test_revoke_proof_requires_loss_same_uid_and_exact_forbidden(self):
+        d, pre = self.authz_env()
+        Path(d, "binding").unlink()
+        r = self.run_bash(pre, "revoke; echo rc=$?")
+        self.assertEqual(r.stdout.strip(), "rc=0")
+        # binding still effective: polls a bounded number of times on exactly "yes", then fails
+        d, pre = self.authz_env()
+        r = self.run_bash(pre.replace("sleep", "true"), "n=0; revoke; echo rc=$?")
+        self.assertEqual(r.stdout.strip(), "rc=1")
+        self.assertEqual(Path(d, "log").read_text().count("AS auth can-i list nodes"), RUN.SC_RPOLLS)
+        # generic failure or timeout never counts as loss, and is not polled
+        for flag in ("mode_generic", "mode_timeout"):
+            d, pre = self.authz_env(**{flag: 1})
+            Path(d, "binding").unlink()
+            self.assertEqual(self.run_bash(pre, "revoke; echo rc=$?").stdout.strip(), "rc=1", flag)
+            self.assertEqual(Path(d, "log").read_text().count("AS auth can-i list nodes"), 1)
+        # the SA must still be live with the same UID
+        d, pre = self.authz_env()
+        Path(d, "binding").unlink()
+        self.assertEqual(self.run_bash(pre, "echo gone > $FK/sauid; revoke; echo rc=$?").stdout.strip(), "rc=1")
+
+    def test_authz_and_revoke_ordering_in_the_guest_script(self):
+        c = self.cmd()
+        post = c[c.index("\npost() {"):c.index("\nclean() {")]
+        self.assertLess(post.index("echo SC-OBJECT-RECEIPTS"), post.index("authz || return 1"))
+        self.assertLess(post.index("echo SC-AUTHZ"), post.index("echo SC-NO-PUBLICATION"))
+        cl = c[c.index("\nclean() {"):c.index("\nbody() {")]
+        self.assertLess(cl.index("delete clusterrolebinding"), cl.index("revoke;"))
+        self.assertLess(cl.index("revoke;"), cl.index('"secret -n $NSB" "serviceaccount -n $NSB"'))
+        self.assertLess(cl.index("bg=1"), cl.index("revoke;"))
+        self.assertLess(cl.index("echo SC-REVOKED"), cl.index("echo SC-CLEANED-API"))
+        self.assertIn("fail CLEAN-REVOKE", cl)
+        self.assertIn("[ $rv = 0 ]", cl)
+        # the only impersonated writes are the one server-side dry-run; no token/secret read, no kubectl exec/login
+        self.assertEqual(c.count("kx create "), 1)
+        self.assertEqual(c.count("--dry-run=server"), 1)
+        self.assertNotIn("create token", c)
+        for w in ("kx get secret", "kx exec", "--as-uid", "kx delete", "kx apply"):
+            self.assertNotIn(w, c)
+
+    def test_clean_skips_revoke_proof_when_authorization_was_never_observed(self):
+        cmd = self.cmd()
+        clean = cmd[cmd.index("clean() {"):cmd.index("body() {")]
+        funcs = cmd[cmd.index("\nabsent() {"):cmd.index("\npre() {")]
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "ledger.id").write_text("a" * 32)
+            script = (funcs + "\n" + clean + 'k() { echo "$*" >> %s/log; return 0; }; revoke() { echo REVOKE >> %s/log; return 0; }\n' % (d, d)
+                      + 'NSB=hoss-backend; DMADE=1; S=%s; D=%s/x; REV=; clean >/dev/null; echo rc=$?' % (d, d))
+            r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.stdout.strip(), "rc=0", r.stderr)
+            log = Path(d, "log").read_text()
+            self.assertNotIn("REVOKE", log)
+            self.assertIn("delete clusterrolebinding", log)
+            # same cleanup with an observed authorization: the proof runs exactly once, after the binding delete, before the SA delete
+            Path(d, "log").unlink()
+            r = subprocess.run(["bash", "-c", script.replace("REV=;", "REV=1;")], capture_output=True, text=True, timeout=10)
+            lines = Path(d, "log").read_text().splitlines()
+            self.assertEqual(lines.count("REVOKE"), 1, r.stderr)
+            i = lines.index("REVOKE")
+            self.assertTrue(any(l.startswith("delete clusterrolebinding") for l in lines[:i]))
+            self.assertTrue(any(l.startswith("delete serviceaccount") for l in lines[i:]))
 
 
 if __name__ == "__main__":
