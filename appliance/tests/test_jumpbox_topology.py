@@ -1396,6 +1396,57 @@ class StateLock(unittest.TestCase):
         for e in ("topo_locked topo_add", "topo_locked topo_remove", "topo_locked topo_rotate", "topo_locked topo_reconcile"):
             self.assertIn(e, s)
 
+@unittest.skipUnless(shutil.which("bash"), "bash required")
+class DeliveredTokenPredicate(unittest.TestCase):
+    """topo_token_wellformed: linear whole-stream 20..8192 byte alphabet check (the old counted-repetition grep needed >60s / >1GiB)."""
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-tok-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+
+    def check(self, data, tool_dir=None):
+        f, r = os.path.join(self.t, "token"), os.path.join(self.t, "token.chk")
+        open(f, "wb").write(data)
+        if os.path.exists(r):
+            os.unlink(r)
+        env = dict(os.environ, HOSS_TOPO_SOURCE_ONLY="1", HOSS_TOPO_STATE=os.path.join(self.t, "st"), HOSS_JUMPBOX_ASSETS=HOST)
+        if tool_dir:
+            env["PATH"] = tool_dir + os.pathsep + env["PATH"]
+        script = f'source "{TOPO}"\ntopo_token_wellformed "{f}" "{r}"\n'
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, timeout=60).returncode == 0
+
+    def test_boundaries(self):
+        for n, ok in ((19, False), (20, True), (900, True), (8192, True), (8193, False), (0, False)):
+            with self.subTest(n=n):
+                self.assertEqual(self.check(b"a" * n), ok)
+
+    def test_full_alphabet_and_synthetic_credential(self):
+        self.assertTrue(self.check(b"eyJhbGciOi.synthetic_payload-~+/=" + b"A" * 40))
+        self.assertTrue(self.check(b"ABCxyz0189._~+/=-" + b"b" * 10))
+
+    def test_malformed_bytes_refused(self):
+        good = b"a" * 30
+        for label, d in (("newline_tail", good + b"\n"), ("newline_mid", good + b"\n" + good), ("extra_valid_line", good + b"\n" + good + b"\n"),
+                         ("nul", good + b"\0" + good), ("nul_only_bad", b"\0" * 30), ("nonascii", good + "é".encode()), ("high_byte", good + b"\xff"),
+                         ("space", good + b" a"), ("bang", good + b"!"), ("cr", good + b"\r"), ("colon", good + b":"), ("tail_bad_at_max", b"a" * 8191 + b"!")):
+            with self.subTest(label=label):
+                self.assertFalse(self.check(d))
+
+    def test_command_errors_fail_closed(self):
+        b = os.path.join(self.t, "bin")
+        os.makedirs(b)
+        for tool, body in (("tr", "exit 2"), ("wc", "exit 2"), ("wc", "echo garbage")):
+            open(os.path.join(b, tool), "w").write("#!/bin/sh\n" + body + "\n")
+            os.chmod(os.path.join(b, tool), 0o755)
+            with self.subTest(tool=tool, body=body):
+                self.assertFalse(self.check(b"a" * 30, b))
+            os.unlink(os.path.join(b, tool))
+
+    def test_gate_uses_predicate_not_counted_grep(self):
+        src = open(TOPO).read()
+        body = src[src.index("topo_deliver_check() {"):src.index("topo_deliver_gate() {")]
+        self.assertNotIn("{20,8192}", body)    # only the delivered check is corrected; the mint/seam validators are out of scope here
+        self.assertEqual(src.count('topo_token_wellformed "$s/token" "$s/token.chk"'), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

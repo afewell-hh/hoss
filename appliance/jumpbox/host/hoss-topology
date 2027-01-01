@@ -440,6 +440,15 @@ topo_ident_mode() {   # identdir
 # (hjb-cred-<uid>), not the mint scratch: exact ownership labels, token/CA readable and well-formed, delivered CA == trusted cluster CA,
 # then through a private tokenFile kubeconfig (never argv): the expected epoch-qualified ServiceAccount username and an own Ready node read.
 # Missing, inconsistent, unreadable or inconclusive evidence refuses. $1 = root-private scratch dir (caller removes it); $2 = identity name.
+# Strict delivered-token predicate: whole stream is 20..8192 bytes of [A-Za-z0-9._~+/=-] only (no newline, NUL or non-ASCII, no extra lines).
+# Linear: the former counted-repetition grep (20 to 8192) expands into a huge automaton (measured: over 60s in the C locale,
+# over 1GiB). $1 = token file, $2 = scratch file for the residue (root-private scratch, caller removes it). Any command error refuses.
+topo_token_wellformed() {
+  local f=$1 r=$2 n
+  n=$(wc -c < "$f") && [[ $n =~ ^[0-9]+$ ]] && [ "$n" -ge 20 ] && [ "$n" -le 8192 ] || return 1
+  LC_ALL=C tr -d 'A-Za-z0-9._~+/=-' < "$f" > "$r" 2>/dev/null || return 1
+  [ -f "$r" ] && [ ! -s "$r" ]
+}
 topo_deliver_check() {   # scratch name
   local s=$1 n=$2 d=$TOPO_STATE/ident/$2 uid led op ep want lab b64 who ok=0 ph=state
   uid=$(cat "$d/uid" 2>/dev/null) && led=$(cat "$d/ledger" 2>/dev/null) && op=$(cat "$d/op" 2>/dev/null) && ep=$(topo_rot_cur_epoch "$d") \
@@ -452,7 +461,7 @@ topo_deliver_check() {   # scratch name
     || { tlog "delivered credential of $n: phase=$ph Secret absent, unreadable or not owned by this identity; nothing published"; return 1; }
   ph=token
   jq -j '.data.token // empty' <<<"$b64" 2>/dev/null | base64 -d > "$s/token" 2>/dev/null \
-    && chmod 0600 "$s/token" && [ -s "$s/token" ] && [ "$(wc -c < "$s/token")" -le 8192 ] && grep -Eq '^[A-Za-z0-9._~+/=-]{20,8192}$' "$s/token" \
+    && chmod 0600 "$s/token" && [ -s "$s/token" ] && topo_token_wellformed "$s/token" "$s/token.chk" \
     || { b64=; tlog "delivered credential of $n: phase=$ph token missing or malformed; nothing published"; return 1; }
   ph=ca
   jq -j '.data["ca.crt"] // empty' <<<"$b64" 2>/dev/null | base64 -d > "$s/dca.crt" 2>/dev/null && [ -s "$s/dca.crt" ] && cmp -s "$s/dca.crt" "$s/ca.crt" \
