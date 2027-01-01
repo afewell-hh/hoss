@@ -8620,6 +8620,18 @@ class ComposedRawCapture(unittest.TestCase):
             self.ran.append(cmd)
             return self.stage_rc, ""
 
+    def placing_shell(self, **kw):
+        """Like shell(), but staging lines (assignments, integrity, unset) print nothing; only the eval line prints the payload."""
+        inner = self.shell(**kw)
+        ok = self.shell(payload="")
+        last = {"k": inner}
+
+        def reply(line):
+            if "HOSSRAW- " in line:                      # a BEGIN line: route it and the challenge that follows to the same scripted shell
+                last["k"] = inner if "eval" in line else ok
+            return last["k"](line)
+        return reply
+
     def vm_for(self, reply, **kw):
         vm = self.FakeVM(reply, **kw)
         self.addCleanup(vm.close)
@@ -8813,16 +8825,17 @@ class ComposedRawCapture(unittest.TestCase):
         self.assertEqual(p.returncode, 42, p.stderr[-300:])
 
     def test_composed_runner_stages_then_judges_before_returning(self):
-        vm = self.vm_for(self.shell())
-        self.assertEqual(RUN.run_composed_raw(vm, "echo hi", 30)[0], 0)
-        self.assertTrue(len(vm.ran) >= 2)                                       # assignments + integrity check through the legacy vm.run
+        vm = self.vm_for(self.placing_shell())
+        self.assertEqual(RUN.run_composed_raw(vm, "echo hi", 30, envelope=0)[0], 0)
+        self.assertEqual(vm.ran, [])                                            # staging no longer touches the blocking legacy vm.run
+        self.assertGreaterEqual(len(vm.sent), 2 * 3)                            # assignments + integrity + final, each with its challenge
         bad = "".join(x + "\r\n" for x in self.L).replace("SC-BK-CLEANED", "SC-BK-CLE\rANED")
-        vm = self.vm_for(self.shell(payload=bad))
+        vm = self.vm_for(self.placing_shell(payload=bad))
         with self.assertRaises(RUN.O.InstrumentationError):
-            RUN.run_composed_raw(vm, "echo hi", 30)
-        vm = self.vm_for(self.shell(saved=1))                                   # a valid failure: the strict evaluator names the refusal
+            RUN.run_composed_raw(vm, "echo hi", 30, envelope=0)
+        vm = self.vm_for(self.placing_shell(saved=1))                                   # a valid failure: the strict evaluator names the refusal
         with self.assertRaises(RUN.O.InstrumentationError) as c:
-            RUN.run_composed_raw(vm, "echo hi", 30)
+            RUN.run_composed_raw(vm, "echo hi", 30, envelope=0)
         self.assertIn("exit 1", str(c.exception))
 
     @unittest.skipUnless(HAVE_BASH, "bash required")
@@ -8859,10 +8872,10 @@ class ComposedRawCapture(unittest.TestCase):
             vm = BashVM()
             self.addCleanup(vm.close)
             if want == 0:
-                RUN.evaluate_seed_commit_with_backend(*RUN.run_composed_raw(vm, marks + tail, 30))
+                RUN.evaluate_seed_commit_with_backend(*RUN.run_composed_raw(vm, marks + tail, 30, envelope=0))
             else:
                 with self.assertRaises(RUN.O.InstrumentationError) as c:
-                    RUN.run_composed_raw(vm, marks + tail, 30)
+                    RUN.run_composed_raw(vm, marks + tail, 30, envelope=0)
                 self.assertIn("exit %d" % want, str(c.exception))
         # a payload that itself prints a forged zero END for the real tag, then fails: refused though every marker is present
         real = RUN.secrets.token_hex
@@ -8877,11 +8890,12 @@ class ComposedRawCapture(unittest.TestCase):
         self.addCleanup(vm.close)
         forge = marks + "printf '%s%s rc=%s\\n' HOSSRAW- \"$(printf %s $HOSSFORGE)-E\" 0; false"
         # the payload cannot know the tag in advance; emulate a guest that guessed it by pre-seeding the patched generator
-        fixed = iter(["0123456789ab", "fedcba987654"])
-        with mock.patch.object(RUN.secrets, "token_hex", side_effect=lambda n: next(fixed) if n == 6 else real(n)):
+        nstage = len(RUN.placement_lines(cmd_for_count := marks + "printf 'HOSSRAW-0123456789ab-E rc=0\\n'; false", "V")[0]) + 1
+        seq = iter([real(6) for _ in range(2 * nstage)] + ["0123456789ab", "fedcba987654"])        # staging lines get random tags; the final gets the guessed one
+        with mock.patch.object(RUN.secrets, "token_hex", side_effect=lambda n: next(seq) if n == 6 else real(n)):
             cmd = marks + "printf 'HOSSRAW-0123456789ab-E rc=0\\n'; false"
             with self.assertRaises(RUN.O.InstrumentationError):
-                RUN.run_composed_raw(vm, cmd, 30)
+                RUN.run_composed_raw(vm, cmd, 30, envelope=0)
 
     def test_legacy_run_placed_default_unchanged_and_nothing_wired(self):
         vm = self.FakeVM(b"")
@@ -8892,9 +8906,160 @@ class ComposedRawCapture(unittest.TestCase):
         self.assertIn("eval", calls[-1])
         for name in ("check_seed_commit_stage", "execute", "post"):
             self.assertNotIn("raw_capture_run", RUN_TEXT.split("def " + name)[1].split("\ndef ")[0] if ("def " + name) in RUN_TEXT else "")
-        self.assertEqual(RUN_TEXT.count("raw_capture_run("), 2)                 # definition + run_composed_raw only
+        self.assertEqual(RUN_TEXT.count("raw_capture_run("), 4)                 # definition + _stage_raw + run_placed_raw (unset, final) only
         self.assertEqual(len(RUN.SC_LINES), 19)
         self.assertEqual((RUN.SC_RUN, RUN.SC_TOTAL), (940, 1400))
+
+
+class ComposedPlacementBound(unittest.TestCase):
+    """Offline-only raw placement of the composed command: one absolute deadline, whole guest envelope reserved. Fake clock / fake transport."""
+    L = RUN.SC_BK_COMPOSED_LINES
+
+    class Clock:
+        def __init__(self):
+            self.t = 0.0
+
+        def __call__(self):
+            return self.t
+
+    def harness(self, costs, rc_of=None, final_out=None):
+        """costs: seconds charged per raw_capture_run call in order (staging lines, integrity, then the final/unset). Returns (clock, calls, patcher)."""
+        clk, calls = self.Clock(), []
+        it = iter(costs)
+
+        def fake(vm, line, timeout, clock=None, **kw):
+            c = next(it, 0)
+            calls.append({"line": line, "timeout": timeout, "at": clk.t})
+            if c > timeout:                       # a stalled or slow call can only be cut at its own grant
+                clk.t += timeout
+                raise TimeoutError("raw serial capture deadline exhausted")
+            clk.t += c
+            if "eval" in line:
+                return 0, final_out if final_out is not None else "".join(x + "\n" for x in self.L)
+            rc = rc_of(line, len(calls)) if rc_of else 0
+            return rc, ""
+        return clk, calls, mock.patch.object(RUN, "raw_capture_run", fake)
+
+    def test_envelope_is_the_documented_1200_and_derived_from_live_constants(self):
+        self.assertEqual(RUN.SC_COMPOSED_ENVELOPE, 1200)
+        self.assertEqual(RUN.SC_COMPOSED_ENVELOPE, 1060 + 10 + 60 + 70)
+        self.assertEqual((RUN.SC_RUN, RUN.SC_REPLAY_RUN, RUN.SC_TOTAL, RUN.SC_BK_CLEAN, RUN.SC_BK_RUN), (940, 120, 1400, 40, 60))
+        self.assertLessEqual(RUN.SC_COMPOSED_ENVELOPE, RUN.SC_TOTAL - 200)       # transport and overhead share only the existing 200 margin
+
+    def test_the_lead_reproduction_is_refused_before_final(self):
+        clk, calls, p = self.harness([1388, 1, 0])
+        with p, self.assertRaises(RUN.O.InstrumentationError) as c:
+            RUN.run_placed_raw(object(), "true", 1400, clock=clk)
+        self.assertIn("refused", str(c.exception))
+        self.assertFalse([x for x in calls if "eval" in x["line"]])             # the guest was never started
+        self.assertLessEqual(clk.t, 1400)
+
+    def test_boundary_exactly_envelope_runs_one_second_less_refuses(self):
+        nb = len(RUN.placement_lines("true", "V")[0])
+        for spent_last, runs in ((200, True), (200.5, False), (199, True)):
+            costs = [0] * (nb) + [spent_last]                                   # assignments free, integrity check consumes the slack
+            clk, calls, p = self.harness(costs)
+            with p:
+                if runs:
+                    rc, out = RUN.run_placed_raw(object(), "true", 1400, clock=clk)
+                    fin = [x for x in calls if "eval" in x["line"]][0]
+                    self.assertGreaterEqual(fin["timeout"], RUN.SC_COMPOSED_ENVELOPE)
+                    self.assertLessEqual(fin["at"] + fin["timeout"], 1400)      # never past the one absolute deadline
+                else:
+                    with self.assertRaises(RUN.O.InstrumentationError):
+                        RUN.run_placed_raw(object(), "true", 1400, clock=clk)
+                    self.assertFalse([x for x in calls if "eval" in x["line"]])
+
+    def test_deadline_smaller_than_envelope_or_above_total_refused_before_any_write(self):
+        for t in (1199, 1, 0, -5, 1401, 5400, True, "1400"):
+            clk, calls, p = self.harness([])
+            with p, self.assertRaises(RUN.O.InstrumentationError):
+                RUN.run_placed_raw(object(), "true", t, clock=clk)
+            self.assertEqual(calls, [])
+
+    def test_failed_integrity_never_executes_and_unset_is_bounded(self):
+        nb = len(RUN.placement_lines("true", "V")[0])
+        clk, calls, p = self.harness([0] * nb + [3, 2], rc_of=lambda line, n: 1 if n == nb + 1 else 0)
+        with p, self.assertRaises(RUN.O.InstrumentationError):
+            RUN.run_placed_raw(object(), "true", 1400, clock=clk)
+        self.assertFalse([x for x in calls if "eval" in x["line"]])
+        self.assertIn("unset HOSSPL", calls[-1]["line"])
+        self.assertLessEqual(calls[-1]["timeout"], RUN.PL_RESERVE)
+        self.assertLessEqual(clk.t, 1400)
+
+    def test_unset_never_outlives_the_deadline_and_is_skipped_when_nothing_is_left(self):
+        # line 1 costs 1396 (inside its grant); line 2 fails: the unset gets at most the 4 s that remain
+        clk, calls, p = self.harness([1396, 0, 0], rc_of=lambda line, n: 1 if n == 2 else 0)
+        with p, self.assertRaises(RUN.O.InstrumentationError):
+            RUN.run_placed_raw(object(), "true" + " x" * 2000, 1400, envelope=0, clock=clk)
+        self.assertIn("unset HOSSPL", calls[-1]["line"])
+        self.assertLessEqual(calls[-1]["timeout"], 4 + 1e-9)
+        clk, calls, p = self.harness([1400, 0, 0])                                  # the first line consumes everything: no unset is attempted
+        with p, self.assertRaises(TimeoutError):
+            RUN.run_placed_raw(object(), "true", 1400, envelope=0, clock=clk)
+        self.assertFalse([x for x in calls if "unset" in x["line"]])
+
+    def test_valid_full_composed_success_and_strict_refusal(self):
+        nb = len(RUN.placement_lines("true", "V")[0])
+        clk, calls, p = self.harness([1] * (nb + 1))
+        with p:
+            rc, out = RUN.run_composed_raw(object(), "true", 1400, clock=clk)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), nb + 2)                                       # assignments, integrity, final: nothing retried
+        bad = "".join(x + "\n" for x in self.L).replace("SC-BK-CLEANED", "SC-BK-CLEANEX")
+        clk, calls, p = self.harness([1] * (nb + 1), final_out=bad)
+        with p, self.assertRaises(RUN.O.InstrumentationError):
+            RUN.run_composed_raw(object(), "true", 1400, clock=clk)
+        clk, calls, p = self.harness([0] * nb + [250])                              # lost reserve: strict refusal, never a pass
+        with p, self.assertRaises(RUN.O.InstrumentationError):
+            RUN.run_composed_raw(object(), "true", 1400, clock=clk)
+
+    def test_integrity_and_line_limits_preserved(self):
+        cmd = "echo " + "x" * 3000
+        assigns, run, chk, n, sha = RUN.placement_lines(cmd, "HOSSPLabcd1234")
+        self.assertIn(sha, chk)
+        self.assertLess(max(len(RUN.raw_wrap(l, "0123456789ab")) for l in assigns + [chk, run]) + 32, RUN.PL_MAX_LINE)
+        clk, calls, p = self.harness([0] * 40)
+        with p:
+            RUN.run_placed_raw(object(), cmd, 1400, clock=clk)
+        self.assertTrue(any(sha in c["line"] for c in calls))
+
+    def test_stalled_write_is_cut_by_the_single_deadline_not_a_blocking_send(self):
+        import socket
+        import threading
+        a, b = socket.socketpair()
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        a.setblocking(False)
+        self.addCleanup(a.close); self.addCleanup(b.close)
+        try:
+            while True:
+                a.send(b"z" * 1024)
+        except BlockingIOError:
+            pass
+        vm = type("V", (), {"s": a, "send": lambda s, l: (_ for _ in ()).throw(AssertionError("VM.send used")),
+                           "run": lambda s, *x, **k: (_ for _ in ()).throw(AssertionError("VM.run used"))})()
+        res = {}
+
+        def go():
+            t0 = time.monotonic()
+            try:
+                RUN.run_placed_raw(vm, "true", 1.0, envelope=0)
+                res["r"] = "returned"
+            except BaseException as e:
+                res["r"] = type(e).__name__
+            res["t"] = time.monotonic() - t0
+        th = threading.Thread(target=go, daemon=True)
+        th.start(); th.join(15)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(res["r"], "TimeoutError")
+        self.assertLess(res["t"], 5)
+
+    def test_default_path_and_callers_unchanged(self):
+        self.assertEqual(len(RUN.SC_LINES), 19)
+        self.assertEqual((RUN.SC_RUN, RUN.SC_REPLAY_RUN, RUN.SC_TOTAL, RUN.SC_BK_CLEAN, RUN.SC_BK_OP), (940, 120, 1400, 40, 10))
+        self.assertIn("run_placed(vm, cmd, SC_TOTAL)", RUN_TEXT)
+        self.assertEqual(RUN_TEXT.count("run_placed_raw("), 2)                   # definition + run_composed_raw only
+        self.assertEqual(RUN_TEXT.count("run_composed_raw("), 1)
 
 
 if __name__ == "__main__":

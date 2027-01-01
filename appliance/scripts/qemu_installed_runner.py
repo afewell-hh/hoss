@@ -2770,10 +2770,63 @@ def raw_capture_run(vm, line, timeout, clock=time.monotonic, cap=RAW_CAP, chunk=
     return fr.result()
 
 
-def run_composed_raw(vm, cmd, timeout, clock=time.monotonic):
-    """OFFLINE-ONLY: placed composed command whose final run is captured raw, then judged by the strict composed evaluator before
-    anything else may proceed. Not called by any guest run."""
-    rc, out = run_placed(vm, cmd, timeout, clock=clock, final=lambda line, t: raw_capture_run(vm, line, t, clock=clock))
+# Whole guest envelope of the composed command that must REMAIN when the final run starts: controller run 940 + replay run 120 + the two
+# `timeout -k 5` kill graces (10) + removal proof/finish 2 x (25 + 5 grace) = 60 + bounded polls (SC_POLLS 2 s each + SC_RPOLLS 1 s each) 70.
+# Transport and overhead may only use the remainder of the existing SC_TOTAL (the 200 s margin); neither deadline is ever reset or extended.
+SC_COMPOSED_ENVELOPE = SC_RUN + SC_REPLAY_RUN + 10 + 2 * (SC_RM_PROVE_RUN + SC_BK_GRACE) + 2 * SC_POLLS + SC_RPOLLS
+SC_SEED_TOTAL_HOST = 5400     # the enclosing runner deadline; documented only: placement never gets more than its own `timeout` and never resets it
+
+
+def _stage_raw(vm, line, end, clock):
+    """ONE staging line through the raw transport (every write and read under the single absolute deadline). The line must succeed
+    and print nothing; anything else is a fixed-message refusal."""
+    rem = end - clock()
+    if rem <= 0:
+        raise TimeoutError("placement deadline exhausted")
+    rc, out = raw_capture_run(vm, line, rem, clock=clock)
+    if rc != 0 or out != "":
+        raise O.InstrumentationError("placement staging failed; nothing executed")
+
+
+def run_placed_raw(vm, cmd, timeout, envelope=SC_COMPOSED_ENVELOPE, clock=time.monotonic, final=None):
+    """OFFLINE-ONLY placement for the composed path. Same integrity contract as run_placed (length and sha256 verified in the guest before
+    eval), but assignments, the integrity check and the best-effort unset all use the raw deadline-aware transport under ONE absolute
+    deadline, so a stalled write cannot outlive it. The final run is refused (nothing executed) unless at least `envelope` seconds of the
+    deadline still remain; the deadline is never reset or extended and `timeout` may not exceed SC_TOTAL."""
+    if type(timeout) is not int and type(timeout) is not float or timeout <= 0 or timeout > SC_TOTAL:
+        raise O.InstrumentationError("placement deadline must be positive and within the existing total")
+    if envelope < 0 or timeout < envelope:
+        raise O.InstrumentationError("placement deadline cannot hold the guest envelope; refused before any write")
+    end = clock() + timeout
+    var = "HOSSPL" + secrets.token_hex(4)
+    assigns, run, chk, _n, _sha = placement_lines(cmd, var)
+
+    def reserve():
+        if end - clock() < envelope:
+            raise O.InstrumentationError("placement consumed the guest envelope reserve; refused before execution")
+    try:
+        for l in assigns:
+            reserve()
+            _stage_raw(vm, l, end, clock)
+        reserve()
+        _stage_raw(vm, chk, end, clock)
+        reserve()                                    # the last check before the guest may start: the WHOLE envelope must remain
+    except BaseException:
+        rem = end - clock()
+        if rem > 0:                                  # best-effort unset, strictly inside the same absolute deadline
+            try:
+                raw_capture_run(vm, f"unset {var}", min(PL_RESERVE, rem), clock=clock)
+            except BaseException:
+                pass
+        raise
+    rem = end - clock()
+    return (final or (lambda line, t: raw_capture_run(vm, line, t, clock=clock)))(run, rem)
+
+
+def run_composed_raw(vm, cmd, timeout, clock=time.monotonic, envelope=SC_COMPOSED_ENVELOPE):
+    """OFFLINE-ONLY: placed composed command (raw, deadline- and envelope-bound placement) whose final run is captured raw, then judged by
+    the strict composed evaluator before anything else may proceed. Not called by any guest run."""
+    rc, out = run_placed_raw(vm, cmd, timeout, envelope=envelope, clock=clock)
     evaluate_seed_commit_with_backend(rc, out)
     return rc, out
 
