@@ -2194,8 +2194,12 @@ def sc_backend_prepare_script(entry_bytes):
            'HOSS_SOURCE_ONLY=1; . /usr/local/bin/hoss-backend-entry; unset HOSS_SOURCE_ONLY',
            '[ -z "$P" ] && [ "$CRED" = /run/hoss/cred ] && [ "$ETC" = /run/hoss/etc ] && [ "$HOMED" = /home/op ] && [ "$TMPD" = /tmp ] && [ "$BASE" = /usr/share/hoss ] || exit 72']
     out += seq
-    out += ['(umask 077; printf prepared > %s.new) && chmod 0600 %s.new && mv -f %s.new %s || exit 73' % ((SC_BK_MARKER,) * 4),
-            'sleep %d' % SC_BK_LIFE, 'exit 1']
+    # A foreground sleep defers Bash traps. Make PID 1 interruptible before advertising readiness
+    # so a normal Pod deletion can finish within the existing cleanup window.
+    out += ['prep_stop() { trap - TERM INT; if [ -n "$prep_pid" ]; then kill "$prep_pid" 2>/dev/null; wait "$prep_pid" 2>/dev/null; fi; exit 143; }',
+            'prep_pid=; trap prep_stop TERM INT',
+            '(umask 077; printf prepared > %s.new) && chmod 0600 %s.new && mv -f %s.new %s || exit 73' % ((SC_BK_MARKER,) * 4),
+            'sleep %d & prep_pid=$!' % SC_BK_LIFE, 'wait "$prep_pid"', 'exit 1']
     t = "\n".join(out)
     if "'" in t or re.search(r"@[A-Z0-9]+@", t) or "sshd" in t.replace("hoss-backend-entry", ""):
         raise ValueError("unsafe preparation script")

@@ -7549,8 +7549,34 @@ esac
         mk = [n for n, l in enumerate(lines) if "printf prepared" in l]
         self.assertEqual(len(mk), 1)
         self.assertTrue(all(n < mk[0] for n, l in enumerate(lines) if l in seq))
-        self.assertEqual(lines[-2:], ["sleep %d" % RUN.SC_BK_LIFE, "exit 1"])
+        self.assertLess(lines.index("prep_pid=; trap prep_stop TERM INT"), mk[0])
+        self.assertEqual(lines[-3:], ["sleep %d & prep_pid=$!" % RUN.SC_BK_LIFE, 'wait "$prep_pid"', "exit 1"])
         self.assertLessEqual(RUN.SC_BK_LIFE, 120)
+
+    def test_preparation_shutdown_reaps_the_timer_on_term(self):
+        script = RUN.sc_backend_prepare_script(self.ENTRY.read_bytes())
+        # Use the exact generated PID 1 termination handler and timer. Signal the shell only.
+        tail = script[script.index("prep_stop()"):].replace(
+            next(line for line in script.splitlines() if "printf prepared" in line), ":")
+        with tempfile.TemporaryDirectory() as d:
+            pidfile = Path(d) / "timer"
+            tail = tail.replace("prep_pid=$!", 'prep_pid=$!; echo "$prep_pid" > "$1"')
+            with subprocess.Popen(["bash", "-uc", tail, "prep", str(pidfile)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, start_new_session=True) as proc:
+                try:
+                    end = time.monotonic() + 5
+                    while not (pidfile.exists() and pidfile.stat().st_size) and time.monotonic() < end:
+                        time.sleep(0.01)
+                    timer = int(pidfile.read_text())
+                    proc.terminate()
+                    self.assertEqual(proc.communicate(timeout=3), (b"", b""))
+                    self.assertEqual(proc.returncode, 143)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(timer, 0)
+                finally:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, 9)
+                        proc.wait(timeout=3)
 
     def prep_sim(self, fail_step=None, stale=False, env=None, stub_sha=None, prefix_set=False):
         """Host simulation of the derived PID 1 script: the SAME generated text with only its absolute roots re-pointed at a temp tree and a stub entry
