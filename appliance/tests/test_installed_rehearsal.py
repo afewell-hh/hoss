@@ -7277,7 +7277,8 @@ esac
         self.assertLess(RUN.SC_TOTAL, base + RUN.SC_BK_RUN)                # inseparable: wiring it in needs a LARGER SC_TOTAL (not applied here)
         self.assertGreaterEqual(RUN.SC_BK_TOTAL_IF_WIRED, base + RUN.SC_BK_RUN - 30)
         src = Path(RUN.__file__).read_text()
-        self.assertEqual(src.count("sc_backend_funcs("), 1)   # defined, never called by a runner
+        self.assertEqual(src.count("sc_backend_funcs("), 2)   # defined, and called only by the offline-only test variant below; never by a runner
+        self.assertEqual(inspect.getsource(RUN.seed_commit_cmd_with_backend_offline).count("sc_backend_funcs("), 1)
 
     def test_positive_order_markers_and_exact_cleanup(self):
         F = self.env()
