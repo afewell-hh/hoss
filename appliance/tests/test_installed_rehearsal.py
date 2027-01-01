@@ -7127,6 +7127,7 @@ case $1 in
     if [ ! -e $f ]; then exit 0; fi
     case $o in
       name) echo $kd/x;;
+      *readinessProbe*) if [ "$M" = listenerspec ]; then echo "/usr/local/bin/hoss-backend-entry|[{\"containerPort\":2200}]|||"; else echo "/bin/bash||||/bin/bash|"; fi;;
       *Ready*) if [ "$M" = notready ]; then echo "$(cat $f)/False"; else echo "$(cat $f)/True"; fi;;
       *containerStatuses*) if [ "$M" = badimageid ]; then echo sha256:bad; else echo "$CRI"; fi;;
       *runAsUser*) if [ "$M" = badspec ]; then echo "localhost/hoss-jumpbox:appliance|IfNotPresent|0|false"; else echo "$KS"; fi;;
@@ -7137,6 +7138,7 @@ case $1 in
   create)
     kd=$(sed -n 's/^kind: //p' "$3"); K=$kd; case $kd in PersistentVolume) kd=persistentvolume; nm=hjb-home-20002; u=11111111-1111-1111-1111-111111111111;; PersistentVolumeClaim) kd=persistentvolumeclaim; nm=hjb-home-20002; u=22222222-2222-2222-2222-222222222222;; Pod) kd=pod; nm=hjb-seedcommit-20002; u=33333333-3333-3333-3333-333333333333;; Service) echo SERVICE >> $F/violations;; esac
     [ "$2" = -f ] && [ "$4" = -o ] && [ "$5" = 'jsonpath={.kind}/{.metadata.name}/{.metadata.uid}' ] || echo NORECEIPTFLAGS >> $F/violations
+    cp "$3" "$F/doc.$kd" 2>/dev/null
     [ "$M" != createfail ] || exit 1
     [ "$M" != slow ] || sleep 2
     stored=$u; [ "$(cat $F/swap 2>/dev/null)" = "$kd" ] && stored=99999999-9999-9999-9999-999999999999
@@ -7178,11 +7180,17 @@ case $1 in
         if [ "$M" = samedev ]; then stat -c %d $MP; else echo 999; fi;;
       "id -u"*) echo IDENT >> $F/order
         case $M in
-          rootid) printf '0\n0\n0\n';;
-          *) printf '20002\n20002\n20002\n';;
+          rootid) printf '0\n0\n0\n0\n';;
+          nogroup) printf '20002\n20002\n20002\n20002\n';;                  # the old (wrong) expectation: operators group missing from both id and the kernel list
+          nokgroup) printf '20002\n20002\n20000 20002\n20002\n';;            # id says complete, the kernel supplementary list lacks hoss-operators
+          extragroup) printf '20002\n20002\n20000 20002 20003\n20000 20002 20003\n';;
+          dupgroup) printf '20002\n20002\n20000 20002 20002\n20000 20002\n';;
+          wronggid) printf '20002\n20000\n20000 20002\n20000 20002\n';;
+          *) printf '20002\n20002\n20000 20002\n20000 20002\n';;
         esac
         if [ "$M" = capeff ]; then printf 'CapInh:0000000000000000\nCapPrm:0000000000000000\nCapEff:00000000000000c0\nCapAmb:0000000000000000\n'
-        else printf 'CapInh:0000000000000000\nCapPrm:0000000000000000\nCapEff:0000000000000000\nCapAmb:0000000000000000\n'; fi;;
+        else printf 'CapInh:0000000000000000\nCapPrm:0000000000000000\nCapEff:0000000000000000\nCapAmb:0000000000000000\n'; fi
+        if [ "$M" = listening ]; then printf 'Listen:1\nSshd:1\n'; else printf 'Listen:0\nSshd:0\n'; fi;;
       *"auth whoami"*) echo WHOAMI >> $F/order; [ "$M" = nouser ] && echo system:serviceaccount:hoss-backend:op-20002-e2 || echo system:serviceaccount:hoss-backend:op-20002-e1;;
       *"get nodes"*) echo NODES >> $F/order; [ "$M" = nodenotready ] && echo False || echo True;;
       *"create configmap"*) echo MUTATE >> $F/order
@@ -7207,14 +7215,14 @@ esac
             Path(F, "obj", kd).write_text(u)
         return F
 
-    def run_bk(self, F, body="backend", owner=None, polls=2, extra="", lim=60, clean=40, op=10):
+    def run_bk(self, F, body="backend", owner=None, polls=2, extra="", lim=60, clean=40, op=10, assets=None):
         me = os.getuid(), os.getgid()
         funcs = RUN.sc_backend_funcs(self.CRI, self.DIG, polls=polls, lim=lim, owner=owner or "%d:%d" % me, clean=clean, op=op)
         topo = F / "topo"
         topo.write_text("topo_render_doc() { local k=$1; HOSS_JUMPBOX_ASSETS=%s; "
                         "sed -e \"s#@NAME@#$2#g\" -e \"s#@UID@#$3#g\" -e \"s#@GEN@#$4#g\" $HOSS_JUMPBOX_ASSETS/backend.yaml.tmpl | "
                         "awk -v k=\"kind: $k\" '/^---[ \\t]*$/ {if (f) printf \"%%s\", b; b = \"\"; f = 0; next} {b = b $0 \"\\n\"; if ($0 == k) f = 1} END {if (f) printf \"%%s\", b}'; }\n"
-                        % (Path(RUN.__file__).resolve().parents[1] / "jumpbox/host"))
+                        % (assets or Path(RUN.__file__).resolve().parents[1] / "jumpbox/host"))
         pre = ("set +e; D=%s/D; B=%s/B; ID=seedcommit.20002; N=seedcommit; U=20002; NSB=hoss-backend; SA=op-20002-e1; TOPO=%s; gen=%s; "
                "SAU=system:serviceaccount:$NSB:$SA; CM=hossjb-seedcommit-absent; export CRI='%s' KS='%s' MPATH=%s/B/mnt/seedcommit.20002\n"
                "FORB=\"configmaps is forbidden: User \\\"$SAU\\\" cannot create resource \\\"configmaps\\\" in API group \\\"\\\" in the namespace \\\"$NSB\\\"\"\n"
@@ -7246,7 +7254,7 @@ esac
         c = RUN.seed_commit_cmd("a" * 12)
         for w in ("backend()", "bkrun", "bkclean", "SC-BK-", "BK-", "persistentvolume", "hjb-home"):
             self.assertNotIn(w, c)
-        self.assertEqual(RUN.SC_LINES.count("SC-BK-READY"), 0)
+        self.assertEqual(RUN.SC_LINES.count("SC-BK-PREPARED"), 0)
         self.assertFalse(set(RUN.SC_BK_FAIL_TAGS) & set(RUN.SC_FAIL_TAGS))
         self.assertEqual((RUN.SC_TOTAL, RUN.SC_RUN, RUN.SC_REPLAY_RUN, RUN.SC_RM_PROVE_RUN, RUN.SC_RM_FINISH_RUN), (1400, 940, 120, 25, 25))
         base = RUN.SC_RUN + RUN.SC_REPLAY_RUN + RUN.SC_RM_PROVE_RUN + RUN.SC_RM_FINISH_RUN + 2 * RUN.SC_POLLS + 200
@@ -7307,7 +7315,7 @@ esac
         self.assertEqual(os.listdir(F / "obj"), [])
 
     def test_not_ready_create_failure_and_timeout_clean_owned_objects(self):
-        F, r = self.fails("notready", "BK-READY")
+        F, r = self.fails("notready", "BK-PREPARE")
         self.assertEqual(os.listdir(F / "obj"), [])
         self.assertNotIn("EXEC", (F / "calls").read_text())
         F, r = self.fails("createfail", "BK-CREATE")
@@ -7315,6 +7323,237 @@ esac
         r = self.run_bk(F, lim=20, clean=8, op=4, polls=50)     # creates sleep 2 s: the 12 s work window runs out mid-way, cleanup still runs
         self.assertRegex(r.stdout, r"SC-FAIL BK-(TIMEOUT|CREATE)")
         self.assertNotIn("SC-BK-CLEANED", r.stdout)      # a create killed mid-flight is uncertain: no cleanup claim
+
+    # ---- preparation-only derivative (no listener), real render fixture, drift, failed preparation, identity/group contract ----
+    TMPL = Path(RUN.__file__).resolve().parents[1] / "jumpbox/host/backend.yaml.tmpl"
+    ENTRY = RUN.SC_BK_ENTRY
+
+    def assets(self, mutate=None):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        t = self.TMPL.read_text()
+        if mutate:
+            t2 = mutate(t)
+            self.assertNotEqual(t, t2)
+            t = t2
+        (d / "backend.yaml.tmpl").write_text(t)
+        return d
+
+    def shipped_pod(self):
+        t = self.TMPL.read_text().replace("@NAME@", "seedcommit").replace("@UID@", "20002").replace("@GEN@", "a" * 24)
+        return [d for d in re.split(r"(?m)^---[ \t]*$", t) if re.search(r"(?m)^kind: Pod$", d)][0].strip("\n").split("\n")
+
+    def test_derivative_is_exactly_the_three_hunks_of_the_real_render(self):
+        import difflib
+        F = self.env()
+        r = self.run_bk(F, body='. $TOPO; bkdoc Pod > $D/bk.Pod; bkderive; echo drv=$?; cp $D/bk.Pod.ship $D/ship; cat $D/bk.Pod > $D/derived')
+        self.assertIn("drv=0", r.stdout, r.stdout + r.stderr)
+        ship = (F / "D/ship").read_text().split("\n")
+        der = (F / "D/derived").read_text().split("\n")
+        self.assertEqual([l for l in ship if l], [l for l in self.shipped_pod() if l])   # the input is the image's real rendered Pod, not a fixture copy
+        ops = [o for o in difflib.SequenceMatcher(None, ship, der, autojunk=False).get_opcodes() if o[0] != "equal"]
+        self.assertEqual(len(ops), 3, ops)
+        kinds = []
+        for tag, i1, i2, j1, j2 in ops:
+            old, new = ship[i1:i2], der[j1:j2]
+            if old == [RUN.SC_BK_SHIPPED_CMD]:
+                kinds.append("command")
+                self.assertEqual(new[:4], ["      command:", "        - /bin/bash", "        - -c", "        - |"])
+            elif old == [RUN.SC_BK_SHIPPED_PORTS]:
+                kinds.append("ports")
+                self.assertEqual(new, [])
+            elif old == [RUN.SC_BK_SHIPPED_PROBE]:
+                kinds.append("probe")
+                self.assertEqual(new[:2], ["        exec:", "          command:"])
+                self.assertIn(RUN.SC_BK_MARKER, new[-1])
+            else:
+                self.fail((old, new))
+        self.assertEqual(sorted(kinds), ["command", "ports", "probe"])
+        body = "\n".join(l for l in der if not l.lstrip().startswith("#"))
+        for w in ("sshd", "containerPort", "tcpSocket", "hostPort", "privileged: true", "kind: Service"):
+            self.assertNotIn(w, body)
+        for keep in ("      image: localhost/hoss-jumpbox:appliance", "      imagePullPolicy: Never", "        runAsUser: 0", "  restartPolicy: Always"):
+            self.assertIn(keep, der)
+        try:
+            import yaml
+        except ImportError:
+            return
+        a, b = yaml.safe_load("\n".join(ship)), yaml.safe_load("\n".join(der))
+        ca, cb = a["spec"]["containers"][0], b["spec"]["containers"][0]
+        for k in ("image", "imagePullPolicy", "securityContext", "volumeMounts", "env", "resources"):
+            self.assertEqual(ca.get(k), cb.get(k), k)
+        self.assertEqual({k: v for k, v in a["spec"].items()}, {k: v for k, v in b["spec"].items() if k != "containers"} | {"containers": a["spec"]["containers"]})
+        self.assertEqual(cb["command"][:2], ["/bin/bash", "-c"])
+        self.assertNotIn("ports", cb)
+        self.assertEqual(set(cb["readinessProbe"]), {"exec", "periodSeconds", "timeoutSeconds", "failureThreshold"})
+        self.assertEqual({k: ca["readinessProbe"][k] for k in ("periodSeconds", "timeoutSeconds", "failureThreshold")}, {k: cb["readinessProbe"][k] for k in ("periodSeconds", "timeoutSeconds", "failureThreshold")})
+        self.assertEqual(cb["securityContext"]["capabilities"], {"drop": ["ALL"], "add": ["CHOWN", "SETUID", "SETGID", "SYS_CHROOT"]})
+
+    def test_created_pod_is_the_derivative_and_no_service_or_listener_object(self):
+        F = self.env()
+        r = self.run_bk(F)
+        self.assertEqual(r.stdout.split("\n")[:-1], list(RUN.SC_BK_LINES) + ["rc=0"], r.stdout)
+        self.assertNotIn("SC-BK-READY", r.stdout)
+        doc = (F / "doc.pod").read_text()
+        self.assertIn(RUN.SC_BK_MARKER, doc)
+        self.assertNotIn("containerPort", doc)
+        self.assertFalse((F / "doc.Service").exists())
+        self.assertFalse((F / "D/bk.Pod.ship").exists() or (F / "D/bk.cmd").exists())   # scratch removed by cleanup
+        self.assert_no_violations(F)
+
+    def test_any_drift_of_the_shipped_render_is_rejected_before_any_create(self):
+        muts = {
+            "command": lambda t: t.replace('command: ["/usr/local/bin/hoss-backend-entry"]', 'command: ["/usr/local/bin/hoss-backend-entry", "--x"]'),
+            "ports-changed": lambda t: t.replace("containerPort: 2200", "containerPort: 2201"),
+            "ports-missing": lambda t: t.replace("      ports: [{name: ssh, containerPort: 2200, protocol: TCP}]\n", ""),
+            "probe": lambda t: t.replace("tcpSocket: {port: ssh}", "tcpSocket: {port: 2200}"),
+            "ports-duplicated": lambda t: t.replace("      ports: [{name: ssh, containerPort: 2200, protocol: TCP}]\n", "      ports: [{name: ssh, containerPort: 2200, protocol: TCP}]\n      ports: [{name: ssh, containerPort: 2200, protocol: TCP}]\n"),
+            "indent": lambda t: t.replace('      command: ["/usr/local/bin/hoss-backend-entry"]', '       command: ["/usr/local/bin/hoss-backend-entry"]'),
+        }
+        for name, m in muts.items():
+            with self.subTest(name):
+                F = self.env()
+                r = self.run_bk(F, assets=self.assets(m))
+                out = r.stdout.split("\n")
+                self.assertTrue("SC-FAIL BK-DRIFT" in out or "SC-FAIL BK-SPEC" in out or "SC-FAIL BK-RENDER" in out, r.stdout + r.stderr)
+                self.assertNotIn("SC-BK-CREATED", out)
+                self.assertNotIn("SC-BK-PREPARED", out)
+                self.assertFalse(any(l.startswith("create") for l in (F / "calls").read_text().split("\n")) if (F / "calls").exists() else False)
+
+    def test_drift_of_security_context_or_extra_hunk_is_not_silently_accepted(self):
+        # a changed security context is outside the three hunks: the derivative keeps it verbatim, so the existing spec greps reject a relaxed one
+        F = self.env()
+        r = self.run_bk(F, assets=self.assets(lambda t: t.replace("runAsUser: 0", "runAsUser: 1")))
+        self.assertIn("SC-FAIL BK-SPEC", r.stdout.split("\n"), r.stdout)
+        F = self.env()
+        r = self.run_bk(F, assets=self.assets(lambda t: t.replace("      ports: [{name: ssh, containerPort: 2200, protocol: TCP}]\n", "      ports: [{name: ssh, containerPort: 2200, hostPort: 2200, protocol: TCP}]\n")))
+        self.assertTrue(any(x in r.stdout.split("\n") for x in ("SC-FAIL BK-SPEC", "SC-FAIL BK-DRIFT")), r.stdout)
+        self.assertNotIn("SC-BK-CREATED", r.stdout)
+
+    def test_live_object_still_showing_a_listener_spec_fails_closed_and_cleans_up(self):
+        F, r = self.fails("listenerspec", "BK-LISTENER")
+        self.assertNotIn("SC-BK-PREPARED", r.stdout)
+        self.assertNotIn("SC-BK-IDENTITY", r.stdout)
+        self.assertIn("SC-BK-CLEANED", r.stdout)
+        self.assertEqual(self.order(F).count("IDENT"), 0)
+
+    def test_notready_is_preparation_failure_not_production_ready(self):
+        F, r = self.fails("notready", "BK-PREPARE")
+        self.assertNotIn("SC-BK-PREPARED", r.stdout)
+        self.assertNotIn("SC-BK-READY", r.stdout)
+        self.assertNotIn("BK-READY", RUN.SC_BK_FAIL_TAGS)
+        self.assertNotIn("SC-BK-READY", RUN.SC_BK_LINES)
+
+    def test_identity_contract_group_set_and_listener_cases_gate_every_user_probe(self):
+        for mode in ("rootid", "nogroup", "nokgroup", "extragroup", "dupgroup", "wronggid", "capeff", "listening"):
+            with self.subTest(mode):
+                F, r = self.fails(mode, "BK-IDENTITY")
+                self.assertNotIn("SC-BK-IDENTITY", r.stdout)
+                self.assertNotIn("SC-BK-API", r.stdout)
+                self.assertTrue({"WHOAMI", "NODES", "MUTATE"}.isdisjoint(self.order(F)), self.order(F))
+                self.assertIn("SC-BK-CLEANED", r.stdout)
+                self.assert_no_violations(F)
+
+    def test_identity_command_pins_the_real_setup_accounts_contract(self):
+        ent = self.ENTRY.read_text()
+        self.assertIn('echo "$ACCT:x:$UID_:"', ent)                      # primary group gid == uid, no members
+        self.assertIn('echo "hoss-operators:x:$OPS_GID:$ACCT"', ent)     # op is explicitly a member of hoss-operators
+        self.assertIn("OPS_GID=20000", ent)
+        f = RUN.sc_backend_funcs(self.CRI, self.DIG)
+        self.assertIn("20000 %s", f)
+        self.assertIn("/^Groups:/", f)                                    # the kernel supplementary list is compared, never ignored
+        self.assertNotIn("%s\\n%s\\n%s\\nCapInh", f)                      # the old single-group expectation is gone
+        self.assertLess(f.index("SC-BK-IDENTITY"), f.index("auth whoami"))
+
+    def test_real_entry_sequence_is_extracted_verbatim_and_drift_raises(self):
+        b = self.ENTRY.read_bytes()
+        seq = RUN.sc_backend_prepare_sequence(b.decode())
+        self.assertEqual(seq[0], "require_pid1")
+        self.assertTrue(seq[-1].startswith("write_kubeconfig"))
+        for bad in (b.decode().replace("slot_ok\n", "", 1), b.decode().replace("validate_cred\n", "validate_cred\nextra_step\n", 1),
+                    b.decode().replace(RUN.SC_BK_GUARD, "# guard removed"), b.decode().replace("require_pid1\nvalidate_env", "validate_env\nrequire_pid1", 1),
+                    b.decode().replace('log "identity validated', 'log "x validated')):
+            with self.assertRaises(ValueError):
+                RUN.sc_backend_prepare_sequence(bad)
+        sc = RUN.sc_backend_prepare_script(b)
+        self.assertNotIn("start_sshd_limited", sc)
+        self.assertNotIn("sshd", sc.replace("hoss-backend-entry", ""))
+        self.assertNotIn("HOSS_BE_PREFIX=", sc)
+        self.assertNotIn("HOSS_BE_ALLOW_SHARED=", sc)
+        self.assertIn(hashlib.sha256(b).hexdigest(), sc)
+        lines = sc.split("\n")
+        mk = [n for n, l in enumerate(lines) if "printf prepared" in l]
+        self.assertEqual(len(mk), 1)
+        self.assertTrue(all(n < mk[0] for n, l in enumerate(lines) if l in seq))
+        self.assertEqual(lines[-2:], ["sleep %d" % RUN.SC_BK_LIFE, "exit 1"])
+        self.assertLessEqual(RUN.SC_BK_LIFE, 120)
+
+    def prep_sim(self, fail_step=None, stale=False, env=None, stub_sha=None, prefix_set=False):
+        """Host simulation of the derived PID 1 script: the SAME generated text with only its absolute roots re-pointed at a temp tree and a stub entry
+        defining the shipped functions (one of which may fail). Proves ordering, marker privacy and fail-closed behaviour, never the real image."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "etc").mkdir()
+        (root / "bin").mkdir()
+        steps = ["require_pid1", "validate_env", "validate_cred", "slot_ok", "setup_accounts", "fix_mode", "hand_over", "publish_creds", "write_kubeconfig"]
+        stub = ["P=${HOSS_BE_PREFIX:-}", "CRED=/run/hoss/cred; ETC=/run/hoss/etc; HOMED=/home/op; TMPD=/tmp; BASE=/usr/share/hoss", "KCTIMEOUT=10",
+                'die() { echo "die $2" >> TRACE; exit "$1"; }']
+        for st in steps:
+            stub.append('%s() { echo %s >> TRACE; %s; }' % (st, st, "exit 70" if st == fail_step else ":"))
+        stub += [RUN.SC_BK_GUARD] + [l for l in self.ENTRY.read_text().split(RUN.SC_BK_GUARD)[1].split("\n") if l.strip()]
+        stub_text = "\n".join(stub).replace("TRACE", str(root / "trace")) + "\n"
+        (root / "bin/entry").write_text(stub_text)
+        sc = RUN.sc_backend_prepare_script(stub_text.encode())
+        if stub_sha:
+            sc = sc.replace(hashlib.sha256(stub_text.encode()).hexdigest(), stub_sha)
+        sc = sc.replace("/run/hoss/etc", str(root / "etc")).replace("/usr/local/bin/hoss-backend-entry", str(root / "bin/entry")).replace("sleep %d" % RUN.SC_BK_LIFE, "sleep 0")
+        sc = sc.replace('[ "$ETC" = %s ]' % (root / "etc"), '[ "$ETC" = /run/hoss/etc ]')
+        # the stub's ETC is the real path; re-point it the same way so the comparison in the script holds
+        stub_text2 = stub_text.replace("/run/hoss/etc", str(root / "etc"))
+        (root / "bin/entry").write_text(stub_text2)
+        sc = sc.replace(hashlib.sha256(stub_text.encode()).hexdigest(), stub_sha or hashlib.sha256(stub_text2.encode()).hexdigest())
+        sc = sc.replace('[ "$ETC" = /run/hoss/etc ]', '[ "$ETC" = %s ]' % (root / "etc"))
+        marker = root / "etc/prep.ok"
+        if stale:
+            marker.write_text("prepared")
+        e = dict(os.environ)
+        e.update(env or {})
+        if prefix_set:
+            e["HOSS_BE_PREFIX"] = "/nonexistent"
+        r = subprocess.run(["bash", "-c", sc], capture_output=True, text=True, env=e, timeout=30)
+        trace = (root / "trace").read_text().split() if (root / "trace").exists() else []
+        return r, marker, trace
+
+    def test_successful_preparation_signals_only_after_every_step_with_private_marker(self):
+        r, marker, trace = self.prep_sim()
+        self.assertEqual((r.returncode, r.stderr), (1, ""), r.stdout)      # bounded lifetime ends non-zero; never a normal exit
+        self.assertEqual(trace, ["require_pid1", "validate_env", "validate_cred", "slot_ok", "setup_accounts", "fix_mode", "fix_mode", "hand_over", "hand_over", "publish_creds", "write_kubeconfig"])
+        self.assertEqual(marker.read_text(), "prepared")
+        self.assertEqual(oct(marker.stat().st_mode & 0o7777), "0o600")
+        self.assertEqual(marker.stat().st_uid, os.getuid())
+        self.assertFalse(marker.with_name("prep.ok.new").exists())
+
+    def test_every_failing_preparation_step_leaves_no_marker_and_stops_the_sequence(self):
+        for i, st in enumerate(["require_pid1", "validate_env", "validate_cred", "slot_ok", "setup_accounts", "fix_mode", "hand_over", "publish_creds", "write_kubeconfig"]):
+            for stale in (False, True):
+                with self.subTest(step=st, stale=stale):
+                    r, marker, trace = self.prep_sim(fail_step=st, stale=stale)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertFalse(marker.exists(), "a failed or restarted preparation must never leave a marker")
+                    self.assertEqual(trace[-1], st)                      # the sequence stopped AT the failing step
+                    if st != "write_kubeconfig":
+                        self.assertNotIn("write_kubeconfig", trace)
+
+    def test_fixture_overrides_and_image_drift_are_refused_before_any_step(self):
+        for kw in ({"env": {"HOSS_SOURCE_ONLY": "1"}}, {"env": {"HOSS_BE_ALLOW_SHARED": "1"}}, {"prefix_set": True}):
+            with self.subTest(kw):
+                r, marker, trace = self.prep_sim(**kw)
+                self.assertEqual(r.returncode, 70)
+                self.assertEqual(trace, [])
+                self.assertFalse(marker.exists())
+        r, marker, trace = self.prep_sim(stub_sha="0" * 64, stale=True)
+        self.assertEqual((r.returncode, trace), (71, []))
+        self.assertFalse(marker.exists())
 
     def test_wrong_placement_fails_before_identity_or_any_probe(self):
         for m in ("badplace", "samedev"):
@@ -7610,7 +7849,7 @@ esac
         F, r = self.slow_case("notready", polls=500)
         out = r.stdout.split("\n")
         self.assertIn("SC-FAIL BK-TIMEOUT", out)
-        self.assertNotIn("SC-FAIL BK-READY", out)
+        self.assertNotIn("SC-FAIL BK-PREPARE", out)
         self.assertIn("SC-BK-CLEANED", out)
         self.assertIn("gate=0", r.stdout)
         self.assertLessEqual(self.wall, 20.5)
@@ -7629,8 +7868,8 @@ esac
         ok = "\n".join(RUN.SC_BK_LINES) + "\n"
         self.assertTrue(RUN.evaluate_backend_rehearsal(ok)["ok"])
         self.assertFalse(RUN.evaluate_backend_rehearsal(ok + "token=SECRET\n")["ok"])
-        e = RUN.evaluate_backend_rehearsal("SC-BK-ABSENT\nSC-FAIL BK-READY\nSC-FAIL SECRETWORD\n")
-        self.assertEqual((e["ok"], e["tags"], e["unknown_tags"]), (False, ["BK-READY"], 1))
+        e = RUN.evaluate_backend_rehearsal("SC-BK-ABSENT\nSC-FAIL BK-PREPARE\nSC-FAIL SECRETWORD\n")
+        self.assertEqual((e["ok"], e["tags"], e["unknown_tags"]), (False, ["BK-PREPARE"], 1))
         self.assertNotIn("SECRETWORD", repr(e))
         for bad in (("x", 1), ("sha256:zz", RUN.JB_REPO + "@sha256:" + "a" * 64)):
             with self.assertRaises(ValueError):

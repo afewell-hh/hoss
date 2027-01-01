@@ -2152,10 +2152,67 @@ SC_BK_OP = 10                                    # cap of ONE blocking kubectl c
 SC_BK_GRACE = 5                                  # `timeout -k` kill grace, same as the shared k()
 SC_BK_TOTAL_IF_WIRED = SC_TOTAL + SC_BK_RUN           # NOT applied: the SC_TOTAL a wiring change must raise to (see the margin test); deadlines here are unchanged
 SC_BK_POLLS = 15                                 # bounded fresh reads (2 s apart) of Pod Ready, and of each object reading absent after delete
-SC_BK_LINES = ("SC-BK-ABSENT", "SC-BK-CREATED", "SC-BK-READY", "SC-BK-PLACED", "SC-BK-IDENTITY", "SC-BK-API", "SC-BK-CLEANED")
-SC_BK_FAIL_TAGS = ("BK-GEN", "BK-RENDER", "BK-SPEC", "BK-PRESENT", "BK-CREATE", "BK-TIMEOUT", "BK-READY", "BK-IMAGE", "BK-PLACE", "BK-IDENTITY",
+SC_BK_LINES = ("SC-BK-ABSENT", "SC-BK-CREATED", "SC-BK-PREPARED", "SC-BK-PLACED", "SC-BK-IDENTITY", "SC-BK-API", "SC-BK-CLEANED")
+SC_BK_FAIL_TAGS = ("BK-GEN", "BK-RENDER", "BK-SPEC", "BK-PRESENT", "BK-DRIFT", "BK-CREATE", "BK-TIMEOUT", "BK-PREPARE", "BK-LISTENER", "BK-IMAGE", "BK-PLACE", "BK-IDENTITY",
                    "BK-WHOAMI", "BK-NODES", "BK-FORBIDDEN", "BK-CLEAN-POD", "BK-CLEAN-PVC", "BK-CLEAN-PV", "BK-UNCERTAIN")
 SC_BK_EXPECT_SPEC = "localhost/hoss-jumpbox:appliance|Never|0|false"
+# PREPARATION is not production Ready. The offline rehearsal creates a strictly checked test-only DERIVATIVE of the shipped rendered Pod that differs in
+# exactly three hunks (command, ports, readinessProbe). Its PID 1 sources the image's own entry (source-only, real paths, no fixture override), runs the
+# shipped sequence through write_kubeconfig verbatim (extracted from the repo file at generation time, whose sha256 the pod re-checks against the image's
+# copy), and ONLY THEN publishes a private root-controlled marker. No sshd is ever started; the pod has no port, Service or new privilege.
+SC_BK_ENTRY = Path(__file__).resolve().parents[1] / "jumpbox/image/hoss-backend-entry"
+SC_BK_MARKER = "/run/hoss/etc/prep.ok"
+SC_BK_LIFE = 100                                 # bounded lifetime of the preparation pod's PID 1 (s); the rehearsal deletes it long before
+SC_BK_SHIPPED_CMD = '      command: ["/usr/local/bin/hoss-backend-entry"]'
+SC_BK_SHIPPED_PORTS = '      ports: [{name: ssh, containerPort: 2200, protocol: TCP}]'
+SC_BK_SHIPPED_PROBE = '        tcpSocket: {port: ssh}'
+SC_BK_GUARD = 'if [ -n "${HOSS_SOURCE_ONLY:-}" ]; then return 0 2>/dev/null || exit 0; fi'
+SC_BK_SEQ_END = 'log "identity validated'
+
+
+def sc_backend_prepare_sequence(entry_text):
+    """The shipped main sequence from the source-only guard up to write_kubeconfig, exactly as in the entry file; anything unexpected raises."""
+    lines = entry_text.split("\n")
+    if lines.count(SC_BK_GUARD) != 1:
+        raise ValueError("entry source-only guard drifted")
+    i = lines.index(SC_BK_GUARD) + 1
+    j = [n for n, l in enumerate(lines) if l.startswith(SC_BK_SEQ_END)]
+    if len(j) != 1 or j[0] <= i:
+        raise ValueError("entry sequence end drifted")
+    seq = [l for l in lines[i:j[0]] if l.strip()]
+    want = ["require_pid1", "validate_env", "validate_cred", "slot_ok", "setup_accounts", 'fix_mode "$HOMED"; fix_mode "$TMPD"', 'hand_over "$HOMED"; hand_over "$TMPD"',
+            'publish_creds || die 74 "cannot publish credentials"', 'write_kubeconfig || die 74 "cannot write the hoss kubeconfig context (bounded ${KCTIMEOUT}s)"']
+    if seq != want:
+        raise ValueError("entry preparation sequence drifted")
+    return seq
+
+
+def sc_backend_prepare_script(entry_bytes):
+    """PID 1 script of the preparation pod (no single quotes, no @..@ placeholders). Fails closed before any marker; never starts a listener."""
+    seq = sc_backend_prepare_sequence(entry_bytes.decode("utf-8"))
+    dig = hashlib.sha256(entry_bytes).hexdigest()
+    out = ['rm -f %s %s.new || exit 70' % (SC_BK_MARKER, SC_BK_MARKER),
+           '[ -z "${HOSS_SOURCE_ONLY:-}${HOSS_BE_PREFIX:-}${HOSS_BE_ALLOW_SHARED:-}" ] || exit 70',
+           '[ "$(sha256sum < /usr/local/bin/hoss-backend-entry | cut -d" " -f1)" = %s ] || exit 71' % dig,
+           'HOSS_SOURCE_ONLY=1; . /usr/local/bin/hoss-backend-entry; unset HOSS_SOURCE_ONLY',
+           '[ -z "$P" ] && [ "$CRED" = /run/hoss/cred ] && [ "$ETC" = /run/hoss/etc ] && [ "$HOMED" = /home/op ] && [ "$TMPD" = /tmp ] && [ "$BASE" = /usr/share/hoss ] || exit 72']
+    out += seq
+    out += ['(umask 077; printf prepared > %s.new) && chmod 0600 %s.new && mv -f %s.new %s || exit 73' % ((SC_BK_MARKER,) * 4),
+            'sleep %d' % SC_BK_LIFE, 'exit 1']
+    t = "\n".join(out)
+    if "'" in t or re.search(r"@[A-Z0-9]+@", t) or "sshd" in t.replace("hoss-backend-entry", ""):
+        raise ValueError("unsafe preparation script")
+    return t
+
+
+def sc_backend_derived_blocks(entry_bytes):
+    """(command block, readinessProbe block) replacing the shipped command line and tcpSocket line."""
+    cmd = ["      command:", "        - /bin/bash", "        - -c", "        - |"] + ["          " + l for l in sc_backend_prepare_script(entry_bytes).split("\n")]
+    chk = "'[ \"$(stat -c %u:%a MK 2>/dev/null)\" = 0:600 ] && [ \"$(cat MK)\" = prepared ]'".replace("\\\"", '"').replace("MK", SC_BK_MARKER)
+    probe = ["        exec:", "          command:", "            - /bin/bash", "            - -c", "            - " + chk]
+    return "\n".join(cmd), "\n".join(probe)
+
+
 _SC_BACKEND_FUNCS = r'''
 # Timing model. backend() fixes T0 and two absolute deadlines: BKWEND = T0 + LIM - CLEAN (work) and BKEND = T0 + LIM (cleanup, which gets its whole
 # reserve PLUS any unspent work time). BKDL is the deadline of the CURRENT phase. Every blocking call runs under `timeout -k GRACE cap` with
@@ -2175,6 +2232,23 @@ bksu() {   # __T__ in the command is the in-pod `timeout` seconds: the outer cap
   c=${1//__T__/$((BKC - 2))}
   XOUT=$(bkk exec -n $NSB $BKPOD -c backend -- su -s /bin/bash op -c "$c" </dev/null); XRC=$?
 }
+bkderive() {   # shipped render $D/bk.Pod -> strictly checked test-only derivative (exactly 3 hunks, each shipped line present exactly once), kept in $D/bk.Pod
+  cat > $D/bk.cmd <<'BKCMDEOF'
+@BKCMD@
+BKCMDEOF
+  cat > $D/bk.probe <<'BKPROBEEOF'
+@BKPROBE@
+BKPROBEEOF
+  cp $D/bk.Pod $D/bk.Pod.ship || return 1
+  BKC0='@BKSHCMD@' BKP0='@BKSHPORTS@' BKR0='@BKSHPROBE@' awk -v cf=$D/bk.cmd -v pf=$D/bk.probe '
+    $0 == ENVIRON["BKC0"] {a++; while ((getline l < cf) > 0) print l; close(cf); next}
+    $0 == ENVIRON["BKP0"] {b++; next}
+    $0 == ENVIRON["BKR0"] {c++; while ((getline l < pf) > 0) print l; close(pf); next}
+    {print}
+    END {exit !(a == 1 && b == 1 && c == 1)}' $D/bk.Pod.ship > $D/bk.Pod.prep || return 1
+  [ -s $D/bk.Pod.prep ] && [ "$(grep -c '^kind: ' $D/bk.Pod.prep)" = 1 ] && ! grep -v '^ *#' $D/bk.Pod.prep | grep -qE 'containerPort|hostPort|tcpSocket|sshd|kind: Service|privileged: true' || return 1
+  mv -f $D/bk.Pod.prep $D/bk.Pod
+}
 bkrun() {
   local kd o i ok en bku
   BKPOD=hjb-$N-$U
@@ -2184,6 +2258,7 @@ bkrun() {
   done
   grep -qx '      image: localhost/hoss-jumpbox:appliance' $D/bk.Pod && grep -qx '      imagePullPolicy: Never' $D/bk.Pod &&
     grep -qx '        runAsUser: 0' $D/bk.Pod && ! grep -qE '^ +(hostPort|hostNetwork: true|privileged: true)' $D/bk.Pod || { fail BK-SPEC; return 1; }
+  bkderive || { fail BK-DRIFT; return 1; }
   for kd in PersistentVolume PersistentVolumeClaim Pod; do
     o=$(bkget $kd name) || { fail BK-PRESENT; return 1; }
     [ -z "$o" ] || { fail BK-PRESENT; return 1; }
@@ -2216,8 +2291,12 @@ bkrun() {
     [ "$o" = "$(cat $D/bk.uid.Pod)/True" ] && { ok=1; break; }
     i=$((i + 1)); bksl || { fail BK-TIMEOUT; return 1; }
   done
-  [ -n "$ok" ] || { fail BK-READY; return 1; }
-  echo SC-BK-READY
+  [ -n "$ok" ] || { fail BK-PREPARE; return 1; }
+  # Ready here means ONLY that the marker probe passed (preparation through write_kubeconfig succeeded), never a production Ready. The live object must
+  # still be the derivative: the test command, no ports, no tcpSocket probe, not privileged, no host network.
+  o=$(bkget Pod 'jsonpath={.spec.containers[0].command[0]}|{.spec.containers[0].ports}|{.spec.containers[0].securityContext.privileged}|{.spec.containers[0].readinessProbe.tcpSocket}|{.spec.containers[0].readinessProbe.exec.command[0]}|{.spec.hostNetwork}') &&
+    [ "$o" = "/bin/bash||||/bin/bash|" ] || { fail BK-LISTENER; return 1; }
+  echo SC-BK-PREPARED
   o=$(bkget Pod 'jsonpath={.spec.containers[0].image}|{.spec.containers[0].imagePullPolicy}|{.spec.containers[0].securityContext.runAsUser}|{.spec.automountServiceAccountToken}') &&
     [ "$o" = "@BKSPEC@" ] || { fail BK-IMAGE; return 1; }
   o=$(bkget Pod 'jsonpath={.status.containerStatuses[0].imageID}') && { [ "$o" = "@CRIID@" ] || [ "$o" = "@REPODIG@" ]; } || { fail BK-IMAGE; return 1; }
@@ -2232,8 +2311,11 @@ bkrun() {
   echo SC-BK-PLACED
   bkdl || return 1
   # identity FIRST, through the image's own supported drop (the same su the backend entry uses), before any API probe; never as root
-  bksu 'id -u; id -g; id -G; awk "/^Cap(Inh|Prm|Eff|Amb):/ {print \$1 \$2}" /proc/self/status'
-  [ "$XRC" = 0 ] && [ "$XOUT" = "$(printf '%s\n%s\n%s\nCapInh:0000000000000000\nCapPrm:0000000000000000\nCapEff:0000000000000000\nCapAmb:0000000000000000' $U $U $U)" ] || { fail BK-IDENTITY; return 1; }
+  # exact intended uid, primary gid, COMPLETE group set (the real setup_accounts puts op in its own group U and in hoss-operators 20000; id and the kernel
+  # Groups must both equal exactly {20000, U}: none missing, none extra, none duplicated, supplementary groups never ignored), zero capabilities, and
+  # no listening socket / sshd process in the pod; all of it before any API probe
+  bksu 'id -u; id -g; echo $(id -G | tr " " "\n" | sort -n); echo $(printf "%s\n" $(awk "/^Groups:/ {for (i = 2; i <= NF; i++) print \$i}" /proc/self/status) $(id -g) | sort -nu); awk "/^Cap(Inh|Prm|Eff|Amb):/ {print \$1 \$2}" /proc/self/status; cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk "\$4 == \"0A\" {n++} END {print \"Listen:\" n + 0}"; echo Sshd:$(cat /proc/[0-9]*/comm 2>/dev/null | grep -c "^sshd\$")'
+  [ "$XRC" = 0 ] && [ "$XOUT" = "$(printf '%s\n%s\n20000 %s\n20000 %s\nCapInh:0000000000000000\nCapPrm:0000000000000000\nCapEff:0000000000000000\nCapAmb:0000000000000000\nListen:0\nSshd:0' $U $U $U $U)" ] || { fail BK-IDENTITY; return 1; }
   echo SC-BK-IDENTITY
   bkdl || return 1
   KC='kubectl --kubeconfig "$HOME/.kube/config" --context hoss'
@@ -2267,7 +2349,7 @@ bkclean() {   # Pod, then PVC, then PV. Deletes ONLY an object whose live UID eq
   [ -n "$BKX" ] || return 0
   if [ -n "$BKUNC" ]; then   # an attempted create has no validated receipt: no read, delete or CLEANED; the gate stays closed (residual object possible)
     fail BK-UNCERTAIN
-    rm -f $D/bk.PersistentVolume $D/bk.PersistentVolumeClaim $D/bk.Pod $D/bk.uid.* $D/bk.del
+    rm -f $D/bk.PersistentVolume $D/bk.PersistentVolumeClaim $D/bk.Pod $D/bk.Pod.ship $D/bk.Pod.prep $D/bk.cmd $D/bk.probe $D/bk.uid.* $D/bk.del
     BKLEFT=1; return 1
   fi
   for kd in Pod PersistentVolumeClaim PersistentVolume; do
@@ -2284,7 +2366,7 @@ bkclean() {   # Pod, then PVC, then PV. Deletes ONLY an object whose live UID eq
     fi
     bkgone $kd || { fail $tag; bad=1; break; }
   done
-  rm -f $D/bk.PersistentVolume $D/bk.PersistentVolumeClaim $D/bk.Pod $D/bk.uid.* $D/bk.del
+  rm -f $D/bk.PersistentVolume $D/bk.PersistentVolumeClaim $D/bk.Pod $D/bk.Pod.ship $D/bk.Pod.prep $D/bk.cmd $D/bk.probe $D/bk.uid.* $D/bk.del
   if [ $bad = 0 ]; then echo SC-BK-CLEANED; else BKLEFT=1; return 1; fi
 }
 bkgate() { [ -z "$BKLEFT" ]; }   # the caller MUST NOT revoke / delete the identity while this fails (an owned backend object may still exist)
@@ -2310,6 +2392,11 @@ def sc_backend_funcs(cri_id, repo_digest, polls=SC_BK_POLLS, lim=SC_BK_RUN, owne
     if type(clean) is not int or type(op) is not int or clean < 1 or op < 1 or clean >= lim:
         raise ValueError("cleanup reserve must be positive and smaller than the bound")
     c = _SC_BACKEND_FUNCS
+    cmd_block, probe_block = sc_backend_derived_blocks(SC_BK_ENTRY.read_bytes())
+    for key, v in (("@BKCMD@", cmd_block), ("@BKPROBE@", probe_block), ("@BKSHCMD@", SC_BK_SHIPPED_CMD), ("@BKSHPORTS@", SC_BK_SHIPPED_PORTS), ("@BKSHPROBE@", SC_BK_SHIPPED_PROBE)):
+        if "'" in v and key.startswith("@BKSH"):
+            raise ValueError("unsafe shipped line")
+        c = c.replace(key, v)
     for key, v in (("@BKOWN@", owner or "$U:$U"), ("@BKPOLLS@", str(polls)), ("@BKLIM@", str(lim)), ("@BKCLEAN@", str(clean)), ("@BKOP@", str(op)), ("@BKGRACE@", str(SC_BK_GRACE)), ("@CRIID@", cri_id), ("@REPODIG@", repo_digest), ("@BKSPEC@", SC_BK_EXPECT_SPEC)):
         c = c.replace(key, v)
     if re.search(r"@[A-Z0-9]+@", c):
