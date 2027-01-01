@@ -1775,18 +1775,24 @@ SC_NAME = "seedcommit"
 SC_UID = A2_UID + 1  # reserve the existing synthetic slot's UID before seed processing
 SC_ID = f"{SC_NAME}.{SC_UID}"
 SC_RUN = 940                                     # outer bound on the one controller run (the controller's own ceiling is 900 s)
-SC_TOTAL = 1400                                  # one absolute deadline for transport + run + cleanup
+SC_REPLAY_RUN = 300                              # outer bound on the ONE replay run (guard + a seed pass that must only retire the entry)
+SC_TOTAL = 1700                                  # one absolute deadline for transport + run + replay run + cleanup
 SC_POLLS = 30                                    # bounded fresh reads (2 s apart) of the namespace reading absent
 SC_RPOLLS = 10                                   # bounded fresh reads (1 s apart) while the node-list permission still reads exactly "yes" after the binding is gone
 SC_LINES = ("SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-RAN", "SC-A6-COMMITTED", "SC-SEED-CONSUMED", "SC-SLOT-FRESH",
-            "SC-OBJECT-RECEIPTS", "SC-AUTHZ", "SC-NO-PUBLICATION", "SC-EXISTING-UNCHANGED", "SC-REVOKED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE")
+            "SC-OBJECT-RECEIPTS", "SC-AUTHZ", "SC-REPLAY", "SC-NO-PUBLICATION", "SC-EXISTING-UNCHANGED", "SC-REVOKED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE")
 SC_FAIL_TAGS = ("PRE-SEED", "PRE-SLOTS", "PRE-MNT", "PRE-FRESH", "PRE-A2", "PRE-SHIPPED", "PRE-API", "PRE-API-PRESENT", "FRESH-DIR", "PREREQ-NS",
                 "PREREQ-ROLE", "STAGE", "RUN-TIMEOUT", "RUN-REFUSED", "POST-LEDGER", "POST-A6", "POST-IDENT", "POST-SEED", "POST-SLOT", "POST-SA",
                 "POST-CRB", "POST-SECRET", "AUTHZ-SA", "AUTHZ-CM", "AUTHZ-NODES", "AUTHZ-SECRETS", "AUTHZ-CMCREATE", "AUTHZ-FORBIDDEN",
+                "REPLAY-PRE", "REPLAY-RUN", "REPLAY-RETIRED", "REPLAY-KEY", "REPLAY-MARKER", "REPLAY-IDENT", "REPLAY-OBJECTS",
                 "POST-PUBLISHED", "POST-DEFAULT", "POST-A2", "CLEAN-REVOKE", "CLEAN-API", "CLEAN-LOCAL")
 SC_TOPOLOGY_YAML = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(R.__file__))), "jumpbox", "host", "topology.yaml")
 SC_GUEST_TOPOLOGY_YAML = "/etc/hoss/jumpbox/topology.yaml"
 SC_WANT_BYTES = A2_BYTES
+# Distinct, valid, synthetic PUBLIC ed25519 key (same shape as AD_SEED_KEY with a changed middle of the base64 blob) re-presented for the consumed name.
+SC_REPLAY_KEY = AD_SEED_KEY.replace("LzMl6GF7GSW1ixJqOSpo", "Q9rTnW4Xb2KcV7eYdMhU").replace("hoss-adapter-test", "hoss-replay-test")
+SC_REPLAY_DIGEST = hashlib.sha256((SC_REPLAY_KEY + "\n").encode()).hexdigest()
+assert SC_REPLAY_KEY != AD_SEED_KEY and SC_REPLAY_KEY.split()[1] != AD_SEED_KEY.split()[1] and len(SC_REPLAY_KEY.split()[1]) == len(AD_SEED_KEY.split()[1])
 
 
 def sc_doc_digest(text, kind, name):
@@ -1852,6 +1858,46 @@ revoke() {
   [ $n -lt @RPOLLS@ ] || return 1
   kx get nodes -o name; want 1 "$FORBN" || return 1
   sauid "$sau"
+}
+snap() {
+  local a b c d e f g
+  a=$(cd $S && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2) && [ -n "$a" ] || return 1
+  b=$(find $S -printf '%y %U %G %m %P\n' | LC_ALL=C sort) && [ -n "$b" ] || return 1
+  c=$(k get serviceaccount,secret,clusterrolebinding -A -l hoss.dev/ledger=$led -o "$JPL" | LC_ALL=C sort) && [ -n "$c" ] || return 1
+  d=$(k get secret $SEC -n $NSB -o "$JPR") && [ -n "$d" ] || return 1
+  e=$(k get serviceaccount,secret,configmap,pod,deployment,service -n $NSB -o name | LC_ALL=C sort) && [ -n "$e" ] || return 1
+  f=$( { ls -A $B/slots | LC_ALL=C sort; ls -A $B/mnt | LC_ALL=C sort; awk -v p=$B/mnt/ 'index($5, p) == 1' @MINFO@ | LC_ALL=C sort; stat -c '%i:%s:%u:%a:%h' $B/slots/$ID.img $B/slots/$ID.size; } ) || return 1
+  g=$(for lf in @SYS@/block/loop*/loop/backing_file; do [ -e "$lf" ] || continue; printf '%s %s\n' "${lf#@SYS@/block/}" "$(cat "$lf")"; done | LC_ALL=C sort) || return 1
+  printf '%s\n--\n%s\n--\n%s\n--\n%s\n--\n%s\n--\n%s\n--\n%s\n' "$a" "$b" "$c" "$d" "$e" "$f" "$g" | sha256sum | cut -c1-64
+}
+second() {
+  timeout -k 5 @REPLAYLIM@ env -i PATH="$PATH" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S \
+    bash -c 'source "$1" || exit 90; sr() { topo_guard || return 91; topo_seed_pass || return 92; }; topo_locked sr' x $TOPO >$D/out2 2>&1 </dev/null
+  rc=$?
+  [ $rc != 124 ] && [ $rc != 137 ] || { fail REPLAY-RUN; return 1; }
+  [ $rc = 0 ] || { fail REPLAY-RUN; return 1; }
+}
+replay() {
+  s0=$(snap) && [[ $s0 =~ ^[0-9a-f]{64}$ ]] || { fail REPLAY-PRE; return 1; }
+  n0=$(cat $S/next-uid) && [[ $n0 =~ ^[1-9][0-9]{4,9}$ ]] || { fail REPLAY-PRE; return 1; }
+  c0=$(pv $M consumed_at) && [[ $c0 =~ ^[0-9]+$ ]] || { fail REPLAY-PRE; return 1; }
+  v0=$(k get secret $SEC -n $NSB -o "$JPR") && [ -n "$v0" ] || { fail REPLAY-PRE; return 1; }
+  absent $S/seed/$N && [ -z "$(find $S/seed -mindepth 1)" ] || { fail REPLAY-PRE; return 1; }
+  mkdir -m 0700 $S/seed/$N && printf '%s\n' '@RKEY@' > $S/seed/$N/authorized_keys && chmod 0600 $S/seed/$N/authorized_keys &&
+    [ "$(sha256sum < $S/seed/$N/authorized_keys | cut -c1-64)" = @RDIGEST@ ] || { fail REPLAY-PRE; return 1; }
+  second || return 1
+  absent $S/seed/$N && [ -z "$(find $S/seed -mindepth 1)" ] || { fail REPLAY-RETIRED; return 1; }
+  { [ "$(sha256sum < $I/authorized_keys | cut -c1-64)" = @SEEDDIGEST@ ] && [ "$(sha256sum < $I/authorized_keys | cut -c1-64)" != @RDIGEST@ ]; } || { fail REPLAY-KEY; return 1; }
+  { [ -f $M ] && [ ! -L $M ] && [ "$(pv $M ledger)" = $led ] && [ "$(pv $M name)" = $N ] && [ "$(pv $M key_sha256)" = @SEEDDIGEST@ ] &&
+    [ "$(pv $M uid)" = $U ] && [ "$(pv $M gen)" = $gen ] && [ "$(pv $M op)" = $op ] && [ "$(pv $M source)" = commit ] &&
+    [ "$(pv $M consumed_at)" = "$c0" ] && [ "$(LC_ALL=C ls -A $S/seed.consumed)" = $N ]; } || { fail REPLAY-MARKER; return 1; }
+  { [ "$(cat $I/uid)" = $U ] && [ "$(cat $I/op)" = $op ] && [ "$(cat $I/gen)" = $gen ] && [ "$(cat $I/ledger)" = $led ] && [ "$(cat $I/sa.uid)" = "$sau" ] &&
+    [ "$(cat $I/crb.uid)" = "$cru" ] && [ "$(LC_ALL=C ls -A $S/ident)" = $N ] && [ "$(pv $P op)" = $op ] && [ "$(pv $P gen)" = $gen ] && [ "$(pv $P phase)" = A6 ] &&
+    [ "$(pv $P sa_uid)" = "$sau" ] && [ "$(pv $P crb_uid)" = "$cru" ] && [ "$(cat $S/next-uid)" = "$n0" ] &&
+    o=$(k get serviceaccount $SA -n $NSB -o "$JPS") && [ "$o" = "$sau/$led/$op/$U/1" ] &&
+    o=$(k get clusterrolebinding $CRB -o "$JPB") && [ "$o" = "$cru/$led/$op/$U/1/hoss-operator/ClusterRole/$SA/$NSB" ] &&
+    v1=$(k get secret $SEC -n $NSB -o "$JPR") && [ "$v1" = "$v0" ]; } || { fail REPLAY-IDENT; return 1; }
+  s1=$(snap) && [ "$s1" = "$s0" ] || { fail REPLAY-OBJECTS; return 1; }
 }
 pre() {
   seedok || { fail PRE-SEED; return 1; }
@@ -1920,6 +1966,8 @@ post() {
   echo SC-OBJECT-RECEIPTS
   authz || return 1
   echo SC-AUTHZ
+  replay || return 1
+  echo SC-REPLAY
   for q in "pods" "deployment,daemonset,statefulset,job,cronjob,service"; do
     o=$(k get $q -n $NSB -o name) || { fail POST-PUBLISHED; return 1; }
     [ -z "$o" ] || { fail POST-PUBLISHED; return 1; }
@@ -1979,6 +2027,8 @@ LB='{.metadata.labels.hoss\.dev/ledger}/{.metadata.labels.hoss\.dev/op}/{.metada
 JPS='jsonpath={.metadata.uid}/{.metadata.labels.hoss\.dev/ledger}/{.metadata.labels.hoss\.dev/op}/{.metadata.labels.hoss\.dev/uid}/{.metadata.labels.hoss\.dev/epoch}'
 JPB="${JPS}/{.roleRef.name}/{.roleRef.kind}/{.subjects[*].name}/{.subjects[*].namespace}"
 JPK="jsonpath={.metadata.uid}/${LB}/{.type}"
+JPL='jsonpath={range .items[*]}{.kind}/{.metadata.namespace}/{.metadata.name}/{.metadata.uid}{"\n"}{end}'
+JPR='jsonpath={.metadata.uid}/{.metadata.resourceVersion}'
 GTK='go-template={{range $k, $v := .data}}{{$k}} {{end}}'
 SAU=system:serviceaccount:$NSB:$SA; CM=hossjb-seedcommit-absent; GR="--as-group=system:serviceaccounts --as-group=system:serviceaccounts:$NSB --as-group=system:authenticated"
 FORB="configmaps is forbidden: User \"$SAU\" cannot create resource \"configmaps\" in API group \"\" in the namespace \"$NSB\""
@@ -2006,7 +2056,7 @@ _SC_TEMPLATE = _SC_HEAD + _SC_FUNCS + _SC_TAIL
 
 
 def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var/lib/hoss/topology", base=HOME_BASE, stateroot="/var/lib/hoss",
-                    runlim=SC_RUN, polls=SC_POLLS, rpolls=SC_RPOLLS, owner="0", topology_yaml=None, minfo="/proc/self/mountinfo", sysroot="/sys",
+                    runlim=SC_RUN, replaylim=SC_REPLAY_RUN, polls=SC_POLLS, rpolls=SC_RPOLLS, owner="0", topology_yaml=None, minfo="/proc/self/mountinfo", sysroot="/sys",
                     kubeconfig="/etc/rancher/k3s/k3s.yaml", tyaml=SC_GUEST_TOPOLOGY_YAML, want=SC_WANT_BYTES):
     if not MP_HEX_RX.fullmatch(hexid):
         raise ValueError("id must be 12 lowercase hex characters")
@@ -2015,7 +2065,7 @@ def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var
             raise ValueError("unsafe path")
     if not isinstance(owner, str) or not re.fullmatch(r"[0-9]+", owner):
         raise ValueError("owner must be a numeric uid")
-    for v in (runlim, polls, rpolls, want):
+    for v in (runlim, replaylim, polls, rpolls, want):
         if type(v) is not int or v < 1:
             raise ValueError("bounds must be positive integers")
     if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]{20,100} [A-Za-z0-9@._-]{1,64}", AD_SEED_KEY):
@@ -2025,7 +2075,8 @@ def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var
     c = _SC_TEMPLATE
     for key, v in (("@RUN@", run), ("@HEX@", hexid), ("@TOPO@", topo), ("@K3S@", k3s), ("@DEFSTATE@", defstate), ("@BASE@", base), ("@STATEROOT@", stateroot),
                    ("@ID@", SC_ID), ("@OLDUID@", str(A2_UID)), ("@A2ID@", A2_ID), ("@NAME@", SC_NAME), ("@UID@", str(SC_UID)), ("@OWNER@", "0 0"), ("@OWN@", owner),
-                   ("@RUNLIM@", str(runlim)), ("@POLLS@", str(polls)), ("@RPOLLS@", str(rpolls)), ("@MINFO@", minfo), ("@SYS@", sysroot), ("@WANT@", str(want)),
+                   ("@RUNLIM@", str(runlim)), ("@REPLAYLIM@", str(replaylim)), ("@RKEY@", SC_REPLAY_KEY), ("@RDIGEST@", SC_REPLAY_DIGEST),
+                   ("@POLLS@", str(polls)), ("@RPOLLS@", str(rpolls)), ("@MINFO@", minfo), ("@SYS@", sysroot), ("@WANT@", str(want)),
                    ("@KUBECONFIG@", kubeconfig), ("@TYAML@", tyaml), ("@KEY@", AD_SEED_KEY), ("@SEEDDIGEST@", AD_SEED_DIGEST),
                    ("@NSDIG@", nsdig), ("@ROLEDIG@", roledig), ("@MARK@", P_MARK)):
         c = c.replace(key, v)
@@ -2072,7 +2123,12 @@ def check_seed_commit_stage(lab, vm, tag):
              "no pod, frontend, deployment, publication, reconcile or SSH; the persistent seed-only tree and the existing A2 home were "
              "unchanged; before cleanup, control-side kubectl --as this exact ServiceAccount (with its SA groups) was allowed to list nodes and was "
              "denied get Secrets and create ConfigMaps, with the exact Forbidden outcome on one fixed absent ConfigMap create --dry-run=server "
-             "(absent before and after, SA UID unchanged); during cleanup, after only the owned binding was removed and with the same SA UID "
+             "(absent before and after, SA UID unchanged); after that and before any cleanup, ONE further clean-environment locked topo_guard then topo_seed_pass re-presented the consumed name "
+             "with a distinct valid synthetic public key in the owned private seed dir (no UID advance, no override, publication or reconcile): "
+             "the replay entry was retired, the committed authorized-key digest, consumption marker, ledger receipts, next UID, ServiceAccount, "
+             "binding and Secret identities, the Secret resourceVersion and every owned object, slot and mount were unchanged (component evidence for a "
+             "consumed-name replay of the committed identity only; not a removed-identity replay, public login, test_06b/06c or real revocation); "
+             "during cleanup, after only the owned binding was removed and with the same SA UID "
              "still live, node list was denied (authorization only: no token read, no public access, login or revocation claim); every created API object and the private scratch were removed by ownership and verified absent (the new slot stays "
              "on the disposable disk, no purge)", True)
 

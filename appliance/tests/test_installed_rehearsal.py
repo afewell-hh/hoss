@@ -5968,7 +5968,7 @@ class InstalledSeedCommitStage(unittest.TestCase):
         post = c[c.index("\npost() {"):c.index("\nclean() {")]
         emitted = [m for m in re.findall(r"echo (SC-[A-Z0-9-]+)", body)]
         self.assertEqual(emitted, ["SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-DONE"])
-        self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", post), list(RUN.SC_LINES[3:10]) + ["SC-EXISTING-UNCHANGED"])
+        self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", post), list(RUN.SC_LINES[3:11]) + ["SC-EXISTING-UNCHANGED"])
         self.assertEqual(re.findall(r"echo (SC-[A-Z0-9-]+)", c[c.index("\nclean() {"):c.index("\nbody() {")]),
                          ["SC-REVOKED", "SC-CLEANED-API", "SC-CLEANED-LOCAL"])
 
@@ -5981,10 +5981,11 @@ class InstalledSeedCommitStage(unittest.TestCase):
 
     def test_one_clean_env_run_of_the_same_public_pair_under_topo_locked(self):
         c = self.cmd()
-        self.assertEqual(c.count("topo_guard ||"), 1)
-        self.assertEqual(c.count("topo_seed_pass ||"), 1)
+        # the first (committing) run is ONE clean-env locked run; the only other controller run is the replay `second()` (see the replay tests)
+        self.assertEqual(c.count("topo_guard ||"), 2)
+        self.assertEqual(c.count("topo_seed_pass ||"), 2)
         self.assertEqual(c.count("topo_locked sc"), 1)
-        self.assertEqual(c.count("env -i "), 1)
+        self.assertEqual(c.count("env -i "), 2)
         self.assertIn("HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S", c)
         self.assertIn("timeout -k 5 " + str(RUN.SC_RUN), c)
         run = re.search(r"run\(\) \{.*?\n\}\n", c, re.S).group(0)
@@ -6002,7 +6003,7 @@ class InstalledSeedCommitStage(unittest.TestCase):
         c = self.cmd()
         self.assertIn("D=/run/hoss-seedcommit-" + self.HEX, c)
         self.assertIn("S=$D/state", c)
-        self.assertEqual(c.count("HOSS_TOPO_STATE="), 1)
+        self.assertEqual(c.count("HOSS_TOPO_STATE="), 2)          # the committing run and the replay run, both on the same private ledger
         self.assertNotRegex(c, r"HOSS_TOPO_STATE=(/var|\$DS)")
         for m in re.finditer(r"\$DS\b", c):
             line = c[c.rfind("\n", 0, m.start()) + 1:c.find("\n", m.end())]
@@ -6073,7 +6074,7 @@ class InstalledSeedCommitStage(unittest.TestCase):
         self.assertNotIn("$D/out |", c)
         # the controller output is only redirected to a private file that is removed by cleanup
         self.assertIn(">$D/out 2>&1 </dev/null", c)
-        self.assertEqual(c.count("$D/out"), 1)
+        self.assertEqual(c.count("$D/out"), 2)                    # the committing run and the replay run: private files removed by cleanup, never read
         self.assertNotIn("cat $S/seed", c)
 
     def test_cleanup_is_ownership_scoped_ordered_and_runs_on_all_paths(self):
@@ -6190,7 +6191,7 @@ class InstalledSeedCommitStage(unittest.TestCase):
 
     def test_reserves_existing_uid_before_real_seed_pass(self):
         self.assertNotEqual(RUN.A2_UID, RUN.SC_UID)
-        child = re.search(r"bash -c '([^']*)'", self.cmd()).group(1)
+        child = re.search(r"\nrun\(\) \{.*?bash -c '([^']*)'", self.cmd(), re.S).group(1)
         steps = ["topo_ledger_init", f'$(topo_next_uid)" = {RUN.A2_UID}', f"topo_counter_advance {RUN.A2_UID}",
                  f'$(topo_next_uid)" = {RUN.SC_UID}', "topo_guard", "topo_seed_pass"]
         positions = [child.index(step) for step in steps]
@@ -6207,6 +6208,160 @@ class InstalledSeedCommitStage(unittest.TestCase):
             r = subprocess.run(["bash", "-c", script, "probe", d], capture_output=True, timeout=5)
             self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
             self.assertTrue(os.path.isfile(ledger))
+
+    # --- consumed-name replay (distinct valid synthetic key, second clean-env locked guard + seed pass) ---
+    def test_replay_key_is_distinct_valid_public_and_synthetic(self):
+        self.assertNotEqual(RUN.SC_REPLAY_KEY, RUN.AD_SEED_KEY)
+        self.assertNotEqual(RUN.SC_REPLAY_DIGEST, RUN.AD_SEED_DIGEST)
+        self.assertRegex(RUN.SC_REPLAY_KEY, r"^ssh-ed25519 [A-Za-z0-9+/=]{20,1000}( [A-Za-z0-9@._-]{1,64})?$")   # the controller's KEY_RE
+        self.assertEqual(RUN.SC_REPLAY_DIGEST, hashlib.sha256((RUN.SC_REPLAY_KEY + "\n").encode()).hexdigest())
+        import base64
+        blob = base64.b64decode(RUN.SC_REPLAY_KEY.split()[1])
+        self.assertEqual(blob[:19], base64.b64decode(RUN.AD_SEED_KEY.split()[1])[:19])     # same ssh-ed25519 framing, 32-byte public part
+        self.assertEqual(len(blob), 51)
+        self.assertIn(RUN.SC_REPLAY_KEY, self.cmd())
+        self.assertIn(RUN.SC_REPLAY_DIGEST, self.cmd())
+        self.assertNotIn("PRIVATE", RUN.SC_REPLAY_KEY)
+
+    def test_replay_runs_once_clean_env_after_authz_before_no_publication_with_no_uid_advance(self):
+        c = self.cmd()
+        post = c[c.index("\npost() {"):c.index("\nclean() {")]
+        self.assertEqual(c.count("second || return 1"), 1)
+        self.assertEqual(c.count("replay || return 1"), 1)
+        self.assertLess(post.index("echo SC-AUTHZ"), post.index("replay || return 1"))
+        self.assertLess(post.index("replay || return 1"), post.index("echo SC-REPLAY"))
+        self.assertLess(post.index("echo SC-REPLAY"), post.index("echo SC-NO-PUBLICATION"))
+        sec = re.search(r"\nsecond\(\) \{.*?\n\}\n", c, re.S).group(0)
+        self.assertIn("env -i PATH=", sec)
+        self.assertIn("HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S", sec)
+        self.assertIn("timeout -k 5 " + str(RUN.SC_REPLAY_RUN), sec)
+        child = re.search(r"bash -c '([^']*)'", sec).group(1)
+        self.assertEqual(re.findall(r"(\w+)\(\) \{", child), ["sr"])
+        self.assertLess(child.index("topo_guard"), child.index("topo_seed_pass"))
+        self.assertIn("topo_locked sr", child)
+        for bad in ("topo_counter_advance", "topo_next_uid", "topo_ledger_init", "topo_add_prod", "NOAPPLY", "topo_apply_all", "reconcile", "kc", "export -f",
+                    "topo_home_prepare", "topo_seed_consume", "topo_seed_retire"):
+            self.assertNotIn(bad, sec, bad)
+        self.assertEqual(c.count("topo_counter_advance"), 1)       # only the committing run's own single reservation
+
+    def test_replay_stages_only_in_the_owned_private_seed_dir_and_checks_everything(self):
+        c = self.cmd()
+        rp = re.search(r"\nreplay\(\) \{.*?\n\}\n", c, re.S).group(0)
+        self.assertIn("$S/seed/$N/authorized_keys", rp)
+        self.assertNotIn("$DS", rp)
+        self.assertLess(rp.index("s0=$(snap)"), rp.index("mkdir -m 0700 $S/seed/$N"))
+        self.assertLess(rp.index("mkdir -m 0700 $S/seed/$N"), rp.index("second || return 1"))
+        for tag in ("REPLAY-PRE", "REPLAY-RETIRED", "REPLAY-KEY", "REPLAY-MARKER", "REPLAY-IDENT", "REPLAY-OBJECTS"):
+            self.assertIn("fail " + tag, rp)
+        self.assertIn("fail REPLAY-RUN", c)
+        order = [rp.index(t) for t in ("fail REPLAY-RETIRED", "fail REPLAY-KEY", "fail REPLAY-MARKER", "fail REPLAY-IDENT", "fail REPLAY-OBJECTS")]
+        self.assertEqual(order, sorted(order))
+        for needle in ('"$(cat $S/next-uid)" = "$n0"', '"$v1" = "$v0"', "$JPR", '"$(pv $M key_sha256)" = ' + RUN.AD_SEED_DIGEST,
+                       '"$(sha256sum < $I/authorized_keys | cut -c1-64)" = ' + RUN.AD_SEED_DIGEST, '"$(pv $P phase)" = A6', '"$s1" = "$s0"'):
+            self.assertIn(needle, rp, needle)
+        # metadata only: Secret UID/resourceVersion, never values
+        self.assertIn("{.metadata.resourceVersion}", c)
+        self.assertNotIn("replay_key_out", c)
+        for w in ("kx ", "k create", "k delete", "k apply", "k patch", "rm ", "mv ", "umount", "purge"):
+            self.assertNotIn(w, rp, w)
+        snap = re.search(r"\nsnap\(\) \{.*?\n\}\n", c, re.S).group(0)
+        for w in ("get secret -o", "-o yaml", "-o json", ".data", "base64", "logs "):
+            self.assertNotIn(w, snap, w)
+        for part in ("find . -type f -exec sha256sum", "serviceaccount,secret,clusterrolebinding -A -l hoss.dev/ledger=$led", "pod,deployment,service",
+                     "$B/slots", "$B/mnt", "loop*/loop/backing_file", "@MINFO@".replace("@MINFO@", "/proc/self/mountinfo")):
+            self.assertIn(part, snap, part)
+
+    def test_replay_budget_is_bounded_and_total_covers_both_runs(self):
+        self.assertGreaterEqual(RUN.SC_TOTAL, RUN.SC_RUN + RUN.SC_REPLAY_RUN + 2 * RUN.SC_POLLS + 200)
+        self.assertLess(RUN.SC_REPLAY_RUN, RUN.SC_RUN)
+        with self.assertRaises(ValueError):
+            self.cmd(replaylim=0)
+
+    @unittest.skipUnless(shutil.which("flock") and shutil.which("timeout"), "needs flock and timeout")
+    def test_replay_guest_functions_against_fake_controller_and_kubectl(self):
+        """The REAL guest replay()/snap()/second() run against a fake `topo` (source-only) and fake kubectl in a temp tree."""
+        def scenario(mutate=None, ctrl="retire"):
+            d = tempfile.mkdtemp(prefix="hossjb-sc-replay-")
+            self.addCleanup(shutil.rmtree, d, True)
+            S = Path(d, "state")
+            for sub in ("seed", "seed.consumed", "ident/seedcommit", "pending"):
+                (S / sub).mkdir(parents=True)
+            (S / "ledger.id").write_text("a" * 32 + "\n")
+            (S / "next-uid").write_text("20003\n")
+            (S / ".lock").write_text("")
+            I = S / "ident/seedcommit"
+            for f, v in (("uid", "20002"), ("op", "o" * 24), ("gen", "g" * 24), ("ledger", "a" * 32), ("sa.uid", "sa-1"), ("crb.uid", "crb-1")):
+                (I / f).write_text(v + "\n")
+            (I / "authorized_keys").write_text(RUN.AD_SEED_KEY + "\n")
+            (S / "pending/seedcommit.add").write_text(f"ledger={'a'*32}\nop={'o'*24}\nname=seedcommit\nuid=20002\ngen={'g'*24}\nphase=A6\nsa_uid=sa-1\ncrb_uid=crb-1\n")
+            (S / "seed.consumed/seedcommit").write_text(f"ledger={'a'*32}\nname=seedcommit\nkey_sha256={RUN.AD_SEED_DIGEST}\nuid=20002\ngen={'g'*24}\nop={'o'*24}\nsource=commit\nconsumed_at=1\n")
+            B = Path(d, "base")
+            (B / "slots").mkdir(parents=True)
+            (B / "mnt").mkdir()
+            (B / "slots/seedcommit.20002.img").write_text("img")
+            (B / "slots/seedcommit.20002.size").write_text("1\n")
+            (Path(d, "sys/block")).mkdir(parents=True)
+            Path(d, "mi").write_text("")
+            fk = Path(d, "fk")
+            fk.mkdir()
+            (fk / "secret_rv").write_text("5\n")
+            # fake kubectl keyed on the jsonpath/verb
+            (Path(d, "k3s")).write_text(r"""#!/bin/bash
+shift; echo "$*" >> %s/fk/log
+case "$*" in
+  "get serviceaccount,secret,clusterrolebinding -A -l"*) cat %s/fk/objs; [ -f %s/fk/extra ] && echo ServiceAccount/hoss-backend/extra/x;;
+  "get secret hjb-cred-20002 -n hoss-backend -o"*) echo "sec-uid/$(cat %s/fk/secret_rv)";;
+  "get serviceaccount,secret,configmap,pod,deployment,service -n"*) printf 'secret/hjb-cred-20002\nserviceaccount/default\nserviceaccount/op-20002-e1\nconfigmap/kube-root-ca.crt\n';;
+  "get serviceaccount op-20002-e1 -n hoss-backend -o"*) echo "sa-1/%s/%s/20002/1";;
+  "get clusterrolebinding hoss-op-20002-e1 -o"*) echo "crb-1/%s/%s/20002/1/hoss-operator/ClusterRole/op-20002-e1/hoss-backend";;
+esac
+exit 0
+""" % (d, d, d, d, "a"*32, "o"*24, "a"*32, "o"*24))
+            os.chmod(Path(d, "k3s"), 0o755)
+            (fk / "objs").write_text("ServiceAccount/hoss-backend/op-20002-e1/sa-1\nSecret/hoss-backend/hjb-cred-20002/sec-uid\nClusterRoleBinding//hoss-op-20002-e1/crb-1\n")
+            # fake controller: sourced with HOSS_TOPO_SOURCE_ONLY; topo_locked just runs; topo_seed_pass behaviour per scenario
+            (Path(d, "topo")).write_text({
+                "retire": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { rm -rf "$HOSS_TOPO_STATE/seed/seedcommit"; }\n',
+                "replace": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { cp "$HOSS_TOPO_STATE/seed/seedcommit/authorized_keys" "$HOSS_TOPO_STATE/ident/seedcommit/authorized_keys"; rm -rf "$HOSS_TOPO_STATE/seed/seedcommit"; }\n',
+                "keep": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { return 0; }\n',
+                "uid": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { rm -rf "$HOSS_TOPO_STATE/seed/seedcommit"; echo 20004 > "$HOSS_TOPO_STATE/next-uid"; }\n',
+                "marker": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { rm -rf "$HOSS_TOPO_STATE/seed/seedcommit"; echo consumed_at=2 >> "$HOSS_TOPO_STATE/seed.consumed/seedcommit"; }\n',
+                "refuse": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { return 1; }\n',
+                "slot": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { rm -rf "$HOSS_TOPO_STATE/seed/seedcommit"; echo x > %s/base/slots/seedcommit.20003.img; }\n' % d,
+                "obj": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { rm -rf "$HOSS_TOPO_STATE/seed/seedcommit"; touch %s/fk/extra; }\n' % d,
+                "rv": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { rm -rf "$HOSS_TOPO_STATE/seed/seedcommit"; echo 6 > %s/fk/secret_rv; }\n' % d,
+            }[ctrl])
+            c = self.cmd(run=str(d), k3s=str(Path(d, "k3s")), topo=str(Path(d, "topo")), base=str(B), minfo=str(Path(d, "mi")), sysroot=str(Path(d, "sys")))
+            head = c[c.index("NSB=hoss-backend"):c.index("DMADE=\n")]
+            funcs = c[c.index("\nabsent() {"):c.index("\npre() {")]
+            pre = ("set +e; D=%s; S=%s; TOPO=%s/topo; K3S=%s/k3s; B=%s; ID=seedcommit.20002; N=seedcommit; U=20002; SA=op-20002-e1; CRB=hoss-op-20002-e1; SEC=hjb-cred-20002; "
+                   "I=$S/ident/seedcommit; P=$S/pending/seedcommit.add; M=$S/seed.consumed/seedcommit; led=%s; op=%s; gen=%s; sau=sa-1; cru=crb-1; "
+                   % (d, S, d, d, B, "a"*32, "o"*24, "g"*24)) + head.replace("NSB=hoss-backend; SA=op-20002-e1; CRB=hoss-op-20002-e1; SEC=hjb-cred-20002;", "NSB=hoss-backend;") + "\n" + funcs + "\n"
+            if mutate:
+                mutate(d)
+            r = subprocess.run(["bash", "-c", pre + "replay; echo rc=$?"], capture_output=True, text=True, timeout=60)
+            return d, r
+        d, r = scenario()
+        self.assertEqual(r.stdout.strip(), "rc=0", (r.stdout, r.stderr))
+        self.assertEqual(r.stderr, "")
+        self.assertFalse(Path(d, "state/seed/seedcommit").exists())
+        self.assertEqual((Path(d, "state/ident/seedcommit/authorized_keys")).read_text(), RUN.AD_SEED_KEY + "\n")
+        # a key actually replaced, entry kept, UID advanced, marker rewritten, extra slot/object, Secret resourceVersion change, refused run: all fail closed with fixed tags
+        for ctrl, tag in (("replace", "REPLAY-KEY"), ("keep", "REPLAY-RETIRED"), ("uid", "REPLAY-IDENT"), ("marker", "REPLAY-MARKER"),
+                          ("refuse", "REPLAY-RUN"), ("slot", "REPLAY-OBJECTS"), ("obj", "REPLAY-OBJECTS"), ("rv", "REPLAY-IDENT")):
+            with self.subTest(ctrl):
+                d, r = scenario(ctrl=ctrl)
+                self.assertEqual(r.stdout.split("\n")[0], "SC-FAIL " + tag, r.stdout)
+                self.assertTrue(r.stdout.strip().endswith("rc=1"))
+        # the replay entry carries the distinct key, never the committed one, while the controller runs
+        d, r = scenario(ctrl="keep")
+        self.assertEqual(Path(d, "state/seed/seedcommit/authorized_keys").read_text(), RUN.SC_REPLAY_KEY + "\n")
+        # a stale/missing precondition (no ledger object listing) is refused before anything is staged
+        def no_objs(dd):
+            Path(dd, "fk/objs").write_text("")
+        d, r = scenario(mutate=no_objs)
+        self.assertEqual(r.stdout.split("\n")[0], "SC-FAIL REPLAY-PRE")
+        self.assertFalse(Path(d, "state/seed/seedcommit").exists())
 
     # --- authorization (control-side kubectl --as) and revocation-loss proof ---
     FAKE_K3S = r"""#!/bin/bash
