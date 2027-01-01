@@ -1700,7 +1700,7 @@ def placement_lines(cmd, var):
     return assigns, run, chk, len(b64), sha
 
 
-def run_placed(vm, cmd, timeout, clock=time.monotonic):
+def run_placed(vm, cmd, timeout, clock=time.monotonic, final=None):
     """Run `cmd` in the guest via the chunked transport under ONE absolute deadline (never extended, including failure cleanup).
     Raises on any chunk failure/mismatch BEFORE executing. `clock` is injectable so tests control elapsed time."""
     end = clock() + timeout
@@ -1738,7 +1738,7 @@ def run_placed(vm, cmd, timeout, clock=time.monotonic):
             except BaseException:
                 pass
         raise
-    return vm.run(run, left())
+    return (final or (lambda line, t: vm.run(line, t)))(run, left())
 
 
 def check_kubelet_slot_mount(lab, vm, tag, expect, cri_id, repo_digest=None, hexid=None):
@@ -2527,6 +2527,8 @@ def _exact_lines(out):
     lines = out.split("\n")
     if lines[-1] == "":
         lines.pop()
+    elif lines[-1].endswith("\r"):
+        return None          # an unterminated final line never carries a CR: a bare terminal CR is not a line ending
     return [l[:-1] if l.endswith("\r") else l for l in lines]
 
 
@@ -2545,6 +2547,103 @@ def evaluate_seed_commit_with_backend(rc, out):
         raise O.InstrumentationError(f"composed seed-commit and backend proof refused (exit {rc}; reason tags: {why})")
     if tuple(lines) != SC_BK_COMPOSED_LINES:
         raise O.InstrumentationError("composed seed-commit and backend proof incomplete or malformed")
+
+
+# ---- OFFLINE-ONLY raw serial capture for the composed proof (NOT wired into any guest run; VM.ingest/frame/run are untouched) -----------------
+# VM.ingest deletes terminal controls and VM.frame strips whitespace BEFORE the composed evaluator sees the bytes, so a malformed payload
+# (a CR or ESC[31m inside a marker) could be normalised into a passing one. This capture reads the serial socket directly, keeps every byte,
+# and frames the payload between two tagged lines that the command echo cannot contain (the tag is emitted by printf from two separate
+# words, so the echoed command text never holds the contiguous token). Exit status must be a complete, terminated END line.
+RAW_CAP = 65536                 # total raw bytes ever held (echo, prompt and payload together)
+RAW_TAG_RX = re.compile(r"[0-9a-f]{12}")
+
+
+def raw_wrap(line, tag):
+    """Shell text that runs `line` between the tagged BEGIN and END lines. Each line is emitted from two words so the echo holds neither."""
+    if not isinstance(tag, str) or not RAW_TAG_RX.fullmatch(tag):
+        raise ValueError("bad raw capture tag")
+    return (f"printf '%s%s\\n' HOSSRAW- {tag}-B; {{ {line}; }}; printf '%s%s rc=%s\\n' HOSSRAW- {tag}-E \"$?\"")
+
+
+class RawFramer:
+    """Pure, chunk-agnostic framer over RAW serial bytes. feed() never normalises. result() is (rc, payload_str) only when exactly one
+    BEGIN line, exactly one END line with a complete exit status, and no other token occurrence exist; anything else raises a fixed message."""
+
+    def __init__(self, tag, cap=RAW_CAP):
+        if not isinstance(tag, str) or not RAW_TAG_RX.fullmatch(tag):
+            raise ValueError("bad raw capture tag")
+        self.pre = b"HOSSRAW-" + tag.encode() + b"-"
+        self.rx_b = re.compile(rb"(?<![^\n])" + re.escape(self.pre + b"B") + rb"\r?\n")
+        self.rx_e = re.compile(rb"(?<![^\n])" + re.escape(self.pre + b"E rc=") + rb"(0|[1-9][0-9]{0,2})\r?\n")
+        self.cap, self.buf, self.done = cap, bytearray(), False
+
+    def feed(self, data):
+        if self.done:
+            return True
+        self.buf += data
+        if len(self.buf) > self.cap:
+            raise O.InstrumentationError("raw serial capture exceeded its byte bound")
+        if b"\n" in data:
+            self._scan()
+        return self.done
+
+    def _scan(self):
+        b = bytes(self.buf)
+        e = self.rx_e.search(b)
+        if e is not None:
+            self.done = True
+            self._end = e
+
+    def result(self):
+        if not self.done:
+            raise O.InstrumentationError("raw serial capture incomplete (no complete END line)")
+        b = bytes(self.buf)
+        e = self._end
+        head = b[:e.end()]
+        if head.count(self.pre) != 2:
+            raise O.InstrumentationError("raw serial framing ambiguous")
+        bs = list(self.rx_b.finditer(head))
+        if len(bs) != 1 or bs[0].end() > e.start():
+            raise O.InstrumentationError("raw serial framing ambiguous")
+        payload = head[bs[0].end():e.start()]
+        try:
+            text = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            raise O.InstrumentationError("raw serial payload is not valid text") from None
+        return int(e.group(1)), text
+
+
+def raw_capture_run(vm, line, timeout, clock=time.monotonic, cap=RAW_CAP, chunk=4096):
+    """Send `line` wrapped in the tagged frame and read the raw socket until the END line, the byte bound or the deadline. Bypasses
+    vm.ingest entirely. Raises only fixed messages."""
+    import select
+    tag = secrets.token_hex(6)
+    fr = RawFramer(tag, cap)
+    end = clock() + timeout
+    vm.send(raw_wrap(line, tag))
+    while not fr.done:
+        rem = end - clock()
+        if rem <= 0:
+            raise TimeoutError("raw serial capture deadline exhausted")
+        r, _, _ = select.select([vm.s], [], [], min(rem, 0.5))
+        if not r:
+            continue
+        try:
+            d = vm.s.recv(chunk)
+        except (BlockingIOError, InterruptedError):
+            continue
+        if not d:
+            raise O.InstrumentationError("serial closed during raw capture")
+        fr.feed(d)
+    return fr.result()
+
+
+def run_composed_raw(vm, cmd, timeout, clock=time.monotonic):
+    """OFFLINE-ONLY: placed composed command whose final run is captured raw, then judged by the strict composed evaluator before
+    anything else may proceed. Not called by any guest run."""
+    rc, out = run_placed(vm, cmd, timeout, clock=clock, final=lambda line, t: raw_capture_run(vm, line, t, clock=clock))
+    evaluate_seed_commit_with_backend(rc, out)
+    return rc, out
 
 
 def check_seed_commit_stage(lab, vm, tag):

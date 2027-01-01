@@ -8328,7 +8328,209 @@ class ComposedBackendEvaluator(unittest.TestCase):
         src = RUN_TEXT.split("def check_seed_commit_stage")[1].split("\ndef ")[0]
         self.assertNotIn("composed", src)
         self.assertNotIn("evaluate_seed_commit_with_backend", src)
-        self.assertEqual(RUN_TEXT.count("evaluate_seed_commit_with_backend("), 1)   # definition only: never called by any guest run
+        # definition + the single offline-only raw composed runner; neither is called by any guest run
+        self.assertEqual(RUN_TEXT.count("evaluate_seed_commit_with_backend("), 2)
+        self.assertEqual(RUN_TEXT.count("run_composed_raw("), 1)
+
+
+class ComposedRawCapture(unittest.TestCase):
+    """Offline-only RAW serial capture for the composed proof. Synthetic chunked serial bytes only: no VM, no guest, not wired."""
+    TAG = "0123456789ab"
+    L = RUN.SC_BK_COMPOSED_LINES
+
+    def stream(self, payload=None, rc=0, eol="\r\n", echo=True, prompt="# ", begin=True, end=True, tag=None):
+        tag = tag or self.TAG
+        pay = payload if payload is not None else "".join(x + eol for x in self.L)
+        out = ""
+        if echo:   # the tty echoes the command text: it never holds the contiguous token, but does hold marker words
+            out += RUN.raw_wrap("run SC-DONE SC-RM-PROVED", tag) + "\r\n"
+        if begin:
+            out += "HOSSRAW-" + tag + "-B" + eol
+        out += pay
+        if end:
+            out += "HOSSRAW-" + tag + "-E rc=" + str(rc) + eol
+        return (out + prompt).encode()
+
+    def frame(self, raw, chunk=4096, tag=None):
+        fr = RUN.RawFramer(tag or self.TAG)
+        for i in range(0, len(raw), chunk):
+            fr.feed(raw[i:i + chunk])
+        return fr.result()
+
+    def judge(self, raw, chunk=4096):
+        rc, out = self.frame(raw, chunk)
+        RUN.evaluate_seed_commit_with_backend(rc, out)
+
+    def refused(self, raw, chunk=4096, secret=None):
+        with self.assertRaises((RUN.O.InstrumentationError, TimeoutError)) as c:
+            self.judge(raw, chunk)
+        if secret:
+            self.assertNotIn(secret, str(c.exception))
+        return str(c.exception)
+
+    def test_echo_never_holds_the_tokens(self):
+        w = RUN.raw_wrap("X", self.TAG)
+        self.assertNotIn("HOSSRAW-" + self.TAG, w)
+        self.assertNotIn(self.TAG + "-B", w.replace("HOSSRAW- " + self.TAG + "-B", ""))
+        with self.assertRaises(ValueError):
+            RUN.raw_wrap("X", "ZZ")
+
+    def test_lf_and_crlf_pass_at_every_chunking_including_split_crlf(self):
+        for eol in ("\n", "\r\n"):
+            raw = self.stream(eol=eol)
+            for chunk in (1, 2, 3, 7, 64, 4096):
+                self.judge(raw, chunk)
+        raw = self.stream()
+        for cut in range(len(raw) + 1):          # every single split point, including between CR and LF
+            fr = RUN.RawFramer(self.TAG)
+            fr.feed(raw[:cut]); fr.feed(raw[cut:])
+            RUN.evaluate_seed_commit_with_backend(*fr.result())
+
+    def test_controls_inside_payload_are_kept_and_refused_where_legacy_ingest_would_launder_them(self):
+        good = "".join(x + "\r\n" for x in self.L)
+        for evil in ("SC-DONE", "SC-BK-CLEANED"):
+            for bad in (evil[:4] + "\r" + evil[4:], evil[:4] + "\x1b[31m" + evil[4:], evil + "\x1b[0m", evil[:4] + "\x00" + evil[4:]):
+                raw = self.stream(payload=good.replace(evil + "\r\n", bad + "\r\n"))
+                for chunk in (1, 5, 4096):
+                    rc, out = self.frame(raw, chunk)
+                    self.assertIn(bad, out)                                  # the raw bytes survive framing untouched
+                    self.refused(raw, chunk)
+        vm = RUN.O.VM("t", "/tmp", "d", vars_fd="v", kvm=False)               # the legacy path really would have laundered it
+        for b in b"SC-DO\x1b[31mNE\r\n":
+            vm.ingest(bytes([b]))
+        self.assertIn(b"SC-DONE", vm.buf)
+
+    def test_malformed_framing_refused(self):
+        T = self.TAG
+        good = "".join(x + "\r\n" for x in self.L)
+        self.refused(self.stream(end=False))
+        self.refused(self.stream(begin=False))
+        self.refused(self.stream().replace(b"\r\n" + b"HOSSRAW-" + T.encode() + b"-E rc=0\r\n", b"HOSSRAW-" + T.encode() + b"-E rc=0\r\n"))   # END not at a line start
+        raw = self.stream()
+        self.refused(raw.replace(b"rc=0\r\n", b"rc=0"))                      # unterminated status: incomplete
+        self.refused(raw.replace(b"rc=0", b"rc=00"))
+        self.refused(raw.replace(b"rc=0", b"rc=abc"))
+        self.refused(raw.replace(b"rc=0", b"rc=1"))                            # nonzero exit
+        self.refused(raw.replace(b"rc=0", b"rc=1234"))
+        dup_b = ("HOSSRAW-" + T + "-B\r\n")
+        self.refused(self.stream(payload=dup_b + good))                        # a second BEGIN
+        half = good[:len(good) // 2]
+        self.refused(self.stream(payload=half + "HOSSRAW-" + T + "-E rc=0\r\n" + good[len(good) // 2:]))   # a forged early END shortens the payload
+        self.refused(self.stream(payload=good + "junk HOSSRAW-" + T + "-x\r\n"))   # stray token occurrence
+        self.refused(self.stream(payload="\xff\xfe\r\n".encode("latin-1").decode("latin-1")).replace(b"\xc3\xbf", b"\xff"))
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.RawFramer(T).result()
+
+    def test_payload_shapes_refused_without_disclosure(self):
+        good = [x + "\r\n" for x in self.L]
+        cases = {
+            "bare terminal CR": "".join(good)[:-2] + "\r",
+            "edge whitespace": "".join(good).replace("SC-DONE", " SC-DONE", 1),
+            "trailing tab": "".join(good).replace("SC-DONE\r\n", "SC-DONE\t\r\n"),
+            "extra blank": "".join(good).replace("\r\n", "\r\n\r\n", 1),
+            "reordered cleanup": "".join(good[:12] + [good[13], good[12]] + good[14:]),
+            "shortened seed-only": "".join(x + "\r\n" for x in RUN.SC_LINES),
+            "empty": "",
+            "unknown text": "TOPSECRETGUESTTEXT\r\n",
+            "known tag": "".join(good) + "SC-FAIL BK-CREATE\r\n",
+            "unknown tag": "".join(good) + "SC-FAIL SECRETTAGXYZ\r\n",
+        }
+        for label, pay in cases.items():
+            with self.subTest(label):
+                msg = self.refused(self.stream(payload=pay), chunk=3, secret="TOPSECRETGUESTTEXT")
+                self.assertNotIn("SECRETTAGXYZ", msg)
+                self.assertNotIn("\r", msg)
+
+    def test_lone_final_cr_in_exact_lines(self):
+        self.assertIsNone(RUN._exact_lines("SC-DONE\r"))
+        self.assertIsNone(RUN._exact_lines("A\nSC-DONE\r"))
+        self.assertEqual(RUN._exact_lines("A\r\nB\r\n"), ["A", "B"])
+        self.assertEqual(RUN._exact_lines("A\nB"), ["A", "B"])
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.evaluate_seed_commit_with_backend(0, "".join(x + "\r\n" for x in self.L).rstrip("\n"))
+        RUN.evaluate_seed_commit_with_backend(0, "\n".join(self.L))
+
+    def test_byte_bound(self):
+        fr = RUN.RawFramer(self.TAG, cap=200)
+        with self.assertRaises(RUN.O.InstrumentationError):
+            fr.feed(b"x" * 201)
+        fr = RUN.RawFramer(self.TAG)
+        fr.feed(b"y" * (RUN.RAW_CAP - 10))
+        with self.assertRaises(RUN.O.InstrumentationError):
+            fr.feed(b"y" * 11)
+
+    # ---- the socket reader and the composed runner with a fake VM (socketpair; synthetic bytes; never a guest)
+    class FakeVM:
+        def __init__(self, reply, stage_rc=0):
+            import socket
+            self.s, self.peer = socket.socketpair()
+            self.s.setblocking(False)
+            self.sent, self.reply, self.ran, self.stage_rc = [], reply, [], stage_rc
+            self.ingested = 0
+
+        def ingest(self, d):
+            self.ingested += 1
+
+        def send(self, line):
+            self.sent.append(line)
+            try:
+                self.peer.sendall(self.reply(line) if callable(self.reply) else self.reply)
+            except OSError:
+                pass
+
+        def run(self, cmd, timeout=60):
+            self.ran.append(cmd)
+            return self.stage_rc, ""
+
+    def reply_for(self, **kw):
+        return lambda line: self.stream(tag=re.search(r"HOSSRAW- ([0-9a-f]{12})-B", line).group(1), **kw)
+
+    def test_reader_bypasses_ingest_and_judges(self):
+        vm = self.FakeVM(self.reply_for())
+        self.addCleanup(vm.s.close); self.addCleanup(vm.peer.close)
+        rc, out = RUN.raw_capture_run(vm, "RUNLINE", 5, chunk=1)
+        self.assertEqual((rc, vm.ingested), (0, 0))
+        self.assertEqual(out, "".join(x + "\r\n" for x in self.L))
+        self.assertTrue(vm.sent[0].startswith("printf '%s%s\\n' HOSSRAW- ") and "{ RUNLINE; }" in vm.sent[0])
+
+    def test_reader_deadline_and_eof_fail_closed(self):
+        vm = self.FakeVM(b"")
+        self.addCleanup(vm.s.close); self.addCleanup(vm.peer.close)
+        t = [0.0]
+        def clock():
+            t[0] += 1.0
+            return t[0]
+        with self.assertRaises(TimeoutError):
+            RUN.raw_capture_run(vm, "X", 3, clock=clock)
+        vm2 = self.FakeVM(b"")
+        vm2.peer.close()
+        self.addCleanup(vm2.s.close)
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.raw_capture_run(vm2, "X", 5)
+
+    def test_composed_runner_stages_then_judges_before_returning(self):
+        vm = self.FakeVM(self.reply_for())
+        self.addCleanup(vm.s.close); self.addCleanup(vm.peer.close)
+        self.assertEqual(RUN.run_composed_raw(vm, "echo hi", 30)[0], 0)
+        self.assertTrue(len(vm.ran) >= 2)                                       # assignments + integrity check through the legacy vm.run
+        bad = "".join(x + "\r\n" for x in self.L).replace("SC-BK-CLEANED", "SC-BK-CLE\rANED")
+        vm = self.FakeVM(self.reply_for(payload=bad))
+        self.addCleanup(vm.s.close); self.addCleanup(vm.peer.close)
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.run_composed_raw(vm, "echo hi", 30)
+
+    def test_legacy_run_placed_default_unchanged_and_nothing_wired(self):
+        vm = self.FakeVM(b"")
+        self.addCleanup(vm.s.close); self.addCleanup(vm.peer.close)
+        calls = []
+        vm.run = lambda cmd, timeout=60: (calls.append(cmd) or (0, "ok"))
+        self.assertEqual(RUN.run_placed(vm, "echo hi", 30), (0, "ok"))
+        self.assertIn("eval", calls[-1])
+        for name in ("check_seed_commit_stage", "execute", "post"):
+            self.assertNotIn("raw_capture_run", RUN_TEXT.split("def " + name)[1].split("\ndef ")[0] if ("def " + name) in RUN_TEXT else "")
+        self.assertEqual(RUN_TEXT.count("raw_capture_run("), 2)                 # definition + run_composed_raw only
+        self.assertEqual(len(RUN.SC_LINES), 19)
+        self.assertEqual((RUN.SC_RUN, RUN.SC_TOTAL), (940, 1400))
 
 
 if __name__ == "__main__":
