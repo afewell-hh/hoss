@@ -1,0 +1,15 @@
+[Unit]
+Description=HOSS operational suite (Gitea, Argo CD, Grafana, Prometheus, Loki)
+After=hoss-k3s.service
+Requires=hoss-k3s.service
+ConditionPathExists=/var/lib/hoss/apps/inventory.json
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+ExecStart=/var/lib/hoss/apps/bin/hoss-apps-install.sh
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=infinity
+[Install]
+WantedBy=multi-user.target
