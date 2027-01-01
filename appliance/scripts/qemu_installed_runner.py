@@ -2154,7 +2154,7 @@ SC_BK_TOTAL_IF_WIRED = SC_TOTAL + SC_BK_RUN           # NOT applied: the SC_TOTA
 SC_BK_POLLS = 15                                 # bounded fresh reads (2 s apart) of Pod Ready, and of each object reading absent after delete
 SC_BK_LINES = ("SC-BK-ABSENT", "SC-BK-CREATED", "SC-BK-READY", "SC-BK-PLACED", "SC-BK-IDENTITY", "SC-BK-API", "SC-BK-CLEANED")
 SC_BK_FAIL_TAGS = ("BK-GEN", "BK-RENDER", "BK-SPEC", "BK-PRESENT", "BK-CREATE", "BK-TIMEOUT", "BK-READY", "BK-IMAGE", "BK-PLACE", "BK-IDENTITY",
-                   "BK-WHOAMI", "BK-NODES", "BK-FORBIDDEN", "BK-CLEAN-POD", "BK-CLEAN-PVC", "BK-CLEAN-PV")
+                   "BK-WHOAMI", "BK-NODES", "BK-FORBIDDEN", "BK-CLEAN-POD", "BK-CLEAN-PVC", "BK-CLEAN-PV", "BK-UNCERTAIN")
 SC_BK_EXPECT_SPEC = "localhost/hoss-jumpbox:appliance|Never|0|false"
 _SC_BACKEND_FUNCS = r'''
 # Timing model. backend() fixes T0 and two absolute deadlines: BKWEND = T0 + LIM - CLEAN (work) and BKEND = T0 + LIM (cleanup, which gets its whole
@@ -2196,9 +2196,16 @@ bkrun() {
     case $kd in Pod) en=$BKPOD;; *) en=hjb-home-$U;; esac
     # the ownership receipt is the UID in THIS create's own response (kind/name/uid); a later GET is never a receipt. A failed or
     # ambiguous create records nothing: whatever exists under that name is then unproven and is never deleted (bkclean gates revocation).
+    # Pre-call exhaustion (no time for even one capped call) is NOT uncertain: the create was never started, so nothing can commit later.
+    bkc || { fail BK-TIMEOUT; return 1; }
+    # From here the create is ATTEMPTED: a timeout, kill, failure or malformed response cannot exclude a server-side commit that lands after any
+    # empty read. BKUNC latches until THIS create's own validated receipt is safely recorded; while it is set nothing is deleted and nothing is
+    # declared clean (bkclean), because the objects created before it are its dependencies and it may still appear under them.
+    BKUNC=$kd
     o=$(bkk create -f $D/bk.$kd -o 'jsonpath={.kind}/{.metadata.name}/{.metadata.uid}') || { fail BK-CREATE; return 1; }
     [ "${o%/*}" = "$kd/$en" ] && bku=${o##*/} && [[ $bku =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { fail BK-CREATE; return 1; }
     printf '%s\n' "$bku" > $D/bk.uid.$kd || { fail BK-CREATE; return 1; }
+    BKUNC=
   done
   o=$(bkk get service -n $NSB -o name) && [ -z "$o" ] || { fail BK-CREATE; return 1; }
   echo SC-BK-CREATED
@@ -2258,6 +2265,11 @@ bkclean() {   # Pod, then PVC, then PV. Deletes ONLY an object whose live UID eq
   local kd tag cu ru bad=0
   BKLEFT=
   [ -n "$BKX" ] || return 0
+  if [ -n "$BKUNC" ]; then   # an attempted create has no validated receipt: no read, delete or CLEANED; the gate stays closed (residual object possible)
+    fail BK-UNCERTAIN
+    rm -f $D/bk.PersistentVolume $D/bk.PersistentVolumeClaim $D/bk.Pod $D/bk.uid.* $D/bk.del
+    BKLEFT=1; return 1
+  fi
   for kd in Pod PersistentVolumeClaim PersistentVolume; do
     case $kd in Pod) tag=BK-CLEAN-POD;; PersistentVolumeClaim) tag=BK-CLEAN-PVC;; *) tag=BK-CLEAN-PV;; esac
     ru=
@@ -2277,7 +2289,7 @@ bkclean() {   # Pod, then PVC, then PV. Deletes ONLY an object whose live UID eq
 }
 bkgate() { [ -z "$BKLEFT" ]; }   # the caller MUST NOT revoke / delete the identity while this fails (an owned backend object may still exist)
 backend() {
-  BKX=; BKLEFT=; BKT0=$SECONDS; BKEND=$((BKT0 + @BKLIM@)); BKWEND=$((BKEND - @BKCLEAN@))
+  BKX=; BKUNC=; BKLEFT=; BKT0=$SECONDS; BKEND=$((BKT0 + @BKLIM@)); BKWEND=$((BKEND - @BKCLEAN@))
   BKDL=$BKWEND; bkrun; brc=$?     # work: ends at BKWEND at the latest
   BKDL=$BKEND; bkclean; bcc=$?    # cleanup ALWAYS runs (also after a work timeout) and gets the reserve plus unspent work time
   [ $brc = 0 ] && [ $bcc = 0 ]

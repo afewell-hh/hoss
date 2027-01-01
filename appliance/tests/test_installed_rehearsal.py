@@ -7314,8 +7314,7 @@ esac
         F = self.env("slow")
         r = self.run_bk(F, lim=20, clean=8, op=4, polls=50)     # creates sleep 2 s: the 12 s work window runs out mid-way, cleanup still runs
         self.assertRegex(r.stdout, r"SC-FAIL BK-(TIMEOUT|CREATE)")
-        self.assertIn("SC-BK-CLEANED", r.stdout)
-        self.assertEqual(os.listdir(F / "obj"), [])
+        self.assertNotIn("SC-BK-CLEANED", r.stdout)      # a create killed mid-flight is uncertain: no cleanup claim
 
     def test_wrong_placement_fails_before_identity_or_any_probe(self):
         for m in ("badplace", "samedev"):
@@ -7436,30 +7435,84 @@ esac
         self.assertIn("gate=1", g.stdout)
 
     def test_missing_or_ambiguous_receipt_fails_closed_and_the_object_is_never_deleted(self):
-        cases = (("noreceipt", "BK-CREATE", "persistentvolume", "BK-CLEAN-PV"), ("createfail_stored", "BK-CREATE", "persistentvolume", "BK-CLEAN-PV"),
-                 ("badname", "BK-CREATE", "persistentvolumeclaim", "BK-CLEAN-PVC"), ("badkind", "BK-CREATE", "persistentvolumeclaim", "BK-CLEAN-PVC"),
-                 ("baduid", "BK-CREATE", "pod", "BK-CLEAN-POD"))
-        for m, tag, kd, ctag in cases:
+        # (mode, kinds that exist afterwards: the ambiguous one and its confirmed parents)
+        cases = (("noreceipt", ["persistentvolume"]), ("createfail_stored", ["persistentvolume"]),
+                 ("badname", ["persistentvolume", "persistentvolumeclaim"]), ("badkind", ["persistentvolume", "persistentvolumeclaim"]),
+                 ("baduid", ["persistentvolume", "persistentvolumeclaim", "pod"]))
+        for m, left in cases:
             with self.subTest(m):
                 F = self.env(m)
                 r = self.run_bk(F)
                 out = r.stdout.split("\n")
-                self.assertIn("SC-FAIL " + tag, out, r.stdout)
-                self.assertIn("SC-FAIL " + ctag, out, r.stdout)
+                self.assertIn("SC-FAIL BK-CREATE", out, r.stdout)
+                self.assertIn("SC-FAIL BK-UNCERTAIN", out, r.stdout)
                 self.assertNotIn("SC-BK-CLEANED", out)
-                self.assertTrue((F / "obj" / kd).exists())
-                self.assertNotIn(kd, [l.split()[0] for l in self.deleted(F)])
+                self.assertEqual(sorted(os.listdir(F / "obj")), left)      # nothing deleted: not the ambiguous object, not its confirmed parents
+                self.assertEqual(self.deleted(F), [])
+                self.assertEqual(self.order(F).count("DEL"), 0)
                 self.assertFalse((F / "conflicts").exists())
                 self.assert_no_violations(F)
                 g = self.run_bk(self.env(m), body="backend; bkgate; echo gate=$?")
                 self.assertIn("gate=1", g.stdout)
 
-    def test_failed_create_with_nothing_stored_opens_the_gate_only_when_absence_is_verified(self):
+    def test_failed_create_is_uncertain_even_with_nothing_stored_and_never_opens_the_gate(self):
         F = self.env("createfail")
         r = self.run_bk(F, body="backend; bkgate; echo gate=$?")
         self.assertIn("SC-FAIL BK-CREATE", r.stdout)
-        self.assertIn("SC-BK-CLEANED", r.stdout)
+        self.assertIn("SC-FAIL BK-UNCERTAIN", r.stdout)
+        self.assertNotIn("SC-BK-CLEANED", r.stdout)
+        self.assertIn("gate=1", r.stdout)
+        self.assertEqual(self.order(F), [])
+
+    def test_delayed_commit_after_empty_reads_cannot_be_adopted_deleted_or_gated_open(self):
+        # the create times out with no receipt; the server may commit it LATER (after any empty read). No read, delete or CLEANED happens.
+        F = self.env("hangcreate")
+        r = self.run_bk(F, body="backend; echo gate=$(bkgate; echo $?)", polls=2, lim=20, clean=10, op=4)
+        out = r.stdout.split("\n")
+        self.assertIn("SC-FAIL BK-UNCERTAIN", out)
+        self.assertNotIn("SC-BK-CLEANED", out)
+        self.assertIn("gate=1", r.stdout)
+        calls = (F / "calls").read_text().splitlines()
+        self.assertEqual([c for c in calls if c.startswith("delete")], [])
+        self.assertEqual(len([c for c in calls if c.startswith("create ")]), 1)
+        # cleanup made no reads after the attempted create (an empty read would otherwise look like absence)
+        self.assertEqual([c for c in calls[calls.index(next(c for c in calls if c.startswith("create "))) + 1:]], [])
+        self.assertEqual(self.deleted(F), [])
+
+    def test_uncertain_child_blocks_deletion_of_confirmed_parents(self):
+        F = self.env("baduid")                  # PV and PVC have valid receipts, the Pod create response is invalid
+        r = self.run_bk(F)
+        self.assertEqual(sorted(os.listdir(F / "obj")), ["persistentvolume", "persistentvolumeclaim", "pod"])
+        self.assertEqual(self.order(F).count("DEL"), 0)          # parents are the uncertain child's dependencies: kept
+        self.assertNotIn("SC-FAIL BK-CLEAN-PVC", r.stdout)
+
+    def test_pre_call_exhaustion_is_not_uncertain_and_cleans_confirmed_objects(self):
+        F = self.env("ok")
+        # the work window is spent before the PVC create: that call is never started, so nothing is pending; the confirmed PV is cleaned normally
+        body = ('n=0; bkc() { n=$((n+1)); if [ $BASHPID = $$ ] && [ "$BKDL" = "$BKWEND" ]; then n=$((n+1)); [ $n -ge 3 ] && return 1; fi; '
+                'local r=$((BKDL - SECONDS - %d - 1)); [ $r -ge 1 ] || return 1; [ $r -gt 10 ] && r=10; BKC=$r; }; backend; echo gate=$(bkgate; echo $?)' % RUN.SC_BK_GRACE)
+        r = self.run_bk(F, body=body)
+        out = r.stdout.split("\n")
+        self.assertIn("SC-FAIL BK-TIMEOUT", out, r.stdout)
+        self.assertNotIn("SC-FAIL BK-UNCERTAIN", out)
+        self.assertNotIn("SC-FAIL BK-CREATE", out)
+        self.assertIn("SC-BK-CLEANED", out)
         self.assertIn("gate=0", r.stdout)
+        self.assertEqual(os.listdir(F / "obj"), [])
+        self.assertEqual(len([c for c in (F / "calls").read_text().splitlines() if c.startswith("create ")]), 1)
+
+    def test_post_create_probe_failure_is_not_uncertain_and_cleans_normally(self):
+        F, r = self.fails("badspec", "BK-IMAGE")
+        self.assertNotIn("SC-FAIL BK-UNCERTAIN", r.stdout)
+        self.assertIn("SC-BK-CLEANED", r.stdout)
+        self.assertEqual(os.listdir(F / "obj"), [])
+
+    def test_latch_is_cleared_only_after_the_receipt_is_recorded(self):
+        src = RUN._SC_BACKEND_FUNCS
+        self.assertLess(src.index("BKUNC=$kd"), src.index("bkk create -f"))
+        self.assertLess(src.index("> $D/bk.uid.$kd"), src.index("    BKUNC=\n"))
+        self.assertEqual(src.count("BKUNC=$kd"), 1)
+        self.assertIn("BK-UNCERTAIN", RUN.SC_BK_FAIL_TAGS)
 
     def test_a_malformed_receipt_file_is_never_used_for_a_delete(self):
         F = self.env()
@@ -7511,12 +7564,13 @@ esac
         r = self.run_bk(F, body="backend; echo gate=$(bkgate; echo $?)", polls=polls, lim=20, clean=10, op=4, **k)
         return F, r
 
-    def test_hung_create_times_out_inside_the_bound_and_cleanup_still_runs(self):
+    def test_hung_create_times_out_inside_the_bound_and_fails_closed_without_cleanup(self):
         F, r = self.slow_case("hangcreate")
         out = r.stdout.split("\n")
         self.assertIn("SC-FAIL BK-CREATE", out)
-        self.assertIn("SC-BK-CLEANED", out)            # nothing was proven created; absence verified; gate opens only because absence was read
-        self.assertIn("gate=0", r.stdout)
+        self.assertIn("SC-FAIL BK-UNCERTAIN", out)     # an in-flight create may still commit: empty reads cannot prove otherwise
+        self.assertNotIn("SC-BK-CLEANED", out)
+        self.assertIn("gate=1", r.stdout)
         self.assertLessEqual(self.wall, 20.5)
         self.assertNotIn("SC-BK-API", r.stdout)
         self.assertEqual(os.listdir(F / "obj"), [])
