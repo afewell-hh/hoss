@@ -8488,6 +8488,23 @@ class ComposedRawCapture(unittest.TestCase):
             self.assertNotIn(secret, str(c.exception))
         return str(c.exception)
 
+    def test_interactive_prompt_controls_stay_outside_the_payload(self):
+        # Model readline disabling bracketed paste after each echoed input line.
+        nonce = "abcd01234567"
+        control = b"\r\n\x1b[?2004l\r"
+        for rc in (0, 7):
+            first = RUN.raw_wrap("echo payload && (exit %d)" % rc, self.TAG)
+            second = RUN.raw_challenge(self.TAG, nonce)
+            command = first + "\nprintf 'BOUNDARY'\n" + second
+            result = subprocess.run(["bash", "-c", command], capture_output=True, check=True, timeout=5)
+            begin, confirmation = result.stdout.split(b"BOUNDARY")
+            frame = RUN.RawChallengeFramer(self.TAG)
+            frame.feed(control + begin)
+            self.assertTrue(frame.provisional)
+            frame.expect(nonce)
+            frame.feed(control + confirmation)
+            self.assertEqual(frame.result(), (rc, "payload\n"))
+
     def test_echo_never_holds_the_tokens(self):
         w = RUN.raw_wrap("X", self.TAG)
         self.assertNotIn("HOSSRAW-" + self.TAG, w)
@@ -8665,7 +8682,7 @@ class ComposedRawCapture(unittest.TestCase):
         self.assertEqual((rc, vm.ingested), (0, 0))
         self.assertEqual(out, "".join(x + "\r\n" for x in self.L))
         self.assertEqual(len(vm.sent), 2)
-        self.assertTrue(vm.sent[0].startswith("printf '%s%s\\n' HOSSRAW- ") and "{ RUNLINE; }; HOSSRC" in vm.sent[0])
+        self.assertTrue(vm.sent[0].startswith("printf '\\n%s%s\\n' HOSSRAW- ") and "{ RUNLINE; }; HOSSRC" in vm.sent[0])
         self.assertIn("HOSSCF- ", vm.sent[1])
         self.assertEqual(vm.s.gettimeout(), 0.0)                       # nonblocking mode preserved
         for eol in ("\n", "\r\n"):

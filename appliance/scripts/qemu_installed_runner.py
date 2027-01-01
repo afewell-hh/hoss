@@ -2585,8 +2585,10 @@ def raw_wrap(line, tag):
     """Shell text that runs `line` between the tagged BEGIN and END lines. Each line is emitted from two words so the echo holds neither."""
     if not isinstance(tag, str) or not RAW_TAG_RX.fullmatch(tag):
         raise ValueError("bad raw capture tag")
+    # Interactive Bash may emit a bracketed-paste control ending in CR before command output.
+    # Start BEGIN on a new line outside the payload. END must still follow the unmodified payload.
     # the placed command's own status is saved IMMEDIATELY after the group (nothing runs in between) and is what the END line reports
-    return (f"printf '%s%s\\n' HOSSRAW- {tag}-B; {{ {line}; }}; HOSSRC{tag}=$?; printf '%s%s rc=%s\\n' HOSSRAW- {tag}-E \"$HOSSRC{tag}\"")
+    return (f"printf '\\n%s%s\\n' HOSSRAW- {tag}-B; {{ {line}; }}; HOSSRC{tag}=$?; printf '%s%s rc=%s\\n' HOSSRAW- {tag}-E \"$HOSSRC{tag}\"")
 
 
 def raw_challenge(tag, nonce):
@@ -2594,7 +2596,7 @@ def raw_challenge(tag, nonce):
     status saved by raw_wrap (split-printed like the tokens, so neither the echo nor the guest payload can contain the response)."""
     if not isinstance(tag, str) or not RAW_TAG_RX.fullmatch(tag) or not isinstance(nonce, str) or not RAW_TAG_RX.fullmatch(nonce):
         raise ValueError("bad raw capture tag")
-    return f"printf '%s%s rc=%s\\n' HOSSCF- {nonce} \"${{HOSSRC{tag}:-}}\"; unset HOSSRC{tag}"
+    return f"printf '\\n%s%s rc=%s\\n' HOSSCF- {nonce} \"${{HOSSRC{tag}:-}}\"; unset HOSSRC{tag}"
 
 
 class RawFramer:
