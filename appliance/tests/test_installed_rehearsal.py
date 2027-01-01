@@ -7945,14 +7945,16 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         me = "%d:%d" % (os.getuid(), os.getgid())
         b = {"polls": 2, "owner": me}
         b.update(bk or {})
-        return RUN.seed_commit_cmd_with_backend_offline(self.HEX, self.CRI, self.DIG, bk=b, run=str(F / "run"), topo=str(F / "topo"), k3s=str(F / "bin/k3s"),
+        ad = {"uptime": self.upath} if getattr(self, "upath", None) else {}
+        ad.update(getattr(self, "adm", None) or {})
+        return RUN.seed_commit_cmd_with_backend_offline(self.HEX, self.CRI, self.DIG, bk=b, **ad, run=str(F / "run"), topo=str(F / "topo"), k3s=str(F / "bin/k3s"),
                                                         base=str(F / "B"), owner=str(os.getuid()), kubeconfig=str(F / "kc"))
 
     def run_cmd(self, F, bk=None, prebody="", timeout=150, allow_kill=False):
         c = self.variant(F, bk)
         m = re.search(r"\n  echo SC-EXISTING-UNCHANGED\n(.*?)\n\}\nclean\(\)", c, re.S)
         tail = m.group(1)                                   # the variant's REAL post() tail: backend, gate, rmprove
-        self.assertEqual(tail, "  backend || return 1\n  bkgate || return 1\n  rmprove || return 1")
+        self.assertEqual(tail, "  bkadmit || return 1\n  backend || return 1\n  bkgate || return 1\n  rmprove || return 1")
         stubs = ("\npre() { return 0; }\nprereq() { return 0; }\nstage() { return 0; }\n" + (prebody or "run() { return 0; }\n") +
                  'k() { case $1 in delete) echo "KDEL_$2" >> %(F)s/order;; esac; echo "$*" >> %(F)s/kcalls; return 0; }\n'
                  "revoke() { echo REVOKE >> %(F)s/order; return 0; }\n"
@@ -7962,6 +7964,7 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
                  "  echo SC-EXISTING-UNCHANGED\n" + tail + "\n}\n") % {"F": F}
         self.assertEqual(c.count("\nbody() {"), 1)
         c = c.replace("\nbody() {", stubs + "\nbody() {")
+        c = getattr(self, "mutate", lambda x: x)(c)
         env = dict(os.environ, CRI=self.CRI, FKS=self.KS, MPATH=str(F / "B/mnt/seedcommit.20002"))
         if allow_kill:
             env["PATH"] = self.gnu_timeout_dir(F) + os.pathsep + env["PATH"]
@@ -8039,7 +8042,8 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         v = self.variant(F)
         d2 = RUN.seed_commit_cmd(self.HEX, run=str(F / "run"), topo=str(F / "topo"), k3s=str(F / "bin/k3s"), base=str(F / "B"), owner=str(os.getuid()), kubeconfig=str(F / "kc"))
         funcs = RUN.sc_backend_funcs(self.CRI, self.DIG, polls=2, owner="%d:%d" % (os.getuid(), os.getgid()))
-        self.assertEqual(v.replace("\n" + funcs + "\nbody() {", "\nbody() {").replace(self.NEW, self.OLD), d2)
+        adm = RUN._SC_BK_ADMIT_FUNCS.replace("@BKUPT@", "/proc/uptime").replace("@BKLIM@", "60").replace("@BKBUDGET@", "1060")
+        self.assertEqual(v.replace("\n" + funcs + adm + "\nbody() {", "\nbody() {").replace(self.NEW, self.OLD).replace(RUN._SC_BK_T0_NEW, RUN._SC_BK_T0_OLD), d2)
         self.assertEqual(d, RUN.seed_commit_cmd(self.HEX))                                   # building the variant changed no shared state
         self.assertEqual(RUN._SC_TEMPLATE, RUN._SC_HEAD + RUN._SC_FUNCS + RUN._SC_TAIL)
         self.assertNotIn("bkgate", RUN._SC_TEMPLATE)
@@ -8091,6 +8095,117 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         self.assertEqual(len((F / "deleted").read_text().splitlines()), 3)                # only the three UID-checked owned deletions
         self.assertFalse(self.scratch(F).exists())
         self.assert_safe(F)
+
+    # ---- conditional admission: elapsed (completed phases, from before body) + the full SC_BK_RUN must fit in SC_RUN + SC_REPLAY_RUN ----
+    # Arithmetic. Budget B = 940 + 120 = 1060 (both 5 s kill graces, the 25+5 s removal bounds, 60+10 s polls and the 200 s margin are OUTSIDE B and stay
+    # unspent). Backend needs W = 60 (20 work + 40 cleanup). Elapsed e = ceil(cs/100) + 1 (uptime truncates to 10 ms: +1 s covers both truncations).
+    # Admit iff e + 60 <= 1060, i.e. e <= 1000, i.e. ceil(cs/100) <= 999, i.e. cs <= 99900. Refuse from cs = 99901 (e = 1001: 1061 > 1060).
+    # Early valid completion (e.g. 10 s): e = 11, 11 + 60 = 71 <= 1060 -> admitted with 989 s to spare. The historical 308 s is never used.
+    def adm_run(self, start, end, mode="ok", adm=None, mutate=None, bk=None):
+        F = self.env(mode)
+        self.upath = str(F / "up")
+        self.adm = adm
+        self.mutate = mutate or (lambda x: x)
+        (F / "up").write_text(start)
+        pre = "run() { " + ("echo '%s' > %s/up; " % (end, F) if end is not None else "rm -f %s/up; " % F) + "return 0; }\n"
+        try:
+            r = self.run_cmd(F, bk=bk, prebody=pre)
+        finally:
+            self.upath = self.adm = None
+            self.mutate = lambda x: x
+        return F, r
+
+    def assert_admitted(self, F, r):
+        want = ["SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-EXISTING-UNCHANGED"] + list(RUN.SC_BK_LINES) + [
+            "SC-RM-PROVED", "SC-REVOKED", "SC-RM-FINISHED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE", "rc=0"]
+        self.assertEqual(self.lines(r), want, r.stdout)
+
+    def assert_refused(self, F, r):
+        L = self.lines(r)
+        self.assertEqual([l for l in r.stdout.split("\n") if l.startswith("SC-FAIL")], ["SC-FAIL BK-ADMIT"], r.stdout)
+        self.assertEqual(L[-1], "rc=1")
+        for w in [m for m in RUN.SC_BK_LINES] + ["SC-RM-PROVED", "SC-RM-FINISHED", "SC-DONE"]:
+            self.assertNotIn(w, L)
+        self.assertFalse((F / "calls").exists())                                            # no kubectl create/exec/delete of the backend
+        self.assertEqual(sorted(os.listdir(F / "obj")), [])
+        self.assertEqual(self.order(F).count("DEL"), 0)
+        o = self.order(F)
+        self.assertNotIn("RMPROVE", o)
+        self.assertTrue({"SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-REVOKED"} <= set(L))      # ordinary safe cleanup still runs (bkgate open: nothing was created)
+        self.assertFalse(self.scratch(F).exists())
+        self.assert_safe(F)
+
+    def test_admission_boundary_both_branches(self):
+        F, r = self.adm_run("100.00 50.00", "1099.00 50.00")            # 999.00 s: cs 99900 -> e 1000 -> 1060 <= 1060
+        self.assertEqual((RUN.SC_BK_ADMIT_BUDGET, RUN.SC_BK_ADMIT_MAX_ELAPSED), (1060, 1000))
+        self.assert_admitted(F, r)
+        F, r = self.adm_run("100.00 50.00", "1099.01 50.00")            # cs 99901 -> e 1001 -> 1061 > 1060
+        self.assert_refused(F, r)
+
+    def test_early_valid_completion_admits_using_only_measured_savings(self):
+        F, r = self.adm_run("5000.00 1.00", "5010.00 1.00")             # 10 s elapsed: e = 11, 11 + 60 = 71 <= 1060
+        self.assert_admitted(F, r)
+        F, r = self.adm_run("5000.37 1.00", "5000.37 1.00")             # zero elapsed is valid (e = 1)
+        self.assert_admitted(F, r)
+
+    def test_late_elapsed_is_refused_before_any_backend_side_effect(self):
+        for end in ("2100.00 5.00", "5000000.00 5.00", "999999999.99 5.00"):
+            with self.subTest(end=end):
+                F, r = self.adm_run("100.00 50.00", end)
+                self.assert_refused(F, r)
+
+    def test_missing_malformed_or_regressing_readings_are_refused(self):
+        bad_end = (None, "", "garbage", "12.5 3.00", "12.50", "12.50 3", "-5.00 1.00", "1e3.00 1.00", "12.50 3.00 9", "12.50 3.00\n13.00 1.00", " 12.50 3.00", "0x10.00 1.00",
+                   "1234567890.00 1.00", "50.00 1.00")            # last: regression (end < start 100.00)
+        for end in bad_end:
+            with self.subTest(end=end):
+                F, r = self.adm_run("100.00 50.00", end)
+                self.assert_refused(F, r)
+
+    def test_missing_or_malformed_start_reading_is_refused(self):
+        for start in ("", "garbage", "5.0 1.00", "12.50"):
+            with self.subTest(start=start):
+                F, r = self.adm_run(start, "200.00 50.00")
+                self.assert_refused(F, r)
+        F = self.env()
+        r = self.run_cmd_absent_clock(F)
+        self.assert_refused(F, r)
+
+    def run_cmd_absent_clock(self, F):
+        self.upath = str(F / "never-created")
+        try:
+            return self.run_cmd(F, prebody="run() { return 0; }\n")
+        finally:
+            self.upath = None
+
+    def test_mutation_sensitivity_of_the_boundary(self):
+        # budget one second tighter refuses the admitted boundary; one second looser admits the refused one
+        F, r = self.adm_run("100.00 50.00", "1099.00 50.00", adm={"budget": 1059})
+        self.assert_refused(F, r)
+        F, r = self.adm_run("100.00 50.00", "1099.01 50.00", adm={"budget": 1061})
+        self.assert_admitted(F, r)
+        # removing the round-up (truncation) or the +1 second wrongly admits the refused reading: the arithmetic is load-bearing
+        for old, new in (("(BKU - BKU0 + 99) / 100 + 1", "(BKU - BKU0) / 100 + 1"), ("(BKU - BKU0 + 99) / 100 + 1", "(BKU - BKU0 + 99) / 100")):
+            F, r = self.adm_run("100.00 50.00", "1099.01 50.00", mutate=lambda c, o=old, n=new: (self.assertEqual(c.count(o), 1), c.replace(o, n))[1])
+            self.assertEqual([l for l in r.stdout.split("\n") if l.startswith("SC-FAIL")], [], (old, new))
+        # dropping the regression or the validity check admits bad readings
+        F, r = self.adm_run("100.00 50.00", "50.00 1.00", mutate=lambda c: (self.assertEqual(c.count("[ $BKU -ge $BKU0 ]"), 1), c.replace("[ $BKU -ge $BKU0 ]", "true"))[1])
+        self.assertNotIn("SC-FAIL BK-ADMIT", r.stdout)
+
+    def test_admission_is_in_the_variant_only_and_bounds_are_unchanged(self):
+        self.assertNotIn("bkadmit", RUN.seed_commit_cmd(self.HEX))
+        self.assertNotIn("BKU0", RUN.seed_commit_cmd(self.HEX))
+        self.assertEqual((RUN.SC_TOTAL, RUN.SC_RUN, RUN.SC_REPLAY_RUN, RUN.SC_RM_PROVE_RUN, RUN.SC_RM_FINISH_RUN, RUN.SC_POLLS, RUN.SC_RPOLLS,
+                          RUN.SC_BK_RUN, RUN.SC_BK_CLEAN), (1400, 940, 120, 25, 25, 30, 10, 60, 40))
+        self.assertEqual(len(RUN.SC_LINES), 19)
+        self.assertEqual(len(RUN.SC_BK_COMPOSED_LINES), 26)
+        self.assertIn("BK-ADMIT", RUN.SC_BK_FAIL_TAGS)
+        src = Path(RUN.__file__).read_text()
+        self.assertEqual(src.count("bkadmit"), 2)                                        # the function definition text and the one post() insertion
+        # reserves outside the admission budget stay whole: budget + removal bounds/graces + polls + margin fit in the 1400 total
+        used = RUN.SC_BK_ADMIT_BUDGET + 2 * 5 + RUN.SC_RM_PROVE_RUN + RUN.SC_RM_FINISH_RUN + 2 * 5 + 2 * RUN.SC_POLLS + RUN.SC_RPOLLS
+        self.assertEqual(RUN.SC_TOTAL - used, 1400 - (1060 + 10 + 50 + 10 + 60 + 10))
+        self.assertGreaterEqual(RUN.SC_TOTAL - used, 200)
 
     # ---- probe failure with confirmed cleanup: original failure survives, backend gone, NORMAL cleanup, no removal proof, no done ----
     def test_probe_failures_with_confirmed_cleanup_keep_the_original_failure_and_clean_normally(self):

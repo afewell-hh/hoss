@@ -2154,7 +2154,7 @@ SC_BK_TOTAL_IF_WIRED = SC_TOTAL + SC_BK_RUN           # NOT applied: the SC_TOTA
 SC_BK_POLLS = 15                                 # bounded fresh reads (2 s apart) of Pod Ready, and of each object reading absent after delete
 SC_BK_LINES = ("SC-BK-ABSENT", "SC-BK-CREATED", "SC-BK-PREPARED", "SC-BK-PLACED", "SC-BK-IDENTITY", "SC-BK-API", "SC-BK-CLEANED")
 SC_BK_FAIL_TAGS = ("BK-GEN", "BK-RENDER", "BK-SPEC", "BK-PRESENT", "BK-DRIFT", "BK-CREATE", "BK-TIMEOUT", "BK-PREPARE", "BK-LISTENER", "BK-IMAGE", "BK-PLACE", "BK-IDENTITY",
-                   "BK-WHOAMI", "BK-NODES", "BK-FORBIDDEN", "BK-CLEAN-POD", "BK-CLEAN-PVC", "BK-CLEAN-PV", "BK-UNCERTAIN")
+                   "BK-WHOAMI", "BK-NODES", "BK-FORBIDDEN", "BK-CLEAN-POD", "BK-CLEAN-PVC", "BK-CLEAN-PV", "BK-UNCERTAIN", "BK-ADMIT")
 SC_BK_EXPECT_SPEC = "localhost/hoss-jumpbox:appliance|Never|0|false"
 # PREPARATION is not production Ready. The offline rehearsal creates a strictly checked test-only DERIVATIVE of the shipped rendered Pod that differs in
 # exactly three hunks (command, ports, readinessProbe). Its PID 1 sources the image's own entry (source-only, real paths, no fixture override), runs the
@@ -2413,17 +2413,43 @@ def sc_backend_funcs(cri_id, repo_digest, polls=SC_BK_POLLS, lim=SC_BK_RUN, owne
 # then exits 1 without SC-DONE (the body failure is never overwritten). A confirmed backend cleanup (SC-BK-CLEANED) leaves the gate open and the
 # normal cleanup runs. The default command is built from _SC_TEMPLATE and is byte-for-byte unchanged by this variant.
 _SC_BK_POST_OLD = '  echo SC-EXISTING-UNCHANGED\n  rmprove || return 1\n}\nclean() {\n  [ -n "$DMADE" ] || return 0\n'
-_SC_BK_POST_NEW = '  echo SC-EXISTING-UNCHANGED\n  backend || return 1\n  bkgate || return 1\n  rmprove || return 1\n}\nclean() {\n  [ -n "$DMADE" ] || return 0\n  bkgate || return 1\n'
+_SC_BK_POST_NEW = '  echo SC-EXISTING-UNCHANGED\n  bkadmit || return 1\n  backend || return 1\n  bkgate || return 1\n  rmprove || return 1\n}\nclean() {\n  [ -n "$DMADE" ] || return 0\n  bkgate || return 1\n'
 
 
-def seed_commit_cmd_with_backend_offline(hexid, cri_id, repo_digest, bk=None, **kw):
+# ---- conditional admission of the backend probe (offline variant only). The backend needs its full SC_BK_RUN (work + cleanup reserve, unchanged).
+# It is admitted ONLY if the conservative elapsed time since before body() (covering every completed earlier phase) plus SC_BK_RUN still fits in
+# the run and replay bounds, SC_RUN + SC_REPLAY_RUN. Those two bounds are exclusive of their 5 s kill graces, the rm-prove/finish 25 s bounds (+5 s
+# graces each), the polls (SC_POLLS*2 + SC_RPOLLS) and the 200 s margin, so none of those reserves is consumed, and no bound is changed.
+# Clock: /proc/uptime (CLOCK_BOOTTIME, monotonic, 10 ms resolution). Readings are truncated, so elapsed is rounded UP to whole seconds and one more
+# second is added (covers two truncations). Missing, malformed, regressing readings or an over-budget elapsed refuse before any backend side effect.
+SC_BK_ADMIT_BUDGET = SC_RUN + SC_REPLAY_RUN          # 1060
+SC_BK_ADMIT_MAX_ELAPSED = SC_BK_ADMIT_BUDGET - SC_BK_RUN   # 1000 conservative seconds
+_SC_BK_ADMIT_FUNCS = r'''
+bkup() { local u; u=$(head -c 64 @BKUPT@ 2>/dev/null) || return 1; [[ $u =~ ^([0-9]{1,9})\.([0-9]{2})\ [0-9]{1,9}\.[0-9]{2}$ ]] || return 1; BKU=$((10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]})); }
+bkadmit() {
+  local e
+  [[ $BKU0 =~ ^[0-9]{1,11}$ ]] || { fail BK-ADMIT; return 1; }
+  bkup && [ $BKU -ge $BKU0 ] || { fail BK-ADMIT; return 1; }
+  e=$(( (BKU - BKU0 + 99) / 100 + 1 ))
+  [ $((e + @BKLIM@)) -le @BKBUDGET@ ] || { fail BK-ADMIT; return 1; }
+}
+'''
+_SC_BK_T0_OLD = "\nbody; brc=$?\n"
+_SC_BK_T0_NEW = "\nBKU0=; bkup && BKU0=$BKU\nbody; brc=$?\n"
+
+
+def seed_commit_cmd_with_backend_offline(hexid, cri_id, repo_digest, bk=None, uptime="/proc/uptime", budget=SC_BK_ADMIT_BUDGET, **kw):
     """OFFLINE-ONLY variant of seed_commit_cmd(): identical text plus the backend functions, the backend call between SC-EXISTING-UNCHANGED and
     rmprove, and the bkgate refusal at the top of clean(). Only tests call it; the generated text is never sent to a guest."""
     c = seed_commit_cmd(hexid, **kw)
-    if c.count(_SC_BK_POST_OLD) != 1 or c.count("\nbody() {") != 1:
+    if c.count(_SC_BK_POST_OLD) != 1 or c.count("\nbody() {") != 1 or c.count(_SC_BK_T0_OLD) != 1:
         raise ValueError("seed command drifted")
-    c = c.replace(_SC_BK_POST_OLD, _SC_BK_POST_NEW)
-    return c.replace("\nbody() {", "\n" + sc_backend_funcs(cri_id, repo_digest, **(bk or {})) + "\nbody() {")
+    if not re.fullmatch(r"/[A-Za-z0-9._/-]+", uptime) or type(budget) is not int or budget < 1:
+        raise ValueError("unsafe admission parameters")
+    lim = (bk or {}).get("lim", SC_BK_RUN)
+    adm = _SC_BK_ADMIT_FUNCS.replace("@BKUPT@", uptime).replace("@BKLIM@", str(lim)).replace("@BKBUDGET@", str(budget))
+    c = c.replace(_SC_BK_POST_OLD, _SC_BK_POST_NEW).replace(_SC_BK_T0_OLD, _SC_BK_T0_NEW)
+    return c.replace("\nbody() {", "\n" + sc_backend_funcs(cri_id, repo_digest, **(bk or {})) + adm + "\nbody() {")
 
 
 def evaluate_backend_rehearsal(out):
