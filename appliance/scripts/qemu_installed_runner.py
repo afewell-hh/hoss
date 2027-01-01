@@ -2702,7 +2702,7 @@ class RawChallengeFramer(RawFramer):
         return int(e.group(1)), text
 
 
-def _raw_io(vm, end, clock, feed, chunk, data=None):
+def _raw_io(vm, end, clock, feed, chunk, data=None, last_by=None):
     """One select step on the raw socket: read what is available into `feed`; write at most `chunk` bytes of `data` with MSG_DONTWAIT
     (never changes the socket's blocking mode; a stalled or partial write simply waits under the same deadline). Returns bytes written."""
     import select
@@ -2721,6 +2721,10 @@ def _raw_io(vm, end, clock, feed, chunk, data=None):
         if d:
             feed(d)
     if w and data:
+        # the slice that carries the terminating newline is the commit point: re-read the clock AFTER the select and immediately before
+        # the send; past `last_by` the newline is never transmitted (nothing executes without it)
+        if last_by is not None and len(data) <= min(chunk, 256) and clock() > last_by:
+            raise O.InstrumentationError("raw serial commit point passed; newline not sent")
         try:
             return vm.s.send(data[:min(chunk, 256)], socket.MSG_DONTWAIT)
         except (BlockingIOError, InterruptedError):
@@ -2743,22 +2747,38 @@ def _raw_ready(vm, end, clock, feed, chunk):
         feed(d)
 
 
-def _raw_send(vm, text, end, clock, feed, chunk):
+class RawLineUncertain(O.InstrumentationError):
+    """Some bytes of a line reached the serial socket but its terminating newline did not: the guest shell holds a partial line. Nothing
+    further may be written (a follow-up would be appended to it and could execute buffered input)."""
+
+
+def _raw_send(vm, text, end, clock, feed, chunk, last_by=None):
     if "\n" in text or "\r" in text or len(text) + 32 >= PL_MAX_LINE:
         raise O.InstrumentationError("raw serial line exceeds the physical line bound")
     view = memoryview(text.encode() + b"\n")
-    while len(view):
-        view = view[_raw_io(vm, end, clock, feed, chunk, view):]
+    total, sent = len(view), 0
+    try:
+        while len(view):
+            n = _raw_io(vm, end, clock, feed, chunk, view, last_by)
+            sent += n
+            view = view[n:]
+    except BaseException as e:
+        if 0 < sent < total:
+            raise RawLineUncertain("raw serial line left partial; no follow-up written") from e
+        raise
 
 
-def raw_capture_run(vm, line, timeout, clock=time.monotonic, cap=RAW_CAP, chunk=4096):
+def raw_capture_run(vm, line, timeout, clock=time.monotonic, cap=RAW_CAP, chunk=4096, end=None, commit_by=None):
     """Send `line` in the tagged frame, read the raw socket until the provisional END, then a fresh challenge whose response (same shell,
     saved status) must confirm it. Bypasses vm.ingest and VM.send. Every write and read is bounded by the ONE remaining deadline, physical
     lines and the byte cap. Raises only fixed messages."""
     tag = secrets.token_hex(6)
     fr = RawChallengeFramer(tag, cap)
-    end = clock() + timeout
-    _raw_send(vm, raw_wrap(line, tag), end, clock, fr.feed, chunk)
+    if end is None:
+        end = clock() + timeout
+    # `end` (when given) is the caller's ORIGINAL absolute deadline and is never re-derived; `commit_by` is the latest instant the
+    # terminating newline of the command line may be sent. Reads after the commit keep the whole remaining budget up to `end`.
+    _raw_send(vm, raw_wrap(line, tag), end, clock, fr.feed, chunk, commit_by)
     while not fr.provisional:
         _raw_io(vm, end, clock, fr.feed, chunk)
     nonce = secrets.token_hex(6)
@@ -2783,7 +2803,7 @@ def _stage_raw(vm, line, end, clock):
     rem = end - clock()
     if rem <= 0:
         raise TimeoutError("placement deadline exhausted")
-    rc, out = raw_capture_run(vm, line, rem, clock=clock)
+    rc, out = raw_capture_run(vm, line, rem, clock=clock, end=end)
     if rc != 0 or out != "":
         raise O.InstrumentationError("placement staging failed; nothing executed")
 
@@ -2811,16 +2831,18 @@ def run_placed_raw(vm, cmd, timeout, envelope=SC_COMPOSED_ENVELOPE, clock=time.m
         reserve()
         _stage_raw(vm, chk, end, clock)
         reserve()                                    # the last check before the guest may start: the WHOLE envelope must remain
-    except BaseException:
+    except BaseException as e:
         rem = end - clock()
-        if rem > 0:                                  # best-effort unset, strictly inside the same absolute deadline
+        # never after a partial line (the unset would be appended to buffered input); best-effort, strictly inside the same absolute deadline
+        if rem > 0 and not isinstance(e, RawLineUncertain):
             try:
-                raw_capture_run(vm, f"unset {var}", min(PL_RESERVE, rem), clock=clock)
+                raw_capture_run(vm, f"unset {var}", min(PL_RESERVE, rem), clock=clock, end=min(end, clock() + PL_RESERVE))
             except BaseException:
                 pass
         raise
     rem = end - clock()
-    return (final or (lambda line, t: raw_capture_run(vm, line, t, clock=clock)))(run, rem)
+    commit_by = end - envelope                       # the terminating newline of the final command must leave the host by here
+    return (final or (lambda line, t: raw_capture_run(vm, line, t, clock=clock, end=end, commit_by=commit_by)))(run, rem)
 
 
 def run_composed_raw(vm, cmd, timeout, clock=time.monotonic, envelope=SC_COMPOSED_ENVELOPE):

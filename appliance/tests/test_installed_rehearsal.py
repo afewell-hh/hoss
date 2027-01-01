@@ -8911,6 +8911,123 @@ class ComposedRawCapture(unittest.TestCase):
         self.assertEqual((RUN.SC_RUN, RUN.SC_TOTAL), (940, 1400))
 
 
+class ComposedCommitPoint(unittest.TestCase):
+    """Offline: the 1200 s guest reserve is enforced at the moment the terminating newline of the final command is sent, with the ORIGINAL
+    absolute end carried through raw I/O. Fake clock, fake select and a fake socket that accepts fixed-size slices."""
+
+    class Clock:
+        def __init__(self, t=0.0):
+            self.t = t
+
+        def __call__(self):
+            return self.t
+
+    class Sock:
+        def __init__(self, accept=256):
+            self.sent, self.accept = bytearray(), accept
+
+        def send(self, data, flags=0):
+            n = min(len(data), self.accept)
+            self.sent += bytes(data[:n])
+            return n
+
+        def recv(self, n, flags=0):
+            raise BlockingIOError
+
+    class VM:
+        def __init__(self, s):
+            self.s = s
+
+    def run_send(self, clk, sock, start, step, commit_by, text="x" * 600):
+        import select as _sel
+        clk.t = start
+
+        def fake_select(r, w, x, t):
+            clk.t += step
+            return [], list(w), []
+        with mock.patch.object(_sel, "select", fake_select):
+            RUN._raw_send(self.VM(sock), text, 1e9, clk, lambda d: None, 4096, commit_by)
+
+    def test_late_newline_not_sent_and_line_is_uncertain(self):
+        clk, sock = self.Clock(), self.Sock()
+        with self.assertRaises(RUN.RawLineUncertain):
+            self.run_send(clk, sock, 199.9, 0.4, 200.0)         # lead falsifier: slices cross the commit point
+        self.assertFalse(bytes(sock.sent).endswith(b"\n"))
+        self.assertNotIn(b"\n", bytes(sock.sent))
+
+    def test_fast_path_sends_newline_in_time(self):
+        clk, sock = self.Clock(), self.Sock()
+        self.run_send(clk, sock, 0.0, 0.01, 200.0)
+        self.assertTrue(bytes(sock.sent).endswith(b"\n"))
+        self.assertEqual(len(sock.sent), 601)
+
+    def test_gap_after_select_before_send_is_checked_and_no_partial_means_plain_refusal(self):
+        clk, sock = self.Clock(), self.Sock()
+        with self.assertRaises(RUN.O.InstrumentationError) as c:
+            self.run_send(clk, sock, 199.8, 0.4, 200.0, text="short")   # single slice, clock passes commit_by inside select
+        self.assertNotIsInstance(c.exception, RUN.RawLineUncertain)
+        self.assertEqual(bytes(sock.sent), b"")
+
+    def test_boundary_exact_commit_time_is_allowed(self):
+        clk, sock = self.Clock(), self.Sock()
+        self.run_send(clk, sock, 199.6, 0.4, 200.0, text="short")
+        self.assertEqual(bytes(sock.sent), b"short\n")
+
+    def test_split_writes_across_partial_sends(self):
+        clk, sock = self.Clock(), self.Sock(accept=7)
+        self.run_send(clk, sock, 0.0, 0.0, 200.0, text="y" * 40)
+        self.assertEqual(bytes(sock.sent), b"y" * 40 + b"\n")
+
+    def test_capture_uses_original_end_and_commit_by(self):
+        seen = {}
+
+        def fake_send(vm, text, end, clock, feed, chunk, last_by=None):
+            seen.setdefault("calls", []).append((end, last_by))
+            raise RUN.O.InstrumentationError("stop")
+        clk = self.Clock(50.0)
+        with mock.patch.object(RUN, "_raw_send", fake_send), self.assertRaises(RUN.O.InstrumentationError):
+            RUN.raw_capture_run(object(), "true", 1, clock=clk, end=900.0, commit_by=300.0)
+        self.assertEqual(seen["calls"], [(900.0, 300.0)])
+
+    def test_placed_final_gets_original_end_and_no_unset_after_partial_line(self):
+        nb = len(RUN.placement_lines("true", "V")[0])
+        clk, got = self.Clock(), []
+
+        def fake(vm, line, timeout, clock=None, end=None, commit_by=None, **kw):
+            got.append((line, end, commit_by))
+            if "eval" in line:
+                raise RUN.RawLineUncertain("partial")
+            return 0, ""
+        with mock.patch.object(RUN, "raw_capture_run", fake):
+            with self.assertRaises(RUN.RawLineUncertain):
+                RUN.run_placed_raw(object(), "true", 1400, clock=clk)
+        self.assertEqual(got[-1][1:], (1400.0, 200.0))           # original absolute end, commit by end - envelope
+        self.assertTrue(all(e == 1400.0 for _l, e, _c in got[:nb + 1]))
+        self.assertFalse([g for g in got if g[0].startswith("unset")])
+
+    def test_staging_partial_line_suppresses_unset(self):
+        got = []
+
+        def fake(vm, line, timeout, clock=None, **kw):
+            got.append(line)
+            raise RUN.RawLineUncertain("partial")
+        with mock.patch.object(RUN, "raw_capture_run", fake), self.assertRaises(RUN.RawLineUncertain):
+            RUN.run_placed_raw(object(), "true", 1400, clock=self.Clock())
+        self.assertEqual(len(got), 1)
+
+    def test_unset_after_clean_failure_stays_inside_original_end(self):
+        got, clk = [], self.Clock()
+
+        def fake(vm, line, timeout, clock=None, end=None, **kw):
+            got.append((line, end))
+            return (1, "") if not line.startswith("unset") else (0, "")
+        with mock.patch.object(RUN, "raw_capture_run", fake), self.assertRaises(RUN.O.InstrumentationError):
+            RUN.run_placed_raw(object(), "true", 1400, clock=clk)
+        self.assertTrue(got[-1][0].startswith("unset"))
+        self.assertLessEqual(got[-1][1], 1400.0)
+        self.assertLessEqual(got[-1][1], RUN.PL_RESERVE)
+
+
 class ComposedPlacementBound(unittest.TestCase):
     """Offline-only raw placement of the composed command: one absolute deadline, whole guest envelope reserved. Fake clock / fake transport."""
     L = RUN.SC_BK_COMPOSED_LINES
