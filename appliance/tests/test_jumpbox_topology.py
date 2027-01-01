@@ -1405,7 +1405,8 @@ class DeliveredTokenPredicate(unittest.TestCase):
 
     def check(self, data, tool_dir=None):
         f, r = os.path.join(self.t, "token"), os.path.join(self.t, "token.chk")
-        open(f, "wb").write(data)
+        with open(f, "wb") as out:
+            out.write(data)
         if os.path.exists(r):
             os.unlink(r)
         env = dict(os.environ, HOSS_TOPO_SOURCE_ONLY="1", HOSS_TOPO_STATE=os.path.join(self.t, "st"), HOSS_JUMPBOX_ASSETS=HOST)
@@ -1431,18 +1432,31 @@ class DeliveredTokenPredicate(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertFalse(self.check(d))
 
+    def test_padded_wc_count(self):
+        b = os.path.join(self.t, "bsd")
+        os.makedirs(b)
+        tool = os.path.join(b, "wc")
+        for count, ok in (("      30", True), ("  3 0", False), ("   30 junk", False), ("   19", False)):
+            with self.subTest(count=count):
+                with open(tool, "w") as out:
+                    out.write(f"#!/bin/sh\necho '{count}'\n")
+                os.chmod(tool, 0o755)
+                self.assertEqual(self.check(b"a" * 30, b), ok)
+
     def test_command_errors_fail_closed(self):
         b = os.path.join(self.t, "bin")
         os.makedirs(b)
         for tool, body in (("tr", "exit 2"), ("wc", "exit 2"), ("wc", "echo garbage")):
-            open(os.path.join(b, tool), "w").write("#!/bin/sh\n" + body + "\n")
+            with open(os.path.join(b, tool), "w") as out:
+                out.write("#!/bin/sh\n" + body + "\n")
             os.chmod(os.path.join(b, tool), 0o755)
             with self.subTest(tool=tool, body=body):
                 self.assertFalse(self.check(b"a" * 30, b))
             os.unlink(os.path.join(b, tool))
 
     def test_gate_uses_predicate_not_counted_grep(self):
-        src = open(TOPO).read()
+        with open(TOPO) as source:
+            src = source.read()
         body = src[src.index("topo_deliver_check() {"):src.index("topo_deliver_gate() {")]
         self.assertNotIn("{20,8192}", body)    # only the delivered check is corrected; the mint/seam validators are out of scope here
         self.assertEqual(src.count('topo_token_wellformed "$s/token" "$s/token.chk"'), 1)

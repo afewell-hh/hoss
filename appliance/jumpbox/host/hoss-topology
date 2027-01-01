@@ -445,7 +445,10 @@ topo_ident_mode() {   # identdir
 # over 1GiB). $1 = token file, $2 = scratch file for the residue (root-private scratch, caller removes it). Any command error refuses.
 topo_token_wellformed() {
   local f=$1 r=$2 n
-  n=$(wc -c < "$f") && [[ $n =~ ^[0-9]+$ ]] && [ "$n" -ge 20 ] && [ "$n" -le 8192 ] || return 1
+  # BSD wc right-aligns the count. Accept only leading blanks and a single decimal field.
+  n=$(wc -c < "$f") && [[ $n =~ ^[[:blank:]]*([0-9]+)$ ]] || return 1
+  n=${BASH_REMATCH[1]}
+  [ "$n" -ge 20 ] && [ "$n" -le 8192 ] || return 1
   LC_ALL=C tr -d 'A-Za-z0-9._~+/=-' < "$f" > "$r" 2>/dev/null || return 1
   [ -f "$r" ] && [ ! -s "$r" ]
 }
