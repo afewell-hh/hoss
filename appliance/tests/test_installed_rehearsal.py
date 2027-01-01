@@ -6229,11 +6229,11 @@ fi
 [ -f $FK/mode_generic ] && { echo "Error: something odd"; exit 1; }
 [ -f $FK/mode_timeout ] && exit 124
 case "$j" in
-  "auth can-i list nodes") if [ -f $FK/binding ]; then echo yes; exit 0; else echo no; exit 1; fi;;
+  "auth can-i list nodes -A") if [ -f $FK/binding ]; then echo yes; exit 0; else echo no; exit 1; fi;;
   "get nodes -o name") if [ -f $FK/binding ]; then echo node/n1; exit 0; else echo "Error from server (Forbidden): nodes is forbidden: User \"$as\" cannot list resource \"nodes\" in API group \"\" at the cluster scope"; exit 1; fi;;
   "auth can-i get secrets -n hoss-backend") if [ -f $FK/secrets_ok ]; then echo yes; exit 0; else echo no; exit 1; fi;;
   "auth can-i create configmaps -n hoss-backend") echo no; exit 1;;
-  "create configmap hossjb-seedcommit-absent -n hoss-backend --dry-run=server") if [ -f $FK/cm_bad ]; then echo "Error from server (Forbidden): something else"; else echo "Error from server (Forbidden): configmaps is forbidden: User \"$as\" cannot create resource \"configmaps\" in API group \"\" in the namespace \"hoss-backend\""; fi; exit 1;;
+  "create configmap hossjb-seedcommit-absent -n hoss-backend --dry-run=server") if [ -f $FK/cm_bad ]; then echo "Error from server (Forbidden): something else"; else prefix="error: failed to create configmap:"; [ ! -f $FK/direct ] || prefix="Error from server (Forbidden):"; echo "$prefix configmaps is forbidden: User \"$as\" cannot create resource \"configmaps\" in API group \"\" in the namespace \"hoss-backend\""; fi; exit 1;;
 esac
 exit 3
 """
@@ -6254,7 +6254,16 @@ exit 3
         head = c[c.index("NSB=hoss-backend"):c.index("DMADE=\n")]
         funcs = c[c.index("\nabsent() {"):c.index("\npre() {")]
         pre = "set +e; FK=%s; export FK; K3S=%s; %s\n%s\nsau=uid-1\nfail() { echo \"SC-FAIL $1\"; return 1; }\n" % (d, fake, "ID=x; U=20002; N=x; SA=op-20002-e1; " + head.replace("NSB=hoss-backend; SA=op-20002-e1;", "NSB=hoss-backend;"), funcs)
+        if not shutil.which("timeout"):
+            # Only the deterministic fake is invoked here. run_bash bounds the entire script.
+            pre += 'timeout() { [ "$1 $2 $3" = "-k 5 60" ] || return 125; shift 3; "$@"; }\n'
         return d, pre
+
+    def test_direct_forbidden_format_still_requires_the_correct_user(self):
+        _, pre = self.authz_env(direct=1)
+        self.assertEqual(self.run_bash(pre, "authz; echo rc=$?").stdout.strip(), "rc=0")
+        r = self.run_bash(pre, 'SAU=other; authz; echo rc=$?')
+        self.assertEqual(r.stdout.strip(), "SC-FAIL AUTHZ-FORBIDDEN\nrc=1")
 
     def run_bash(self, pre, body):
         return subprocess.run(["bash", "-c", pre + body], capture_output=True, text=True, timeout=30)
@@ -6265,7 +6274,7 @@ exit 3
         self.assertEqual((r.stdout.strip(), r.stderr), ("rc=0 REV=1", ""), r.stdout)
         log = Path(d, "log").read_text().splitlines()
         self.assertEqual([l for l in log if l.startswith("AS ")], [
-            "AS auth can-i list nodes", "AS get nodes -o name", "AS auth can-i get secrets -n hoss-backend",
+            "AS auth can-i list nodes -A", "AS get nodes -o name", "AS auth can-i get secrets -n hoss-backend",
             "AS auth can-i create configmaps -n hoss-backend", "AS create configmap hossjb-seedcommit-absent -n hoss-backend --dry-run=server"])
         self.assertEqual(set(Path(d, "groups").read_text().split()), {"system:serviceaccounts", "system:serviceaccounts:hoss-backend", "system:authenticated"})
         # absence and SA UID are read before and after the impersonated calls (admin, un-impersonated)
@@ -6303,13 +6312,13 @@ exit 3
         d, pre = self.authz_env()
         r = self.run_bash(pre.replace("sleep", "true"), "n=0; revoke; echo rc=$?")
         self.assertEqual(r.stdout.strip(), "rc=1")
-        self.assertEqual(Path(d, "log").read_text().count("AS auth can-i list nodes"), RUN.SC_RPOLLS)
+        self.assertEqual(Path(d, "log").read_text().count("AS auth can-i list nodes -A"), RUN.SC_RPOLLS)
         # generic failure or timeout never counts as loss, and is not polled
         for flag in ("mode_generic", "mode_timeout"):
             d, pre = self.authz_env(**{flag: 1})
             Path(d, "binding").unlink()
             self.assertEqual(self.run_bash(pre, "revoke; echo rc=$?").stdout.strip(), "rc=1", flag)
-            self.assertEqual(Path(d, "log").read_text().count("AS auth can-i list nodes"), 1)
+            self.assertEqual(Path(d, "log").read_text().count("AS auth can-i list nodes -A"), 1)
         # the SA must still be live with the same UID
         d, pre = self.authz_env()
         Path(d, "binding").unlink()

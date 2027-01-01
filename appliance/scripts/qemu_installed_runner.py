@@ -1831,12 +1831,12 @@ nodesok() { [ "$XRC" = 0 ] && [ -n "$XOUT" ] && [ -z "$(printf '%s\n' "$XOUT" | 
 authz() {
   sauid "$sau" || { fail AUTHZ-SA; return 1; }
   cmabsent || { fail AUTHZ-CM; return 1; }
-  kx auth can-i list nodes; want 0 yes || { fail AUTHZ-NODES; return 1; }
+  kx auth can-i list nodes -A; want 0 yes || { fail AUTHZ-NODES; return 1; }
   kx get nodes -o name; nodesok || { fail AUTHZ-NODES; return 1; }
   REV=1
   kx auth can-i get secrets -n $NSB; want 1 no || { fail AUTHZ-SECRETS; return 1; }
   kx auth can-i create configmaps -n $NSB; want 1 no || { fail AUTHZ-CMCREATE; return 1; }
-  kx create configmap $CM -n $NSB --dry-run=server; want 1 "$FORB" || { fail AUTHZ-FORBIDDEN; return 1; }
+  kx create configmap $CM -n $NSB --dry-run=server; want 1 "error: failed to create configmap: $FORB" || want 1 "Error from server (Forbidden): $FORB" || { fail AUTHZ-FORBIDDEN; return 1; }
   cmabsent || { fail AUTHZ-CM; return 1; }
   sauid "$sau" || { fail AUTHZ-SA; return 1; }
 }
@@ -1844,7 +1844,7 @@ revoke() {
   sauid "$sau" || return 1
   n=0
   while [ $n -lt @RPOLLS@ ]; do
-    kx auth can-i list nodes
+    kx auth can-i list nodes -A
     if want 1 no; then break; fi
     want 0 yes || return 1
     n=$((n + 1)); sleep 1
@@ -1981,7 +1981,7 @@ JPB="${JPS}/{.roleRef.name}/{.roleRef.kind}/{.subjects[*].name}/{.subjects[*].na
 JPK="jsonpath={.metadata.uid}/${LB}/{.type}"
 GTK='go-template={{range $k, $v := .data}}{{$k}} {{end}}'
 SAU=system:serviceaccount:$NSB:$SA; CM=hossjb-seedcommit-absent; GR="--as-group=system:serviceaccounts --as-group=system:serviceaccounts:$NSB --as-group=system:authenticated"
-FORB="Error from server (Forbidden): configmaps is forbidden: User \"$SAU\" cannot create resource \"configmaps\" in API group \"\" in the namespace \"$NSB\""
+FORB="configmaps is forbidden: User \"$SAU\" cannot create resource \"configmaps\" in API group \"\" in the namespace \"$NSB\""
 FORBN="Error from server (Forbidden): nodes is forbidden: User \"$SAU\" cannot list resource \"nodes\" in API group \"\" at the cluster scope"
 REV=
 DMADE=
