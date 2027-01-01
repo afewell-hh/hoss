@@ -7102,5 +7102,255 @@ topo_rm_receipt_ok() { [ "$FMODE" != rcptrefuse ]; }
         self.assertEqual((RUN.SC_TOTAL, RUN.SC_RUN, RUN.SC_REPLAY_RUN), (1400, 940, 120))
 
 
+class InstalledBackendRehearsal(unittest.TestCase):
+    """OFFLINE rehearsal of one fresh seed-commit backend: generated guest functions run in bash against a fake kubectl. Not wired into any guest run."""
+    CRI = "sha256:" + "1" * 64
+    DIG = RUN.JB_REPO + "@sha256:" + "a" * 64
+    KS = "localhost/hoss-jumpbox:appliance|Never|0|false"
+    FAKE = r"""#!/bin/bash
+F=$(dirname "$0")/..; M=$(cat $F/mode); a=("$@"); shift
+echo "$*" >> $F/calls
+obj() { echo $F/obj/$1; }
+kind=$1
+case $1 in
+  get)
+    if [ "$2" = service ]; then exit 0; fi
+    if [ "$2" = configmap ]; then exit 0; fi
+    kd=$2; f=$(obj $kd); o=${*: -1}
+    if [ "$M" = getfail ] && [ "$kd" = pod ] && [ ! -e $F/created ]; then exit 1; fi
+    if [ ! -e $f ]; then exit 0; fi
+    case $o in
+      name) echo $kd/x;;
+      *Ready*) if [ "$M" = notready ]; then echo "$(cat $f)/False"; else echo "$(cat $f)/True"; fi;;
+      *containerStatuses*) if [ "$M" = badimageid ]; then echo sha256:bad; else echo "$CRI"; fi;;
+      *runAsUser*) if [ "$M" = badspec ]; then echo "localhost/hoss-jumpbox:appliance|IfNotPresent|0|false"; else echo "$KS"; fi;;
+      *uid*) if [ "$M" = swapped ] && [ "$kd" = pod ] && grep -q MUTATE $F/order 2>/dev/null; then echo 99999999-9999-9999-9999-999999999999; else cat $f; fi;;
+    esac;;
+  create)
+    kd=$(sed -n 's/^kind: //p' "$3"); case $kd in PersistentVolume) kd=persistentvolume;; PersistentVolumeClaim) kd=persistentvolumeclaim;; Pod) kd=pod;; Service) echo SERVICE >> $F/violations;; esac
+    [ "$M" != createfail ] || exit 1
+    [ "$M" != slow ] || sleep 2
+    case $kd in persistentvolume) echo 11111111-1111-1111-1111-111111111111;; persistentvolumeclaim) echo 22222222-2222-2222-2222-222222222222;; pod) echo 33333333-3333-3333-3333-333333333333; touch $F/created;; esac > $(obj $kd);;
+  delete)
+    echo "DEL $2" >> $F/order; touch $F/deleting
+    [ "$M" != delfail ] || exit 1
+    [ "$M" = stuck ] && [ "$2" = pod ] && exit 0
+    rm -f $(obj $2);;
+  exec)
+    MP=$MPATH
+    [ "$7" = -- ] && [ "$8" = su ] && [ "$9" = -s ] && [ "${10}" = /bin/bash ] && [ "${11}" = op ] && [ "${12}" = -c ] || { echo ROOTEXEC >> $F/violations; exit 99; }
+    c=${13}
+    case $c in
+      "stat -c"*) echo "PLACE" >> $F/order
+        if [ "$M" = badplace ]; then echo 1:1; else stat -c %d:%i $MP; fi
+        stat -c %d:%i $MP/.tmp; stat -c %d:%i $MP/.tmp
+        if [ "$M" = samedev ]; then stat -c %d $MP; else echo 999; fi;;
+      "id -u"*) echo IDENT >> $F/order
+        case $M in
+          rootid) printf '0\n0\n0\n';;
+          *) printf '20002\n20002\n20002\n';;
+        esac
+        if [ "$M" = capeff ]; then printf 'CapInh:0000000000000000\nCapPrm:0000000000000000\nCapEff:00000000000000c0\nCapAmb:0000000000000000\n'
+        else printf 'CapInh:0000000000000000\nCapPrm:0000000000000000\nCapEff:0000000000000000\nCapAmb:0000000000000000\n'; fi;;
+      *"auth whoami"*) echo WHOAMI >> $F/order; [ "$M" = nouser ] && echo system:serviceaccount:hoss-backend:op-20002-e2 || echo system:serviceaccount:hoss-backend:op-20002-e1;;
+      *"get nodes"*) echo NODES >> $F/order; [ "$M" = nodenotready ] && echo False || echo True;;
+      *"create configmap"*) echo MUTATE >> $F/order
+        if [ "$M" = mutallowed ]; then echo "configmap/hossjb-seedcommit-absent created (server dry run)"; exit 0; fi
+        echo 'Error from server (Forbidden): configmaps is forbidden: User "system:serviceaccount:hoss-backend:op-20002-e1" cannot create resource "configmaps" in API group "" in the namespace "hoss-backend"'; exit 1;;
+      *) echo UNKNOWN >> $F/violations; exit 98;;
+    esac;;
+esac
+"""
+
+    def env(self, mode="ok", pre=()):
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t, True)
+        F = Path(t)
+        for d in ("bin", "obj", "D", "B/mnt/seedcommit.20002/.tmp"):
+            (F / d).mkdir(parents=True, exist_ok=True)
+        os.chmod(F / "B/mnt/seedcommit.20002", 0o700)
+        Path(F, "mode").write_text(mode)
+        Path(F, "bin/k3s").write_text(self.FAKE)
+        os.chmod(F / "bin/k3s", 0o755)
+        for kd, u in pre:
+            Path(F, "obj", kd).write_text(u)
+        return F
+
+    def run_bk(self, F, body="backend", owner=None, polls=2, extra="", lim=60):
+        me = os.getuid(), os.getgid()
+        funcs = RUN.sc_backend_funcs(self.CRI, self.DIG, polls=polls, lim=lim, owner=owner or "%d:%d" % me)
+        topo = F / "topo"
+        topo.write_text("topo_render_doc() { local k=$1; HOSS_JUMPBOX_ASSETS=%s; "
+                        "sed -e \"s#@NAME@#$2#g\" -e \"s#@UID@#$3#g\" -e \"s#@GEN@#$4#g\" $HOSS_JUMPBOX_ASSETS/backend.yaml.tmpl | "
+                        "awk -v k=\"kind: $k\" '/^---[ \\t]*$/ {if (f) printf \"%%s\", b; b = \"\"; f = 0; next} {b = b $0 \"\\n\"; if ($0 == k) f = 1} END {if (f) printf \"%%s\", b}'; }\n"
+                        % (Path(RUN.__file__).resolve().parents[1] / "jumpbox/host"))
+        pre = ("set +e; D=%s/D; B=%s/B; ID=seedcommit.20002; N=seedcommit; U=20002; NSB=hoss-backend; SA=op-20002-e1; TOPO=%s; gen=%s; "
+               "SAU=system:serviceaccount:$NSB:$SA; CM=hossjb-seedcommit-absent; export CRI='%s' KS='%s' MPATH=%s/B/mnt/seedcommit.20002\n"
+               "FORB=\"configmaps is forbidden: User \\\"$SAU\\\" cannot create resource \\\"configmaps\\\" in API group \\\"\\\" in the namespace \\\"$NSB\\\"\"\n"
+               "K3S=%s/bin/k3s; k() { timeout -k 5 60 $K3S kubectl \"$@\" 2>/dev/null; }\nfail() { echo \"SC-FAIL $1\"; return 1; }\n%s\n") % (
+            F, F, topo, "a" * 24, self.CRI, self.KS, F, F, extra)
+        return subprocess.run(["bash", "-c", pre + funcs + "\n" + body + "; echo rc=$?"], capture_output=True, text=True, timeout=120)
+
+    def order(self, F):
+        p = F / "order"
+        return p.read_text().split() if p.exists() else []
+
+    def assert_no_violations(self, F):
+        self.assertFalse((F / "violations").exists(), (F / "violations").read_text() if (F / "violations").exists() else "")
+
+    def test_generated_functions_parse_and_shellcheck(self):
+        f = RUN.sc_backend_funcs(self.CRI, self.DIG)
+        r = subprocess.run(["bash", "-n"], input=f, capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        sc = shutil.which("shellcheck")
+        if sc:
+            r = subprocess.run([sc, "-s", "bash", "-S", "warning", "-e", "SC1090,SC2154,SC2086,SC2046,SC2034", "-"], input="#!/bin/bash\n" + f, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_not_wired_into_any_guest_run_and_budget_unchanged(self):
+        c = RUN.seed_commit_cmd("a" * 12)
+        for w in ("backend()", "bkrun", "bkclean", "SC-BK-", "BK-", "persistentvolume", "hjb-home"):
+            self.assertNotIn(w, c)
+        self.assertEqual(RUN.SC_LINES.count("SC-BK-READY"), 0)
+        self.assertFalse(set(RUN.SC_BK_FAIL_TAGS) & set(RUN.SC_FAIL_TAGS))
+        self.assertEqual((RUN.SC_TOTAL, RUN.SC_RUN, RUN.SC_REPLAY_RUN, RUN.SC_RM_PROVE_RUN, RUN.SC_RM_FINISH_RUN), (1400, 940, 120, 25, 25))
+        base = RUN.SC_RUN + RUN.SC_REPLAY_RUN + RUN.SC_RM_PROVE_RUN + RUN.SC_RM_FINISH_RUN + 2 * RUN.SC_POLLS + 200
+        self.assertGreaterEqual(RUN.SC_TOTAL, base)                        # existing 200 s margin still holds without the rehearsal
+        self.assertLess(RUN.SC_TOTAL, base + RUN.SC_BK_RUN)                # inseparable: wiring it in needs a LARGER SC_TOTAL (not applied here)
+        self.assertGreaterEqual(RUN.SC_BK_TOTAL_IF_WIRED, base + RUN.SC_BK_RUN - 30)
+        src = Path(RUN.__file__).read_text()
+        self.assertEqual(src.count("sc_backend_funcs("), 1)   # defined, never called by a runner
+
+    def test_positive_order_markers_and_exact_cleanup(self):
+        F = self.env()
+        r = self.run_bk(F)
+        self.assertEqual(r.stdout.split(), list(RUN.SC_BK_LINES) + ["rc=0"], r.stdout + r.stderr)
+        self.assertTrue(RUN.evaluate_backend_rehearsal(r.stdout.replace("rc=0\n", ""))["ok"])
+        self.assertEqual(self.order(F), ["PLACE", "IDENT", "WHOAMI", "NODES", "MUTATE", "DEL", "pod", "DEL", "persistentvolumeclaim", "DEL", "persistentvolume"])
+        self.assertEqual(sorted(os.listdir(F / "obj")), [])
+        self.assert_no_violations(F)
+        creates = [l for l in (F / "calls").read_text().splitlines() if l.startswith("create ")]
+        self.assertEqual(len(creates), 3)
+        self.assertEqual(r.stderr, "")
+
+    def test_rendered_documents_are_the_shipped_pv_pvc_pod_only(self):
+        F = self.env()
+        D = F / "D"
+        r = self.run_bk(F, body='bkdoc PersistentVolume > $D/x1; bkdoc PersistentVolumeClaim > $D/x2; bkdoc Pod > $D/x3; echo done')
+        self.assertIn("done", r.stdout)
+        self.assertNotIn("bkdoc Service", RUN._SC_BACKEND_FUNCS)
+        tmpl = (Path(RUN.__file__).resolve().parents[1] / "jumpbox/host/backend.yaml.tmpl").read_text()
+        self.assertIn("kind: Service", tmpl)
+        pod = (D / "x3").read_text()
+        self.assertIn("name: hjb-seedcommit-20002", pod)
+        self.assertIn("imagePullPolicy: Never", pod)
+        self.assertNotIn("kind: Service", pod + (D / "x1").read_text() + (D / "x2").read_text())
+        self.assertIn("path: /var/lib/hoss/jumpbox-home/mnt/seedcommit.20002", (D / "x1").read_text())
+
+    def fails(self, mode, tag, pre=(), **k):
+        F = self.env(mode, pre)
+        r = self.run_bk(F, **k)
+        self.assertIn("SC-FAIL " + tag, r.stdout.split("\n"), r.stdout + r.stderr)
+        self.assertIn("rc=1", r.stdout)
+        self.assertNotIn("SC-BK-CLEANED" if tag.startswith("BK-CLEAN") else "SC-BK-API", r.stdout)
+        self.assert_no_violations(F)
+        return F, r
+
+    def test_preexisting_object_fails_closed_without_deleting_it(self):
+        for kd in ("pod", "persistentvolume", "persistentvolumeclaim"):
+            F, r = self.fails("ok", "BK-PRESENT", pre=[(kd, "44444444-4444-4444-4444-444444444444")])
+            self.assertNotIn("create", (F / "calls").read_text().split())
+            self.assertEqual(self.order(F), [])                      # a foreign object is never deleted
+            self.assertEqual(os.listdir(F / "obj"), [kd])
+            self.assertNotIn("SC-BK-ABSENT", r.stdout)
+
+    def test_bad_spec_image_or_pull_policy_fails_and_cleans_owned(self):
+        F, r = self.fails("badspec", "BK-IMAGE")
+        self.assertEqual(os.listdir(F / "obj"), [])
+        self.assertIn("SC-BK-CLEANED", r.stdout)
+        F, r = self.fails("badimageid", "BK-IMAGE")
+        self.assertEqual(os.listdir(F / "obj"), [])
+
+    def test_not_ready_create_failure_and_timeout_clean_owned_objects(self):
+        F, r = self.fails("notready", "BK-READY")
+        self.assertEqual(os.listdir(F / "obj"), [])
+        self.assertNotIn("EXEC", (F / "calls").read_text())
+        F, r = self.fails("createfail", "BK-CREATE")
+        F = self.env("slow")
+        r = self.run_bk(F, lim=1)
+        self.assertIn("SC-FAIL BK-TIMEOUT", r.stdout)
+        self.assertIn("SC-BK-CLEANED", r.stdout)
+        self.assertEqual(os.listdir(F / "obj"), [])
+
+    def test_wrong_placement_fails_before_identity_or_any_probe(self):
+        for m in ("badplace", "samedev"):
+            F, r = self.fails(m, "BK-PLACE")
+            self.assertEqual(self.order(F)[:2], ["PLACE", "DEL"])
+            self.assertEqual(os.listdir(F / "obj"), [])
+        F = self.env("ok")
+        r = self.run_bk(F, owner="1:1")
+        self.assertIn("SC-FAIL BK-PLACE", r.stdout)
+
+    def test_identity_is_checked_first_and_gates_every_user_probe(self):
+        for m in ("rootid", "capeff"):
+            F, r = self.fails(m, "BK-IDENTITY")
+            o = self.order(F)
+            self.assertNotIn("WHOAMI", o)
+            self.assertNotIn("NODES", o)
+            self.assertNotIn("MUTATE", o)
+            self.assertNotIn("SC-BK-IDENTITY", r.stdout)
+            self.assertEqual(os.listdir(F / "obj"), [])
+
+    def test_api_probes_exact_whoami_nodes_and_forbidden_mutation(self):
+        for m, tag in (("nouser", "BK-WHOAMI"), ("nodenotready", "BK-NODES"), ("mutallowed", "BK-FORBIDDEN")):
+            F, r = self.fails(m, tag)
+            self.assertIn("SC-BK-IDENTITY", r.stdout)
+            self.assertEqual(os.listdir(F / "obj"), [])
+            self.assertIn("SC-BK-CLEANED", r.stdout)
+
+    def test_every_exec_is_the_su_drop_never_root_and_no_secret_material(self):
+        F = self.env()
+        r = self.run_bk(F)
+        self.assert_no_violations(F)
+        calls = (F / "calls").read_text().splitlines()
+        ex = [c for c in calls if c.startswith("exec ")]
+        self.assertEqual(len(ex), 5)
+        for c in ex:
+            self.assertIn("-- su -s /bin/bash op -c ", c)
+            self.assertNotIn("token", c)
+            self.assertNotIn("/run/hoss/cred", c)
+            self.assertNotIn("--as", c)
+        self.assertTrue(all("--kubeconfig \"$HOME/.kube/config\" --context hoss" in c for c in ex[2:]))
+        self.assertEqual(r.stdout.count("\n"), len(RUN.SC_BK_LINES) + 1)
+
+    def test_cleanup_failure_is_fixed_tag_sets_the_revocation_gate_and_keeps_objects(self):
+        F, r = self.fails("delfail", "BK-CLEAN-POD")
+        self.assertEqual(self.order(F).count("DEL"), 1)         # stops at the first failing delete: PVC/PV untouched behind a live Pod
+        self.assertEqual(sorted(os.listdir(F / "obj")), ["persistentvolume", "persistentvolumeclaim", "pod"])
+        g = self.run_bk(self.env("delfail"), body='backend; bkgate; echo gate=$?')
+        self.assertIn("gate=1", g.stdout)
+        ok = self.run_bk(self.env("ok"), body='backend; bkgate; echo gate=$?')
+        self.assertIn("gate=0", ok.stdout)
+        F, r = self.fails("stuck", "BK-CLEAN-POD")
+        self.assertEqual(self.order(F), ["PLACE", "IDENT", "WHOAMI", "NODES", "MUTATE", "DEL", "pod"])
+
+    def test_cleanup_deletes_only_recorded_uid_never_a_replacement(self):
+        F, r = self.fails("swapped", "BK-CLEAN-POD")
+        self.assertEqual(self.order(F).count("DEL"), 0)
+
+    def test_evaluator_is_fixed_vocabulary_only(self):
+        ok = "\n".join(RUN.SC_BK_LINES) + "\n"
+        self.assertTrue(RUN.evaluate_backend_rehearsal(ok)["ok"])
+        self.assertFalse(RUN.evaluate_backend_rehearsal(ok + "token=SECRET\n")["ok"])
+        e = RUN.evaluate_backend_rehearsal("SC-BK-ABSENT\nSC-FAIL BK-READY\nSC-FAIL SECRETWORD\n")
+        self.assertEqual((e["ok"], e["tags"], e["unknown_tags"]), (False, ["BK-READY"], 1))
+        self.assertNotIn("SECRETWORD", repr(e))
+        for bad in (("x", 1), ("sha256:zz", RUN.JB_REPO + "@sha256:" + "a" * 64)):
+            with self.assertRaises(ValueError):
+                RUN.sc_backend_funcs(*bad)
+        with self.assertRaises(ValueError):
+            RUN.sc_backend_funcs(self.CRI, self.DIG, owner="a:b")
+
+
 if __name__ == "__main__":
     unittest.main()

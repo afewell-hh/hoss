@@ -2142,6 +2142,144 @@ echo SC-DONE)'''
 _SC_TEMPLATE = _SC_HEAD + _SC_FUNCS + _SC_TAIL
 
 
+# ---- OFFLINE-ONLY backend rehearsal (NOT part of _SC_TEMPLATE, _SC_FUNCS, post() or SC_LINES; nothing calls it in a guest run) ----------------
+# One fresh seed-commit backend (shipped-render PV + PVC + Pod only: no Service, no front/bundle, no host port, no CLI activation) between the
+# existing no-publication proof and rmprove. Activation (adding a call in post(), the markers to SC_LINES, the tags to SC_FAIL_TAGS and the
+# budget to SC_TOTAL) is a separate lead decision; tests here run the generated functions in bash against a fake kubectl.
+SC_BK_RUN = 60                                   # outer bound (SECONDS deadline checked between every step) for create..probes..cleanup
+SC_BK_TOTAL_IF_WIRED = SC_TOTAL + SC_BK_RUN           # NOT applied: the SC_TOTAL a wiring change must raise to (see the margin test); deadlines here are unchanged
+SC_BK_POLLS = 15                                 # bounded fresh reads (2 s apart) of Pod Ready, and of each object reading absent after delete
+SC_BK_LINES = ("SC-BK-ABSENT", "SC-BK-CREATED", "SC-BK-READY", "SC-BK-PLACED", "SC-BK-IDENTITY", "SC-BK-API", "SC-BK-CLEANED")
+SC_BK_FAIL_TAGS = ("BK-GEN", "BK-RENDER", "BK-SPEC", "BK-PRESENT", "BK-CREATE", "BK-TIMEOUT", "BK-READY", "BK-IMAGE", "BK-PLACE", "BK-IDENTITY",
+                   "BK-WHOAMI", "BK-NODES", "BK-FORBIDDEN", "BK-CLEAN-POD", "BK-CLEAN-PVC", "BK-CLEAN-PV")
+SC_BK_EXPECT_SPEC = "localhost/hoss-jumpbox:appliance|Never|0|false"
+_SC_BACKEND_FUNCS = r'''
+bkdl() { [ $SECONDS -lt $BKEND ] || { fail BK-TIMEOUT; return 1; }; }
+bkdoc() { ( export HOSS_TOPO_SOURCE_ONLY=1; . $TOPO >/dev/null 2>&1 && topo_render_doc "$1" $N $U $gen ) 2>/dev/null; }
+bkkind() { case $1 in PersistentVolume) echo "persistentvolume hjb-home-$U";; PersistentVolumeClaim) echo "persistentvolumeclaim hjb-home-$U -n $NSB";; Pod) echo "pod $BKPOD -n $NSB";; esac; }
+bkget() { k get $(bkkind $1) --ignore-not-found -o "$2"; }
+bksu() { XOUT=$(k exec -n $NSB $BKPOD -c backend -- su -s /bin/bash op -c "$1" 2>&1 </dev/null); XRC=$?; }
+bkrun() {
+  local kd o i ok
+  BKPOD=hjb-$N-$U
+  [[ $gen =~ ^[0-9a-f]{24}$ ]] || { fail BK-GEN; return 1; }
+  for kd in PersistentVolume PersistentVolumeClaim Pod; do
+    bkdoc $kd > $D/bk.$kd && [ -s $D/bk.$kd ] && [ "$(grep -c '^kind: ' $D/bk.$kd)" = 1 ] && grep -qx "kind: $kd" $D/bk.$kd || { fail BK-RENDER; return 1; }
+  done
+  grep -qx '      image: localhost/hoss-jumpbox:appliance' $D/bk.Pod && grep -qx '      imagePullPolicy: Never' $D/bk.Pod &&
+    grep -qx '        runAsUser: 0' $D/bk.Pod && ! grep -qE '^ +(hostPort|hostNetwork: true|privileged: true)' $D/bk.Pod || { fail BK-SPEC; return 1; }
+  for kd in PersistentVolume PersistentVolumeClaim Pod; do
+    o=$(bkget $kd name) || { fail BK-PRESENT; return 1; }
+    [ -z "$o" ] || { fail BK-PRESENT; return 1; }
+  done
+  o=$(k get service -n $NSB -o name) && [ -z "$o" ] || { fail BK-PRESENT; return 1; }
+  echo SC-BK-ABSENT
+  bkdl || return 1
+  BKX=1
+  for kd in PersistentVolume PersistentVolumeClaim Pod; do
+    k create -f $D/bk.$kd >/dev/null || { fail BK-CREATE; return 1; }
+    o=$(bkget $kd 'jsonpath={.metadata.uid}') && [[ $o =~ ^[0-9a-f-]{36}$ ]] || { fail BK-CREATE; return 1; }
+    printf '%s\n' "$o" > $D/bk.uid.$kd
+  done
+  o=$(k get service -n $NSB -o name) && [ -z "$o" ] || { fail BK-CREATE; return 1; }
+  echo SC-BK-CREATED
+  i=0; ok=
+  while [ $i -lt @BKPOLLS@ ]; do
+    bkdl || return 1
+    o=$(bkget Pod 'jsonpath={.metadata.uid}/{.status.conditions[?(@.type=="Ready")].status}')
+    [ "$o" = "$(cat $D/bk.uid.Pod)/True" ] && { ok=1; break; }
+    i=$((i + 1)); sleep 2
+  done
+  [ -n "$ok" ] || { fail BK-READY; return 1; }
+  echo SC-BK-READY
+  o=$(bkget Pod 'jsonpath={.spec.containers[0].image}|{.spec.containers[0].imagePullPolicy}|{.spec.containers[0].securityContext.runAsUser}|{.spec.automountServiceAccountToken}') &&
+    [ "$o" = "@BKSPEC@" ] || { fail BK-IMAGE; return 1; }
+  o=$(bkget Pod 'jsonpath={.status.containerStatuses[0].imageID}') && { [ "$o" = "@CRIID@" ] || [ "$o" = "@REPODIG@" ]; } || { fail BK-IMAGE; return 1; }
+  bkdl || return 1
+  MP=$B/mnt/$ID
+  bksu 'stat -c %d:%i /home/op /home/op/.tmp /tmp; stat -c %d /'
+  [ "$XRC" = 0 ] || { fail BK-PLACE; return 1; }
+  o=$(printf '%s\n' "$XOUT" | sed -n 1p); hd=$(stat -c %d:%i $MP) && [ -n "$hd" ] && [ "$o" = "$hd" ] || { fail BK-PLACE; return 1; }
+  o=$(printf '%s\n' "$XOUT" | sed -n '2p;3p'); ht=$(stat -c %d:%i $MP/.tmp) && [ "$o" = "$(printf '%s\n%s' $ht $ht)" ] || { fail BK-PLACE; return 1; }
+  o=$(printf '%s\n' "$XOUT" | sed -n 4p); [ -n "$o" ] && [ "$o" != "${hd%%:*}" ] && [ "$(printf '%s\n' "$XOUT" | wc -l | tr -d ' ')" = 4 ] || { fail BK-PLACE; return 1; }
+  [ "$(stat -c %u:%g:%a $MP)" = "@BKOWN@:700" ] && [ "$(stat -c %u:%g $MP/.tmp)" = "@BKOWN@" ] || { fail BK-PLACE; return 1; }
+  echo SC-BK-PLACED
+  bkdl || return 1
+  # identity FIRST, through the image's own supported drop (the same su the backend entry uses), before any API probe; never as root
+  bksu 'id -u; id -g; id -G; awk "/^Cap(Inh|Prm|Eff|Amb):/ {print \$1 \$2}" /proc/self/status'
+  [ "$XRC" = 0 ] && [ "$XOUT" = "$(printf '%s\n%s\n%s\nCapInh:0000000000000000\nCapPrm:0000000000000000\nCapEff:0000000000000000\nCapAmb:0000000000000000' $U $U $U)" ] || { fail BK-IDENTITY; return 1; }
+  echo SC-BK-IDENTITY
+  bkdl || return 1
+  KC='kubectl --kubeconfig "$HOME/.kube/config" --context hoss'
+  bksu "timeout -s KILL 20 $KC auth whoami -o jsonpath='{.status.userInfo.username}'"
+  [ "$XRC" = 0 ] && [ "$XOUT" = "$SAU" ] || { fail BK-WHOAMI; return 1; }
+  bksu "timeout -s KILL 20 $KC get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type==\"Ready\")].status}{\"\\n\"}{end}'"
+  [ "$XRC" = 0 ] && [ "$XOUT" = True ] || { fail BK-NODES; return 1; }
+  bksu "timeout -s KILL 20 $KC create configmap $CM -n $NSB --dry-run=server 2>&1"
+  { [ "$XRC" = 1 ] && { [ "$XOUT" = "error: failed to create configmap: $FORB" ] || [ "$XOUT" = "Error from server (Forbidden): $FORB" ]; }; } || { fail BK-FORBIDDEN; return 1; }
+  o=$(k get configmap $CM -n $NSB --ignore-not-found -o name) && [ -z "$o" ] || { fail BK-FORBIDDEN; return 1; }
+  echo SC-BK-API
+}
+bkgone() {   # kind: bounded fresh reads until THAT object reads absent
+  local i=0 o
+  while [ $i -lt @BKPOLLS@ ]; do o=$(bkget $1 name) && [ -z "$o" ] && return 0; i=$((i + 1)); sleep 2; done
+  return 1
+}
+bkclean() {   # Pod, then PVC, then PV; only objects whose creation this run recorded (UID must still match); absence verified before returning
+  local kd tag cu bad=0
+  BKLEFT=
+  [ -n "$BKX" ] || return 0
+  for kd in Pod PersistentVolumeClaim PersistentVolume; do
+    case $kd in Pod) tag=BK-CLEAN-POD;; PersistentVolumeClaim) tag=BK-CLEAN-PVC;; *) tag=BK-CLEAN-PV;; esac
+    cu=$(bkget $kd 'jsonpath={.metadata.uid}') || { fail $tag; bad=1; break; }
+    if [ -n "$cu" ]; then
+      if [ -s $D/bk.uid.$kd ] && [ "$cu" = "$(cat $D/bk.uid.$kd)" ]; then
+        k delete $(bkkind $kd) --ignore-not-found --wait=true --timeout=45s >/dev/null || { fail $tag; bad=1; break; }
+      else fail $tag; bad=1; break; fi
+    fi
+    bkgone $kd || { fail $tag; bad=1; break; }
+  done
+  rm -f $D/bk.PersistentVolume $D/bk.PersistentVolumeClaim $D/bk.Pod $D/bk.uid.*
+  if [ $bad = 0 ]; then echo SC-BK-CLEANED; else BKLEFT=1; return 1; fi
+}
+bkgate() { [ -z "$BKLEFT" ]; }   # the caller MUST NOT revoke / delete the identity while this fails (an owned backend object may still exist)
+backend() {
+  BKX=; BKLEFT=; BKEND=$((SECONDS + @BKLIM@))
+  bkrun; brc=$?
+  bkclean; bcc=$?
+  [ $brc = 0 ] && [ $bcc = 0 ]
+}
+'''
+
+
+def sc_backend_funcs(cri_id, repo_digest, polls=SC_BK_POLLS, lim=SC_BK_RUN, owner=None):
+    """Generated guest functions of the offline backend rehearsal. Needs the seed-commit guest globals (D B ID N U NSB SAU CM FORB TOPO K3S gen
+    and k/fail). The pinned image id and repository digest come from the one imported record, like the kubelet-slot stage."""
+    if not CRI_ID_RX.fullmatch(cri_id or "") or not REPO_DIGEST_RX.fullmatch(repo_digest or ""):
+        raise ValueError("unsafe image pin")
+    for v in (polls, lim):
+        if type(v) is not int or v < 1:
+            raise ValueError("bounds must be positive integers")
+    if owner is not None and not re.fullmatch(r"[0-9]+:[0-9]+", owner):
+        raise ValueError("owner must be uid:gid")
+    c = _SC_BACKEND_FUNCS
+    for key, v in (("@BKOWN@", owner or "$U:$U"), ("@BKPOLLS@", str(polls)), ("@BKLIM@", str(lim)), ("@CRIID@", cri_id), ("@REPODIG@", repo_digest), ("@BKSPEC@", SC_BK_EXPECT_SPEC)):
+        c = c.replace(key, v)
+    if re.search(r"@[A-Z0-9]+@", c):
+        raise ValueError("unreplaced placeholder")
+    return c
+
+
+def evaluate_backend_rehearsal(out):
+    """Fixed facts of a rehearsal output; never guest text. ok only for the exact ordered marker tuple and no failure tag."""
+    lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
+    tags = [l.split(" ", 1)[1] for l in lines if re.fullmatch(r"SC-FAIL [A-Z0-9-]+", l)]
+    known = [t for t in tags if t in SC_BK_FAIL_TAGS]
+    marks = [l for l in lines if l in SC_BK_LINES]
+    ok = marks == list(SC_BK_LINES) and not tags and len(lines) == len(marks)
+    return {"ok": ok, "tags": known, "unknown_tags": len(tags) - len(known), "markers": marks}
+
+
 def seed_commit_cmd(hexid, run="/run", topo=PF_TOPO, k3s=K3S_BIN, defstate="/var/lib/hoss/topology", base=HOME_BASE, stateroot="/var/lib/hoss",
                     runlim=SC_RUN, replaylim=SC_REPLAY_RUN, rmplim=SC_RM_PROVE_RUN, rmflim=SC_RM_FINISH_RUN, polls=SC_POLLS, rpolls=SC_RPOLLS, owner="0", topology_yaml=None, minfo="/proc/self/mountinfo", sysroot="/sys",
                     kubeconfig="/etc/rancher/k3s/k3s.yaml", tyaml=SC_GUEST_TOPOLOGY_YAML, want=SC_WANT_BYTES):
