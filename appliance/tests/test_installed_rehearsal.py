@@ -6264,7 +6264,7 @@ class InstalledSeedCommitStage(unittest.TestCase):
         self.assertNotIn("replay_key_out", c)
         for w in ("kx ", "k create", "k delete", "k apply", "k patch", "rm ", "mv ", "umount", "purge"):
             self.assertNotIn(w, rp, w)
-        snap = re.search(r"\nsnap\(\) \{.*?\n\}\n", c, re.S).group(0)
+        snap = re.search(r"\nsnap\(\) \(.*?\n\)\n", c, re.S).group(0)
         for w in ("get secret -o", "-o yaml", "-o json", ".data", "base64", "logs "):
             self.assertNotIn(w, snap, w)
         for part in ("find . -type f -exec sha256sum", "serviceaccount,secret,clusterrolebinding -A -l hoss.dev/ledger=$led", "pod,deployment,service",
@@ -6309,14 +6309,14 @@ class InstalledSeedCommitStage(unittest.TestCase):
             (Path(d, "k3s")).write_text(r"""#!/bin/bash
 shift; echo "$*" >> %s/fk/log
 case "$*" in
-  "get serviceaccount,secret,clusterrolebinding -A -l"*) cat %s/fk/objs; [ -f %s/fk/extra ] && echo ServiceAccount/hoss-backend/extra/x;;
+  "get serviceaccount,secret,clusterrolebinding -A -l"*) cat %s/fk/objs; [ -f %s/fk/extra ] && echo ServiceAccount/hoss-backend/extra/x; [ -f %s/fk/kfail_c ] && exit 1;;
   "get secret hjb-cred-20002 -n hoss-backend -o"*) echo "sec-uid/$(cat %s/fk/secret_rv)";;
-  "get serviceaccount,secret,configmap,pod,deployment,service -n"*) printf 'secret/hjb-cred-20002\nserviceaccount/default\nserviceaccount/op-20002-e1\nconfigmap/kube-root-ca.crt\n';;
+  "get serviceaccount,secret,configmap,pod,deployment,service -n"*) printf 'secret/hjb-cred-20002\nserviceaccount/default\nserviceaccount/op-20002-e1\nconfigmap/kube-root-ca.crt\n'; [ -f %s/fk/kfail_e ] && exit 1;;
   "get serviceaccount op-20002-e1 -n hoss-backend -o"*) echo "sa-1/%s/%s/20002/1";;
   "get clusterrolebinding hoss-op-20002-e1 -o"*) echo "crb-1/%s/%s/20002/1/hoss-operator/ClusterRole/op-20002-e1/hoss-backend";;
 esac
 exit 0
-""" % (d, d, d, d, "a"*32, "o"*24, "a"*32, "o"*24))
+""" % (d, d, d, d, d, d, "a"*32, "o"*24, "a"*32, "o"*24))
             os.chmod(Path(d, "k3s"), 0o755)
             (fk / "objs").write_text("ServiceAccount/hoss-backend/op-20002-e1/sa-1\nSecret/hoss-backend/hjb-cred-20002/sec-uid\nClusterRoleBinding//hoss-op-20002-e1/crb-1\n")
             # fake controller: sourced with HOSS_TOPO_SOURCE_ONLY; topo_locked just runs; topo_seed_pass behaviour per scenario
@@ -6329,6 +6329,7 @@ exit 0
                 "refuse": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { return 1; }\n',
                 "slot": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { rm -rf "$HOSS_TOPO_STATE/seed/seedcommit"; echo x > %s/base/slots/seedcommit.20003.img; }\n' % d,
                 "obj": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { rm -rf "$HOSS_TOPO_STATE/seed/seedcommit"; touch %s/fk/extra; }\n' % d,
+                "kfail_after": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { rm -rf "$HOSS_TOPO_STATE/seed/seedcommit"; touch %s/fk/kfail_c; }\n' % d,
                 "rv": 'topo_locked() { "$@"; }; topo_guard() { return 0; }; topo_seed_pass() { rm -rf "$HOSS_TOPO_STATE/seed/seedcommit"; echo 6 > %s/fk/secret_rv; }\n' % d,
             }[ctrl])
             c = self.cmd(run=str(d), k3s=str(Path(d, "k3s")), topo=str(Path(d, "topo")), base=str(B), minfo=str(Path(d, "mi")), sysroot=str(Path(d, "sys")))
@@ -6348,7 +6349,8 @@ exit 0
         self.assertEqual((Path(d, "state/ident/seedcommit/authorized_keys")).read_text(), RUN.AD_SEED_KEY + "\n")
         # a key actually replaced, entry kept, UID advanced, marker rewritten, extra slot/object, Secret resourceVersion change, refused run: all fail closed with fixed tags
         for ctrl, tag in (("replace", "REPLAY-KEY"), ("keep", "REPLAY-RETIRED"), ("uid", "REPLAY-IDENT"), ("marker", "REPLAY-MARKER"),
-                          ("refuse", "REPLAY-RUN"), ("slot", "REPLAY-OBJECTS"), ("obj", "REPLAY-OBJECTS"), ("rv", "REPLAY-IDENT")):
+                          ("refuse", "REPLAY-RUN"), ("slot", "REPLAY-OBJECTS"), ("obj", "REPLAY-OBJECTS"), ("rv", "REPLAY-IDENT"),
+                          ("kfail_after", "REPLAY-OBJECTS")):
             with self.subTest(ctrl):
                 d, r = scenario(ctrl=ctrl)
                 self.assertEqual(r.stdout.split("\n")[0], "SC-FAIL " + tag, r.stdout)
@@ -6361,7 +6363,70 @@ exit 0
             Path(dd, "fk/objs").write_text("")
         d, r = scenario(mutate=no_objs)
         self.assertEqual(r.stdout.split("\n")[0], "SC-FAIL REPLAY-PRE")
+        d, r = scenario(mutate=lambda dd: Path(dd, "fk/kfail_c").write_text("1"))      # partial inventory + nonzero before the run
+        self.assertEqual(r.stdout.split("\n")[0], "SC-FAIL REPLAY-PRE")
         self.assertFalse(Path(d, "state/seed/seedcommit").exists())
+        self.assertFalse(Path(d, "state/seed/seedcommit").exists())
+
+    @unittest.skipUnless(shutil.which("flock") and shutil.which("timeout"), "needs flock and timeout")
+    def test_snap_rejects_partial_reads_before_hashing(self):
+        """A reader that prints rows and then fails (or a later successful command) must never yield a digest."""
+        def snapenv(mutate=None):
+            d = tempfile.mkdtemp(prefix="hossjb-sc-snap-")
+            self.addCleanup(shutil.rmtree, d, True)
+            S = Path(d, "state"); (S / "seed").mkdir(parents=True); (S / "ledger.id").write_text("a" * 32 + "\n")
+            B = Path(d, "base"); (B / "slots").mkdir(parents=True); (B / "mnt").mkdir()
+            (B / "slots/seedcommit.20002.img").write_text("img"); (B / "slots/seedcommit.20002.size").write_text("1\n")
+            Path(d, "sys/block/loop0/loop").mkdir(parents=True)
+            Path(d, "sys/block/loop0/loop/backing_file").write_text("/x\n")
+            Path(d, "mi").write_text("")
+            fk = Path(d, "fk"); fk.mkdir()
+            k = Path(d, "k3s")
+            k.write_text("#!/bin/bash\nshift\ncase \"$*\" in\n"
+                         "  \"get serviceaccount,secret,clusterrolebinding\"*) echo row1; echo row2; [ -f %s/fk/kfail_c ] && exit 1;;\n"
+                         "  \"get secret\"*) echo rv;;\n"
+                         "  \"get serviceaccount,secret,configmap\"*) echo row; [ -f %s/fk/kfail_e ] && exit 1;;\n"
+                         "esac\nexit 0\n" % (d, d))
+            k.chmod(0o755)
+            c = self.cmd(run=str(d), k3s=str(k), base=str(B), minfo=str(Path(d, "mi")), sysroot=str(Path(d, "sys")))
+            head = c[c.index("NSB=hoss-backend"):c.index("DMADE=\n")]
+            funcs = c[c.index("\nabsent() {"):c.index("\npre() {")]
+            pre = ("set +e; D=%s; S=%s; K3S=%s; B=%s; ID=seedcommit.20002; SEC=s; led=l; " % (d, S, k, B)
+                   + head.replace("NSB=hoss-backend; SA=op-20002-e1; CRB=hoss-op-20002-e1; SEC=hjb-cred-20002;", "NSB=hoss-backend;") + "\n" + funcs + "\n")
+            if mutate:
+                mutate(d)
+            return d, pre
+        def go(mutate=None):
+            d, pre = snapenv(mutate)
+            r = subprocess.run(["bash", "-c", pre + 's=$(snap); echo "rc=$? [$s]"'], capture_output=True, text=True, timeout=60)
+            return r
+        r = go()
+        self.assertRegex(r.stdout.strip(), r"^rc=0 \[[0-9a-f]{64}\]$", (r.stdout, r.stderr))
+        self.assertEqual(r.stderr, "")
+        ok = r.stdout
+        cases = {
+            "ledger inventory partial then nonzero": lambda d: Path(d, "fk/kfail_c").write_text("1"),
+            "namespace inventory partial then nonzero": lambda d: Path(d, "fk/kfail_e").write_text("1"),
+            "missing slots directory (later stat would also fail)": lambda d: shutil.rmtree(Path(d, "base/slots")),
+            "missing mnt directory, later stat succeeds": lambda d: shutil.rmtree(Path(d, "base/mnt")),
+            "unreadable loop backing file, later printf succeeds": lambda d: (Path(d, "sys/block/loop0/loop/backing_file").unlink(),
+                                                                             Path(d, "sys/block/loop0/loop/backing_file").mkdir()),
+            "missing slot size file": lambda d: Path(d, "base/slots/seedcommit.20002.size").unlink(),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label):
+                r = go(mutate)
+                self.assertRegex(r.stdout.strip(), r"^rc=1 \[\]$", (label, r.stdout, r.stderr))
+                self.assertNotRegex(r.stdout, r"[0-9a-f]{64}")
+        self.assertNotEqual(ok, "")
+
+    def test_replay_budget_restores_original_total_and_shortens_only_the_retirement_run(self):
+        self.assertEqual(RUN.SC_TOTAL, 1400)
+        self.assertEqual(RUN.SC_RUN, 940)
+        self.assertEqual(RUN.SC_REPLAY_RUN, 120)
+        KILL = 5
+        used = RUN.SC_RUN + KILL + RUN.SC_REPLAY_RUN + KILL + 2 * RUN.SC_POLLS + RUN.SC_RPOLLS
+        self.assertGreaterEqual(RUN.SC_TOTAL - used, 200)        # transport + cleanup margin under the unchanged absolute deadline
 
     # --- authorization (control-side kubectl --as) and revocation-loss proof ---
     FAKE_K3S = r"""#!/bin/bash

@@ -1775,8 +1775,8 @@ SC_NAME = "seedcommit"
 SC_UID = A2_UID + 1  # reserve the existing synthetic slot's UID before seed processing
 SC_ID = f"{SC_NAME}.{SC_UID}"
 SC_RUN = 940                                     # outer bound on the one controller run (the controller's own ceiling is 900 s)
-SC_REPLAY_RUN = 300                              # outer bound on the ONE replay run (guard + a seed pass that must only retire the entry)
-SC_TOTAL = 1700                                  # one absolute deadline for transport + run + replay run + cleanup
+SC_REPLAY_RUN = 120                              # outer bound on the ONE replay run (guard + a seed pass that must only retire the entry)
+SC_TOTAL = 1400                                  # one absolute deadline for transport + run + replay run + cleanup
 SC_POLLS = 30                                    # bounded fresh reads (2 s apart) of the namespace reading absent
 SC_RPOLLS = 10                                   # bounded fresh reads (1 s apart) while the node-list permission still reads exactly "yes" after the binding is gone
 SC_LINES = ("SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-RAN", "SC-A6-COMMITTED", "SC-SEED-CONSUMED", "SC-SLOT-FRESH",
@@ -1859,17 +1859,19 @@ revoke() {
   kx get nodes -o name; want 1 "$FORBN" || return 1
   sauid "$sau"
 }
-snap() {
+snap() (
+  set -o pipefail
   local a b c d e f g
   a=$(cd $S && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2) && [ -n "$a" ] || return 1
   b=$(find $S -printf '%y %U %G %m %P\n' | LC_ALL=C sort) && [ -n "$b" ] || return 1
   c=$(k get serviceaccount,secret,clusterrolebinding -A -l hoss.dev/ledger=$led -o "$JPL" | LC_ALL=C sort) && [ -n "$c" ] || return 1
   d=$(k get secret $SEC -n $NSB -o "$JPR") && [ -n "$d" ] || return 1
   e=$(k get serviceaccount,secret,configmap,pod,deployment,service -n $NSB -o name | LC_ALL=C sort) && [ -n "$e" ] || return 1
-  f=$( { ls -A $B/slots | LC_ALL=C sort; ls -A $B/mnt | LC_ALL=C sort; awk -v p=$B/mnt/ 'index($5, p) == 1' @MINFO@ | LC_ALL=C sort; stat -c '%i:%s:%u:%a:%h' $B/slots/$ID.img $B/slots/$ID.size; } ) || return 1
-  g=$(for lf in @SYS@/block/loop*/loop/backing_file; do [ -e "$lf" ] || continue; printf '%s %s\n' "${lf#@SYS@/block/}" "$(cat "$lf")"; done | LC_ALL=C sort) || return 1
+  f=$( { ls -A $B/slots | LC_ALL=C sort && ls -A $B/mnt | LC_ALL=C sort && awk -v p=$B/mnt/ 'index($5, p) == 1' @MINFO@ | LC_ALL=C sort &&
+    stat -c '%i:%s:%u:%a:%h' $B/slots/$ID.img $B/slots/$ID.size; } ) || return 1
+  g=$(for lf in @SYS@/block/loop*/loop/backing_file; do [ -e "$lf" ] || continue; v=$(cat "$lf") || exit 1; printf '%s %s\n' "${lf#@SYS@/block/}" "$v"; done | LC_ALL=C sort) || return 1
   printf '%s\n--\n%s\n--\n%s\n--\n%s\n--\n%s\n--\n%s\n--\n%s\n' "$a" "$b" "$c" "$d" "$e" "$f" "$g" | sha256sum | cut -c1-64
-}
+)
 second() {
   timeout -k 5 @REPLAYLIM@ env -i PATH="$PATH" HOME=/root HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE=$S \
     bash -c 'source "$1" || exit 90; sr() { topo_guard || return 91; topo_seed_pass || return 92; }; topo_locked sr' x $TOPO >$D/out2 2>&1 </dev/null
