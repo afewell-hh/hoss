@@ -1462,5 +1462,118 @@ class DeliveredTokenPredicate(unittest.TestCase):
         self.assertEqual(src.count('topo_token_wellformed "$s/token" "$s/token.chk"'), 1)
 
 
+@unittest.skipUnless(shutil.which("bash"), "bash required")
+class CaptureTokenValidation(unittest.TestCase):
+    """topo_rot_capture / topo_rm_cur_capture use topo_token_wellformed (no counted grep); invalid/partial capture never becomes evidence."""
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="hossjb-cap-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.st, self.scr = os.path.join(self.t, "st"), os.path.join(self.t, "scr")
+        os.makedirs(self.scr)
+        self.bin = os.path.join(self.t, "bin")
+        os.makedirs(self.bin)
+
+    def tool(self, name, body):
+        p = os.path.join(self.bin, name)
+        with open(p, "w") as out:
+            out.write("#!/bin/sh\n" + body + "\n")
+        os.chmod(p, 0o755)
+
+    def run_fn(self, fn, b64, preexisting=None):
+        pd = os.path.join(self.st, "pending-private", "a" * 24)
+        proof = os.path.join(pd, "old-epoch.token")
+        if preexisting is not None:
+            os.makedirs(pd, exist_ok=True)
+            with open(proof, "wb") as out:
+                out.write(preexisting)
+        env = dict(os.environ, HOSS_TOPO_SOURCE_ONLY="1", HOSS_TOPO_STATE=self.st, HOSS_JUMPBOX_ASSETS=HOST,
+                   PATH=self.bin + os.pathsep + os.environ["PATH"])
+        script = (f'source "{TOPO}"\nSCR="{self.scr}"; R_rop={"a" * 24}; R_uid=20001; R_led=x; R_op=y; R_from=1; R_phase=R0\n'
+                  f'tlog() {{ :; }}; topo_secret_provenance() {{ return 0; }}; topo_fetch_ca() {{ return 1; }}; topo_rm_cur_covered() {{ return 1; }}\n'
+                  f'kc() {{ printf %s "{b64}"; }}\n{fn}\n')
+        r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, timeout=60)
+        return r, proof, os.path.join(pd, "rm-cur.token")
+
+    def clean_scratch(self):
+        self.assertEqual(os.listdir(self.scr), [])
+
+    def test_rotation_valid(self):
+        import base64
+        tok = b"eyJhbGciOi.synthetic-" + b"A" * 60
+        r, proof, _ = self.run_fn("topo_rot_capture", base64.b64encode(tok).decode())
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(open(proof, "rb").read(), tok)
+        self.clean_scratch()
+        self.assertNotIn(b"synthetic", r.stdout + r.stderr)
+
+    def test_rotation_malformed_refused_nothing_durable(self):
+        import base64
+        for label, tok in (("short", b"abc"), ("newline", b"a" * 30 + b"\n" + b"a" * 30), ("nul", b"a" * 30 + b"\0"), ("big", b"a" * 8193)):
+            with self.subTest(label):
+                r, proof, _ = self.run_fn("topo_rot_capture", base64.b64encode(tok).decode())
+                self.assertEqual(r.returncode, 1)
+                self.assertFalse(os.path.exists(proof))
+                self.clean_scratch()
+
+    def test_rotation_failed_decode_with_valid_prefix_refused(self):
+        self.tool("base64", 'printf %s "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; exit 1')
+        r, proof, _ = self.run_fn("topo_rot_capture", "QUFB")
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(os.path.exists(proof))
+        self.clean_scratch()
+        self.assertNotIn(b"aaaaaaaaaaaa", r.stdout + r.stderr)
+
+    def test_rotation_write_failure_leaves_no_proof(self):
+        import base64
+        self.tool("sync", "exit 1")
+        r, proof, _ = self.run_fn("topo_rot_capture", base64.b64encode(b"a" * 40).decode())
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(os.path.exists(proof))
+        self.clean_scratch()
+
+    def test_rotation_resume_accepts_only_valid_existing_proof_and_keeps_it(self):
+        good = b"g" * 40
+        r, proof, _ = self.run_fn("topo_rot_capture", "", preexisting=good)   # no cluster read needed
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(open(proof, "rb").read(), good)
+        self.clean_scratch()
+
+    def test_rotation_resume_refuses_partial_existing_proof_without_overwrite(self):
+        import base64
+        for bad in (b"short", b"a" * 30 + b"\n", b"a" * 8193):
+            with self.subTest(bad=bad[:8]):
+                shutil.rmtree(self.st, True)
+                r, proof, _ = self.run_fn("topo_rot_capture", base64.b64encode(b"n" * 40).decode(), preexisting=bad)
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(open(proof, "rb").read(), bad)   # evidence neither replaced nor deleted
+                self.clean_scratch()
+
+    def test_removal_valid_then_malformed_and_failures(self):
+        import base64
+        tok = b"eyJhbGciOi.synthetic-" + b"B" * 60
+        r, _, cur = self.run_fn("topo_rm_cur_capture", base64.b64encode(tok).decode())
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(open(cur, "rb").read(), tok)
+        self.clean_scratch()
+        for label, tok in (("short", b"abc"), ("newline", b"a" * 30 + b"\n"), ("nul", b"a" * 30 + b"\0"), ("big", b"a" * 8193)):
+            with self.subTest(label):
+                shutil.rmtree(self.st, True)
+                r, _, cur = self.run_fn("topo_rm_cur_capture", base64.b64encode(tok).decode())
+                self.assertEqual(r.returncode, 1)
+                self.assertFalse(os.path.exists(cur))
+                self.clean_scratch()
+        shutil.rmtree(self.st, True)
+        self.tool("base64", 'printf %s "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; exit 1')
+        r, _, cur = self.run_fn("topo_rm_cur_capture", "QUFB")
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(os.path.exists(cur))
+        self.clean_scratch()
+
+    def test_no_counted_grep_left_in_captures(self):
+        with open(TOPO) as source:
+            src = source.read()
+        self.assertNotIn("{20,8192}", src)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1517,13 +1517,21 @@ topo_rot_capture() {
   local pd p b64 who want="system:serviceaccount:$NSB:op-$R_uid-e$R_from"
   pd=$(rot_pdir "$R_rop"); p=$(rot_proof)
   mkdir -p "$TOPO_STATE/pending-private" && chmod 0700 "$TOPO_STATE/pending-private" && mkdir -p "$pd" && chmod 0700 "$pd" || return 1
-  { [ -f "$p" ] && [ ! -L "$p" ] && [ -s "$p" ]; } && return 0   # already captured (crash before the phase write)
+  if [ -e "$p" ] || [ -L "$p" ]; then   # already captured (crash before the phase write): only a complete, well-formed proof is accepted
+    { [ -f "$p" ] && [ ! -L "$p" ] && topo_token_wellformed "$p" "$SCR/proof.chk"; } && { rm -f "$SCR/proof.chk"; return 0; }
+    rm -f "$SCR/proof.chk"
+    tlog "existing old-credential proof is incomplete or malformed (kept, not overwritten); rotation refused before any mutation"; return 1
+  fi
   topo_secret_provenance "$R_uid" "$R_led" "$R_op" || return 1
   b64=$(kc get secret "hjb-cred-$R_uid" -n "$NSB" -o 'jsonpath={.data.token}') && [ -n "$b64" ] \
     || { tlog "cannot read the current credential (the old-credential proof); rotation refused before any mutation"; return 1; }
-  printf '%s' "$b64" | base64 -d 2>/dev/null | durable_write "$p"
-  { [ -f "$p" ] && [ -s "$p" ] && [ "$(wc -c < "$p")" -le 8192 ] && grep -Eq '^[A-Za-z0-9._~+/=-]{20,8192}$' "$p"; } \
-    || { rm -f "$p"; tlog "current credential is not a usable token; rotation refused before any mutation"; return 1; }
+  # Decode to private scratch first: a failed decode/write (even with a valid-looking prefix) never reaches the durable proof path.
+  printf '%s' "$b64" | base64 -d > "$SCR/old.token" 2>/dev/null && chmod 0600 "$SCR/old.token" \
+    && topo_token_wellformed "$SCR/old.token" "$SCR/old.chk" \
+    || { rm -f "$SCR/old.token" "$SCR/old.chk"; b64=; tlog "current credential is not a usable token; rotation refused before any mutation"; return 1; }
+  b64=
+  durable_write "$p" < "$SCR/old.token" || { rm -f "$SCR/old.token" "$SCR/old.chk" "$p"; tlog "cannot persist the old-credential proof; rotation refused before any mutation"; return 1; }
+  rm -f "$SCR/old.token" "$SCR/old.chk"
   # sanity (does not require the old token to still be valid): it must not authenticate as a DIFFERENT identity
   if topo_fetch_ca && topo_write_kubeconfig "$SCR/old.kubeconfig" "$p"; then
     UKC=$SCR/old.kubeconfig
@@ -1747,14 +1755,14 @@ topo_rm_cur_capture() {   # R_* loaded, SCR set; read-only on the cluster
   b64=$(kc get secret "hjb-cred-$R_uid" -n "$NSB" -o 'jsonpath={.data.token}') && [ -n "$b64" ] \
     || { tlog "cannot read the delivered credential for removal; objects kept, removal pending (revocation not claimed)"; return 1; }
   printf '%s' "$b64" | base64 -d > "$t" 2>/dev/null && chmod 0600 "$t" \
-    && [ -s "$t" ] && [ "$(wc -c < "$t")" -le 8192 ] && grep -Eq '^[A-Za-z0-9._~+/=-]{20,8192}$' "$t" \
-    || { rm -f "$t"; tlog "delivered credential is not a usable token; removal pending"; return 1; }
+    && topo_token_wellformed "$t" "$SCR/cur.chk" \
+    || { rm -f "$t" "$SCR/cur.chk"; tlog "delivered credential is not a usable token; removal pending"; return 1; }
   if [ -f "$p" ] && [ ! -L "$p" ] && cmp -s "$t" "$p"; then
     printf 'same\n' | durable_write "$(rm_cur_same)" || { rm -f "$t"; return 1; }
   else
-    durable_write "$(rm_cur_tok)" < "$t" || { rm -f "$t" "$(rm_cur_tok)"; return 1; }
+    durable_write "$(rm_cur_tok)" < "$t" || { rm -f "$t" "$SCR/cur.chk" "$(rm_cur_tok)"; return 1; }
   fi
-  rm -f "$t"
+  rm -f "$t" "$SCR/cur.chk"
 }
 # After every epoch's objects are deleted: the delivered credential must be explicitly rejected (own checkpoint), never inferred.
 topo_rm_cur_confirm() {   # R_* loaded, SCR set
