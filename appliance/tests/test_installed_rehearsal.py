@@ -10,11 +10,13 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import uuid
 from unittest import mock
 
 from helpers import ROOT
@@ -7908,6 +7910,248 @@ esac
                 RUN.sc_backend_funcs(*bad)
         with self.assertRaises(ValueError):
             RUN.sc_backend_funcs(self.CRI, self.DIG, owner="a:b")
+
+
+class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
+    """OFFLINE integration: the ACTUAL generated seed command (offline-only variant) runs the backend rehearsal in the same shell after
+    SC-EXISTING-UNCHANGED and before rmprove, through the real body/post tail/clean/tail and the real caller exit, against the backend fake kubectl.
+    Only the heavy earlier stages, rmprove/rmfinish/revoke and the shared k() are replaced by recording stubs. Nothing here is a live run."""
+    HEX = "0123456789ab"
+    CRI = InstalledBackendRehearsal.CRI
+    DIG = InstalledBackendRehearsal.DIG
+    FAKE = InstalledBackendRehearsal.FAKE.replace('echo "$KS"', 'echo "$FKS"')   # the seed command owns KS (a key path); the fake's expected spec is FKS
+    KS = InstalledBackendRehearsal.KS
+    OLD = RUN._SC_BK_POST_OLD
+    NEW = RUN._SC_BK_POST_NEW
+
+    def env(self, mode="ok"):
+        F = Path(tempfile.gettempdir()) / ("bkc" + uuid.uuid4().hex[:12])
+        F.mkdir()
+        self.addCleanup(shutil.rmtree, F, True)     # disposable teardown is independent of anything the script under test does
+        for d in ("bin", "obj", "run", "B/mnt/seedcommit.20002/.tmp"):
+            (F / d).mkdir(parents=True, exist_ok=True)
+        os.chmod(F / "B/mnt/seedcommit.20002", 0o700)
+        (F / "mode").write_text(mode)
+        (F / "bin/k3s").write_text(self.FAKE)
+        os.chmod(F / "bin/k3s", 0o755)
+        (F / "topo").write_text("topo_render_doc() { local k=$1; HOSS_JUMPBOX_ASSETS=%s; "
+                                "sed -e \"s#@NAME@#$2#g\" -e \"s#@UID@#$3#g\" -e \"s#@GEN@#$4#g\" $HOSS_JUMPBOX_ASSETS/backend.yaml.tmpl | "
+                                "awk -v k=\"kind: $k\" '/^---[ \\t]*$/ {if (f) printf \"%%s\", b; b = \"\"; f = 0; next} {b = b $0 \"\\n\"; if ($0 == k) f = 1} END {if (f) printf \"%%s\", b}'; }\n"
+                                % (Path(RUN.__file__).resolve().parents[1] / "jumpbox/host"))
+        return F
+
+    def variant(self, F, bk=None):
+        me = "%d:%d" % (os.getuid(), os.getgid())
+        b = {"polls": 2, "owner": me}
+        b.update(bk or {})
+        return RUN.seed_commit_cmd_with_backend_offline(self.HEX, self.CRI, self.DIG, bk=b, run=str(F / "run"), topo=str(F / "topo"), k3s=str(F / "bin/k3s"),
+                                                        base=str(F / "B"), owner=str(os.getuid()), kubeconfig=str(F / "kc"))
+
+    def run_cmd(self, F, bk=None, prebody="", timeout=150):
+        c = self.variant(F, bk)
+        m = re.search(r"\n  echo SC-EXISTING-UNCHANGED\n(.*?)\n\}\nclean\(\)", c, re.S)
+        tail = m.group(1)                                   # the variant's REAL post() tail: backend, gate, rmprove
+        self.assertEqual(tail, "  backend || return 1\n  bkgate || return 1\n  rmprove || return 1")
+        stubs = ("\npre() { return 0; }\nprereq() { return 0; }\nstage() { return 0; }\n" + (prebody or "run() { return 0; }\n") +
+                 'k() { case $1 in delete) echo "KDEL_$2" >> %(F)s/order;; esac; echo "$*" >> %(F)s/kcalls; return 0; }\n'
+                 "revoke() { echo REVOKE >> %(F)s/order; return 0; }\n"
+                 "rmfinish() { echo RMFINISH >> %(F)s/order; return 0; }\n"
+                 'rmprove() { echo RMPROVE $(ls %(F)s/obj | wc -l) >> %(F)s/order; echo SC-RM-PROVED; printf "%%s\\n" $S/ident/.removed-x > $D/tomb; }\n'
+                 "post() {\n  gen=aaaaaaaaaaaaaaaaaaaaaaaa; REV=1; mkdir -p $S && printf '%%s\\n' 0123456789abcdef0123456789abcdef > $S/ledger.id\n"
+                 "  echo SC-EXISTING-UNCHANGED\n" + tail + "\n}\n") % {"F": F}
+        self.assertEqual(c.count("\nbody() {"), 1)
+        c = c.replace("\nbody() {", stubs + "\nbody() {")
+        env = dict(os.environ, CRI=self.CRI, FKS=self.KS, MPATH=str(F / "B/mnt/seedcommit.20002"))
+        self.t0 = time.monotonic()
+        try:
+            r = subprocess.run(["bash", "-c", c + "; echo rc=$?"], capture_output=True, text=True, timeout=timeout, env=env)
+        finally:
+            self.wall = time.monotonic() - self.t0
+        self.assertEqual(r.stderr, "")
+        return r
+
+    def order(self, F):
+        p = F / "order"
+        return p.read_text().split() if p.exists() else []
+
+    def lines(self, r):
+        return r.stdout.split()
+
+    def scratch(self, F):
+        return F / "run" / ("hoss-seedcommit-" + self.HEX)
+
+    def assert_safe(self, F):
+        self.assertFalse((F / "violations").exists(), (F / "violations").read_text() if (F / "violations").exists() else "")
+
+    # ---- the default command is unchanged and the variant is unreachable from live execution ----
+    def test_default_command_is_unchanged_and_variant_is_exactly_three_insertions(self):
+        d = RUN.seed_commit_cmd(self.HEX)
+        for w in ("backend()", "backend ||", "bkgate", "bkclean", "SC-BK-", "BK-", "hjb-home"):
+            self.assertNotIn(w, d)
+        self.assertEqual(d.count(self.OLD), 1)
+        F = self.env()
+        v = self.variant(F)
+        d2 = RUN.seed_commit_cmd(self.HEX, run=str(F / "run"), topo=str(F / "topo"), k3s=str(F / "bin/k3s"), base=str(F / "B"), owner=str(os.getuid()), kubeconfig=str(F / "kc"))
+        funcs = RUN.sc_backend_funcs(self.CRI, self.DIG, polls=2, owner="%d:%d" % (os.getuid(), os.getgid()))
+        self.assertEqual(v.replace("\n" + funcs + "\nbody() {", "\nbody() {").replace(self.NEW, self.OLD), d2)
+        self.assertEqual(d, RUN.seed_commit_cmd(self.HEX))                                   # building the variant changed no shared state
+        self.assertEqual(RUN._SC_TEMPLATE, RUN._SC_HEAD + RUN._SC_FUNCS + RUN._SC_TAIL)
+        self.assertNotIn("bkgate", RUN._SC_TEMPLATE)
+
+    def test_variant_is_unreachable_from_live_execution_and_budget_unchanged(self):
+        src = Path(RUN.__file__).read_text()
+        self.assertEqual(src.count("seed_commit_cmd_with_backend_offline("), 1)          # the definition only: no runner calls it
+        self.assertEqual(src.count("_SC_BK_POST_NEW"), 2)                                # its definition and the one use inside the variant
+        for fn in (RUN.execute, RUN.check_seed_commit_stage):
+            self.assertNotIn("backend_offline", inspect.getsource(fn))
+            self.assertNotIn("sc_backend_funcs", inspect.getsource(fn))
+        self.assertEqual((RUN.SC_TOTAL, RUN.SC_RUN, RUN.SC_REPLAY_RUN, RUN.SC_BK_RUN, RUN.SC_BK_CLEAN, RUN.SC_BK_OP), (1400, 940, 120, 60, 40, 10))
+
+    def test_backend_runs_after_existing_unchanged_before_rmprove_and_clean_refuses_first(self):
+        v = self.variant(self.env())
+        post = v[v.index("\npost() {"):v.index("\nclean() {")]
+        self.assertEqual(post.count("backend || return 1"), 1)
+        self.assertLess(post.index("echo SC-EXISTING-UNCHANGED"), post.index("backend || return 1"))
+        self.assertLess(post.index("backend || return 1"), post.index("bkgate || return 1"))
+        self.assertLess(post.index("bkgate || return 1"), post.index("rmprove || return 1"))
+        cl = re.search(r"\nclean\(\) \{.*?\n\}\n", v, re.S).group(0)
+        first = cl.split("\n")[2:4]
+        self.assertEqual(first, ['  [ -n "$DMADE" ] || return 0', "  bkgate || return 1"])
+        for w in ("delete clusterrolebinding", "revoke", "k delete $v", "delete namespace", "delete clusterrole", "rm -rf $D", "echo SC-CLEANED"):
+            self.assertLess(cl.index("bkgate || return 1"), cl.index(w), w)
+        self.assertLess(v.index("bkgate() {"), v.index("\nbody() {"))
+        self.assertIn("body; brc=$?\nclean; crc=$?\n[ $brc = 0 ] && [ $crc = 0 ] || exit 1\necho SC-DONE)", v)
+
+    def test_variant_parses_and_shellchecks(self):
+        v = self.variant(self.env())
+        self.assertIsNone(re.search(r"@[A-Z0-9]+@", v))
+        r = subprocess.run(["bash", "-n"], input=v, capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        sc = shutil.which("shellcheck")
+        if sc:
+            r = subprocess.run([sc, "-s", "bash", "-S", "warning", "-e", "SC1090,SC2154,SC2086,SC2046,SC2034,SC2100", "-"], input="#!/bin/bash\n" + v, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout)
+
+    # ---- positive: owned Pod -> PVC -> PV deleted and absent BEFORE removal proof and cleanup ----
+    def test_positive_backend_deleted_and_absent_before_removal_proof_then_normal_cleanup(self):
+        F = self.env()
+        r = self.run_cmd(F)
+        want = ["SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-EXISTING-UNCHANGED"] + list(RUN.SC_BK_LINES) + [
+            "SC-RM-PROVED", "SC-REVOKED", "SC-RM-FINISHED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE", "rc=0"]
+        self.assertEqual(self.lines(r), want, r.stdout)
+        self.assertEqual(self.order(F), ["PLACE", "IDENT", "WHOAMI", "NODES", "MUTATE", "DEL", "pod", "DEL", "persistentvolumeclaim", "DEL", "persistentvolume",
+                                         "RMPROVE", "0", "KDEL_clusterrolebinding", "REVOKE", "KDEL_secret", "KDEL_serviceaccount", "RMFINISH"])
+        self.assertEqual(sorted(os.listdir(F / "obj")), [])
+        self.assertEqual(len((F / "deleted").read_text().splitlines()), 3)                # only the three UID-checked owned deletions
+        self.assertFalse(self.scratch(F).exists())
+        self.assert_safe(F)
+
+    # ---- probe failure with confirmed cleanup: original failure survives, backend gone, NORMAL cleanup, no removal proof, no done ----
+    def test_probe_failures_with_confirmed_cleanup_keep_the_original_failure_and_clean_normally(self):
+        for mode, tag in (("notready", "BK-PREPARE"), ("badspec", "BK-IMAGE"), ("listenerspec", "BK-LISTENER"), ("rootid", "BK-IDENTITY"),
+                          ("nouser", "BK-WHOAMI"), ("nodenotready", "BK-NODES"), ("mutallowed", "BK-FORBIDDEN"), ("badplace", "BK-PLACE")):
+            F = self.env(mode)
+            r = self.run_cmd(F)
+            L = self.lines(r)
+            with self.subTest(mode=mode):
+                self.assertEqual([l for l in r.stdout.split("\n") if l.startswith("SC-FAIL")], ["SC-FAIL " + tag], r.stdout)
+                self.assertEqual(L[-1], "rc=1")
+                self.assertIn("SC-BK-CLEANED", L)
+                self.assertLess(L.index("SC-FAIL"), L.index("SC-BK-CLEANED"))
+                self.assertLess(L.index("SC-BK-CLEANED"), L.index("SC-CLEANED-API"))
+                for w in ("SC-RM-PROVED", "SC-DONE", "SC-RM-FINISHED"):
+                    self.assertNotIn(w, L)
+                self.assertTrue({"SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-REVOKED"} <= set(L))           # the backend is confirmed gone: the normal cleanup runs
+                o = self.order(F)
+                self.assertNotIn("RMPROVE", o)
+                self.assertEqual([t for t in o if t in ("pod", "persistentvolumeclaim", "persistentvolume")], ["pod", "persistentvolumeclaim", "persistentvolume"])
+                self.assertLess(o.index("persistentvolume"), o.index("KDEL_clusterrolebinding"))
+                self.assertEqual(sorted(os.listdir(F / "obj")), [])
+                self.assert_safe(F)
+
+    def test_body_failure_before_the_backend_still_cleans_normally_and_never_touches_backend(self):
+        F = self.env()
+        r = self.run_cmd(F, prebody="run() { fail RUN-REFUSED; return 1; }\n")
+        L = self.lines(r)
+        self.assertEqual(L, ["SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-FAIL", "RUN-REFUSED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "rc=1"])
+        self.assertFalse((F / "calls").exists())
+        self.assertFalse(self.scratch(F).exists())
+
+    # ---- absence cannot be established: stop before removal proof, binding/identity/namespace deletion, scratch destruction; no clean/done claim ----
+    def assert_held(self, F, r, tags):
+        L = self.lines(r)
+        fails = [l for l in r.stdout.split("\n") if l.startswith("SC-FAIL")]
+        self.assertEqual(fails, ["SC-FAIL " + t for t in tags], r.stdout)                  # the ORIGINAL failure is first and survives
+        self.assertEqual(L[-1], "rc=1")
+        for w in ("SC-BK-CLEANED", "SC-RM-PROVED", "SC-REVOKED", "SC-RM-FINISHED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE"):
+            self.assertNotIn(w, L)
+        o = self.order(F)
+        for w in ("RMPROVE", "KDEL_clusterrolebinding", "REVOKE", "KDEL_secret", "KDEL_serviceaccount", "KDEL_clusterrole", "KDEL_namespace", "RMFINISH"):
+            self.assertNotIn(w, o)
+        self.assertFalse((F / "kcalls").exists() and "delete" in (F / "kcalls").read_text())
+        self.assertTrue(self.scratch(F).is_dir())                                          # the scratch is NOT destroyed
+        self.assertTrue((self.scratch(F) / "state/ledger.id").is_file())
+        self.assertFalse((self.scratch(F) / "tomb").exists())
+        self.assertEqual(r.stderr, "")
+        self.assert_safe(F)
+
+    def test_uncertain_create_holds_everything(self):
+        for mode, extra in (("createfail", []), ("createfail_stored", []), ("noreceipt", []), ("badname", []), ("badkind", []), ("baduid", [])):
+            F = self.env(mode)
+            r = self.run_cmd(F)
+            with self.subTest(mode=mode):
+                self.assert_held(F, r, ["BK-CREATE", "BK-UNCERTAIN"])
+                self.assertFalse((F / "deleted").exists())                                  # nothing is adopted or deleted without a receipt
+                self.assertFalse(any(t.startswith("DEL") for t in self.order(F)))
+
+    def test_uncertain_create_timeout_holds_everything_within_the_bound(self):
+        F = self.env("hangcreate")
+        r = self.run_cmd(F, bk={"lim": 20, "clean": 8, "op": 4})
+        self.assert_held(F, r, ["BK-CREATE", "BK-UNCERTAIN"])
+        self.assertLess(self.wall, 20 + 10)
+        self.assertFalse((F / "deleted").exists())
+
+    def test_failed_or_stuck_deletion_holds_everything(self):
+        for mode in ("delfail", "stuck"):
+            F = self.env(mode)
+            r = self.run_cmd(F)
+            with self.subTest(mode=mode):
+                self.assert_held(F, r, ["BK-CLEAN-POD"])
+                self.assertIn("pod", os.listdir(F / "obj"))                                   # the residual owned Pod is still there: no removal proof
+                self.assertFalse(any(t.startswith("KDEL") for t in self.order(F)))
+
+    def test_deletion_timeout_holds_everything_within_the_bound(self):
+        F = self.env("hangdel")
+        r = self.run_cmd(F, bk={"lim": 20, "clean": 8, "op": 4})
+        self.assert_held(F, r, ["BK-CLEAN-POD"])
+        self.assertLess(self.wall, 20 + 10)
+        self.assertIn("pod", os.listdir(F / "obj"))
+
+    def test_probe_timeout_then_unreadable_cleanup_holds_everything(self):
+        F = self.env("hangget")
+        r = self.run_cmd(F, bk={"lim": 20, "clean": 8, "op": 4, "polls": 50})
+        L = r.stdout.split("\n")
+        fails = [l for l in L if l.startswith("SC-FAIL")]
+        self.assertRegex(fails[0], r"SC-FAIL BK-(CREATE|TIMEOUT|PREPARE)")
+        self.assertEqual(fails[-1], "SC-FAIL BK-CLEAN-POD")
+        self.assertEqual(self.lines(r)[-1], "rc=1")
+        for w in ("SC-BK-CLEANED", "SC-RM-PROVED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE", "SC-REVOKED"):
+            self.assertNotIn(w, self.lines(r))
+        self.assertFalse(any(t.startswith("KDEL") or t in ("REVOKE", "RMPROVE") for t in self.order(F)))
+        self.assertTrue(self.scratch(F).is_dir())
+        self.assertLess(self.wall, 20 + 15)
+        self.assert_safe(F)
+
+    def test_receipts_stay_private_and_out_of_output(self):
+        F = self.env("createfail_stored")
+        r = self.run_cmd(F)
+        for u in ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222", "33333333-3333-3333-3333-333333333333"):
+            self.assertNotIn(u, r.stdout + r.stderr)
+        self.assertEqual(stat.S_IMODE(os.stat(self.scratch(F)).st_mode), 0o700)
+        self.assertEqual([p for p in os.listdir(self.scratch(F)) if p.startswith("bk.uid")], [])
+        F = self.env()
+        r = self.run_cmd(F)
+        self.assertNotRegex(r.stdout, r"[0-9a-f]{8}-[0-9a-f]{4}-")
 
 
 if __name__ == "__main__":

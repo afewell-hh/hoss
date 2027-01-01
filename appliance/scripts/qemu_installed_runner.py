@@ -2405,6 +2405,27 @@ def sc_backend_funcs(cri_id, repo_digest, polls=SC_BK_POLLS, lim=SC_BK_RUN, owne
     return c
 
 
+# ---- OFFLINE-ONLY composition of the ACTUAL generated seed command with the backend rehearsal (never reachable from a guest run) ------------------
+# The default seed command calls clean UNCONDITIONALLY from its tail, and clean deletes the binding BEFORE revoke and later the namespace and the
+# scratch dir, so guarding revoke alone would be too late. The variant therefore (1) runs backend in post() in the SAME shell after
+# SC-EXISTING-UNCHANGED and before rmprove and stops post() on any backend failure or closed gate, and (2) makes clean() itself refuse at its very
+# first line while bkgate fails: no binding/revoke/secret/SA/clusterrole/namespace deletion, no scratch destruction, no SC-CLEANED-*, and the tail
+# then exits 1 without SC-DONE (the body failure is never overwritten). A confirmed backend cleanup (SC-BK-CLEANED) leaves the gate open and the
+# normal cleanup runs. The default command is built from _SC_TEMPLATE and is byte-for-byte unchanged by this variant.
+_SC_BK_POST_OLD = '  echo SC-EXISTING-UNCHANGED\n  rmprove || return 1\n}\nclean() {\n  [ -n "$DMADE" ] || return 0\n'
+_SC_BK_POST_NEW = '  echo SC-EXISTING-UNCHANGED\n  backend || return 1\n  bkgate || return 1\n  rmprove || return 1\n}\nclean() {\n  [ -n "$DMADE" ] || return 0\n  bkgate || return 1\n'
+
+
+def seed_commit_cmd_with_backend_offline(hexid, cri_id, repo_digest, bk=None, **kw):
+    """OFFLINE-ONLY variant of seed_commit_cmd(): identical text plus the backend functions, the backend call between SC-EXISTING-UNCHANGED and
+    rmprove, and the bkgate refusal at the top of clean(). Only tests call it; the generated text is never sent to a guest."""
+    c = seed_commit_cmd(hexid, **kw)
+    if c.count(_SC_BK_POST_OLD) != 1 or c.count("\nbody() {") != 1:
+        raise ValueError("seed command drifted")
+    c = c.replace(_SC_BK_POST_OLD, _SC_BK_POST_NEW)
+    return c.replace("\nbody() {", "\n" + sc_backend_funcs(cri_id, repo_digest, **(bk or {})) + "\nbody() {")
+
+
 def evaluate_backend_rehearsal(out):
     """Fixed facts of a rehearsal output; never guest text. ok only for the exact ordered marker tuple and no failure tag."""
     lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
