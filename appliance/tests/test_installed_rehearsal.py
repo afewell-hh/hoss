@@ -7110,6 +7110,13 @@ topo_rm_receipt_ok() { [ "$FMODE" != rcptrefuse ]; }
         self.assertEqual((RUN.SC_TOTAL, RUN.SC_RUN, RUN.SC_REPLAY_RUN), (1400, 940, 120))
 
 
+def write_backend_controller(path, assets=None):
+    # Exercise the actual shipped name checks even when kubectl and storage are simulated.
+    host = Path(RUN.__file__).resolve().parents[1] / "jumpbox/host"
+    path.write_text("export HOSS_TOPO_SOURCE_ONLY=1 HOSS_JUMPBOX_ASSETS=" + shlex.quote(str(assets or host))
+                    + "\n. " + shlex.quote(str(host / "hoss-topology")) + "\n")
+
+
 class InstalledBackendRehearsal(unittest.TestCase):
     """OFFLINE rehearsal of one fresh seed-commit backend: generated guest functions run in bash against a fake kubectl. Not wired into any guest run."""
     CRI = "sha256:" + "1" * 64
@@ -7240,10 +7247,7 @@ esac
         me = os.getuid(), os.getgid()
         funcs = RUN.sc_backend_funcs(self.CRI, self.DIG, polls=polls, lim=lim, owner=owner or "%d:%d" % me, clean=clean, op=op)
         topo = F / "topo"
-        topo.write_text("topo_render_doc() { local k=$1; HOSS_JUMPBOX_ASSETS=%s; "
-                        "sed -e \"s#@NAME@#$2#g\" -e \"s#@UID@#$3#g\" -e \"s#@GEN@#$4#g\" $HOSS_JUMPBOX_ASSETS/backend.yaml.tmpl | "
-                        "awk -v k=\"kind: $k\" '/^---[ \\t]*$/ {if (f) printf \"%%s\", b; b = \"\"; f = 0; next} {b = b $0 \"\\n\"; if ($0 == k) f = 1} END {if (f) printf \"%%s\", b}'; }\n"
-                        % (assets or Path(RUN.__file__).resolve().parents[1] / "jumpbox/host"))
+        write_backend_controller(topo, assets)
         pre = ("set +e; D=%s/D; B=%s/B; ID=seedcommit.20002; N=seedcommit; U=20002; NSB=hoss-backend; SA=op-20002-e1; TOPO=%s; gen=%s; "
                "SAU=system:serviceaccount:$NSB:$SA; CM=hossjb-seedcommit-absent; export CRI='%s' KS='%s' MPATH=%s/B/mnt/seedcommit.20002\n"
                "FORB=\"configmaps is forbidden: User \\\"$SAU\\\" cannot create resource \\\"configmaps\\\" in API group \\\"\\\" in the namespace \\\"$NSB\\\"\"\n"
@@ -7312,6 +7316,25 @@ esac
         self.assertNotIn("kind: Service", pod + (D / "x1").read_text() + (D / "x2").read_text())
         self.assertIn("path: /var/lib/hoss/jumpbox-home/mnt/seedcommit.20002", (D / "x1").read_text())
 
+        for index, kind in enumerate(("PersistentVolume", "PersistentVolumeClaim", "Pod"), 1):
+            doc = (D / ("x%d" % index)).read_text()
+            self.assertEqual(doc.count("\nkind: "), 1)
+            self.assertIn("\nkind: " + kind + "\n", doc)
+            if index < 3:
+                self.assertIn("\n  name: hjb-home-20002\n", doc)
+
+    def test_volume_render_rejects_missing_duplicate_and_wrong_identity(self):
+        for kind in ("PersistentVolume", "PersistentVolumeClaim"):
+            key = "kind: " + kind + "\n"
+            for mutate in (lambda t: t.replace(key, "kind: Other\n"),
+                           lambda t: t + "\n---\n" + t,
+                           lambda t: t.replace("  name: hjb-home-@UID@", "  name: hjb-other-@UID@"),
+                           lambda t: t.replace(key, key + key)):
+                with self.subTest(kind=kind, mutate=mutate):
+                    result = self.run_bk(self.env(), assets=self.assets(mutate), body="bkdoc " + kind)
+                    self.assertEqual(result.stdout, "rc=1\n")
+        self.assertEqual(self.run_bk(self.env(), body="bkdoc Service").stdout, "rc=1\n")
+
     def fails(self, mode, tag, pre=(), **k):
         F = self.env(mode, pre)
         r = self.run_bk(F, **k)
@@ -7368,7 +7391,7 @@ esac
     def test_derivative_is_exactly_the_three_hunks_of_the_real_render(self):
         import difflib
         F = self.env()
-        r = self.run_bk(F, body='. $TOPO; bkdoc Pod > $D/bk.Pod; bkderive; echo drv=$?; cp $D/bk.Pod.ship $D/ship; cat $D/bk.Pod > $D/derived')
+        r = self.run_bk(F, body='bkdoc Pod > $D/bk.Pod; bkderive; echo drv=$?; cp $D/bk.Pod.ship $D/ship; cat $D/bk.Pod > $D/derived')
         self.assertIn("drv=0", r.stdout, r.stdout + r.stderr)
         ship = (F / "D/ship").read_text().split("\n")
         der = (F / "D/derived").read_text().split("\n")
@@ -7941,10 +7964,7 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         (F / "mode").write_text(mode)
         (F / "bin/k3s").write_text(self.FAKE)
         os.chmod(F / "bin/k3s", 0o755)
-        (F / "topo").write_text("topo_render_doc() { local k=$1; HOSS_JUMPBOX_ASSETS=%s; "
-                                "sed -e \"s#@NAME@#$2#g\" -e \"s#@UID@#$3#g\" -e \"s#@GEN@#$4#g\" $HOSS_JUMPBOX_ASSETS/backend.yaml.tmpl | "
-                                "awk -v k=\"kind: $k\" '/^---[ \\t]*$/ {if (f) printf \"%%s\", b; b = \"\"; f = 0; next} {b = b $0 \"\\n\"; if ($0 == k) f = 1} END {if (f) printf \"%%s\", b}'; }\n"
-                                % (Path(RUN.__file__).resolve().parents[1] / "jumpbox/host"))
+        write_backend_controller(F / "topo")
         return F
 
     def variant(self, F, bk=None):

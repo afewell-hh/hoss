@@ -2219,7 +2219,30 @@ bkdl() { [ $SECONDS -lt $BKDL ] || { fail BK-TIMEOUT; return 1; }; }
 bkc() { local r=$((BKDL - SECONDS - @BKGRACE@ - 1)); [ $r -ge 1 ] || return 1; [ $r -gt @BKOP@ ] && r=@BKOP@; BKC=$r; }
 bkk() { bkc || return 1; timeout -k @BKGRACE@ $BKC $K3S kubectl "$@" 2>/dev/null; }
 bksl() { local s=$((BKDL - SECONDS - 1)); [ $s -ge 1 ] || return 1; [ $s -gt 2 ] && s=2; sleep $s; }
-bkdoc() { ( export HOSS_TOPO_SOURCE_ONLY=1; . $TOPO >/dev/null 2>&1 && topo_render_doc "$1" $N $U $gen ) 2>/dev/null; }
+# topo_render_doc enforces the Pod name. Volumes have their own canonical hjb-home-<uid> name.
+bkdoc() (
+  export HOSS_TOPO_SOURCE_ONLY=1
+  . "$TOPO" >/dev/null 2>&1 || exit 1
+  case "$1" in
+    Pod) topo_render_doc Pod "$N" "$U" "$gen" ;;
+    PersistentVolume|PersistentVolumeClaim)
+      render "$N" "$U" "$gen" | awk -v kind="$1" -v name="hjb-home-$U" '
+        function finish() {
+          if (selected) {
+            if (++matches != 1 || kinds != 1 || names != 1 || !correct) bad = 1
+            result = doc
+          }
+          selected = kinds = names = correct = 0
+          doc = ""
+        }
+        /^---[ \t]*$/ { finish(); next }
+        /^kind:/ { kinds++; if ($0 == "kind: " kind) selected = 1 }
+        /^  name:/ { names++; if ($0 == "  name: " name) correct = 1 }
+        { doc = doc $0 "\n" }
+        END { finish(); if (bad || matches != 1) exit 1; printf "%s", result }' ;;
+    *) exit 1 ;;
+  esac
+) 2>/dev/null
 bkkind() { case $1 in PersistentVolume) echo "persistentvolume hjb-home-$U";; PersistentVolumeClaim) echo "persistentvolumeclaim hjb-home-$U -n $NSB";; Pod) echo "pod $BKPOD -n $NSB";; esac; }
 bkget() { bkk get $(bkkind $1) --ignore-not-found -o "$2"; }
 bksu() {   # __T__ in the command is the in-pod `timeout` seconds: the outer cap minus 2, so the pod-side process ends before the client is killed
