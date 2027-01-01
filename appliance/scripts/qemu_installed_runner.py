@@ -2516,6 +2516,37 @@ def evaluate_seed_commit(rc, out):
         raise O.InstrumentationError("installed seed-commit component proof incomplete or malformed")
 
 
+SC_BK_COMPOSED_LINES = SC_LINES[:SC_LINES.index("SC-RM-PROVED")] + SC_BK_LINES + SC_LINES[SC_LINES.index("SC-RM-PROVED"):]
+
+
+def _exact_lines(out):
+    """Lines of `out` split on LF only; ONE trailing CR per line (CRLF) and one final LF are tolerated. No other stripping: embedded CR,
+    trailing blanks/tabs, leading blanks and blank lines are preserved and therefore never match. Returns None when out is not text."""
+    if not isinstance(out, str) or not out:
+        return None
+    lines = out.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [l[:-1] if l.endswith("\r") else l for l in lines]
+
+
+def evaluate_seed_commit_with_backend(rc, out):
+    """OFFLINE-ONLY evaluator for the composed (seed command + backend rehearsal) output; not used by any guest run. Accepts only exit 0 and
+    EXACTLY the 26 ordered markers (SC_BK_LINES between SC-EXISTING-UNCHANGED and SC-RM-PROVED), each a whole line. Any failure tag, extra,
+    malformed, missing, duplicate or reordered line is refused. Only allowlisted tags are ever named; no guest text is echoed."""
+    lines = _exact_lines(out)
+    if lines is None:
+        raise O.InstrumentationError("composed seed-commit and backend proof incomplete or malformed")
+    allowed = set(SC_FAIL_TAGS) | set(SC_BK_FAIL_TAGS)
+    tags = [l[len("SC-FAIL "):] for l in lines if re.fullmatch(r"SC-FAIL [A-Z0-9-]+", l)]
+    known = [t for t in tags if t in allowed]
+    if rc != 0 or tags:
+        why = ",".join(known) if known else "unspecified"
+        raise O.InstrumentationError(f"composed seed-commit and backend proof refused (exit {rc}; reason tags: {why})")
+    if tuple(lines) != SC_BK_COMPOSED_LINES:
+        raise O.InstrumentationError("composed seed-commit and backend proof incomplete or malformed")
+
+
 def check_seed_commit_stage(lab, vm, tag):
     cmd = seed_commit_cmd(secrets.token_hex(6))
     rec = lab.ev.setdefault("seed_commit", {})

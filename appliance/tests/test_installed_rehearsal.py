@@ -8260,5 +8260,76 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         self.assertNotRegex(r.stdout, r"[0-9a-f]{8}-[0-9a-f]{4}-")
 
 
+class ComposedBackendEvaluator(unittest.TestCase):
+    """Offline-only evaluator for seed-command + backend output. Exact whole-line matching; LF and CRLF accepted, nothing else normalised."""
+    L = RUN.SC_BK_COMPOSED_LINES
+
+    def good(self, eol="\n"):
+        return eol.join(self.L) + eol
+
+    def refuse(self, rc, out, secret=None):
+        with self.assertRaises(RUN.O.InstrumentationError) as c:
+            RUN.evaluate_seed_commit_with_backend(rc, out)
+        if secret:
+            self.assertNotIn(secret, str(c.exception))
+        return str(c.exception)
+
+    def test_marker_shape(self):
+        self.assertEqual(len(self.L), 26)
+        i = self.L.index("SC-EXISTING-UNCHANGED")
+        self.assertEqual(self.L[i + 1:i + 1 + len(RUN.SC_BK_LINES)], RUN.SC_BK_LINES)
+        self.assertEqual(self.L[i + 1 + len(RUN.SC_BK_LINES)], "SC-RM-PROVED")
+
+    def test_positive_lf_crlf_and_no_final_newline(self):
+        RUN.evaluate_seed_commit_with_backend(0, self.good())
+        RUN.evaluate_seed_commit_with_backend(0, self.good("\r\n"))
+        RUN.evaluate_seed_commit_with_backend(0, self.good().rstrip("\n"))
+
+    def test_embedded_cr_and_trailing_blanks_refused(self):
+        g = self.good()
+        self.refuse(0, g.replace("SC-BK-CLEANED", "SC-BK-CLE\rANED"))
+        self.refuse(0, g.replace("SC-BK-CLEANED\n", "SC-BK-CLEANED\t\n"))
+        self.refuse(0, g.replace("SC-BK-CLEANED\n", "SC-BK-CLEANED \n"))
+        self.refuse(0, g.replace("SC-BK-CLEANED\n", "SC-BK-CLEANED\r\r\n"))
+        self.refuse(0, g.replace("SC-BK-CLEANED\n", "SC-BK-CLEANED\r\n\r\n"))
+        self.refuse(0, " " + g)
+        self.refuse(0, g.replace("\n", "\n\n", 1))
+        self.refuse(0, g + "\n")
+
+    def test_shortened_seed_alone_missing_duplicate_reordered_late_extra(self):
+        self.refuse(0, "\n".join(RUN.SC_LINES) + "\n")
+        self.refuse(0, "")
+        self.refuse(0, None)
+        for m in self.L:
+            self.refuse(0, "".join(x + "\n" for x in self.L if x != m))
+            self.refuse(0, "".join(x + "\n" for x in self.L) + m + "\n")
+        L = list(self.L)
+        i = L.index("SC-BK-CREATED")
+        L[i], L[i + 1] = L[i + 1], L[i]
+        self.refuse(0, "".join(x + "\n" for x in L))
+        L = [x for x in self.L if x != "SC-BK-CLEANED"]
+        L.insert(L.index("SC-RM-PROVED") + 1, "SC-BK-CLEANED")                      # late cleanup
+        self.refuse(0, "".join(x + "\n" for x in L))
+        self.refuse(0, self.good() + "extra\n")
+        self.refuse(0, "NOTE x\n" + self.good())
+
+    def test_nonzero_and_tags_never_echo_unknown(self):
+        self.refuse(1, self.good())
+        self.refuse(None, self.good())
+        self.assertIn("BK-CREATE", self.refuse(0, self.good() + "SC-FAIL BK-CREATE\n"))
+        self.assertIn("CLEAN-API", self.refuse(0, "SC-FAIL CLEAN-API\n"))
+        m = self.refuse(0, self.good() + "SC-FAIL SECRET-TAG-XYZ\n", "SECRET-TAG-XYZ")
+        self.assertIn("unspecified", m)
+        self.refuse(1, "guest said TOPSECRETTEXT\n", "TOPSECRETTEXT")
+        self.refuse(0, "SC-FAIL BK-CREATE\r\n" + self.good(), "SC-BK-ABSENT")
+
+    def test_defaults_unchanged(self):
+        self.assertEqual(len(RUN.SC_LINES), 19)
+        src = RUN_TEXT.split("def check_seed_commit_stage")[1].split("\ndef ")[0]
+        self.assertNotIn("composed", src)
+        self.assertNotIn("evaluate_seed_commit_with_backend", src)
+        self.assertEqual(RUN_TEXT.count("evaluate_seed_commit_with_backend("), 1)   # definition only: never called by any guest run
+
+
 if __name__ == "__main__":
     unittest.main()
