@@ -6142,11 +6142,13 @@ class InstalledSeedCommitStage(unittest.TestCase):
 
         def fake_placed(vm, cmd, timeout, clock=None):
             cmd_holder.update(cmd=cmd, timeout=timeout)
-            return 0, self.ok_out()
-        with mock.patch.object(RUN, "run_placed", fake_placed):
-            RUN.check_seed_commit_stage(lab, object(), "boot3")
+            return 0, "\n".join(RUN.SC_BK_COMPOSED_LINES)
+        with mock.patch.object(RUN, "run_placed_raw", fake_placed):
+            RUN.check_seed_commit_stage(lab, object(), "boot3", InstalledBackendRehearsal.CRI, InstalledBackendRehearsal.DIG)
         self.assertEqual(cmd_holder["timeout"], RUN.SC_TOTAL)
         self.assertIn("topo_seed_pass", cmd_holder["cmd"])
+        for value in (InstalledBackendRehearsal.CRI, InstalledBackendRehearsal.DIG, "SC-BK-IDENTITY"):
+            self.assertIn(value, cmd_holder["cmd"])
         self.assertEqual(lab.ev["seed_commit"]["boot3"]["outcome"], "passed")
         self.assertEqual(len(lab.steps), 1)
         self.assertTrue(lab.steps[0][1])
@@ -6155,19 +6157,21 @@ class InstalledSeedCommitStage(unittest.TestCase):
         self.assertNotIn("public CLI success", lab.steps[0][0])
 
     def test_check_fails_closed_records_only_fixed_tags_and_never_retries(self):
-        for rc, out in ((1, "SC-FAIL CLEAN-API\nSC-FAIL token=SECRET\n"), (0, "SC-PRECONDITIONS\n"), (137, "")):
+        for rc, out in ((1, "SC-FAIL CLEAN-API\nSC-FAIL token=SECRET\n"), (0, "SC-PRECONDITIONS\n"), (137, ""), (0, self.ok_out()), (1, "SC-FAIL BK-IDENTITY\nSC-FAIL SECRET\n")):
             lab, n = self.Lab(), []
 
             def fake_placed(vm, cmd, timeout, clock=None):
                 n.append(1)
                 return rc, out
-            with mock.patch.object(RUN, "run_placed", fake_placed):
+            with mock.patch.object(RUN, "run_placed_raw", fake_placed):
                 with self.assertRaises(RUN.O.InstrumentationError):
-                    RUN.check_seed_commit_stage(lab, object(), "boot3")
+                    RUN.check_seed_commit_stage(lab, object(), "boot3", InstalledBackendRehearsal.CRI, InstalledBackendRehearsal.DIG)
             self.assertEqual(len(n), 1)
             self.assertEqual(lab.steps, [])
             self.assertEqual(lab.ev["seed_commit"]["boot3"]["outcome"], "refused")
             self.assertNotIn("SECRET", json.dumps(lab.ev))
+            if "BK-IDENTITY" in out:
+                self.assertEqual(lab.ev["seed_commit"]["boot3"]["reason_tags"], ["BK-IDENTITY"])
 
     def test_transport_failure_is_recorded_as_unknown_outcome_and_reraised_once(self):
         lab, n = self.Lab(), []
@@ -6175,9 +6179,9 @@ class InstalledSeedCommitStage(unittest.TestCase):
         def boom(vm, cmd, timeout, clock=None):
             n.append(1)
             raise TimeoutError("placement deadline exhausted")
-        with mock.patch.object(RUN, "run_placed", boom):
+        with mock.patch.object(RUN, "run_placed_raw", boom):
             with self.assertRaises(TimeoutError):
-                RUN.check_seed_commit_stage(lab, object(), "boot3")
+                RUN.check_seed_commit_stage(lab, object(), "boot3", InstalledBackendRehearsal.CRI, InstalledBackendRehearsal.DIG)
         self.assertEqual(len(n), 1)
         self.assertEqual(lab.ev["seed_commit"]["boot3"]["outcome"], "interrupted")
         self.assertIn("not observed", lab.ev["seed_commit"]["boot3"]["guest_cleanup"])
@@ -6195,6 +6199,8 @@ class InstalledSeedCommitStage(unittest.TestCase):
         self.assertNotIn("verify_persisted_home(", b3[i:b3.index("vm.kill()")])   # the A2-only-slot proof must not run after the second slot
         tail = b3[i:b3.index("vm.kill()")]
         self.assertIn("no_activation(", tail)
+        self.assertIn("b3_ids[JB_TAG], b3_ids[BACKEND_RD]", tail)
+        self.assertNotIn("run_placed(", inspect.getsource(RUN.check_seed_commit_stage))
 
     def test_reserves_existing_uid_before_real_seed_pass(self):
         self.assertNotEqual(RUN.A2_UID, RUN.SC_UID)
@@ -7089,9 +7095,9 @@ topo_rm_receipt_ok() { [ "$FMODE" != rcptrefuse ]; }
         lab = self.Lab()
         vm = self.VM(rc=1, out=out)
         import unittest.mock as mock
-        with mock.patch.object(RUN, "run_placed", lambda v, cmd, t, clock=None: (1, out)):
+        with mock.patch.object(RUN, "run_placed_raw", lambda v, cmd, t, clock=None: (1, out)):
             with self.assertRaises(RUN.O.InstrumentationError):
-                RUN.check_seed_commit_stage(lab, vm, "boot3")
+                RUN.check_seed_commit_stage(lab, vm, "boot3", InstalledBackendRehearsal.CRI, InstalledBackendRehearsal.DIG)
         rec = lab.ev["seed_commit"]["boot3"]
         self.assertEqual((rec["outcome"], rec["phase"], rec["cleanup_api"], rec["cleanup_local"]), ("refused", "GATE", "verified", "verified"))
         self.assertNotIn("SECRETVALUE", repr(rec))
@@ -7265,7 +7271,7 @@ esac
             r = subprocess.run([sc, "-s", "bash", "-S", "warning", "-e", "SC1090,SC2154,SC2086,SC2046,SC2034", "-"], input="#!/bin/bash\n" + f, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout)
 
-    def test_not_wired_into_any_guest_run_and_budget_unchanged(self):
+    def test_base_command_separate_and_budget_unchanged(self):
         c = RUN.seed_commit_cmd("a" * 12)
         for w in ("backend()", "bkrun", "bkclean", "SC-BK-", "BK-", "persistentvolume", "hjb-home"):
             self.assertNotIn(w, c)
@@ -7274,10 +7280,10 @@ esac
         self.assertEqual((RUN.SC_TOTAL, RUN.SC_RUN, RUN.SC_REPLAY_RUN, RUN.SC_RM_PROVE_RUN, RUN.SC_RM_FINISH_RUN), (1400, 940, 120, 25, 25))
         base = RUN.SC_RUN + RUN.SC_REPLAY_RUN + RUN.SC_RM_PROVE_RUN + RUN.SC_RM_FINISH_RUN + 2 * RUN.SC_POLLS + 200
         self.assertGreaterEqual(RUN.SC_TOTAL, base)                        # existing 200 s margin still holds without the rehearsal
-        self.assertLess(RUN.SC_TOTAL, base + RUN.SC_BK_RUN)                # inseparable: wiring it in needs a LARGER SC_TOTAL (not applied here)
-        self.assertGreaterEqual(RUN.SC_BK_TOTAL_IF_WIRED, base + RUN.SC_BK_RUN - 30)
+        self.assertLess(RUN.SC_TOTAL, base + RUN.SC_BK_RUN)                # admission must reuse unspent time
+        self.assertEqual(RUN.SC_BK_ADMIT_MAX_ELAPSED + RUN.SC_BK_RUN, RUN.SC_RUN + RUN.SC_REPLAY_RUN)
         src = Path(RUN.__file__).read_text()
-        self.assertEqual(src.count("sc_backend_funcs("), 2)   # defined, and called only by the offline-only test variant below; never by a runner
+        self.assertEqual(src.count("sc_backend_funcs("), 2)   # defined, and called only by the composed variant
         self.assertEqual(inspect.getsource(RUN.seed_commit_cmd_with_backend_offline).count("sc_backend_funcs("), 1)
 
     def test_positive_order_markers_and_exact_cleanup(self):
@@ -7914,7 +7920,7 @@ esac
 
 
 class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
-    """OFFLINE integration: the ACTUAL generated seed command (offline-only variant) runs the backend rehearsal in the same shell after
+    """OFFLINE integration: the ACTUAL generated seed command (boot-three variant) runs the backend rehearsal in the same shell after
     SC-EXISTING-UNCHANGED and before rmprove, through the real body/post tail/clean/tail and the real caller exit, against the backend fake kubectl.
     Only the heavy earlier stages, rmprove/rmfinish/revoke and the shared k() are replaced by recording stubs. Nothing here is a live run."""
     HEX = "0123456789ab"
@@ -8032,7 +8038,7 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
     def assert_safe(self, F):
         self.assertFalse((F / "violations").exists(), (F / "violations").read_text() if (F / "violations").exists() else "")
 
-    # ---- the default command is unchanged and the variant is unreachable from live execution ----
+    # ---- the default command is unchanged and the composed variant runs only in boot three ----
     def test_default_command_is_unchanged_and_variant_is_exactly_three_insertions(self):
         d = RUN.seed_commit_cmd(self.HEX)
         for w in ("backend()", "backend ||", "bkgate", "bkclean", "SC-BK-", "BK-", "hjb-home"):
@@ -8048,12 +8054,12 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         self.assertEqual(RUN._SC_TEMPLATE, RUN._SC_HEAD + RUN._SC_FUNCS + RUN._SC_TAIL)
         self.assertNotIn("bkgate", RUN._SC_TEMPLATE)
 
-    def test_variant_is_unreachable_from_live_execution_and_budget_unchanged(self):
+    def test_variant_is_used_once_and_budget_unchanged(self):
         src = Path(RUN.__file__).read_text()
-        self.assertEqual(src.count("seed_commit_cmd_with_backend_offline("), 1)          # the definition only: no runner calls it
+        self.assertEqual(src.count("seed_commit_cmd_with_backend_offline("), 2)
         self.assertEqual(src.count("_SC_BK_POST_NEW"), 2)                                # its definition and the one use inside the variant
         for fn in (RUN.execute, RUN.check_seed_commit_stage):
-            self.assertNotIn("backend_offline", inspect.getsource(fn))
+            self.assertEqual(inspect.getsource(fn).count("backend_offline"), int(fn is RUN.check_seed_commit_stage))
             self.assertNotIn("sc_backend_funcs", inspect.getsource(fn))
         self.assertEqual((RUN.SC_TOTAL, RUN.SC_RUN, RUN.SC_REPLAY_RUN, RUN.SC_BK_RUN, RUN.SC_BK_CLEAN, RUN.SC_BK_OP), (1400, 940, 120, 60, 40, 10))
 
@@ -8438,18 +8444,17 @@ class ComposedBackendEvaluator(unittest.TestCase):
         self.refuse(1, "guest said TOPSECRETTEXT\n", "TOPSECRETTEXT")
         self.refuse(0, "SC-FAIL BK-CREATE\r\n" + self.good(), "SC-BK-ABSENT")
 
-    def test_defaults_unchanged(self):
+    def test_boot_three_uses_strict_composed_evaluator(self):
         self.assertEqual(len(RUN.SC_LINES), 19)
         src = RUN_TEXT.split("def check_seed_commit_stage")[1].split("\ndef ")[0]
-        self.assertNotIn("composed", src)
-        self.assertNotIn("evaluate_seed_commit_with_backend", src)
-        # definition + the single offline-only raw composed runner; neither is called by any guest run
-        self.assertEqual(RUN_TEXT.count("evaluate_seed_commit_with_backend("), 2)
+        self.assertIn("run_placed_raw(vm, cmd, SC_TOTAL)", src)
+        self.assertIn("evaluate_seed_commit_with_backend(rc, out)", src)
+        self.assertEqual(RUN_TEXT.count("evaluate_seed_commit_with_backend("), 3)
         self.assertEqual(RUN_TEXT.count("run_composed_raw("), 1)
 
 
 class ComposedRawCapture(unittest.TestCase):
-    """Offline-only RAW serial capture for the composed proof. Synthetic chunked serial bytes only: no VM, no guest, not wired."""
+    """Offline-only RAW serial capture for the composed proof. Synthetic chunked serial bytes only: no VM or guest in these tests."""
     TAG = "0123456789ab"
     L = RUN.SC_BK_COMPOSED_LINES
 
@@ -8897,7 +8902,7 @@ class ComposedRawCapture(unittest.TestCase):
             with self.assertRaises(RUN.O.InstrumentationError):
                 RUN.run_composed_raw(vm, cmd, 30, envelope=0)
 
-    def test_legacy_run_placed_default_unchanged_and_nothing_wired(self):
+    def test_legacy_run_placed_unchanged_and_raw_io_encapsulated(self):
         vm = self.FakeVM(b"")
         self.addCleanup(vm.s.close); self.addCleanup(vm.peer.close)
         calls = []
@@ -9171,11 +9176,11 @@ class ComposedPlacementBound(unittest.TestCase):
         self.assertEqual(res["r"], "TimeoutError")
         self.assertLess(res["t"], 5)
 
-    def test_default_path_and_callers_unchanged(self):
+    def test_composed_path_uses_existing_deadlines(self):
         self.assertEqual(len(RUN.SC_LINES), 19)
         self.assertEqual((RUN.SC_RUN, RUN.SC_REPLAY_RUN, RUN.SC_TOTAL, RUN.SC_BK_CLEAN, RUN.SC_BK_OP), (940, 120, 1400, 40, 10))
-        self.assertIn("run_placed(vm, cmd, SC_TOTAL)", RUN_TEXT)
-        self.assertEqual(RUN_TEXT.count("run_placed_raw("), 2)                   # definition + run_composed_raw only
+        self.assertIn("run_placed_raw(vm, cmd, SC_TOTAL)", RUN_TEXT)
+        self.assertEqual(RUN_TEXT.count("run_placed_raw("), 3)
         self.assertEqual(RUN_TEXT.count("run_composed_raw("), 1)
 
 

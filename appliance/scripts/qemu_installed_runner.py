@@ -2142,15 +2142,12 @@ echo SC-DONE)'''
 _SC_TEMPLATE = _SC_HEAD + _SC_FUNCS + _SC_TAIL
 
 
-# ---- OFFLINE-ONLY backend rehearsal (NOT part of _SC_TEMPLATE, _SC_FUNCS, post() or SC_LINES; nothing calls it in a guest run) ----------------
-# One fresh seed-commit backend (shipped-render PV + PVC + Pod only: no Service, no front/bundle, no host port, no CLI activation) between the
-# existing no-publication proof and rmprove. Activation (adding a call in post(), the markers to SC_LINES, the tags to SC_FAIL_TAGS and the
-# budget to SC_TOTAL) is a separate lead decision; tests here run the generated functions in bash against a fake kubectl.
+# Boot three uses a derived preparation Pod without sshd, a Service, a front or a host port.
+# Admission charges the rehearsal against unused controller/replay time within the existing deadline.
 SC_BK_RUN = 60                                   # ONE absolute bound (SECONDS, 1 s granularity) for create..probes..cleanup; never exceeded, never extended
 SC_BK_CLEAN = 40                                 # cleanup reserve carved out of SC_BK_RUN BEFORE any work starts (work gets SC_BK_RUN - SC_BK_CLEAN = 20 s)
 SC_BK_OP = 10                                    # cap of ONE blocking kubectl call (its kill grace of 5 s is charged inside the phase deadline, not on top)
 SC_BK_GRACE = 5                                  # `timeout -k` kill grace, same as the shared k()
-SC_BK_TOTAL_IF_WIRED = SC_TOTAL + SC_BK_RUN           # NOT applied: the SC_TOTAL a wiring change must raise to (see the margin test); deadlines here are unchanged
 SC_BK_POLLS = 15                                 # bounded fresh reads (2 s apart) of Pod Ready, and of each object reading absent after delete
 SC_BK_LINES = ("SC-BK-ABSENT", "SC-BK-CREATED", "SC-BK-PREPARED", "SC-BK-PLACED", "SC-BK-IDENTITY", "SC-BK-API", "SC-BK-CLEANED")
 SC_BK_FAIL_TAGS = ("BK-GEN", "BK-RENDER", "BK-SPEC", "BK-PRESENT", "BK-DRIFT", "BK-CREATE", "BK-TIMEOUT", "BK-PREPARE", "BK-LISTENER", "BK-IMAGE", "BK-PLACE", "BK-IDENTITY",
@@ -2405,7 +2402,7 @@ def sc_backend_funcs(cri_id, repo_digest, polls=SC_BK_POLLS, lim=SC_BK_RUN, owne
     return c
 
 
-# ---- OFFLINE-ONLY composition of the ACTUAL generated seed command with the backend rehearsal (never reachable from a guest run) ------------------
+# ---- composition of the ACTUAL generated seed command with the backend rehearsal ------------------
 # The default seed command calls clean UNCONDITIONALLY from its tail, and clean deletes the binding BEFORE revoke and later the namespace and the
 # scratch dir, so guarding revoke alone would be too late. The variant therefore (1) runs backend in post() in the SAME shell after
 # SC-EXISTING-UNCHANGED and before rmprove and stops post() on any backend failure or closed gate, and (2) makes clean() itself refuse at its very
@@ -2439,7 +2436,7 @@ _SC_BK_T0_NEW = "\nBKU0=; bkup && BKU0=$BKU\nbody; brc=$?\n"
 
 
 def seed_commit_cmd_with_backend_offline(hexid, cri_id, repo_digest, bk=None, uptime="/proc/uptime", budget=SC_BK_ADMIT_BUDGET, **kw):
-    """OFFLINE-ONLY variant of seed_commit_cmd(): identical text plus the backend functions, the backend call between SC-EXISTING-UNCHANGED and
+    """Boot-three variant of seed_commit_cmd(): identical text plus the backend functions, the backend call between SC-EXISTING-UNCHANGED and
     rmprove, and the bkgate refusal at the top of clean(). Only tests call it; the generated text is never sent to a guest."""
     c = seed_commit_cmd(hexid, **kw)
     if c.count(_SC_BK_POST_OLD) != 1 or c.count("\nbody() {") != 1 or c.count(_SC_BK_T0_OLD) != 1:
@@ -2497,7 +2494,7 @@ def sc_refusal_facts(out):
     only from exactly ONE `SC-PHASE <label>` line that follows a run-stage failure tag; otherwise UNKNOWN. cleanup_api / cleanup_local:
     'verified' only from exactly one success marker, ordered after the first non-cleanup failure tag (and local after api), with no conflicting
     cleanup failure tag, no SC-DONE and no duplicate; 'failed' when the guest reported the failure tag; else 'unverified'."""
-    lines = [l.strip() for l in out.replace("\r", "").split("\n") if l.strip()]
+    lines = _exact_lines(out) or []
     fails = [(i, l.split(" ", 1)[1]) for i, l in enumerate(lines) if re.fullmatch(r"SC-FAIL [A-Z0-9-]+", l)]
     tags = [t for _i, t in fails]
     run_idx = [i for i, t in fails if t in SC_RUN_TAGS]
@@ -2559,7 +2556,7 @@ def _exact_lines(out):
 
 
 def evaluate_seed_commit_with_backend(rc, out):
-    """OFFLINE-ONLY evaluator for the composed (seed command + backend rehearsal) output; not used by any guest run. Accepts only exit 0 and
+    """Evaluator for the composed (seed command + backend rehearsal) output. Accepts only exit 0 and
     EXACTLY the 26 ordered markers (SC_BK_LINES between SC-EXISTING-UNCHANGED and SC-RM-PROVED), each a whole line. Any failure tag, extra,
     malformed, missing, duplicate or reordered line is refused. Only allowlisted tags are ever named; no guest text is echoed."""
     lines = _exact_lines(out)
@@ -2575,7 +2572,7 @@ def evaluate_seed_commit_with_backend(rc, out):
         raise O.InstrumentationError("composed seed-commit and backend proof incomplete or malformed")
 
 
-# ---- OFFLINE-ONLY raw serial capture for the composed proof (NOT wired into any guest run; VM.ingest/frame/run are untouched) -----------------
+# ---- raw serial capture for the composed proof (VM.ingest/frame/run are untouched) -----------------
 # VM.ingest deletes terminal controls and VM.frame strips whitespace BEFORE the composed evaluator sees the bytes, so a malformed payload
 # (a CR or ESC[31m inside a marker) could be normalised into a passing one. This capture reads the serial socket directly, keeps every byte,
 # and frames the payload between two tagged lines that the command echo cannot contain (the tag is emitted by printf from two separate
@@ -2809,7 +2806,7 @@ def _stage_raw(vm, line, end, clock):
 
 
 def run_placed_raw(vm, cmd, timeout, envelope=SC_COMPOSED_ENVELOPE, clock=time.monotonic, final=None):
-    """OFFLINE-ONLY placement for the composed path. Same integrity contract as run_placed (length and sha256 verified in the guest before
+    """Placement for the composed path. Same integrity contract as run_placed (length and sha256 verified in the guest before
     eval), but assignments, the integrity check and the best-effort unset all use the raw deadline-aware transport under ONE absolute
     deadline, so a stalled write cannot outlive it. The final run is refused (nothing executed) unless at least `envelope` seconds of the
     deadline still remain; the deadline is never reset or extended and `timeout` may not exceed SC_TOTAL."""
@@ -2846,30 +2843,32 @@ def run_placed_raw(vm, cmd, timeout, envelope=SC_COMPOSED_ENVELOPE, clock=time.m
 
 
 def run_composed_raw(vm, cmd, timeout, clock=time.monotonic, envelope=SC_COMPOSED_ENVELOPE):
-    """OFFLINE-ONLY: placed composed command (raw, deadline- and envelope-bound placement) whose final run is captured raw, then judged by
-    the strict composed evaluator before anything else may proceed. Not called by any guest run."""
+    """Test helper: placed composed command (raw, deadline- and envelope-bound placement) whose final run is captured raw, then judged by
+    the strict composed evaluator before anything else may proceed. The guest wrapper records refusal facts between these steps."""
     rc, out = run_placed_raw(vm, cmd, timeout, envelope=envelope, clock=clock)
     evaluate_seed_commit_with_backend(rc, out)
     return rc, out
 
 
-def check_seed_commit_stage(lab, vm, tag):
-    cmd = seed_commit_cmd(secrets.token_hex(6))
+def check_seed_commit_stage(lab, vm, tag, cri_id, repo_digest):
+    cmd = seed_commit_cmd_with_backend_offline(secrets.token_hex(6), cri_id, repo_digest)
     rec = lab.ev.setdefault("seed_commit", {})
     rec[tag] = {"outcome": "started"}
     try:
-        rc, out = run_placed(vm, cmd, SC_TOTAL)
+        rc, out = run_placed_raw(vm, cmd, SC_TOTAL)
     except BaseException as e:      # transport/deadline failure: the guest outcome is UNKNOWN; only the class is recorded
         rec[tag] = {"outcome": "interrupted", "exception": type(e).__name__,
                     "guest_cleanup": "not observed; the disposable guest and its disk are destroyed by the runner"}
         raise
     try:
-        evaluate_seed_commit(rc, out)
-    except BaseException:
-        rec[tag] = {"outcome": "refused", "exit": rc, "reason_tags": [t for t in re.findall(r"SC-FAIL ([A-Z0-9-]+)", out) if t in SC_FAIL_TAGS],
-                    **sc_refusal_facts(out)}
+        evaluate_seed_commit_with_backend(rc, out)
+    except O.InstrumentationError:
+        allowed = set(SC_FAIL_TAGS + SC_BK_FAIL_TAGS)
+        lines = _exact_lines(out) or []
+        tags = [line[8:] for line in lines if line.startswith("SC-FAIL ") and line[8:] in allowed]
+        rec[tag] = {"outcome": "refused", "exit": rc, "reason_tags": tags, **sc_refusal_facts(out)}
         raise
-    rec[tag] = {"outcome": "passed", "slot": SC_ID, "scope": "component proof only: topo_guard + topo_seed_pass under topo_locked on one private "
+    rec[tag] = {"outcome": "passed", "slot": SC_ID, "backend": "preparation only, no listener", "scope": "component proof only: topo_guard + topo_seed_pass under topo_locked on one private "
                 "/run ledger, disposable offline guest; not the public CLI, no publication, no SSH"}
     lab.step(f"{tag}: installed seed-commit COMPONENT proof (test-only, after every earlier boot3 proof; not the public CLI): the shipped "
              "controller sourced in a clean environment with no overrides; under topo_locked the same topo_guard then topo_seed_pass ran once "
@@ -2881,7 +2880,7 @@ def check_seed_commit_stage(lab, vm, tag):
              "root-private scratch under the private stage, and confirmed the delivered Secret ownership, token/CA well-formedness, the exact "
              "epoch-qualified ServiceAccount identity and an own Ready node read (this is not delivery to an actual pod and not a login); the "
              "scratch was removed and verified absent; "
-             "no pod, frontend, deployment, publication, reconcile or SSH; the persistent seed-only tree and the existing A2 home were "
+             "no frontend, deployment, publication, reconcile or SSH; the persistent seed-only tree and the existing A2 home were "
              "unchanged; before cleanup, control-side kubectl --as this exact ServiceAccount (with its SA groups) was allowed to list nodes and was "
              "denied get Secrets and create ConfigMaps, with the exact Forbidden outcome on one fixed absent ConfigMap create --dry-run=server "
              "(absent before and after, SA UID unchanged); after that and before any cleanup, ONE further clean-environment locked topo_guard then topo_seed_pass re-presented the consumed name "
@@ -2889,7 +2888,10 @@ def check_seed_commit_stage(lab, vm, tag):
              "the replay entry was retired, the committed authorized-key digest, consumption marker, ledger receipts, next UID, ServiceAccount, "
              "binding and Secret identities, the Secret resourceVersion and every owned object, slot and mount were unchanged (component evidence for a "
              "consumed-name replay of the committed identity only; not a removed-identity replay, public login, test_06b/06c or real revocation); "
-             "during cleanup, after only the owned binding was removed and with the same SA UID "
+             "the derived preparation Pod used the verified image without starting sshd. The unprivileged operator matched the home and "
+             "/tmp placement, authenticated as the expected ServiceAccount, read a Ready node and received Forbidden on a dry-run mutation. "
+             "Owned Pod, PVC and PV were removed before the removal proof. "
+             "During cleanup, after only the owned binding was removed and with the same SA UID "
              "still live, node list was denied (authorization only: no token read, no public access, login or revocation claim); "
              "before that, after all earlier proofs, the harness staged an exact no-clobber tombstone of the committed identity in the owned private "
              "ledger only (absorbing the matching pending add) and the unchanged shipped topo_rm_prove captured the delivered credential proof "
@@ -3024,7 +3026,7 @@ def execute(lab, a):
     no_activation(lab, vm, f"{tag} after the kubelet mount probe")
     O.check_no_failed_units(lab, vm, tag)
     O.check_no_secret_leaks(lab, vm, tag, seed)
-    check_seed_commit_stage(lab, vm, tag)                                  # boot3 only, once, LAST: it commits a second (disposable) slot
+    check_seed_commit_stage(lab, vm, tag, b3_ids[JB_TAG], b3_ids[BACKEND_RD])  # boot3 only, once, LAST: it commits a second (disposable) slot
     no_activation(lab, vm, f"{tag} after the seed-commit stage")
     vm.kill()
     lab.save_log(vm)
