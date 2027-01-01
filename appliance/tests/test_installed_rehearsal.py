@@ -7112,7 +7112,7 @@ class InstalledBackendRehearsal(unittest.TestCase):
     FAKE = r"""#!/bin/bash
 F=$(dirname "$0")/..; M=$(cat $F/mode); a=("$@"); shift
 echo "$*" >> $F/calls
-hang() { trap '' TERM; while :; do sleep 1; done; }   # a helper that IGNORES TERM: only the kill grace ends it
+hang() { trap '' TERM; echo "$M" >> $F/hung; while :; do sleep 1; done; }   # a helper that IGNORES TERM: only the kill grace ends it
 case $M:$1 in
   hangcreate:create) hang;;
   hangget:get) [ -e $F/created ] && hang;;
@@ -7963,6 +7963,8 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         self.assertEqual(c.count("\nbody() {"), 1)
         c = c.replace("\nbody() {", stubs + "\nbody() {")
         env = dict(os.environ, CRI=self.CRI, FKS=self.KS, MPATH=str(F / "B/mnt/seedcommit.20002"))
+        if allow_kill:
+            env["PATH"] = self.gnu_timeout_dir(F) + os.pathsep + env["PATH"]
         self.t0 = time.monotonic()
         try:
             r = subprocess.run(["bash", "-c", c + "; echo rc=$?"], capture_output=True, text=True, timeout=timeout, env=env)
@@ -7971,20 +7973,41 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         self.assertEqual(self.unexpected_stderr(r.stderr, allow_kill), "")
         return r
 
-    # The ONLY shell-level output tolerated: the enclosing bash's own job-status diagnostic for GNU `timeout -k` after the hangdel fake ignored
-    # TERM and timeout delivered KILL. The whole line must match (optional PID/"line N" prefix, "Killed", the exact bkk timeout command text).
-    KILL_DIAG = re.compile(r"^(?:\S+: line \d+: +)?\d+ Killed +timeout -k \d+ \S+ \S*k3s kubectl .*$")
+    # The ONLY shell-level output tolerated, for the witnessed hangdel case only: the enclosing bash's own job-status diagnostic when GNU
+    # `timeout -k` is KILLed. Format established with a disposable probe using the exact bkk syntax (GNU coreutils 9.7, bash 5.3, LC_ALL=C and
+    # C.UTF-8 identical): bash prints the UNEXPANDED command text, e.g.
+    #   `bash: line 3:  2924 Killed                  timeout -k 1 $BKC $K3S kubectl "$@" 2> /dev/null\n`
+    # The whole output (final LF included) must match exactly; nothing else is removed or ignored.
+    KILL_DIAG = re.compile(r'bash: line [0-9]+: +[0-9]+ Killed +timeout -k %d \$BKC \$K3S kubectl "\$@" 2> /dev/null\n' % RUN.SC_BK_GRACE)
+
+    def gnu_timeout_dir(self, F):
+        """PATH shim directory whose `timeout` is GNU coreutils (uutils prints no diagnostic, so the witness would be vacuous)."""
+        for cand in ("timeout", "gnutimeout"):
+            exe = shutil.which(cand)
+            if exe:
+                r = subprocess.run([exe, "--version"], capture_output=True, text=True)
+                if r.returncode == 0 and "GNU coreutils" in r.stdout.splitlines()[0]:
+                    d = F / "gnubin"
+                    d.mkdir(exist_ok=True)
+                    (d / "timeout").symlink_to(exe)
+                    return str(d)
+        self.fail("GNU coreutils timeout is required for the hung-deletion witness")
 
     def unexpected_stderr(self, err, allow_kill):
-        """stderr with at most ONE whole-line kill diagnostic removed (only when allow_kill); anything else, extra lines included, is returned."""
-        lines = err.splitlines()
-        if allow_kill:
-            hits = [i for i, l in enumerate(lines) if self.KILL_DIAG.match(l)]
-            if len(hits) > 1:
-                return err
-            if hits:
-                del lines[hits[0]]
-        return "\n".join(lines)
+        """'' only for raw-empty stderr, or (allow_kill) exactly ONE whole observed kill diagnostic. Anything else is returned unchanged."""
+        if err == "" or (allow_kill and self.KILL_DIAG.fullmatch(err)):
+            return ""
+        return err
+
+    def hang_witness(self, F, r):
+        """True only if the run really entered the Pod DELETE: SC-BK-API reached, exactly one DEL pod and no other/later DEL, and the fake
+        wrote its marker INSIDE hangdel (after installing the ignored TERM trap). A pre-delete failure cannot produce the marker."""
+        o = self.order(F)
+        dels = [i for i, t in enumerate(o) if t == "DEL"]
+        names = [o[i + 1] for i in dels if i + 1 < len(o)]
+        hung = (F / "hung").read_text().split("\n") if (F / "hung").exists() else []
+        return ("SC-BK-API" in self.lines(r) and names == ["pod"] and len(dels) == 1 and [h for h in hung if h] == ["hangdel"]
+                and (F / "deleting").exists())
 
     def order(self, F):
         p = F / "order"
@@ -8142,15 +8165,41 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         self.assert_held(F, r, ["BK-CLEAN-POD"], allow_kill=True)
         self.assertLess(self.wall, 20 + 10)
         self.assertIn("pod", os.listdir(F / "obj"))
+        self.assertTrue(self.hang_witness(F, r), (r.stdout, self.order(F)))                 # the hung DELETE was really entered, exactly once
+
+    def test_pre_delete_failures_cannot_satisfy_the_hung_delete_witness(self):
+        for mode in ("swapped", "racepod", "delfail", "stuck"):
+            F = self.env(mode)
+            r = self.run_cmd(F)
+            with self.subTest(mode=mode):
+                self.assertFalse(self.hang_witness(F, r))
+                self.assertFalse((F / "hung").exists())
 
     def test_kill_diagnostic_allowance_is_narrow(self):
-        ok = "bash: line 12: 3456 Killed                  timeout -k 5 4 /x/bin/k3s kubectl delete --raw /api/v1/x\n"
+        ok = 'bash: line 12:  3456 Killed                  timeout -k 5 $BKC $K3S kubectl "$@" 2> /dev/null\n'
         self.assertEqual(self.unexpected_stderr(ok, True), "")
         self.assertEqual(self.unexpected_stderr("", True), "")
+        self.assertEqual(self.unexpected_stderr("", False), "")
         self.assertNotEqual(self.unexpected_stderr(ok, False), "")                       # not allowed elsewhere
-        for bad in (ok + ok, ok + "extra\n", "extra\n" + ok, ok.strip() + " 11111111-1111-1111-1111-111111111111 \n\nfoo",
-                    "bash: line 1: 3 Terminated timeout -k 5 4 /x/k3s kubectl get\n", "Killed\n", "garbage\n"):
-            self.assertNotEqual(self.unexpected_stderr(bad, True), "", bad)
+        uid = "11111111-1111-1111-1111-111111111111"
+        for bad in (ok + ok, ok + "extra\n", "extra\n" + ok, ok[:-1] + " " + uid + "\n", "\n", ok + "\n", "\n" + ok, ok[:-1],
+                    ok.replace("-k 5", "-k 6"), ok.replace("kubectl", "kubectl2"), ok.replace("Killed", "Terminated"),
+                    ok.replace("bash:", "sh:"), ok[:-1] + "x\n", "Killed\n", "garbage\n"):
+            self.assertNotEqual(self.unexpected_stderr(bad, True), "", repr(bad))
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required")
+    def test_kill_diagnostic_format_is_the_real_bash_gnu_timeout_output(self):
+        """Disposable probe with the EXACT bkk syntax and GNU timeout: bash's output must be empty or match KILL_DIAG exactly."""
+        F = self.env()
+        hk = F / "hk"
+        hk.write_text("#!/bin/bash\ntrap '' TERM; while :; do sleep 1; done\n")
+        os.chmod(hk, 0o755)
+        prog = 'BKC=1; K3S=%s\nbkk() { timeout -k %d $BKC $K3S kubectl "$@" 2>/dev/null; }\nbkk delete; echo rc=$?\n' % (hk, RUN.SC_BK_GRACE)
+        env = dict(os.environ, PATH=self.gnu_timeout_dir(F) + os.pathsep + os.environ["PATH"])
+        r = subprocess.run(["bash", "-c", prog], capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r.stdout.strip(), "rc=137")
+        self.assertNotEqual(r.stderr, "")                                              # with GNU timeout the diagnostic IS emitted
+        self.assertEqual(self.unexpected_stderr(r.stderr, True), "", repr(r.stderr))
 
     def test_probe_timeout_then_unreadable_cleanup_holds_everything(self):
         F = self.env("hangget")
