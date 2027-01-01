@@ -2146,7 +2146,10 @@ _SC_TEMPLATE = _SC_HEAD + _SC_FUNCS + _SC_TAIL
 # One fresh seed-commit backend (shipped-render PV + PVC + Pod only: no Service, no front/bundle, no host port, no CLI activation) between the
 # existing no-publication proof and rmprove. Activation (adding a call in post(), the markers to SC_LINES, the tags to SC_FAIL_TAGS and the
 # budget to SC_TOTAL) is a separate lead decision; tests here run the generated functions in bash against a fake kubectl.
-SC_BK_RUN = 60                                   # outer bound (SECONDS deadline checked between every step) for create..probes..cleanup
+SC_BK_RUN = 60                                   # ONE absolute bound (SECONDS, 1 s granularity) for create..probes..cleanup; never exceeded, never extended
+SC_BK_CLEAN = 40                                 # cleanup reserve carved out of SC_BK_RUN BEFORE any work starts (work gets SC_BK_RUN - SC_BK_CLEAN = 20 s)
+SC_BK_OP = 10                                    # cap of ONE blocking kubectl call (its kill grace of 5 s is charged inside the phase deadline, not on top)
+SC_BK_GRACE = 5                                  # `timeout -k` kill grace, same as the shared k()
 SC_BK_TOTAL_IF_WIRED = SC_TOTAL + SC_BK_RUN           # NOT applied: the SC_TOTAL a wiring change must raise to (see the margin test); deadlines here are unchanged
 SC_BK_POLLS = 15                                 # bounded fresh reads (2 s apart) of Pod Ready, and of each object reading absent after delete
 SC_BK_LINES = ("SC-BK-ABSENT", "SC-BK-CREATED", "SC-BK-READY", "SC-BK-PLACED", "SC-BK-IDENTITY", "SC-BK-API", "SC-BK-CLEANED")
@@ -2154,11 +2157,24 @@ SC_BK_FAIL_TAGS = ("BK-GEN", "BK-RENDER", "BK-SPEC", "BK-PRESENT", "BK-CREATE", 
                    "BK-WHOAMI", "BK-NODES", "BK-FORBIDDEN", "BK-CLEAN-POD", "BK-CLEAN-PVC", "BK-CLEAN-PV")
 SC_BK_EXPECT_SPEC = "localhost/hoss-jumpbox:appliance|Never|0|false"
 _SC_BACKEND_FUNCS = r'''
-bkdl() { [ $SECONDS -lt $BKEND ] || { fail BK-TIMEOUT; return 1; }; }
+# Timing model. backend() fixes T0 and two absolute deadlines: BKWEND = T0 + LIM - CLEAN (work) and BKEND = T0 + LIM (cleanup, which gets its whole
+# reserve PLUS any unspent work time). BKDL is the deadline of the CURRENT phase. Every blocking call runs under `timeout -k GRACE cap` with
+# cap = min(OP, BKDL - SECONDS - GRACE - 1) (the 1 s absorbs SECONDS granularity), so cap + kill grace ends before BKDL; every sleep is capped to the
+# time left. A call that cannot be given cap >= 1 is NOT run and reads as failure. The shared k() (60 s + 5 s per call) is not used here and not changed.
+bkdl() { [ $SECONDS -lt $BKDL ] || { fail BK-TIMEOUT; return 1; }; }
+bkc() { local r=$((BKDL - SECONDS - @BKGRACE@ - 1)); [ $r -ge 1 ] || return 1; [ $r -gt @BKOP@ ] && r=@BKOP@; BKC=$r; }
+bkk() { bkc || return 1; timeout -k @BKGRACE@ $BKC $K3S kubectl "$@" 2>/dev/null; }
+bksl() { local s=$((BKDL - SECONDS - 1)); [ $s -ge 1 ] || return 1; [ $s -gt 2 ] && s=2; sleep $s; }
 bkdoc() { ( export HOSS_TOPO_SOURCE_ONLY=1; . $TOPO >/dev/null 2>&1 && topo_render_doc "$1" $N $U $gen ) 2>/dev/null; }
 bkkind() { case $1 in PersistentVolume) echo "persistentvolume hjb-home-$U";; PersistentVolumeClaim) echo "persistentvolumeclaim hjb-home-$U -n $NSB";; Pod) echo "pod $BKPOD -n $NSB";; esac; }
-bkget() { k get $(bkkind $1) --ignore-not-found -o "$2"; }
-bksu() { XOUT=$(k exec -n $NSB $BKPOD -c backend -- su -s /bin/bash op -c "$1" 2>&1 </dev/null); XRC=$?; }
+bkget() { bkk get $(bkkind $1) --ignore-not-found -o "$2"; }
+bksu() {   # __T__ in the command is the in-pod `timeout` seconds: the outer cap minus 2, so the pod-side process ends before the client is killed
+  local c
+  XOUT=; XRC=124
+  bkc && [ $BKC -ge 3 ] || return 0
+  c=${1//__T__/$((BKC - 2))}
+  XOUT=$(bkk exec -n $NSB $BKPOD -c backend -- su -s /bin/bash op -c "$c" </dev/null); XRC=$?
+}
 bkrun() {
   local kd o i ok en bku
   BKPOD=hjb-$N-$U
@@ -2172,7 +2188,7 @@ bkrun() {
     o=$(bkget $kd name) || { fail BK-PRESENT; return 1; }
     [ -z "$o" ] || { fail BK-PRESENT; return 1; }
   done
-  o=$(k get service -n $NSB -o name) && [ -z "$o" ] || { fail BK-PRESENT; return 1; }
+  o=$(bkk get service -n $NSB -o name) && [ -z "$o" ] || { fail BK-PRESENT; return 1; }
   echo SC-BK-ABSENT
   bkdl || return 1
   BKX=1
@@ -2180,18 +2196,18 @@ bkrun() {
     case $kd in Pod) en=$BKPOD;; *) en=hjb-home-$U;; esac
     # the ownership receipt is the UID in THIS create's own response (kind/name/uid); a later GET is never a receipt. A failed or
     # ambiguous create records nothing: whatever exists under that name is then unproven and is never deleted (bkclean gates revocation).
-    o=$(k create -f $D/bk.$kd -o 'jsonpath={.kind}/{.metadata.name}/{.metadata.uid}') || { fail BK-CREATE; return 1; }
+    o=$(bkk create -f $D/bk.$kd -o 'jsonpath={.kind}/{.metadata.name}/{.metadata.uid}') || { fail BK-CREATE; return 1; }
     [ "${o%/*}" = "$kd/$en" ] && bku=${o##*/} && [[ $bku =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { fail BK-CREATE; return 1; }
     printf '%s\n' "$bku" > $D/bk.uid.$kd || { fail BK-CREATE; return 1; }
   done
-  o=$(k get service -n $NSB -o name) && [ -z "$o" ] || { fail BK-CREATE; return 1; }
+  o=$(bkk get service -n $NSB -o name) && [ -z "$o" ] || { fail BK-CREATE; return 1; }
   echo SC-BK-CREATED
   i=0; ok=
   while [ $i -lt @BKPOLLS@ ]; do
     bkdl || return 1
     o=$(bkget Pod 'jsonpath={.metadata.uid}/{.status.conditions[?(@.type=="Ready")].status}')
     [ "$o" = "$(cat $D/bk.uid.Pod)/True" ] && { ok=1; break; }
-    i=$((i + 1)); sleep 2
+    i=$((i + 1)); bksl || { fail BK-TIMEOUT; return 1; }
   done
   [ -n "$ok" ] || { fail BK-READY; return 1; }
   echo SC-BK-READY
@@ -2214,18 +2230,19 @@ bkrun() {
   echo SC-BK-IDENTITY
   bkdl || return 1
   KC='kubectl --kubeconfig "$HOME/.kube/config" --context hoss'
-  bksu "timeout -s KILL 20 $KC auth whoami -o jsonpath='{.status.userInfo.username}'"
+  bksu "timeout -s KILL __T__ $KC auth whoami -o jsonpath='{.status.userInfo.username}'"
   [ "$XRC" = 0 ] && [ "$XOUT" = "$SAU" ] || { fail BK-WHOAMI; return 1; }
-  bksu "timeout -s KILL 20 $KC get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type==\"Ready\")].status}{\"\\n\"}{end}'"
+  bksu "timeout -s KILL __T__ $KC get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type==\"Ready\")].status}{\"\\n\"}{end}'"
   [ "$XRC" = 0 ] && [ "$XOUT" = True ] || { fail BK-NODES; return 1; }
-  bksu "timeout -s KILL 20 $KC create configmap $CM -n $NSB --dry-run=server 2>&1"
+  bksu "timeout -s KILL __T__ $KC create configmap $CM -n $NSB --dry-run=server 2>&1"
   { [ "$XRC" = 1 ] && { [ "$XOUT" = "error: failed to create configmap: $FORB" ] || [ "$XOUT" = "Error from server (Forbidden): $FORB" ]; }; } || { fail BK-FORBIDDEN; return 1; }
-  o=$(k get configmap $CM -n $NSB --ignore-not-found -o name) && [ -z "$o" ] || { fail BK-FORBIDDEN; return 1; }
+  o=$(bkk get configmap $CM -n $NSB --ignore-not-found -o name) && [ -z "$o" ] || { fail BK-FORBIDDEN; return 1; }
+  bkdl || return 1   # no success marker after the work deadline
   echo SC-BK-API
 }
 bkgone() {   # kind: bounded fresh reads until THAT object reads absent
   local i=0 o
-  while [ $i -lt @BKPOLLS@ ]; do o=$(bkget $1 name) && [ -z "$o" ] && return 0; i=$((i + 1)); sleep 2; done
+  while [ $i -lt @BKPOLLS@ ]; do o=$(bkget $1 name) && [ -z "$o" ] && return 0; i=$((i + 1)); bksl || return 1; done
   return 1
 }
 bkpath() {
@@ -2251,7 +2268,7 @@ bkclean() {   # Pod, then PVC, then PV. Deletes ONLY an object whose live UID eq
     if [ -n "$cu" ]; then
       [ -n "$ru" ] && [ "$cu" = "$ru" ] || { fail $tag; bad=1; break; }
       printf '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"%s"}}\n' "$ru" > $D/bk.del || { fail $tag; bad=1; break; }
-      k delete --raw "$(bkpath $kd)" -f $D/bk.del >/dev/null || { fail $tag; bad=1; break; }
+      bkk delete --raw "$(bkpath $kd)" -f $D/bk.del >/dev/null || { fail $tag; bad=1; break; }
     fi
     bkgone $kd || { fail $tag; bad=1; break; }
   done
@@ -2260,15 +2277,15 @@ bkclean() {   # Pod, then PVC, then PV. Deletes ONLY an object whose live UID eq
 }
 bkgate() { [ -z "$BKLEFT" ]; }   # the caller MUST NOT revoke / delete the identity while this fails (an owned backend object may still exist)
 backend() {
-  BKX=; BKLEFT=; BKEND=$((SECONDS + @BKLIM@))
-  bkrun; brc=$?
-  bkclean; bcc=$?
+  BKX=; BKLEFT=; BKT0=$SECONDS; BKEND=$((BKT0 + @BKLIM@)); BKWEND=$((BKEND - @BKCLEAN@))
+  BKDL=$BKWEND; bkrun; brc=$?     # work: ends at BKWEND at the latest
+  BKDL=$BKEND; bkclean; bcc=$?    # cleanup ALWAYS runs (also after a work timeout) and gets the reserve plus unspent work time
   [ $brc = 0 ] && [ $bcc = 0 ]
 }
 '''
 
 
-def sc_backend_funcs(cri_id, repo_digest, polls=SC_BK_POLLS, lim=SC_BK_RUN, owner=None):
+def sc_backend_funcs(cri_id, repo_digest, polls=SC_BK_POLLS, lim=SC_BK_RUN, owner=None, clean=SC_BK_CLEAN, op=SC_BK_OP):
     """Generated guest functions of the offline backend rehearsal. Needs the seed-commit guest globals (D B ID N U NSB SAU CM FORB TOPO K3S gen
     and k/fail). The pinned image id and repository digest come from the one imported record, like the kubelet-slot stage."""
     if not CRI_ID_RX.fullmatch(cri_id or "") or not REPO_DIGEST_RX.fullmatch(repo_digest or ""):
@@ -2278,8 +2295,10 @@ def sc_backend_funcs(cri_id, repo_digest, polls=SC_BK_POLLS, lim=SC_BK_RUN, owne
             raise ValueError("bounds must be positive integers")
     if owner is not None and not re.fullmatch(r"[0-9]+:[0-9]+", owner):
         raise ValueError("owner must be uid:gid")
+    if type(clean) is not int or type(op) is not int or clean < 1 or op < 1 or clean >= lim:
+        raise ValueError("cleanup reserve must be positive and smaller than the bound")
     c = _SC_BACKEND_FUNCS
-    for key, v in (("@BKOWN@", owner or "$U:$U"), ("@BKPOLLS@", str(polls)), ("@BKLIM@", str(lim)), ("@CRIID@", cri_id), ("@REPODIG@", repo_digest), ("@BKSPEC@", SC_BK_EXPECT_SPEC)):
+    for key, v in (("@BKOWN@", owner or "$U:$U"), ("@BKPOLLS@", str(polls)), ("@BKLIM@", str(lim)), ("@BKCLEAN@", str(clean)), ("@BKOP@", str(op)), ("@BKGRACE@", str(SC_BK_GRACE)), ("@CRIID@", cri_id), ("@REPODIG@", repo_digest), ("@BKSPEC@", SC_BK_EXPECT_SPEC)):
         c = c.replace(key, v)
     if re.search(r"@[A-Z0-9]+@", c):
         raise ValueError("unreplaced placeholder")

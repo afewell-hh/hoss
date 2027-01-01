@@ -7110,6 +7110,12 @@ class InstalledBackendRehearsal(unittest.TestCase):
     FAKE = r"""#!/bin/bash
 F=$(dirname "$0")/..; M=$(cat $F/mode); a=("$@"); shift
 echo "$*" >> $F/calls
+hang() { trap '' TERM; while :; do sleep 1; done; }   # a helper that IGNORES TERM: only the kill grace ends it
+case $M:$1 in
+  hangcreate:create) hang;;
+  hangget:get) [ -e $F/created ] && hang;;
+  slowexec:exec) sleep 3;;
+esac
 obj() { echo $F/obj/$1; }
 kind=$1
 case $1 in
@@ -7155,6 +7161,7 @@ case $1 in
     want=$(sed -n 's/^{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"\([0-9a-f-]*\)"}}$/\1/p' "$5")
     [ -n "$want" ] || { echo NOUIDPRECONDITION >> $F/violations; exit 96; }
     echo "DEL $kd" >> $F/order; touch $F/deleting
+    [ "$M" != hangdel ] || hang
     [ "$M" != delfail ] || exit 1
     [ -e $(obj $kd) ] || exit 1
     if [ "$(cat $(obj $kd))" != "$want" ]; then echo "$kd" >> $F/conflicts; exit 1; fi   # server-side 409: the replacement survives
@@ -7200,9 +7207,9 @@ esac
             Path(F, "obj", kd).write_text(u)
         return F
 
-    def run_bk(self, F, body="backend", owner=None, polls=2, extra="", lim=60):
+    def run_bk(self, F, body="backend", owner=None, polls=2, extra="", lim=60, clean=40, op=10):
         me = os.getuid(), os.getgid()
-        funcs = RUN.sc_backend_funcs(self.CRI, self.DIG, polls=polls, lim=lim, owner=owner or "%d:%d" % me)
+        funcs = RUN.sc_backend_funcs(self.CRI, self.DIG, polls=polls, lim=lim, owner=owner or "%d:%d" % me, clean=clean, op=op)
         topo = F / "topo"
         topo.write_text("topo_render_doc() { local k=$1; HOSS_JUMPBOX_ASSETS=%s; "
                         "sed -e \"s#@NAME@#$2#g\" -e \"s#@UID@#$3#g\" -e \"s#@GEN@#$4#g\" $HOSS_JUMPBOX_ASSETS/backend.yaml.tmpl | "
@@ -7213,7 +7220,11 @@ esac
                "FORB=\"configmaps is forbidden: User \\\"$SAU\\\" cannot create resource \\\"configmaps\\\" in API group \\\"\\\" in the namespace \\\"$NSB\\\"\"\n"
                "K3S=%s/bin/k3s; k() { timeout -k 5 60 $K3S kubectl \"$@\" 2>/dev/null; }\nfail() { echo \"SC-FAIL $1\"; return 1; }\n%s\n") % (
             F, F, topo, "a" * 24, self.CRI, self.KS, F, F, extra)
-        return subprocess.run(["bash", "-c", pre + funcs + "\n" + body + "; echo rc=$?"], capture_output=True, text=True, timeout=120)
+        t0 = time.monotonic()
+        try:
+            return subprocess.run(["bash", "-c", pre + funcs + "\n" + body + "; echo rc=$?"], capture_output=True, text=True, timeout=120)
+        finally:
+            self.wall = time.monotonic() - t0
 
     def order(self, F):
         p = F / "order"
@@ -7301,8 +7312,8 @@ esac
         self.assertNotIn("EXEC", (F / "calls").read_text())
         F, r = self.fails("createfail", "BK-CREATE")
         F = self.env("slow")
-        r = self.run_bk(F, lim=1)
-        self.assertIn("SC-FAIL BK-TIMEOUT", r.stdout)
+        r = self.run_bk(F, lim=20, clean=8, op=4, polls=50)     # creates sleep 2 s: the 12 s work window runs out mid-way, cleanup still runs
+        self.assertRegex(r.stdout, r"SC-FAIL BK-(TIMEOUT|CREATE)")
         self.assertIn("SC-BK-CLEANED", r.stdout)
         self.assertEqual(os.listdir(F / "obj"), [])
 
@@ -7458,6 +7469,107 @@ esac
         self.assertIn("gate=1", r.stdout)
         self.assertEqual(self.deleted(F), [])
         self.assertTrue((F / "obj" / "pod").exists())
+
+    # ---- timing: one shared absolute bound, cleanup reserved first, every call and sleep capped by the phase time left ----------------------
+    def test_bound_arithmetic_reserve_and_shared_k_unchanged(self):
+        self.assertEqual((RUN.SC_BK_RUN, RUN.SC_BK_CLEAN, RUN.SC_BK_OP, RUN.SC_BK_GRACE), (60, 40, 10, 5))
+        self.assertEqual(RUN.SC_BK_RUN - RUN.SC_BK_CLEAN, 20)              # work window
+        self.assertLessEqual(RUN.SC_BK_OP + RUN.SC_BK_GRACE, RUN.SC_BK_RUN - RUN.SC_BK_CLEAN)   # one capped call + its kill grace fits the work window
+        self.assertEqual((RUN.SC_TOTAL, RUN.SC_RUN, RUN.SC_REPLAY_RUN), (1400, 940, 120))       # no deadline changed
+        self.assertEqual(RUN._SC_FUNCS.count("k() { timeout -k 5 60 $K3S kubectl"), 1)          # the shared k is untouched...
+        body = RUN._SC_BACKEND_FUNCS
+        self.assertIsNone(re.search(r"(^|[ (;])k (get|create|delete|exec)\b", body, re.M))     # ...and not used by the rehearsal
+        self.assertNotRegex(body, r"\bsleep [0-9]")                                             # only bksl sleeps (capped)
+        self.assertEqual(body.count("sleep $s"), 1)
+        self.assertLess(body.index("bkdl || return 1   # no success marker"), body.index("echo SC-BK-API"))
+        for bad in (dict(clean=60), dict(clean=0), dict(op=0), dict(clean=61)):
+            with self.assertRaises(ValueError):
+                RUN.sc_backend_funcs(self.CRI, self.DIG, **bad)
+
+    def test_call_cap_and_sleep_cap_follow_remaining_phase_time(self):
+        F = self.env()
+        body = ("for l in 5 6 7 8 16 17 18 100; do SECONDS=0; BKDL=$l; bkc && echo cap$l=$BKC || echo cap$l=none; done; "
+                "for l in 1 2 3 4 100; do SECONDS=0; BKDL=$l; bksl; echo sl$l=$?; done")
+        r = self.run_bk(F, body=body)
+        out = r.stdout.split()
+        # cap = min(10, left - 5 grace - 1): a call is never started unless cap + grace ends before the phase deadline
+        self.assertEqual(out[:8], ["cap5=none", "cap6=none", "cap7=1", "cap8=2", "cap16=10", "cap17=10", "cap18=10", "cap100=10"])
+        self.assertEqual(out[8:13], ["sl1=1", "sl2=0", "sl3=0", "sl4=0", "sl100=0"])
+
+    def test_phase_deadlines_reserve_cleanup_before_work(self):
+        r = self.run_bk(self.env(), body='backend; echo work=$((BKWEND-BKT0)) clean=$((BKEND-BKWEND)) total=$((BKEND-BKT0))', lim=60)
+        self.assertIn("work=20 clean=40 total=60", r.stdout)
+        self.assertLess(self.wall, 15)
+
+    def test_success_path_is_fast_and_exact(self):
+        r = self.run_bk(self.env(), lim=60)
+        self.assertEqual(r.stdout.split(), list(RUN.SC_BK_LINES) + ["rc=0"])
+        self.assertLess(self.wall, 15)
+
+    def slow_case(self, mode, polls=2, **k):
+        F = self.env(mode)
+        r = self.run_bk(F, body="backend; echo gate=$(bkgate; echo $?)", polls=polls, lim=20, clean=10, op=4, **k)
+        return F, r
+
+    def test_hung_create_times_out_inside_the_bound_and_cleanup_still_runs(self):
+        F, r = self.slow_case("hangcreate")
+        out = r.stdout.split("\n")
+        self.assertIn("SC-FAIL BK-CREATE", out)
+        self.assertIn("SC-BK-CLEANED", out)            # nothing was proven created; absence verified; gate opens only because absence was read
+        self.assertIn("gate=0", r.stdout)
+        self.assertLessEqual(self.wall, 20.5)
+        self.assertNotIn("SC-BK-API", r.stdout)
+        self.assertEqual(os.listdir(F / "obj"), [])
+        self.assert_no_violations(F)
+
+    def test_hung_reads_fail_closed_stay_in_bound_and_never_open_the_gate(self):
+        F, r = self.slow_case("hangget")
+        out = r.stdout.split("\n")
+        self.assertTrue("SC-FAIL BK-TIMEOUT" in out or "SC-FAIL BK-CREATE" in out, out)   # the post-create read hangs: no receipt is trusted
+        self.assertIn("SC-FAIL BK-CLEAN-POD", out)     # the uid read of cleanup hangs: no delete on an unproven state
+        self.assertNotIn("SC-BK-CLEANED", out)
+        self.assertNotIn("SC-BK-API", out)
+        self.assertIn("gate=1", r.stdout)
+        self.assertLessEqual(self.wall, 20.5)
+        self.assertEqual(self.deleted(F), [])
+        self.assertEqual(sorted(os.listdir(F / "obj")), ["persistentvolume", "persistentvolumeclaim", "pod"])
+
+    def test_hung_delete_is_an_ambiguous_mutation_and_keeps_the_gate_closed(self):
+        F, r = self.slow_case("hangdel")
+        out = r.stdout.split("\n")
+        self.assertIn("SC-FAIL BK-CLEAN-POD", out)
+        self.assertNotIn("SC-BK-CLEANED", out)
+        self.assertIn("gate=1", r.stdout)
+        self.assertLessEqual(self.wall, 20.5)
+        self.assertEqual(self.order(F).count("DEL"), 1)     # stops at the Pod: PVC and PV untouched behind it
+        self.assertIn("SC-BK-API", out)                     # work finished normally before the cleanup hung
+
+    def test_exhausted_absence_polls_stop_at_the_deadline_not_at_the_poll_count(self):
+        F, r = self.slow_case("stuck", polls=500)
+        self.assertIn("SC-FAIL BK-CLEAN-POD", r.stdout.split("\n"))
+        self.assertNotIn("SC-BK-CLEANED", r.stdout)
+        self.assertIn("gate=1", r.stdout)
+        self.assertLessEqual(self.wall, 20.5)
+        self.assertGreaterEqual(self.wall, 15)              # it really used the time up to the bound (500 polls x 2 s would be 1000 s)
+
+    def test_exhausted_ready_polls_time_out_in_the_work_window_and_cleanup_follows(self):
+        F, r = self.slow_case("notready", polls=500)
+        out = r.stdout.split("\n")
+        self.assertIn("SC-FAIL BK-TIMEOUT", out)
+        self.assertNotIn("SC-FAIL BK-READY", out)
+        self.assertIn("SC-BK-CLEANED", out)
+        self.assertIn("gate=0", r.stdout)
+        self.assertLessEqual(self.wall, 20.5)
+        self.assertEqual(os.listdir(F / "obj"), [])
+
+    def test_slow_probes_are_not_started_without_time_and_fail_closed(self):
+        F, r = self.slow_case("slowexec")
+        out = r.stdout.split("\n")
+        self.assertTrue(any(t in out for t in ("SC-FAIL BK-WHOAMI", "SC-FAIL BK-IDENTITY", "SC-FAIL BK-PLACE", "SC-FAIL BK-TIMEOUT")), r.stdout)
+        self.assertNotIn("SC-BK-API", out)
+        self.assertIn("SC-BK-CLEANED", out)
+        self.assertLessEqual(self.wall, 20.5)
+        self.assertEqual(os.listdir(F / "obj"), [])
 
     def test_evaluator_is_fixed_vocabulary_only(self):
         ok = "\n".join(RUN.SC_BK_LINES) + "\n"
