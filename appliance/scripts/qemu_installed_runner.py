@@ -1796,7 +1796,7 @@ SC_RPOLLS = 10                                   # bounded fresh reads (1 s apar
 SC_LINES = ("SC-PRECONDITIONS", "SC-FRESH-DIR", "SC-PREREQS-CREATED", "SC-GATE-DELIVERED", "SC-RAN", "SC-A6-COMMITTED", "SC-SEED-CONSUMED", "SC-SLOT-FRESH",
             "SC-OBJECT-RECEIPTS", "SC-AUTHZ", "SC-REPLAY", "SC-NO-PUBLICATION", "SC-EXISTING-UNCHANGED", "SC-RM-PROVED", "SC-REVOKED", "SC-RM-FINISHED", "SC-CLEANED-API", "SC-CLEANED-LOCAL", "SC-DONE")
 SC_FAIL_TAGS = ("PRE-SEED", "PRE-SLOTS", "PRE-MNT", "PRE-FRESH", "PRE-A2", "PRE-SHIPPED", "PRE-API", "PRE-API-PRESENT", "FRESH-DIR", "PREREQ-NS",
-                "PREREQ-ROLE", "STAGE", "RUN-TIMEOUT", "RUN-REFUSED", "GATE-PROD", "GATE-RUN", "GATE-SCRATCH", "POST-LEDGER", "POST-A6", "POST-IDENT", "POST-SEED", "POST-SLOT", "POST-SA",
+                "PREREQ-ROLE", "STAGE", "RUN-TIMEOUT", "RUN-REFUSED", "GATE-PROD", "GATE-RUN", "GATE-SCRATCH", "POST-LEDGER", "POST-A6", "POST-IDENT", "POST-GRANT", "POST-SEED", "POST-SLOT", "POST-SA",
                 "POST-CRB", "POST-SECRET", "AUTHZ-SA", "AUTHZ-CM", "AUTHZ-NODES", "AUTHZ-SECRETS", "AUTHZ-CMCREATE", "AUTHZ-FORBIDDEN",
                 "REPLAY-PRE", "REPLAY-RUN", "REPLAY-RETIRED", "REPLAY-KEY", "REPLAY-MARKER", "REPLAY-IDENT", "REPLAY-OBJECTS",
                 "POST-PUBLISHED", "POST-DEFAULT", "POST-A2", "RMP-TIMEOUT", "RMP-STAGE", "RMP-PROVE", "RMP-STATE", "CLEAN-RMFIN", "CLEAN-RMRECEIPT", "CLEAN-REVOKE", "CLEAN-API", "CLEAN-LOCAL", "PHASE-FILE")
@@ -2037,6 +2037,14 @@ run() {
   [ "$(phase_label)" = RETURN ] || { rfail RUN-REFUSED; return 1; }
   echo SC-GATE-DELIVERED
 }
+# Same grant bounds as topology runtime 06b. Only the guest reads the A6 receipt.
+sc_grant_ok() {
+  local f=$1 now=$2 issued expiry grant
+  [ -f "$f" ] && [ ! -L "$f" ] &&
+    issued=$(pv "$f" issued_wall) && expiry=$(pv "$f" server_expiry_wall) && grant=$(pv "$f" granted_seconds) &&
+    [[ $issued =~ ^[1-9][0-9]{0,10}$ && $expiry =~ ^[1-9][0-9]{0,10}$ && $now =~ ^[1-9][0-9]{0,10}$ && $grant =~ ^[1-9][0-9]{3}$ ]] &&
+    (( grant >= 1860 && grant <= 3720 && expiry - issued == grant && issued <= now && now < expiry ))
+}
 post() {
   led=$(cat $S/ledger.id) && [[ $led =~ ^[0-9a-f]{32}$ ]] || { fail POST-LEDGER; return 1; }
   P=$S/pending/$N.add; I=$S/ident/$N
@@ -2047,6 +2055,7 @@ post() {
   echo SC-RAN
   [ -d $I ] && [ ! -L $I ] && [ "$(cat $I/uid)" = $U ] && [ "$(cat $I/op)" = $op ] && [ "$(cat $I/gen)" = $gen ] && [ "$(cat $I/ledger)" = $led ] &&
     [ "$(cat $I/sa.uid)" = "$sau" ] && [ "$(cat $I/crb.uid)" = "$cru" ] && [ "$(LC_ALL=C ls -A $S/ident)" = $N ] || { fail POST-IDENT; return 1; }
+  sc_grant_ok "$I/cred.state" "$(date +%s)" 2>/dev/null || { fail POST-GRANT; return 1; }
   echo SC-A6-COMMITTED
   M=$S/seed.consumed/$N
   { [ -f $M ] && [ ! -L $M ] && [ "$(pv $M ledger)" = $led ] && [ "$(pv $M name)" = $N ] && [ "$(pv $M key_sha256)" = @SEEDDIGEST@ ] &&

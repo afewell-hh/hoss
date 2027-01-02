@@ -5936,6 +5936,43 @@ class InstalledSeedCommitStage(unittest.TestCase):
     def cmd(self, **k):
         return RUN.seed_commit_cmd(self.HEX, **k)
 
+    @unittest.skipUnless(HAVE_BASH, "needs bash")
+    def test_guest_a6_grant_receipt(self):
+        cmd = self.cmd()
+        check = 'sc_grant_ok "$I/cred.state" "$(date +%s)" 2>/dev/null || { fail POST-GRANT; return 1; }'
+        self.assertLess(cmd.index("fail POST-IDENT"), cmd.index(check))
+        self.assertLess(cmd.index(check), cmd.index("echo SC-A6-COMMITTED"))
+        self.assertIn("POST-GRANT", RUN.SC_FAIL_TAGS)
+        # Execute only the generated guest predicates against synthetic metadata.
+        pv = next(line for line in cmd.splitlines() if line.startswith("pv()"))
+        fn = cmd[cmd.index("sc_grant_ok() {"):cmd.index("\npost() {")]
+        script = pv + "\n" + fn + '\nsc_grant_ok "$1" "$2"'
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "cred.state"
+
+            def verify(ok, now=10001):
+                r = subprocess.run(["bash", "-c", script, "x", str(f), str(now)], capture_output=True, timeout=5)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0 if ok else 1, b"", b""))
+
+            verify(False)
+            for grant in (1859, 1860, 3720, 3721):
+                f.write_text(f"issued_wall=10000\nserver_expiry_wall={10000 + grant}\ngranted_seconds={grant}\n")
+                verify(grant in (1860, 3720))
+            good = "issued_wall=10000\nserver_expiry_wall=13600\ngranted_seconds=3600\n"
+            f.write_text(good)
+            verify(True, 13599)
+            verify(False, 13600)
+            verify(False, 9999)
+            for bad in (good + "issued_wall=10000\n", good.replace("=3600", "=3601"),
+                        good.replace("=3600", "=03600"), good.replace("13600", "x"), good.split("granted")[0]):
+                f.write_text(bad)
+                verify(False)
+            target = Path(tmp) / "other"
+            target.write_text(good)
+            f.unlink()
+            f.symlink_to(target)
+            verify(False)
+
     def ok_out(self):
         return "\n".join(RUN.SC_LINES) + "\n"
 
