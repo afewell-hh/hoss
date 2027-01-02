@@ -14,6 +14,7 @@ from .errors import HossfabError, ASSEMBLY, SCAN, ARTIFACT
 ART_PATH = {"flatcar-image": "hoss/artifacts/flatcar_production_image.bin.bz2",
             "k3s-binary": "hoss/artifacts/k3s",
             "k3s-airgap-images": "hoss/artifacts/k3s-airgap-images-amd64.tar.zst"}
+JUMPBOX_ART_PATH = {"jumpbox-image": "hoss/artifacts/hoss-jumpbox-image.tar"}
 BASE_REQUIRED = ("/flatcar/vmlinuz", "/flatcar/cpio.gz")
 TOOLS = ("xorriso", "grub-mkstandalone", "mkfs.vfat", "mmd", "mcopy", "gpg", "zstd")
 
@@ -81,12 +82,52 @@ def _publish(pairs, tmp):
         raise HossfabError(ASSEMBLY, f"publishing output failed ({e.strerror or type(e).__name__}); new output removed{note}")
 
 
+def assemble_payload(doc, resolved, epoch, layout=None):
+    """The ONE assembly path for artifact paths, trust params, trust anchor and the OEM initrd overlay (used by build()).
+
+    layout=None is the only value the public build uses (node-only). layout=payload.JUMPBOX_LAYOUT is reachable only through this
+    internal boundary (not config, CLI or env): it binds the single jumpbox-image archive entry and carries the per-identity controller
+    assets in live Ignition. Nothing here publishes or activates anything. Returns (art_path, params, trust, oem_cpio_gz).
+    """
+    art_path = dict(ART_PATH)
+    params = {"state_min_gib": doc["node"]["disk"]["state_min_gib"],
+              "state_partition_label": doc["node"]["disk"]["state_partition_label"],
+              "hostname_default": doc["node"]["hostname_default"]}
+    if layout is not None:
+        if layout != payload.JUMPBOX_LAYOUT:
+            raise HossfabError(ASSEMBLY, "unsupported jumpbox layout; refusing to assemble")
+        entry = resolved.get("jumpbox-image")
+        if not entry or not isinstance(entry.get("sha256"), str) or len(entry["sha256"]) != 64 or any(c not in "0123456789abcdef" for c in entry["sha256"]):
+            raise HossfabError(ASSEMBLY, "per-identity layout requires exactly one sha256-pinned jumpbox-image archive")
+        art_path.update(JUMPBOX_ART_PATH)
+        params["jumpbox_layout"] = layout
+    missing = [n for n in art_path if n not in resolved]
+    if missing:
+        raise HossfabError(ASSEMBLY, f"missing resolved artifact(s): {', '.join(missing)}")
+    try:
+        trust = payload.trust_bytes([(n, art_path[n], resolved[n]["sha256"]) for n in art_path], params)
+        oem = payload.oem_cpio_gz(epoch, trust)
+    except (ValueError, OSError) as e:
+        raise HossfabError(ASSEMBLY, f"payload assembly refused: {e}")
+    return art_path, params, trust, oem
+
+
+def artifact_rows(resolved, art_path):
+    """Manifest records for payload artifacts, excluding host paths."""
+    return [{"name": n, "source": resolved[n]["source"], "sha256": resolved[n]["sha256"],
+             "size": resolved[n]["size"], "path_in_iso": art_path[n],
+             "signature_verified": resolved[n]["signature_verified"]} for n in art_path]
+
+
 def build(cfg_path, out, repo_root):
     doc, raw, base = config.check(cfg_path, out)
     payload.require_tools(*TOOLS)
     epoch = _epoch()
     resolved = artifacts.resolve(doc, base)
     ver = doc["versions"]["hoss_appliance"]
+    jumpbox = doc["jumpbox"]["mode"] == "container"
+    if jumpbox:   # defence in depth: config.check already rejects it; nothing is staged or written for this mode
+        raise HossfabError(ASSEMBLY, "jumpbox.mode: container is unavailable (no per-identity execution boundary); refusing to build")
     out_dir = os.path.join(base, doc["build"]["output_dir"])
     os.makedirs(out_dir, exist_ok=True)
     final_iso = os.path.join(out_dir, f"hoss-appliance-{ver}.iso")
@@ -99,14 +140,11 @@ def build(cfg_path, out, repo_root):
         os.makedirs(os.path.join(stage, "boot"))
         os.makedirs(os.path.join(stage, "syslinux"))
         script = payload.installer_bytes()
-        params = {"state_min_gib": doc["node"]["disk"]["state_min_gib"],
-                  "state_partition_label": doc["node"]["disk"]["state_partition_label"],
-                  "hostname_default": doc["node"]["hostname_default"]}
-        trust = payload.trust_bytes([(n, ART_PATH[n], resolved[n]["sha256"]) for n in ART_PATH], params)
+        art_path, params, trust, oem = assemble_payload(doc, resolved, epoch)   # no jumpbox_layout key: node-only trust anchor unchanged
         files = {
             "hoss/hossfab.yaml": config.canonical_config_bytes(doc),
             "hoss/install/hoss-install.sh": script,
-            "hoss/oem.cpio.gz": payload.oem_cpio_gz(epoch, trust),
+            "hoss/oem.cpio.gz": oem,
             "syslinux/syslinux.cfg": payload.syslinux_cfg(),
         }
         files["hoss/install-params.json"] = (json.dumps(params, indent=1, sort_keys=True) + "\n").encode()
@@ -143,9 +181,7 @@ def build(cfg_path, out, repo_root):
                            "build_host": os.uname().nodename,
                            "built_at": datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
             "versions": {"flatcar": doc["versions"]["flatcar"], "k3s": doc["versions"]["k3s"]},
-            "artifacts": [{"name": n, "source": resolved[n]["source"], "sha256": resolved[n]["sha256"],
-                           "size": resolved[n]["size"], "path_in_iso": ART_PATH[n],
-                           "signature_verified": resolved[n]["signature_verified"]} for n in ART_PATH],
+            "artifacts": artifact_rows(resolved, art_path),
             "base_iso": {"name": "flatcar-live-iso", "source": resolved["flatcar-live-iso"]["source"],
                          "sha256": resolved["flatcar-live-iso"]["sha256"],
                          "signature_verified": resolved["flatcar-live-iso"]["signature_verified"]},
@@ -174,7 +210,7 @@ def build(cfg_path, out, repo_root):
                "-map", os.path.join(stage, "boot", "efiboot.img"), "/boot/efiboot.img"]
         for ip, sg in boot_sigs.items():
             cmd += ["-map", sg, ip + ".sig"]
-        for n, p in ART_PATH.items():
+        for n, p in art_path.items():
             cmd += ["-map", resolved[n]["path"], "/" + p]
         cmd += ["-boot_image", "any", "next", "-boot_image", "any", "efi_path=/boot/efiboot.img",
                 "-boot_image", "any", "platform_id=0xef", "-boot_image", "any", "emul_type=no_emulation", "-commit"]

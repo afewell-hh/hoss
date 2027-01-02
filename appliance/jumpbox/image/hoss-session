@@ -1,0 +1,6 @@
+#!/bin/bash
+# sshd ForceCommand: every operator session gets TMPDIR on the operator's OWN bounded home filesystem (shared /tmp is root-only).
+export TMPDIR="$HOME/.tmp"
+mkdir -m 0700 "$TMPDIR" 2>/dev/null || [ -d "$TMPDIR" ] || echo "hoss: cannot create $TMPDIR (home full or unwritable); temporary files will fail" >&2
+if [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then exec /bin/bash -c "$SSH_ORIGINAL_COMMAND"; fi
+exec /bin/bash -l

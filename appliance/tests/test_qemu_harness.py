@@ -109,6 +109,56 @@ class TeardownTests(Base):
         self.assertEqual(self.evidence()["guests_started"], ["nosock"])
         self.assertFalse(pid_alive(pids[0]))
 
+    def _start_vm(self, code, wait=5.0):
+        vm = self.lab.vm("s", "d", "v")
+        vm.args = [sys.executable, "-c", code, vm.sock_path]
+        vm.start_wait = wait
+        return vm
+
+    def test_delayed_listen_connects_without_relaunch(self):
+        vm = self._start_vm("import socket,sys,time\ns=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);time.sleep(0.5);s.listen(1);time.sleep(30)")
+        t0 = time.monotonic()
+        vm.start()
+        self.assertGreaterEqual(time.monotonic() - t0, 0.4)
+        self.assertIsNotNone(vm.s)
+        self.assertIsNone(vm.proc.poll())
+        self.assertEqual(self.lab.vms.count(vm), 1)
+
+    def test_immediate_listen_connects(self):
+        vm = self._start_vm("import socket,sys,time\ns=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);s.listen(1);time.sleep(30)")
+        vm.start()
+        self.assertIsNotNone(vm.s)
+
+    def test_never_listening_times_out_closed_and_bounded(self):
+        vm = self._start_vm("import socket,sys,time\ns=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);time.sleep(30)", wait=0.6)
+        t0 = time.monotonic()
+        with self.assertRaises(ConnectionRefusedError):
+            vm.start()
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertIsNone(vm.s)
+        self.assertIsNone(vm.proc.poll())     # no relaunch; teardown is the caller's
+        gate.VM.kill(vm)
+
+    def test_early_exit_leaving_socket_reports_status_promptly(self):
+        vm = self._start_vm("import socket,sys\ns=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);sys.stderr.write('boom');sys.exit(7)", wait=10)
+        t0 = time.monotonic()
+        with self.assertRaises(RuntimeError) as cm:
+            vm.start()
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertIn("status 7", str(cm.exception))
+        self.assertIn("boom", str(cm.exception))
+        self.assertIsNone(vm.s)
+
+    def test_other_connect_error_fails_immediately(self):
+        vm = self._start_vm("import time;time.sleep(30)", wait=10)
+        vm.sock_path = "/" + "x" * 300          # ENAMETOOLONG/OSError: not transient
+        t0 = time.monotonic()
+        with self.assertRaises(OSError):
+            vm.start()
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertIsNone(vm.s)
+        gate.VM.kill(vm)
+
     def test_qemu_exiting_at_start_reports_start_error(self):
         def body():
             vm = self.lab.vm("dies", "d", "v")
@@ -785,8 +835,20 @@ class SecretLeakTests(Base):
         self.assertTrue(leaks[0].startswith("journal/dmesg via SYSLOG_IDENTIFIER"))
 
     def test_wired_into_positive_path(self):
+        import inspect
+        # Per-path wiring (no global count): positive path (main) and jumpbox path each scan after boot1 AND after power-off.
+        pos = inspect.getsource(gate.main)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 {name} boot1", seed)', pos)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 {name} after power-off", seed)', pos)
+        self.assertEqual(pos.count("check_no_secret_leaks(lab, vm,"), 2)
+        jb = inspect.getsource(gate.jumpbox_acceptance)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 J {name} boot1", seed)', jb)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 J {name} after power-off", seed)', jb)
+        self.assertEqual(jb.count("check_no_secret_leaks(lab, vm,"), 2)
+        # the definition exists exactly once and these four calls are the only call sites in the module
         src = open(gate.__file__).read()
-        self.assertEqual(src.count("check_no_secret_leaks(lab, vm,"), 3)  # definition + 2 call sites
+        self.assertEqual(src.count("def check_no_secret_leaks(lab, vm, tag, seed)"), 1)
+        self.assertEqual(src.count("check_no_secret_leaks(lab, vm,"), 5)
 
 
 class PersistenceTests(Base):
@@ -1246,6 +1308,764 @@ class HistoryAndDeadlineTests(Base):
                 gate.wait_ready_after_restart(self.V(10))
         finally:
             gate.wait_ready = orig
+
+
+class NodeConvergenceTests(Base):
+    """verify_node: ONE monotonic budget for Ready + hoss-k3s active (Type=notify `activating` rc3 is the only tolerated transient)."""
+
+    READY_OUT = (0, "hoss-1   Ready   control-plane   2m")
+    NOT_READY = (0, "hoss-1   NotReady   control-plane   2m")
+
+    class VM:
+        def __init__(self, nodes, active, clock):
+            self.nodes, self.active, self.clock, self.calls = list(nodes), list(active), clock, []
+
+        def run(self, cmd, timeout=60):
+            self.calls.append((cmd, timeout))
+            self.clock[0] += 1.0                      # every command costs time against the same budget
+            seq = self.nodes if "get nodes" in cmd else self.active
+            return seq.pop(0) if len(seq) > 1 else seq[0]
+
+    def drive(self, nodes, active, timeout=600):
+        clock = [0.0]
+        vm = self.VM(nodes, active, clock)
+        sleeps = []
+        def sleep(s):
+            sleeps.append(s); clock[0] += s
+        try:
+            return gate.wait_node_converged(vm, timeout, clock=lambda: clock[0], sleep=sleep), vm, sleeps
+        except TimeoutError as e:
+            return e, vm, sleeps
+
+    def test_transient_activating_then_active_converges_with_ready_rechecked(self):
+        r, vm, sleeps = self.drive([self.READY_OUT], [(3, "activating"), (0, "active")])
+        self.assertEqual(r[0], "ok"); self.assertEqual(len(sleeps), 1)
+        cmds = [c for c, _t in vm.calls]
+        self.assertEqual(cmds[-3:], [gate.NODES_CMD, gate.ACTIVE_CMD, gate.NODES_CMD])   # Ready re-checked after the transition
+
+    def test_stale_ready_is_not_enough(self):
+        r, vm, _ = self.drive([self.READY_OUT, self.NOT_READY, self.READY_OUT, self.READY_OUT], [(0, "active")])
+        self.assertEqual(r[0], "ok")
+        self.assertGreaterEqual(sum(1 for c, _ in vm.calls if c == gate.NODES_CMD), 4)       # Ready lost after active: retried, not accepted
+
+    def test_non_transient_states_fail_promptly_without_retry(self):
+        for ans in ((3, "failed"), (3, "inactive"), (0, "activating"), (3, "active"), (0, ""), (3, ""), (1, "activating"), (0, "garbage!!"),
+                    (4, "unknown"), (3, "deactivating")):
+            with self.subTest(ans=ans):
+                r, vm, sleeps = self.drive([self.READY_OUT], [ans])
+                self.assertEqual(r[0], "bad"); self.assertEqual(sleeps, [])
+                self.assertEqual(sum(1 for c, _ in vm.calls if c == gate.ACTIVE_CMD), 1)
+
+    def test_multiline_or_multiword_state_is_never_accepted_by_last_token(self):
+        for ans in ((0, "failed\nactive"), (0, "failed active"), (3, "failed\nactivating"), (0, "active\nfailed"), (0, "inactive\nactive\n")):
+            with self.subTest(ans=ans):
+                r, vm, sleeps = self.drive([self.READY_OUT], [ans])
+                self.assertEqual(r, ("bad", "unrecognised")); self.assertEqual(sleeps, [])
+        r, _vm, _s = self.drive([self.READY_OUT, self.READY_OUT], [(0, "active\n")])      # surrounding whitespace alone is fine
+        self.assertEqual(r[0], "ok")
+
+    def test_no_probe_starts_after_the_deadline_and_none_is_extended(self):
+        for step in (0.4, 0.99, 1.0):
+            with self.subTest(step=step):
+                clock = [0.0]
+                class V:
+                    calls = []
+                    def run(s, cmd, timeout=60):
+                        s.calls.append((cmd, timeout, clock[0]))
+                        clock[0] += step
+                        return (0, "hoss-1 Ready x") if "get nodes" in cmd else (0, "active")
+                vm = V()
+                try:
+                    gate.wait_node_converged(vm, 1.0, clock=lambda: clock[0], sleep=lambda s: None)
+                except TimeoutError:
+                    pass
+                for _c, t, started in vm.calls:
+                    self.assertLess(started, 1.0)                      # never started at/after the deadline
+                    self.assertLessEqual(t, 1.0 - started + 1e-9)      # never extended to a 1s minimum
+
+    def test_deadline_is_one_budget_including_commands_and_sleeps(self):
+        r, vm, sleeps = self.drive([self.READY_OUT], [(3, "activating")], timeout=60)
+        self.assertIsInstance(r, TimeoutError)
+        self.assertLessEqual(sum(sleeps) + len(vm.calls), 61)
+        for _c, t in vm.calls:
+            self.assertLessEqual(t, 60)
+
+    def test_never_ready_times_out_and_late_success_is_refused(self):
+        r, _vm, _s = self.drive([self.NOT_READY], [(0, "active")], timeout=30)
+        self.assertIsInstance(r, TimeoutError)
+        clock = [0.0]
+        class Slow(self.VM):
+            def run(s, cmd, timeout=60):
+                res = super().run(cmd, timeout)
+                if cmd == gate.NODES_CMD and len([c for c in s.calls if c[0] == gate.NODES_CMD]) == 2:
+                    clock[0] += 1000                  # the final Ready recheck itself overruns the budget
+                return res
+        vm = Slow([self.READY_OUT], [(0, "active")], clock)
+        vm.clock = clock
+        with self.assertRaises(TimeoutError):
+            gate.wait_node_converged(vm, 100, clock=lambda: clock[0], sleep=lambda s: None)
+
+    def test_malformed_ready_output_is_not_ready(self):
+        r, _vm, _s = self.drive([(0, "garbage"), (1, "Ready"), (0, "x Ready y")][:2], [(0, "active")], timeout=20)
+        self.assertIsInstance(r, TimeoutError)
+
+    def test_verify_node_uses_convergence_and_keeps_step_names(self):
+        import inspect
+        src = inspect.getsource(gate.verify_node)
+        self.assertIn("wait_node_converged(vm)", src)
+        self.assertIn("node Ready", src); self.assertIn("hoss-k3s active", src)
+        self.assertEqual(inspect.signature(gate.wait_node_converged).parameters["timeout"].default, 600)
+        self.assertIn("time.monotonic", inspect.getsource(gate.wait_node_converged))
+
+
+class JumpboxModeWiringTests(Base):
+    """#83 opt-in jumpbox mode: wiring, evidence and cleanup boundaries. Fixture-level only; NOT QEMU/Flatcar evidence."""
+
+    def test_jumpbox_mode_runs_node_egress_and_inventory_probes(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "qemu_offline_boot_test.py")).read()
+        body = src[src.index("def jumpbox_acceptance("):]
+        self.assertIn('verify_node(lab, vm, f"J {name}")', body)
+        vn = src[src.index("def verify_node("):src.index("PERSIST_CMD")]
+        self.assertIn("guest egress blocked", vn)
+        self.assertIn("images imported from airgap tarball", vn)
+
+    def test_jumpbox_checks_verify_per_operator_home_filesystems(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "qemu_offline_boot_test.py")).read()
+        body = src[src.index("def jumpbox_checks("):src.index("def jumpbox_acceptance(")]
+        for frag in ("each operator home is its own bounded filesystem", "cannot write into another operator's home filesystem",
+                     "slot backing files are root-only 128MiB images", "len({dpar, ddata, dme}) == 3", "<= 4096"):
+            self.assertIn(frag, body)
+        self.assertNotIn("dd if=", body)   # no resource-exhaustion demonstration
+
+    def test_jumpbox_mode_runs_t8_leak_scan_on_its_own_install(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "qemu_offline_boot_test.py")).read()
+        body = src[src.index("def jumpbox_acceptance("):src.index("def main(")]
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 J {name} boot1", seed)', body)
+        self.assertIn('check_no_secret_leaks(lab, vm, f"T8 J {name} after power-off", seed)', body)
+        # the seed passed is the operator-carrying jumpbox seed of this very install
+        self.assertIn('seed = lab.make_seed(name, operators=("alice", "bob"))', body)
+
+    def test_default_netdev_has_no_forward_and_stays_restricted(self):
+        vm = self.lab.vm("d", "d.qcow2", "v.fd")
+        nd = _pairs(vm.args, "-netdev")
+        self.assertEqual(nd, ["user,id=n0,restrict=on"])
+
+    def test_forwards_are_loopback_only_and_keep_egress_blocked(self):
+        vm = self.lab.vm("j", "d.qcow2", "v.fd", fwd=[(2201, 22), (2202, 2222)])
+        (nd,) = _pairs(vm.args, "-netdev")
+        self.assertIn("restrict=on", nd)
+        self.assertEqual(nd.count("hostfwd="), 2)
+        for part in nd.split(",")[3:]:
+            self.assertTrue(part.startswith("hostfwd=tcp:127.0.0.1:"), part)
+        self.assertNotIn("0.0.0.0", nd)
+
+    def test_argument_gate(self):
+        v = gate.validate_jumpbox_args
+        self.assertIsNone(v("full", None, None))
+        self.assertIn("only valid", v("full", "x.tar", None))
+        self.assertIn("requires", v("jumpbox", None, None))
+        self.assertIn("requires", v("jumpbox", "x.tar", None))
+        self.assertIn("64", v("jumpbox", "x.tar", "abc"))
+        self.assertIn("not a file", v("jumpbox", "/nonexistent.tar", "a" * 64))
+        with tempfile.NamedTemporaryFile() as t:
+            self.assertIsNone(v("jumpbox", t.name, "a" * 64))
+
+    def test_image_must_match_pin_and_iso_no_skip(self):
+        with tempfile.TemporaryDirectory() as d:
+            tar = os.path.join(d, "i.tar")
+            open(tar, "wb").write(b"image")
+            with self.assertRaises(gate.InstrumentationError):
+                gate.verify_iso_image(self.lab, "unused.iso", tar, "0" * 64)   # pin mismatch
+            with self.assertRaises(gate.InstrumentationError):                  # ISO unreadable / no jumpbox artifact
+                gate.verify_iso_image(self.lab, os.path.join(d, "missing.iso"), tar, gate.sha256(tar))
+
+    def test_ssh_argv_is_strict_key_only_and_bounded(self):
+        a = gate.ssh_argv("/k", "/kh", 2201, "alice", "true")
+        j = " ".join(a)
+        for need in ("StrictHostKeyChecking=yes", "UserKnownHostsFile=/kh", "GlobalKnownHostsFile=/dev/null", "BatchMode=yes",
+                     "PasswordAuthentication=no", "IdentitiesOnly=yes", "IdentityAgent=none", "ConnectTimeout=10"):
+            self.assertIn(need, j)
+        self.assertNotIn("StrictHostKeyChecking=no", j)
+        self.assertEqual(a[-2:], ["alice@127.0.0.1", "true"])
+
+    def test_known_hosts_and_hostkey_parsing_are_strict(self):
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc"
+        self.assertEqual(gate.parse_pubkey_line(key + " root@x\n"), key)
+        for bad in ("", "\n", key + "\n" + key, "ssh-rsa AAAA x", "garbage", "ssh-ed25519"):
+            with self.assertRaises(gate.InstrumentationError, msg=bad):
+                gate.parse_pubkey_line(bad)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "kh")
+            gate.write_known_hosts(p, 2201, key)
+            self.assertEqual(open(p).read(), f"[127.0.0.1]:2201 {key}\n")
+
+    def test_host_key_failure_is_instrumentation_fault_not_a_refusal(self):
+        fake = [sys.executable, "-c", "import sys; sys.stderr.write('Host key verification failed.\\n'); sys.exit(255)"]
+        with self.assertRaises(gate.InstrumentationError):
+            gate.ssh_run(self.lab, fake)
+        deny = [sys.executable, "-c", "import sys; sys.stderr.write('alice@127.0.0.1: Permission denied (publickey).\\n'); sys.exit(255)"]
+        rc, out, err = gate.ssh_run(self.lab, deny)
+        self.assertTrue(gate.auth_denied(rc, err))
+        self.assertFalse(gate.auth_denied(1, "Permission denied"))
+        self.assertFalse(gate.auth_denied(255, "Connection refused"))
+
+    def test_ssh_timeout_is_bounded(self):
+        t0 = time.time()
+        rc, _, err = gate.ssh_run(self.lab, [sys.executable, "-c", "import time; time.sleep(60)"], timeout=1)
+        self.assertEqual(rc, 124)
+        self.assertLess(time.time() - t0, 15)
+
+    def test_forbidden_verdict_requires_forbidden_text_and_failure(self):
+        self.assertTrue(gate.forbidden_ok(1, 'Error from server (Forbidden): secrets is forbidden'))
+        self.assertFalse(gate.forbidden_ok(0, "forbidden"))
+        self.assertFalse(gate.forbidden_ok(255, "ssh: connect to host: Connection refused"))
+        self.assertFalse(gate.forbidden_ok(1, "Error: not found"))
+
+    def test_tokens_and_private_keys_are_redacted(self):
+        jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4eHh4eHgifQ.c2lnbmF0dXJl"
+        self.assertNotIn("eyJ", self.lab.redact("tok " + jwt))
+        priv = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZWQyNTUxOQ\n-----END OPENSSH PRIVATE KEY-----\n"
+        self.lab.secrets_.append(priv)
+        self.lab.secrets_.append(priv.splitlines()[1])
+        out = self.lab.redact("x " + priv + " y")
+        self.assertNotIn("b3BlbnNzaC1r", out)
+
+    def test_helper_processes_are_killed_and_reaped_on_failure(self):
+        procs = []
+
+        def body():
+            p = self.lab.popen([sys.executable, "-c", "import time; time.sleep(600)"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            procs.append(p)
+            raise RuntimeError("boom")
+        rc = gate.guarded(self.lab, body)
+        self.assertEqual(rc, 1)
+        self.assertIsNotNone(procs[0].poll())
+        self.assertFalse(pid_alive(procs[0].pid))
+        self.assertNotIn("teardown_failed", self.evidence())
+
+    def test_helper_processes_killed_on_signal_interrupt(self):
+        procs = []
+
+        def body():
+            procs.append(self.lab.popen([sys.executable, "-c", "import time; time.sleep(600)"]))
+            raise gate.Interrupted("signal 15")
+        self.assertEqual(gate.guarded(self.lab, body), 130)
+        self.assertFalse(pid_alive(procs[0].pid))
+
+    def test_seed_carries_operator_public_keys_only(self):
+        if not shutil.which("ssh-keygen") or not shutil.which("mkfs.vfat") or not shutil.which("mcopy") or not shutil.which("openssl"):
+            self.skipTest("seed tools not installed")
+        seed = self.lab.make_seed("s", operators=("alice", "bob"))
+        self.assertEqual(sorted(seed["op_keys"]), ["alice", "bob"])
+        for p in seed["op_keys"].values():
+            self.assertTrue(os.path.dirname(p).startswith(self.lab.tmp))
+            self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o600")
+        plain = self.lab.make_seed("t")
+        self.assertEqual(plain["op_keys"], {})
+
+    def test_password_hash_uses_stdin_not_argv(self):
+        from unittest import mock
+        real = subprocess.run
+        seen = []
+
+        def spy(cmd, *a, **kw):
+            seen.append((list(cmd), kw.get("input")))
+            return real(cmd, *a, **kw)
+        for pw in ("-leading-hyphen", "--stdin", "-6", "ordinary-Pass_123"):
+            seen.clear()
+            with mock.patch.object(gate.subprocess, "run", spy):
+                if not shutil.which("openssl"):
+                    self.skipTest("openssl not installed")
+                h = gate.passwd_hash(pw)
+            self.assertRegex(h, r"^\$6\$[^$]+\$[./0-9A-Za-z]{86}$")
+            for argv, inp in seen:
+                # Exact public command structure: only the fixed algorithm flag and -stdin; no extra operand. The password
+                # '-6' equals the legitimate algorithm flag, so detect a plaintext operand by structure, not by membership.
+                self.assertEqual(argv, ["openssl", "passwd", "-6", "-stdin"])
+                self.assertEqual(len(argv), 4)
+                self.assertEqual(argv.count("-stdin"), 1)
+                self.assertEqual(inp, pw + "\n")
+                if pw != "-6":   # for every other password the plaintext must appear nowhere in argv
+                    self.assertNotIn(pw, argv)
+            # same salt + same password reproduces the hash (the password really was hashed, not an option)
+            salt = h.split("$")[2]
+            again = real(["openssl", "passwd", "-6", "-salt", salt, "-stdin"], input=pw + "\n", capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(h, again)
+
+    def test_make_seed_with_option_looking_password(self):
+        if not all(shutil.which(t) for t in ("ssh-keygen", "mkfs.vfat", "mcopy", "openssl")):
+            self.skipTest("seed tools not installed")
+        for i, pw in enumerate(("-starts-with-hyphen", "ordinary-pw")):
+            # distinct fixture namespace per case: make_seed refuses to overwrite an existing <name>.key (kept as is)
+            seed = self.lab.make_seed(f"pw{i}", password=pw, operators=("alice",))
+            self.assertEqual(seed["password"], pw)
+            self.assertTrue(seed["hash"].startswith("$6$"))
+            self.assertEqual(sorted(seed["op_keys"]), ["alice"])
+
+    def test_make_seed_failure_does_not_leak_password_in_error(self):
+        from unittest import mock
+        pw = "-synthetic-secret-pw"
+
+        def boom(*a, **kw):
+            raise subprocess.CalledProcessError(1, list(a))
+        with mock.patch.object(gate, "sh", boom):
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                gate.passwd_hash(pw)
+        self.assertNotIn(pw, str(cm.exception))
+        self.assertNotIn(pw, repr(cm.exception.cmd))
+
+    def test_source_tree_hash_changes_with_content(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "a"), "w").write("1")
+            h1 = gate.tree_sha256(d, ["a"])
+            open(os.path.join(d, "a"), "w").write("2")
+            self.assertNotEqual(h1, gate.tree_sha256(d, ["a"]))
+            with self.assertRaises(OSError):
+                gate.tree_sha256(d, ["missing"])
+
+    def test_loopback_ports_are_distinct(self):
+        p = gate.free_loopback_port()
+        self.assertNotEqual(p, gate.free_loopback_port(avoid=(p,)))
+        j = gate.Jb(self.lab, "x", {"op_keys": {}, "admin_key": "k"})
+        self.assertNotEqual(j.jb_port, j.adm_port)
+        self.assertEqual(j.fwd, [(j.jb_port, 22), (j.adm_port, 2222)])
+
+
+_rs = importlib.util.spec_from_file_location("qemu_state_rehearsal", os.path.join(os.path.dirname(HERE), "scripts", "qemu_state_rehearsal.py"))
+rehearsal = importlib.util.module_from_spec(_rs)
+_rs.loader.exec_module(rehearsal)
+RH_SCRIPT = os.path.join(os.path.dirname(HERE), "scripts", "qemu_state_rehearsal.py")
+
+
+class StateRehearsalTests(unittest.TestCase):
+    """#83 standalone mounted-state rehearsal diagnostic. Boundaries only: NO guest is booted here (written unrun by its author)."""
+
+    NONCE = "ab12cd34ef567890"
+
+    def args(self, **kw):
+        d = dict(iso="/nonexistent", archive="/nonexistent", sha256="0" * 64, out=None)
+        d.update(kw)
+        return type("A", (), d)()
+
+    def good(self, d, **kw):
+        iso, arc = os.path.join(d, "i.iso"), os.path.join(d, "a.tar")
+        open(iso, "wb").write(b"not-flatcar")
+        open(arc, "wb").write(b"archive")
+        return self.args(iso=iso, archive=arc, sha256=__import__("hashlib").sha256(b"archive").hexdigest(), **kw)
+
+    def lines(self, steps=None, extra=()):
+        pre = f"HOSS-RH[{self.NONCE}]: "
+        return "\n".join(["kernel boot noise"] + [pre + x for x in (steps or rehearsal.EXPECTED)] + list(extra)) + "\n"
+
+    # --- pinned ISO / inputs / dependencies: nothing created or extracted on refusal ---
+    def test_pinned_sha_matches_the_reviewed_example_config(self):
+        cfg = open(os.path.join(os.path.dirname(HERE), "examples", "hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml")).read()
+        self.assertIn(f'sha256: "{rehearsal.ISO_SHA256}"', cfg)
+        self.assertEqual(rehearsal.FLATCAR_VERSION, "4757.2.6")
+
+    def test_wrong_iso_refused_before_any_extraction(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as sc:
+            with self.assertRaises(ValueError) as cm:
+                rehearsal.stage(self.good(d), sc, runner=lambda *a, **k: calls.append(a))
+            self.assertIn("pinned", str(cm.exception))
+        self.assertEqual(calls, [])
+
+    def test_archive_digest_mismatch_refused(self):
+        class R:
+            returncode = 0
+        def fake(argv, **k):
+            open(argv[-1], "wb").write(b"x")
+            return R()
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as sc:
+            a = self.good(d)
+            a.sha256 = "1" * 64                       # not the archive's digest
+            real = rehearsal.ISO_SHA256
+            rehearsal.ISO_SHA256 = __import__("hashlib").sha256(b"not-flatcar").hexdigest()   # let the fixture ISO pass the pin
+            try:
+                with self.assertRaises(ValueError) as cm:
+                    rehearsal.stage(a, sc, runner=fake)
+                self.assertIn("--sha256", str(cm.exception))
+            finally:
+                rehearsal.ISO_SHA256 = real
+
+    def test_symlink_and_missing_inputs_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self.good(d)
+            os.symlink(a.iso, os.path.join(d, "link.iso"))
+            ok = lambda: True
+            w = lambda t: "/bin/" + t
+            self.assertEqual(rehearsal.preflight(a, which=w, kvm_ok=ok), [])
+            errs = rehearsal.preflight(self.args(iso=os.path.join(d, "link.iso"), archive=a.archive, sha256=a.sha256), which=w, kvm_ok=ok)
+            self.assertTrue(any("--iso" in e for e in errs))
+            self.assertTrue(any("sha256" in e for e in rehearsal.preflight(self.args(iso=a.iso, archive=a.archive, sha256="XYZ"), which=w, kvm_ok=ok)))
+
+    def test_missing_tools_kvm_and_existing_out_refused_before_creating_anything(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self.good(d, )
+            errs = rehearsal.preflight(a, which=lambda t: None, kvm_ok=lambda: False)
+            self.assertTrue(any("xorriso" in e for e in errs) and any("qemu-system-x86_64" in e for e in errs) and any("kvm" in e.lower() for e in errs))
+            self.assertTrue(any("--out" in e for e in rehearsal.preflight(self.args(iso=a.iso, archive=a.archive, sha256=a.sha256, out=d),
+                                                                           which=lambda t: "/bin/" + t, kvm_ok=lambda: True)))
+            before = set(os.listdir(tempfile.gettempdir()))
+            rc = rehearsal.main(["--iso", a.iso, "--archive", a.archive, "--sha256", a.sha256, "--out", d])
+            self.assertEqual(rc, 2)
+            self.assertEqual({x for x in os.listdir(tempfile.gettempdir()) if x.startswith("hoss-state-rehearsal-")},
+                             {x for x in before if x.startswith("hoss-state-rehearsal-")})
+
+    # --- guest isolation / command line ---
+    def test_qemu_has_no_network_share_or_extra_writable_disk(self):
+        argv = rehearsal.qemu_argv("/k", "/i", "/d.raw", "/a.raw", "/l", "HOSSRHDaaaaaaaaaaaaa", "HOSSRHAbbbbbbbbbbbbb")
+        s = " ".join(argv)
+        self.assertEqual(argv[argv.index("-nic") + 1], "none")
+        for bad in ("hostfwd", "netdev", "virtfs", "9p", "-fsdev", "usb", "-cdrom", "-net user", "tcp:"):
+            self.assertNotIn(bad, s)
+        drives = [x for x in argv if x.startswith("file=")]
+        self.assertEqual(len(drives), 2)
+        self.assertEqual(sum("readonly=on" in x for x in drives), 1)
+        self.assertIn("serial=HOSSRHDaaaaaaaaaaaaa", s)
+        self.assertIn("serial=HOSSRHAbbbbbbbbbbbbb", s)
+        self.assertEqual(len("HOSSRHD" + "a" * 13), 20)         # virtio-blk serial limit
+
+    def test_serials_nonces_and_guids_are_unique_per_run_and_valid(self):
+        s1 = rehearsal.guest_script("n1", "HOSSRHDaaaaaaaaaaaaa", "HOSSRHAbbbbbbbbbbbbb", 7, "a" * 64, "0123abcd-0000-4000-8000-000000000001",
+                                    "0123abcd-0000-4000-8000-000000000002")
+        self.assertIn("N=n1", s1)
+        self.assertNotRegex(s1, r"@[A-Z_]+@")
+        with self.assertRaises(ValueError):
+            rehearsal.guest_script("n;rm", "a", "b", 1, "a" * 64, "g", "w")
+
+    # --- guest script structure (executed only by the lead) ---
+    def guest(self):
+        return rehearsal.guest_script(self.NONCE, "HOSSRHDaaaaaaaaaaaaa", "HOSSRHAbbbbbbbbbbbbb", 7, "a" * 64,
+                                      "0123abcd-0000-4000-8000-000000000001", "0123abcd-0000-4000-8000-000000000002")
+
+    NET_RE = __import__("re").compile(r"(?<![A-Za-z0-9_./-])(curl|wget|ssh|dhclient|nc|ncat|netcat|telnet)(?![A-Za-z0-9_-])|ip\s+link")
+
+    def net_tokens(self, text):
+        """Network command tokens as whole words (so `sync ` never matches `nc `)."""
+        return [m.group(0) for m in self.NET_RE.finditer(text)]
+
+    def test_network_token_check_has_positive_and_negative_controls(self):
+        self.assertEqual(self.net_tokens("for t in sgdisk sync lsblk; do :; done"), [])        # `sync ` contains `nc `
+        self.assertEqual(self.net_tokens("x | nc host 1"), ["nc"])
+        self.assertEqual(self.net_tokens("curl http://x"), ["curl"])
+        self.assertEqual(self.net_tokens("a; ssh -p1 h"), ["ssh"])
+        self.assertEqual(self.net_tokens("ip link set up"), ["ip link"])
+        self.assertEqual(self.net_tokens("/usr/bin/nc -l 1"), [])                              # path form: caught by the tool-list test below
+        self.assertIn("sync", self.guest())                                                    # the real tool list does contain sync
+
+    def test_lock_released_before_udev_and_probes_are_required(self):
+        g = self.guest()
+        a = g.index("flock -n -x 9")
+        close = g.index('9<"$DISK" ||')
+        self.assertLess(a, g.index('sgdisk -o'))
+        self.assertLess(g.index("sgdisk -n 1:0:0"), close)
+        for later in ('partprobe "$DISK"', "udevadm settle", "/dev/disk/by-partuuid"):
+            self.assertLess(close, g.index(later), later)          # lock fd 9 only exists inside the partitioning subshell
+        self.assertNotRegex(g, r"exec \{\w+\}<")                    # no long-lived lock descriptor in the main shell
+        self.assertRegex(g, r'partprobe "\$DISK" \|\| die')
+        self.assertRegex(g, r"udevadm settle --timeout=30 \|\| die")
+        self.assertEqual(g.count("flock -n"), 1)                   # single writer, taken once
+        self.assertLess(g.index("DISK_OWNED"), a)
+        # identity checks precede mkfs
+        for chk in ('lsblk -no PKNAME "$PART"', "PARTUUID mismatch"):
+            self.assertLess(g.index(chk), g.index("mkfs.ext4 -q"))
+        self.assertLess(g.index("by-id/virtio-"), a)
+
+    def test_wipefs_probe_failure_stops_even_with_empty_output(self):
+        g = self.guest()
+        self.assertIn('WF=$(wipefs -n "$DISK" 2>/dev/null) || die "wipefs probe', g)
+        if shutil.which("bash"):
+            # behavioural control: the exact guarded pattern with a failing empty-output probe stops; a clean empty probe continues
+            snippet = 'die() { echo "DIE $*"; exit 1; }\nwipefs() { return 1; }\nWF=$(wipefs -n x 2>/dev/null) || die "wipefs probe"\n[ -z "$WF" ] || die sig\necho CONTINUED\n'
+            r = subprocess.run(["bash", "-c", "set -e\n" + snippet], capture_output=True, text=True, timeout=20)
+            self.assertIn("DIE wipefs probe", r.stdout); self.assertNotIn("CONTINUED", r.stdout)
+            r = subprocess.run(["bash", "-c", "set -e\n" + snippet.replace("return 1", "return 0")], capture_output=True, text=True, timeout=20)
+            self.assertIn("CONTINUED", r.stdout)
+
+    def test_wrong_guid_must_fail_on_the_binding_mismatch_specifically(self):
+        g = self.guest()
+        self.assertIn("does not match the expected state partition binding", g)
+        self.assertIn("different reason than the binding mismatch", g)
+        self.assertLess(g.index("different reason"), g.index("WRONG_GUID_REFUSED"))
+        self.assertIn("does not match the expected state partition binding", open(rehearsal.INSTALLER).read())   # message exists in production
+        if shutil.which("bash"):
+            case = ('case "$W" in *"does not match the expected state partition binding"*) echo SPECIFIC;; *) echo OTHER;; esac')
+            for w, want in (("REFUSED: mounted device does not match the expected state partition binding", "SPECIFIC"),
+                            ("REFUSED: mount path is not absolute", "OTHER"), ("", "OTHER")):
+                r = subprocess.run(["bash", "-c", f"W={w!r}\n{case}"], capture_output=True, text=True, timeout=20)
+                self.assertEqual(r.stdout.strip(), want, w)
+
+    def test_guest_syntax_and_ordering(self):
+        g = self.guest()
+        self.assertNotRegex(g, r"@[A-Z_]+@")
+        if shutil.which("bash"):
+            r = subprocess.run(["bash", "-n"], input=g, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        order = ["wipefs -n", "cmp -s -n 1048576", "ARCHIVE_VERIFIED", "flock -n -x", "sgdisk -o", "mkfs.ext4 -q", 'mount -o nosuid,nodev "$PART"',
+                 '"$WRONG"', "WRONG_GUID_REFUSED", '"$GUID" "$MIB"', "PREPARED", "UNMOUNTED", "REMOUNTED", "FINAL_UNMOUNT", "RESULT PASS"]
+        idx = [g.index(x) for x in order]
+        self.assertEqual(idx, sorted(idx))
+        for sgd in ("sgdisk -o", "mkfs.ext4 -q"):                # nothing writes the disk before ownership is proven
+            self.assertLess(g.index("DISK_OWNED"), g.index(sgd))
+        self.assertFalse(self.net_tokens(g), self.net_tokens(g))
+        self.assertIn("/dev/ttyS0", g)
+        self.assertEqual([m for m in __import__("re").findall(r"^ok ([A-Z_]+)$", g, __import__("re").M)], list(rehearsal.STEPS))
+
+    def test_production_block_is_sliced_identically_and_unmodified(self):
+        import test_installer_mounted_state as tm
+        text = open(rehearsal.INSTALLER).read()
+        self.assertEqual(rehearsal.production_slice(text), tm.slice_fn(text))
+        ign = json.loads(rehearsal.build_ignition(self.guest(), rehearsal.production_slice(text)))
+        files = {f["path"]: f for f in ign["storage"]["files"]}
+        from urllib.parse import unquote
+        self.assertEqual(unquote(files["/opt/hoss/pps-fn.sh"]["contents"]["source"][len("data:,"):]), rehearsal.production_slice(text))
+        self.assertEqual(set(files), {"/opt/hoss/state-rehearsal.sh", "/opt/hoss/pps-fn.sh"})
+        self.assertNotIn("hoss-install.sh", json.dumps(ign))      # the installer itself is never shipped or run
+
+    # --- verdict: serial PASS alone is not enough ---
+    def test_final_verdict_requires_qemu_exit_zero_deadline_and_verified_teardown(self):
+        s = self.lines()
+        self.assertEqual(rehearsal.final_verdict(s, self.NONCE, False, 0, True), (True, "ok"))
+        self.assertFalse(rehearsal.final_verdict(s, self.NONCE, False, 1, True)[0])
+        self.assertFalse(rehearsal.final_verdict(s, self.NONCE, False, -9, True)[0])
+        self.assertFalse(rehearsal.final_verdict(s, self.NONCE, False, None, True)[0])
+        self.assertFalse(rehearsal.final_verdict(s, self.NONCE, True, 0, True)[0])
+        self.assertFalse(rehearsal.final_verdict(s, self.NONCE, False, 0, False)[0])
+        self.assertFalse(rehearsal.final_verdict("", self.NONCE, False, 0, True)[0])       # exit 0 without PASS markers
+
+    def test_watchdog_must_be_positive_and_bounded(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self.good(d)
+            w, k = (lambda t: "/bin/" + t), (lambda: True)
+            for bad in (0, -1, rehearsal.TOTAL_SECONDS + 1, True, "5", None):
+                a.max_seconds = bad
+                self.assertTrue(any("max-seconds" in e for e in rehearsal.preflight(a, which=w, kvm_ok=k)), bad)
+            for good in (1, rehearsal.TOTAL_SECONDS):
+                a.max_seconds = good
+                self.assertEqual(rehearsal.preflight(a, which=w, kvm_ok=k), [])
+
+    def test_teardown_verified_gone_after_run_and_not_for_live_process(self):
+        with tempfile.TemporaryDirectory() as d:
+            timed_out, proc = rehearsal.run_vm([sys.executable, "-c", "import time; time.sleep(600)"], os.path.join(d, "log"), self.NONCE, 2)
+            self.assertTrue(timed_out)
+            self.assertTrue(rehearsal.verified_gone(proc))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(rehearsal.run_vm([sys.executable, "-c", "pass"], os.path.join(d, "log2"), self.NONCE, 30)[1].returncode, 0)
+        live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        try:
+            self.assertFalse(rehearsal.verified_gone(live))
+        finally:
+            os.killpg(live.pid, __import__("signal").SIGKILL); live.wait()
+        self.assertFalse(rehearsal.verified_gone(None))
+
+    # --- serial verdict ---
+    def test_serial_pass_and_fail_modes(self):
+        self.assertEqual(rehearsal.evaluate_serial(self.lines(), self.NONCE), (True, "ok"))
+        e = rehearsal.EXPECTED
+        cases = {"missing": e[:5] + e[6:], "reordered": e[1:2] + e[:1] + e[2:], "dup": e[:3] + e[2:3] + e[3:], "truncated": e[:-2],
+                 "bad_end": e[:-1] + ["END rc=1"], "extra": e[:4] + ["STEP EXTRA OK"] + e[4:]}
+        for k, steps in cases.items():
+            with self.subTest(k):
+                self.assertFalse(rehearsal.evaluate_serial(self.lines(steps), self.NONCE)[0])
+        self.assertFalse(rehearsal.evaluate_serial(self.lines(e[:6] + ["FAIL boom"]), self.NONCE)[0])
+        self.assertFalse(rehearsal.evaluate_serial(self.lines(extra=["HOSS-RH[deadbeefdeadbeef]: STEP TOOLS OK"]), self.NONCE)[0])   # foreign nonce
+        self.assertFalse(rehearsal.evaluate_serial(self.lines(extra=["x HOSS-RH[%s]: RESULT PASS" % self.NONCE]), self.NONCE)[0])      # mid-line spoof
+        self.assertFalse(rehearsal.evaluate_serial("", self.NONCE)[0])
+
+    # --- bounded, owned teardown, exercised with a fake guest through the popen seam ---
+    def test_timeout_kills_owned_process_group_and_bounds_runtime(self):
+        with tempfile.TemporaryDirectory() as d:
+            pidf = os.path.join(d, "pid")
+            child = f"import os,time\nopen({pidf!r},'w').write(str(os.getpid()))\ntime.sleep(600)\n"
+            sub = f"import subprocess,sys,time\nsubprocess.Popen([sys.executable,'-c',{child!r}])\ntime.sleep(600)\n"
+            t0 = time.monotonic()
+            timed_out, proc = rehearsal.run_vm([sys.executable, "-c", sub], os.path.join(d, "log"), self.NONCE, 3)
+            self.assertTrue(timed_out)
+            self.assertLess(time.monotonic() - t0, 30)
+            self.assertIsNotNone(proc.poll())
+            for _ in range(50):
+                if os.path.exists(pidf):
+                    break
+                time.sleep(0.1)
+            if os.path.exists(pidf):
+                self.assertFalse(pid_alive(int(open(pidf).read())))    # the grandchild in the owned group is gone too
+
+    # --- group ownership beyond leader exit (CODE P2): TERM-ignoring descendant, interruption, stale pgid, unrelated session ---
+    @staticmethod
+    def _stubborn(pidf, leader_lives):
+        child = ("import os,signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+                 f"open({pidf!r}+'.tmp','w').write(str(os.getpid()))\nos.rename({pidf!r}+'.tmp',{pidf!r})\ntime.sleep(600)\n")
+        tail = "time.sleep(600)" if leader_lives else f"[time.sleep(0.1) for _ in range(100) if not os.path.exists({pidf!r})]"
+        return (f"import os,subprocess,sys,time\nsubprocess.Popen([sys.executable,'-c',{child!r}])\n"
+                f"{tail}\n")
+
+    def _bystander(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True)
+        self.addCleanup(lambda: (p.poll() is None and os.killpg(p.pid, __import__("signal").SIGKILL), p.wait()))
+        return p
+
+    def test_term_ignoring_descendant_is_killed_after_leader_exit(self):
+        old = (rehearsal.TERM_WAIT, rehearsal.KILL_WAIT)
+        rehearsal.TERM_WAIT, rehearsal.KILL_WAIT = 1.0, 5.0
+        self.addCleanup(lambda: setattr(rehearsal, "TERM_WAIT", old[0]) or setattr(rehearsal, "KILL_WAIT", old[1]))
+        by = self._bystander()
+        with tempfile.TemporaryDirectory() as d:
+            pidf = os.path.join(d, "pid")
+            t0 = time.monotonic()
+            timed_out, proc = rehearsal.run_vm([sys.executable, "-c", self._stubborn(pidf, False)], os.path.join(d, "log"), self.NONCE, 30)
+            self.assertLess(time.monotonic() - t0, 25)
+            self.assertFalse(timed_out)                       # the leader exited by itself; the descendant is what remained
+            self.assertTrue(os.path.exists(pidf))
+            self.assertFalse(pid_alive(int(open(pidf).read())))
+            self.assertTrue(rehearsal.verified_gone(proc))
+            self.assertTrue(rehearsal.group_gone(proc.pid))
+        self.assertIsNone(by.poll())                         # unrelated session untouched
+
+    def test_owned_leader_receives_term_and_retains_its_exit_status(self):
+        with tempfile.TemporaryDirectory() as d:
+            leader = ("import signal,sys,time; "
+                      "signal.signal(signal.SIGTERM, lambda *_: sys.exit(42)); time.sleep(60)")
+            timed_out, proc = rehearsal.run_vm([sys.executable, "-c", leader], os.path.join(d, "log"), self.NONCE, 2)
+            self.assertTrue(timed_out)
+            self.assertEqual(proc.returncode, 42)
+            self.assertTrue(rehearsal.verified_gone(proc))
+
+    def test_interruption_keeps_ownership_and_drains_group(self):
+        sg = __import__("signal")
+        old = (rehearsal.TERM_WAIT, rehearsal.KILL_WAIT)
+        rehearsal.TERM_WAIT, rehearsal.KILL_WAIT = 1.0, 5.0
+        prev = sg.signal(sg.SIGALRM, rehearsal._raise_interrupt)
+
+        def restore():
+            sg.setitimer(sg.ITIMER_REAL, 0)
+            sg.signal(sg.SIGALRM, prev)
+            rehearsal.TERM_WAIT, rehearsal.KILL_WAIT = old
+        self.addCleanup(restore)
+        by = self._bystander()
+        owner = []
+        with tempfile.TemporaryDirectory() as d:
+            pidf = os.path.join(d, "pid")
+            sg.setitimer(sg.ITIMER_REAL, 2.5)
+            with self.assertRaises(rehearsal.Interrupted):
+                rehearsal.run_vm([sys.executable, "-c", self._stubborn(pidf, True)], os.path.join(d, "log"), self.NONCE, 60, owner=owner)
+            sg.setitimer(sg.ITIMER_REAL, 0)
+            self.assertEqual(len(owner), 1)                   # the caller holds the handle although run_vm never returned
+            self.assertTrue(os.path.exists(pidf))
+            self.assertFalse(pid_alive(int(open(pidf).read())))
+            self.assertTrue(rehearsal.verified_gone(owner[0]))
+            self.assertTrue(rehearsal.teardown(owner[0]))     # idempotent
+        self.assertIsNone(by.poll())
+
+    def test_reaped_handle_is_never_signalled_and_not_verified(self):
+        by = self._bystander()
+        p = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        p.wait()                                              # reaped elsewhere: its pgid is now stale
+        calls = []
+        real = os.killpg
+        os.killpg = lambda *a: calls.append(a)
+        try:
+            self.assertFalse(rehearsal.teardown(p))
+        finally:
+            os.killpg = real
+        self.assertEqual(calls, [])
+        self.assertFalse(rehearsal.verified_gone(p))
+        self.assertIsNone(by.poll())
+
+    def test_scratch_retained_when_group_unverified_and_removed_otherwise(self):
+        class H:
+            pass
+        with tempfile.TemporaryDirectory() as d:
+            keep, gone = os.path.join(d, "keep"), os.path.join(d, "gone")
+            os.mkdir(keep); os.mkdir(gone)
+            orig = rehearsal.teardown
+            try:
+                rehearsal.teardown = lambda h: False
+                ok, note = rehearsal.release_scratch([H()], keep)
+                self.assertFalse(ok)
+                self.assertIn("retained", note)
+                self.assertTrue(os.path.isdir(keep))
+                def boom(h):
+                    raise RuntimeError("x")
+                rehearsal.teardown = boom
+                ok, note = rehearsal.release_scratch([H()], keep)
+                self.assertFalse(ok); self.assertIn("RuntimeError", note); self.assertTrue(os.path.isdir(keep))
+            finally:
+                rehearsal.teardown = orig
+            ok, note = rehearsal.release_scratch([], gone)    # never spawned: scratch is cleaned
+            self.assertTrue(ok)
+            self.assertFalse(os.path.exists(gone))
+
+    def test_early_exit_is_not_timeout(self):
+        with tempfile.TemporaryDirectory() as d:
+            timed_out, proc = rehearsal.run_vm([sys.executable, "-c", "pass"], os.path.join(d, "log"), self.NONCE, 30)
+            self.assertFalse(timed_out)
+            self.assertEqual(proc.returncode, 0)
+
+    def test_scratch_removed_on_validation_failure_and_on_signal(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self.good(d, )
+            made = []
+            real_mkdtemp = tempfile.mkdtemp
+            def spy(**k):
+                p = real_mkdtemp(**k)
+                made.append(p)
+                return p
+            orig = (rehearsal.preflight, tempfile.mkdtemp)
+            rehearsal.preflight = lambda *x, **k: []
+            tempfile.mkdtemp = spy
+            try:
+                rc = rehearsal.main(["--iso", a.iso, "--archive", a.archive, "--sha256", a.sha256])   # wrong pinned ISO: refused in stage()
+                self.assertEqual(rc, 1)
+                real_stage = rehearsal.stage
+                def interrupt(*x, **k):
+                    raise rehearsal.Interrupted("signal 15")
+                rehearsal.stage = interrupt
+                try:
+                    self.assertEqual(rehearsal.main(["--iso", a.iso, "--archive", a.archive, "--sha256", a.sha256]), 1)
+                finally:
+                    rehearsal.stage = real_stage
+            finally:
+                rehearsal.preflight, tempfile.mkdtemp = orig
+            self.assertEqual(len(made), 2)
+            for p in made:
+                self.assertFalse(os.path.exists(p))
+
+    # --- standalone: not reachable from the product ---
+    def test_only_manual_dispatch_references_each_diagnostic(self):
+        import yaml
+        from pathlib import Path
+
+        root = os.path.dirname(os.path.dirname(HERE))
+        workflow = Path(root, ".github/workflows/appliance-ci.yml")
+        text = workflow.read_text()
+        diagnostics = {"state": "qemu_state_rehearsal", "installed": "qemu_installed_runner"}
+        doc = yaml.safe_load(text)
+        # PyYAML also recognizes the unquoted Actions key "on" as a boolean.
+        inputs = doc.get("on", doc.get(True))["workflow_dispatch"]["inputs"]
+        choice = inputs["build_jumpbox_image"]
+        self.assertEqual(choice["default"], "false")
+        self.assertEqual(choice["options"], ["false", "true", *diagnostics])
+        job = doc["jobs"]["jumpbox-image"]
+        self.assertEqual(job["needs"], "appliance-tests")
+        self.assertEqual(job["if"], "github.event_name == 'workflow_dispatch' && "
+                         "(inputs.build_jumpbox_image == 'true' || inputs.build_jumpbox_image == 'state' || "
+                         "inputs.build_jumpbox_image == 'installed')")
+        for mode, script in diagnostics.items():
+            with self.subTest(mode=mode):
+                self.assertEqual(text.count(script), 1)
+                calls = [step for step in job["steps"] if f"appliance/scripts/{script}.py" in step.get("run", "")]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["if"], f"inputs.build_jumpbox_image == '{mode}'")
+        for rel in ("appliance/Makefile", "appliance/installer/hoss-install.sh", "appliance/hossfab", "appliance/jumpbox", ".github"):
+            p = os.path.join(root, rel)
+            files = [p] if os.path.isfile(p) else [os.path.join(b, f) for b, _, fs in os.walk(p) for f in fs]
+            for f in files:
+                if Path(f) != workflow:
+                    source = Path(f).read_text(errors="ignore")
+                    for script in diagnostics.values():
+                        self.assertNotIn(script, source, f)
 
 
 if __name__ == "__main__":

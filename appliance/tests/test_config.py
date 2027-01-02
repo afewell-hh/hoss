@@ -106,8 +106,8 @@ class Unsupported(unittest.TestCase):
     def test_t10_app_pack_bundled_rejected(self):
         self.assertIn("not supported in this release", self._bad(["app_pack", "mode"], "bundled"))
 
-    def test_jumpbox_container_rejected_until_83(self):
-        self.assertIn("not supported in this release", self._bad(["jumpbox", "mode"], "container"))
+    def test_jumpbox_container_needs_pinned_image_artifact(self):
+        self.assertIn("jumpbox-image", self._bad(["jumpbox", "mode"], "container"))
 
     def test_services_external_rejected(self):
         self.assertIn("not supported", self._bad(["services", "gitops", "mode"], "external"))

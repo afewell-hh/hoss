@@ -12,7 +12,18 @@ from .errors import HossfabError, ASSEMBLY
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALLER = os.path.join(HERE, "installer", "hoss-install.sh")
-KERNEL_ARGS = "flatcar.first_boot=1 console=tty0 console=ttyS0,115200n8"
+JUMPBOX_HOST = os.path.join(HERE, "jumpbox", "host")
+# (file in appliance/jumpbox/host, path in the live/installer environment, mode)
+JUMPBOX_ASSETS = (("hoss-jumpbox", "/opt/hoss/jumpbox/hoss-jumpbox", 0o755),
+                  ("manifests.yaml", "/opt/hoss/jumpbox/manifests.yaml", 0o444),
+                  ("audit-policy.yaml", "/opt/hoss/jumpbox/audit-policy.yaml", 0o444))
+# Per-identity layout (#83, NOT activated): the only layout string the assembly boundary accepts. The public config/build never selects it.
+JUMPBOX_LAYOUT = "per-identity/v1"
+PER_IDENTITY_ASSETS = (("hoss-topology", "/opt/hoss/jumpbox/hoss-topology", 0o755),
+                       ("topology.yaml", "/opt/hoss/jumpbox/topology.yaml", 0o444),
+                       ("backend.yaml.tmpl", "/opt/hoss/jumpbox/backend.yaml.tmpl", 0o444),
+                       ("audit-policy.yaml", "/opt/hoss/jumpbox/audit-policy.yaml", 0o444))
+KERNEL_ARGS ="flatcar.first_boot=1 console=tty0 console=ttyS0,115200n8"
 
 UNIT = """[Unit]
 Description=HOSS appliance installer
@@ -39,12 +50,20 @@ def installer_bytes():
         return f.read()
 
 
+def _refuse_jumpbox(params):
+    if params.get("jumpbox") or "jumpbox" in params and "jumpbox_layout" in params:
+        raise ValueError("the shared-operator jumpbox payload is unavailable (no per-identity execution boundary); refusing to assemble it")
+    if "jumpbox_layout" in params and not (isinstance(params["jumpbox_layout"], str) and params["jumpbox_layout"] == JUMPBOX_LAYOUT):
+        raise ValueError("unsupported jumpbox layout; refusing to assemble it")
+
+
 def trust_bytes(artifacts, params):
     """Trust anchor carried INSIDE the booted initrd (live Ignition), not on the media volume.
 
     Holds only digests/paths/parameters that are build inputs (known before assembly), so there is no
     circular dependency on the ISO, the manifest or the initrd itself. artifacts: [(name, path_in_iso, sha256)].
     """
+    _refuse_jumpbox(params)
     doc = {"schema": "hossfab.hoss.dev/trust/v1",
            "artifacts": [{"name": n, "path_in_iso": p, "sha256": d} for n, p, d in artifacts],
            "params": params}
@@ -53,12 +72,23 @@ def trust_bytes(artifacts, params):
 
 def live_ignition(trust):
     script = installer_bytes().decode()
+    extra = []
+    _refuse_jumpbox(json.loads(trust).get("params", {}))
+    if json.loads(trust).get("params", {}).get("jumpbox_layout") == JUMPBOX_LAYOUT:
+        for name, dest, mode in PER_IDENTITY_ASSETS:
+            with open(os.path.join(JUMPBOX_HOST, name), "rb") as f:
+                extra.append({"path": dest, "mode": mode, "overwrite": True, "contents": {"source": "data:," + quote(f.read().decode(), safe="")}})
+    elif json.loads(trust).get("params", {}).get("jumpbox") is True:
+        # Host-side jumpbox assets travel in the booted initrd (same trust path as the installer), never from the media volume.
+        for name, dest, mode in JUMPBOX_ASSETS:
+            with open(os.path.join(JUMPBOX_HOST, name), "rb") as f:
+                extra.append({"path": dest, "mode": mode, "overwrite": True, "contents": {"source": "data:," + quote(f.read().decode(), safe="")}})
     ign = {
         "ignition": {"version": "3.3.0"},
         "storage": {"files": [{"path": "/opt/hoss/hoss-install.sh", "mode": 0o755, "overwrite": True,
                                "contents": {"source": "data:," + quote(script, safe="")}},
                               {"path": "/opt/hoss/trust.json", "mode": 0o444, "overwrite": True,
-                               "contents": {"source": "data:," + quote(trust.decode(), safe="")}}]},
+                               "contents": {"source": "data:," + quote(trust.decode(), safe="")}}] + extra},
         "systemd": {"units": [{"name": "hoss-install.service", "enabled": True, "contents": UNIT}]},
     }
     return (json.dumps(ign, indent=1, sort_keys=True) + "\n").encode()

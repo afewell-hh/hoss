@@ -3,7 +3,7 @@
 Scope: node-only Flatcar + k3s appliance (`hossfab init | validate | build`), the `hoss-install` installer and the
 offline QEMU gate. Contract: [`installer-contract.md`](installer-contract.md) (PR #93, commit `2ed4569`; #79 is
 source-accepted but not yet merged to `main`, so these ADR files may not be on `main` when you read this).
-Not in scope: jumpbox (#83), app pack / Demon runtime, services, NetBox, fabric registration, HA, signing/release (#87).
+Jumpbox: see docs/appliance/JUMPBOX.md (#83). Not in scope: app pack / Demon runtime, services, NetBox, fabric registration, HA, signing/release (#87).
 Nothing here touches `hossctl`, `app-pack/`, release assets or the legacy scripts; everything lives in `appliance/`.
 
 ## Layout

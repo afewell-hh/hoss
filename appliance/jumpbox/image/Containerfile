@@ -1,0 +1,23 @@
+# HOSS jumpbox image. Contains NO secrets, keys, kubeconfigs or tokens: all identity is injected at runtime.
+# BASE_IMAGE must be digest-pinned (name@sha256:...). Tools are COPIED from ./tools after build-image.sh verified
+# their digests against the pins file; nothing is downloaded by this file except distro packages (see JUMPBOX.md).
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+RUN apk add --no-cache openssh-server openssh-keygen openssh-sftp-server bash git jq ca-certificates \
+ && rm -f /etc/ssh/ssh_host_* /etc/motd \
+ && mkdir -p /usr/share/hoss /var/empty \
+ && cp /etc/passwd /etc/group /etc/shadow /usr/share/hoss/ \
+ && echo "hoss-operators:x:20000:" >> /usr/share/hoss/group \
+ && rm /etc/passwd /etc/group /etc/shadow \
+ && ln -s /run/hoss/etc/passwd /etc/passwd && ln -s /run/hoss/etc/group /etc/group && ln -s /run/hoss/etc/shadow /etc/shadow
+COPY tools/kubectl /usr/local/bin/kubectl
+COPY tools/hhfctl /usr/local/bin/hhfctl
+COPY sshd_config /etc/hoss/sshd_config
+COPY entrypoint.sh /usr/local/bin/hoss-entrypoint
+COPY hoss-session /usr/local/bin/hoss-session
+COPY sshd_config.backend /etc/hoss/sshd_config.backend
+COPY hoss-backend-entry /usr/local/bin/hoss-backend-entry
+RUN chmod 0755 /usr/local/bin/kubectl /usr/local/bin/hhfctl /usr/local/bin/hoss-entrypoint /usr/local/bin/hoss-session /usr/local/bin/hoss-backend-entry \
+ && chmod 0644 /etc/hoss/sshd_config.backend
+EXPOSE 2200
+ENTRYPOINT ["/usr/local/bin/hoss-entrypoint"]
