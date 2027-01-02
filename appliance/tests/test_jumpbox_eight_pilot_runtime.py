@@ -14,6 +14,8 @@ return to a STABLE idle baseline and a fresh session must succeed (exactly one m
 read from `docker stats --no-stream` of the OWNED front at baseline / load / refusal / recovery. They are SAMPLES, never true peaks; the
 highest sampled value must leave at least 32 spare under the front's 256 pids limit (<= 224), else the run fails closed.
 
+Before load sampling, verify each backend shell and all 32 live front clients use matching numeric operator UIDs and
+inherit the expected soft and hard process limits. The front observer contributes to the measured peak.
 After recovery ONE read-only `docker exec` inside the same owned front (private cgroup namespace, same ID/start time/PID, never restarted, checked
 before and after) reads cgroup v2 pids.max/pids.peak/pids.events: limit exactly 256, peak (including observer overhead) >= largest sample and
 <= 224, zero limit hits, else fail closed. That is the high-water of THIS private workload only: no worst case, no production sizing.
@@ -67,7 +69,7 @@ BACKEND_PIDS, BACKEND_MEM = "256", "512m"           # 32 relayed sessions x (ssh
 SIDE_DOCKERFILE = """FROM %(base)s
 LABEL hossjb-front=%(run)s
 RUN apk add --no-cache openssh-server openssh-client \\
- && for i in 1 2 3 4 5 6 7 8; do adduser -D -u $((3000 + i)) be$i; done \\
+ && for i in 1 2 3 4 5 6 7 8; do adduser -D -u $((20000 + i)) be$i; done \\
  && sed -i 's/^\\(be[1-8]\\):!:/\\1:*:/' /etc/shadow \\
  && mkdir -p /etc/hoss-backend
 """
@@ -192,8 +194,60 @@ def master_argv8(client, ctl, front, i):
     return M.master_argv(client, ctl, front, "p%d" % i, "/keys/c%d" % (20000 + i))
 
 
+def backend_launch(cmd, name, image):
+    """Only the eight-user backend inherits the shipped operator NPROC limit."""
+    if (tuple(cmd[:5]) != ("docker", "run", "-d", "--name", name) or cmd.count(image) != 1
+            or any(arg.split("=")[0] == "--ulimit" for arg in cmd)):
+        raise EightPilotError("backend_launch_unexpected")
+    pos = cmd.index(image)
+    if tuple(cmd[pos + 1:pos + 3]) != ("/usr/sbin/sshd", "-D"):
+        raise EightPilotError("backend_launch_unexpected")
+    return (*cmd[:pos], "--ulimit", "nproc=64:64", *cmd[pos:])
+
+
 def channel_argv8(client, ctl, front, i, tag):
-    return M.channel_argv(client, ctl, front, "p%d" % i, M.channel_cmd(tag))
+    # Check the shell that will hold the channel, before allowing its original route response.
+    if i not in MASTERS or tag not in {str(i) + suffix for suffix in CHANNELS}:
+        raise EightPilotError("bad_channel_route")
+    check = ("awk -v uid=%d '" % (20000 + i)
+             + '$1=="Uid:" {u++; good=(NF==5 && $2==uid && $3==uid && $4==uid && $5==uid)} '
+               '$1=="Max" && $2=="processes" {n++; lim=(NF==5 && $3=="64" && $4=="64" && $5=="processes")} '
+               "END {exit !(u==1 && good && n==1 && lim)}' /proc/$$/status /proc/$$/limits || exit 1; ")
+    return M.channel_argv(client, ctl, front, "p%d" % i, check + M.channel_cmd(tag))
+
+
+def front_limits(proc, lookup):
+    """Run inside the owned front. Return only a verdict, never process data."""
+    counts = {20000 + i: 0 for i in range(1, 9)}
+    for uid in counts:
+        if lookup("p%d" % (uid - 20000)).pw_uid != uid:
+            return False
+    for pid in proc.iterdir():
+        if not pid.name.isdecimal():
+            continue
+        fields = [line.split()[1:] for line in (pid / "status").read_text().splitlines() if line.startswith("Uid:")]
+        if len(fields) != 1 or len(fields[0]) != 4:
+            return False
+        uid = int(fields[0][0])
+        if uid not in counts:
+            continue
+        if fields[0] != [str(uid)] * 4:
+            return False
+        limits = [line.split()[2:] for line in (pid / "limits").read_text().splitlines() if line.startswith("Max processes ")]
+        if limits != [["80", "80", "processes"]]:
+            return False
+        argv = (pid / "cmdline").read_bytes().split(b"\x00")
+        if argv[1:] == [b"/usr/local/bin/hoss-front", b""] and argv[0].split(b"/")[-1] == b"python3":
+            counts[uid] += 1
+    return all(n == 4 for n in counts.values())
+
+
+def front_limits_argv(cid):
+    if type(cid) is not str or not re.fullmatch(r"[0-9a-f]{64}", cid):
+        raise EightPilotError("front_limits_bad_owner")
+    code = ("from pathlib import Path\nimport pwd\n" + inspect.getsource(front_limits)
+            + "if not front_limits(Path('/proc'), pwd.getpwnam): raise SystemExit(1)\nprint('MATCH')\n")
+    return ["docker", "exec", cid, "/usr/bin/python3", "-I", "-c", code]
 
 
 def expected_head(i, t):
@@ -450,6 +504,10 @@ def run_case8(io, state):
     state["counts_load"] = c_load
     for i in MASTERS:
         pids[i].append(io.check_master(i))
+    if io.verify_front_limits() is not True:
+        raise EightPilotError("operator_limits_unverified")
+    state["operator_limits"] = {"routes": len(MASTERS), "channels": len(chans), "front": 80, "backend": 64}
+    tick()
     t["load"] = T.sample_phase(io.pids, sleep=io.sleep)
     if not t["load"]["sampled_min"] > t["baseline"]["sampled_max"]:        # fail fast: workers must be visible in the owned cgroup
         raise EightPilotError("load_tasks_not_above_baseline")
@@ -507,6 +565,7 @@ def run_case8(io, state):
     c_fresh = settled(io, lambda c: c["admitted"] >= c_dr["admitted"] + 1)
     res = judge_case8(c_load, c_ref, c_dr, c_fresh, third_rc, alive, fresh, c_rec)
     res["release"], res["reconnect"] = release, reconnect
+    res["operator_limits"] = state["operator_limits"]
     res["masters"] = masters
     res["tasks"] = judge_tasks8(t)
     st_before = io.front_state()                                           # ONE observation, after recovery
@@ -551,6 +610,20 @@ class EightPilotRuntime(T.TwoPilotRuntime):
     CLIENT_PIDS, CLIENT_MEM = CLIENT_PIDS, CLIENT_MEM
     BACKEND_PIDS, BACKEND_MEM = BACKEND_PIDS, BACKEND_MEM
     now = staticmethod(time.monotonic)
+
+    @classmethod
+    def _mk(cls, kind, name, *cmd, **kw):
+        if kind == "container" and name == cls.be:
+            cmd = backend_launch(cmd, name, cls.side)
+        return super()._mk(kind, name, *cmd, **kw)
+
+    def verify_front_limits(self):
+        cid = self._owner()
+        try:
+            r = self._sh(front_limits_argv(cid), timeout=10)
+        except subprocess.TimeoutExpired:
+            return False
+        return r.returncode == 0 and not r.stderr and r.stdout == b"MATCH\n" and self._owner() == cid
 
     # eight fixture identities: front accounts p1..p8 (uids 20001..20008), distinct client + relay keys, route-specific backend accounts be1..be8
     @classmethod
@@ -729,6 +802,7 @@ class EightPilotRuntime(T.TwoPilotRuntime):
             reason = str(e) if isinstance(e, KNOWN_ERRORS) else "unexpected_" + type(e).__name__
             cls.ev["eight_pilot"] = {"ok": False, "reason": reason, "tasks_sampled_so_far": state.get("tasks", {}),
                                      "counts_load": state.get("counts_load"), "counts_after_refusal": state.get("counts_ref"),
+                                     "operator_limits": state.get("operator_limits"),
                                      "release_partial": state.get("release"), "drain_partial": state.get("drain", {}),
                                      "masters_started": len(state.get("masters", [])), "channels_opened": len(state.get("chans", [])),
                                      "limits": T.SAMPLING_LIMITS}
@@ -782,6 +856,9 @@ class FakeIO8:
 
     def sleep(self, _):
         pass
+
+    def verify_front_limits(self):
+        return self.k.get("front_limits", True)
 
     def pids(self):
         if self.k.get("pids_fail"):
@@ -949,6 +1026,90 @@ class EightPilotLogic(unittest.TestCase):
         self.refuses("admission_evidence_gap_or_capped", admission_counts, _log(2, 0) + _log(2, 0, marker=False))
         self.refuses("admission_evidence_gap_or_capped", admission_counts, _log(T.EVENT_CAP, 0))
         self.refuses("admission_evidence_invalid", admission_counts, "text")
+
+    def test_backend_launch_only_changes_the_eight_user_backend(self):
+        from unittest.mock import patch
+        c = EightPilotRuntime
+        args = ("docker", "run", "-d", "--name", "be", "--pids-limit", "256", "side", "/usr/sbin/sshd", "-D")
+        with patch.object(c, "be", "be", create=True), patch.object(c, "side", "side", create=True), patch.object(F.FrontRuntime, "_mk") as mk:
+            c._mk("container", "be", *args, timeout=60)
+            mk.assert_called_once_with("container", "be", *args[:7], "--ulimit", "nproc=64:64", *args[7:], timeout=60)
+            c._mk("container", "client", "docker", "run", "side")
+            mk.assert_called_with("container", "client", "docker", "run", "side")
+        for bad in (args[:-1], args + ("--ulimit=nproc=80:80",), args + ("side",), args[1:]):
+            self.refuses("backend_launch_unexpected", backend_launch, bad, "be", "side")
+        self.assertIn("adduser -D -u $((20000 + i)) be$i", SIDE_DOCKERFILE)
+
+    def test_backend_channel_requires_its_own_uid_and_both_limits(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in MASTERS:
+                tag = "%da" % i
+                cmd = channel_argv8("client", "/ctl", "front", i, tag)[-1]
+                self.assertTrue(cmd.endswith(M.channel_cmd(tag)))
+                self.assertIn("/proc/$$/status /proc/$$/limits || exit 1;", cmd)
+                check = cmd[:-len(M.channel_cmd(tag))].replace("/proc/$$/", "./") + "echo ready"
+                uid = str(20000 + i)
+                status = "Uid: " + " ".join([uid] * 4) + "\n"
+                limits = "Max processes     64   64   processes\n"
+                for fields, bound, ok in ((status, limits, True), (status.replace(uid, "3001", 1), limits, False),
+                                          (status, "", False), (status, limits * 2, False),
+                                          (status, limits.replace("64", "80", 1), False),
+                                          (status, limits.replace("64   processes", "80   processes"), False)):
+                    (root / "status").write_text(fields)
+                    (root / "limits").write_text(bound)
+                    r = subprocess.run(["sh", "-c", check], cwd=tmp, capture_output=True, timeout=5)
+                    self.assertEqual((r.returncode, r.stdout), (0, b"ready\n") if ok else (1, b""))
+
+    def test_front_observer_requires_four_live_clients_per_route(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        argv = front_limits_argv(CID)
+        self.assertEqual(argv[:-1], ["docker", "exec", CID, "/usr/bin/python3", "-I", "-c"])
+        compile(argv[-1], "<observer>", "exec")
+        self.refuses("front_limits_bad_owner", front_limits_argv, "front")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def lookup(name):
+                return SimpleNamespace(pw_uid=20000 + int(name[1:]))
+            for i in MASTERS:
+                for j in range(4):
+                    pid = root / str(i * 10 + j)
+                    pid.mkdir()
+                    (pid / "status").write_text("Uid: " + " ".join([str(20000 + i)] * 4) + "\n")
+                    (pid / "limits").write_text("Max processes    80   80    processes\n")
+                    (pid / "cmdline").write_bytes(b"python3\0/usr/local/bin/hoss-front\0")
+            self.assertTrue(front_limits(root, lookup))
+            self.assertFalse(front_limits(root, lambda name: SimpleNamespace(pw_uid=20001)))
+            for name, value in (("limits", "Max processes 80 64 processes"), ("limits", ""),
+                                ("status", "Uid: 20008 20008 0 20008"), ("cmdline", "unrelated")):
+                path = pid / name
+                saved = path.read_bytes()
+                path.write_text(value)
+                self.assertFalse(front_limits(root, lookup))
+                path.write_bytes(saved)
+
+    def test_front_observer_uses_pinned_owner_once_and_rejects_ambiguous_output(self):
+        from unittest.mock import Mock
+        for code, out, err, owner, ok in ((0, b"MATCH\n", b"", CID, True), (1, b"MATCH\n", b"", CID, False),
+                                          (0, b"", b"", CID, False), (0, b"MATCH\n", b"warning", CID, False),
+                                          (0, b"MATCH\n", b"", "changed", False)):
+            io = Mock()
+            io._owner.side_effect = [CID, owner]
+            io._sh.return_value = subprocess.CompletedProcess([], code, out, err)
+            self.assertIs(EightPilotRuntime.verify_front_limits(io), ok)
+            io._sh.assert_called_once_with(front_limits_argv(CID), timeout=10)
+
+    def test_limit_evidence_required_before_sampling_or_turnover(self):
+        for bad in (False, None, 1):
+            io, state, res, err = self.run_fake(front_limits=bad)
+            self.assertEqual(err, "operator_limits_unverified")
+            self.assertEqual(len(state["chans"]), 32)
+            self.assertNotIn("load", state["tasks"])
+            self.assertEqual(io.third_calls, 0)
 
     # ---- identities / routes
     def test_eight_distinct_identities_and_route_specific_backends(self):
@@ -1308,7 +1469,8 @@ class EightPilotLogic(unittest.TestCase):
             self.assertNotIn("stdout.decode", self.src(method))
         self.assertIn("return judge_front_state(", self.src(EightPilotRuntime.front_state))
         self.assertIn('"unexpected_" + type(e).__name__', s)               # unknown exceptions are reduced to a type name, never their text
-        self.assertEqual(set(res), {"ok", "outer_budget", "admissions_under_load", "ninth_transport_refused", "refusals_observed",
+        self.assertEqual(res["operator_limits"], {"routes": 8, "channels": 32, "front": 80, "backend": 64})
+        self.assertEqual(set(res), {"ok", "operator_limits", "outer_budget", "admissions_under_load", "ninth_transport_refused", "refusals_observed",
                                     "starts_unchanged_across_refusal", "originals_alive", "fresh_after_drain", "fresh_admitted_once",
                                     "total_starts", "scope", "masters", "tasks", "drain", "counts", "cgroup", "release", "reconnect"})
         cg = res["cgroup"]
