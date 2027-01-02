@@ -5937,6 +5937,27 @@ class InstalledSeedCommitStage(unittest.TestCase):
         return RUN.seed_commit_cmd(self.HEX, **k)
 
     @unittest.skipUnless(HAVE_BASH, "needs bash")
+    def test_guest_binding_subject_initial_and_replay(self):
+        cmd = self.cmd()
+        # Each iteration emits a delimiter even for a subject with missing fields.
+        projection = next(line for line in cmd.splitlines() if line.startswith("JPB="))
+        self.assertIn("{range .subjects[*]}/{.kind}/{.name}/{.namespace}{end}", projection)
+        checks = [line.strip().split(' || ')[0].removesuffix(' &&') for line in cmd.splitlines()
+                  if 'o=$(k get clusterrolebinding $CRB -o "$JPB")' in line]
+        self.assertEqual(len(checks), 2)
+        prefix = "binding/ledger/operator/20002/1/hoss-operator/ClusterRole"
+        subject = "/ServiceAccount/op-20002-e1/hoss-backend"
+        setup = ('cru=binding led=ledger op=operator U=20002 SA=op-20002-e1 NSB=hoss-backend CRB=test\n'
+                 'row=$1; k() { echo "$row"; }\n' + projection + '\n')
+        for check in checks:
+            for suffix in (subject, "", subject.replace("ServiceAccount", "User"), subject + subject,
+                           subject + "///", subject.replace("hoss-backend", "other"), subject.replace("e1", "e2")):
+                with self.subTest(check=check, suffix=suffix):
+                    r = subprocess.run(["bash", "-c", setup + check, "x", prefix + suffix],
+                                       capture_output=True, timeout=5)
+                    self.assertEqual(r.returncode, 0 if suffix == subject else 1, r.stderr)
+
+    @unittest.skipUnless(HAVE_BASH, "needs bash")
     def test_guest_a6_grant_receipt(self):
         cmd = self.cmd()
         check = 'sc_grant_ok "$I/cred.state" "$(date +%s)" 2>/dev/null || { fail POST-GRANT; return 1; }'
@@ -6434,7 +6455,7 @@ case "$*" in
   "get secret hjb-cred-20002 -n hoss-backend -o"*) echo "sec-uid/$(cat %s/fk/secret_rv)";;
   "get serviceaccount,secret,configmap,pod,deployment,service -n"*) printf 'secret/hjb-cred-20002\nserviceaccount/default\nserviceaccount/op-20002-e1\nconfigmap/kube-root-ca.crt\n'; [ -f %s/fk/kfail_e ] && exit 1;;
   "get serviceaccount op-20002-e1 -n hoss-backend -o"*) echo "sa-1/%s/%s/20002/1";;
-  "get clusterrolebinding hoss-op-20002-e1 -o"*) echo "crb-1/%s/%s/20002/1/hoss-operator/ClusterRole/op-20002-e1/hoss-backend";;
+  "get clusterrolebinding hoss-op-20002-e1 -o"*) echo "crb-1/%s/%s/20002/1/hoss-operator/ClusterRole/ServiceAccount/op-20002-e1/hoss-backend";;
 esac
 exit 0
 """ % (d, d, d, d, d, d, "a"*32, "o"*24, "a"*32, "o"*24))

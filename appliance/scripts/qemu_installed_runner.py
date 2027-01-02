@@ -1931,7 +1931,7 @@ replay() {
     [ "$(cat $I/crb.uid)" = "$cru" ] && [ "$(LC_ALL=C ls -A $S/ident)" = $N ] && [ "$(pv $P op)" = $op ] && [ "$(pv $P gen)" = $gen ] && [ "$(pv $P phase)" = A6 ] &&
     [ "$(pv $P sa_uid)" = "$sau" ] && [ "$(pv $P crb_uid)" = "$cru" ] && [ "$(cat $S/next-uid)" = "$n0" ] &&
     o=$(k get serviceaccount $SA -n $NSB -o "$JPS") && [ "$o" = "$sau/$led/$op/$U/1" ] &&
-    o=$(k get clusterrolebinding $CRB -o "$JPB") && [ "$o" = "$cru/$led/$op/$U/1/hoss-operator/ClusterRole/$SA/$NSB" ] &&
+    o=$(k get clusterrolebinding $CRB -o "$JPB") && [ "$o" = "$cru/$led/$op/$U/1/hoss-operator/ClusterRole/ServiceAccount/$SA/$NSB" ] &&
     v1=$(k get secret $SEC -n $NSB -o "$JPR") && [ "$v1" = "$v0" ]; } || { fail REPLAY-IDENT; return 1; }
   s1=$(snap) && [ "$s1" = "$s0" ] || { fail REPLAY-OBJECTS; return 1; }
 }
@@ -2076,7 +2076,7 @@ post() {
     r=$(ls -A $B/mnt) && [ "$(printf '%s\n' "$r" | grep -vx lost+found | sort)" = "$(printf '%s\n%s' $A2 $ID | sort)" ] || { fail POST-SLOT; return 1; }
   echo SC-SLOT-FRESH
   o=$(k get serviceaccount $SA -n $NSB -o "$JPS") && [ "$o" = "$sau/$led/$op/$U/1" ] || { fail POST-SA; return 1; }
-  o=$(k get clusterrolebinding $CRB -o "$JPB") && [ "$o" = "$cru/$led/$op/$U/1/hoss-operator/ClusterRole/$SA/$NSB" ] || { fail POST-CRB; return 1; }
+  o=$(k get clusterrolebinding $CRB -o "$JPB") && [ "$o" = "$cru/$led/$op/$U/1/hoss-operator/ClusterRole/ServiceAccount/$SA/$NSB" ] || { fail POST-CRB; return 1; }
   o=$(k get secret $SEC -n $NSB -o "$JPK") && [[ $o =~ ^[0-9a-f-]{36}/$led/$op/$U/Opaque$ ]] &&
     o=$(k get secret $SEC -n $NSB -o "$GTK") && [ "$o" = "authorized_keys ca.crt hostkey relay.pub token " ] &&
     o=$(k get secret -n $NSB -o name) && [ "$o" = "secret/$SEC" ] || { fail POST-SECRET; return 1; }
@@ -2150,7 +2150,7 @@ D=@RUN@/hoss-seedcommit-@HEX@; S=$D/state; TOPO=@TOPO@; K3S=@K3S@; DS=@DEFSTATE@
 ID=@ID@; A2=@A2ID@; N=@NAME@; U=@UID@; NSB=hoss-backend; SA=op-@UID@-e1; CRB=hoss-op-@UID@-e1; SEC=hjb-cred-@UID@; KS=$DS/seed/adaptertest/authorized_keys
 LB='{.metadata.labels.hoss\.dev/ledger}/{.metadata.labels.hoss\.dev/op}/{.metadata.labels.hoss\.dev/uid}'
 JPS='jsonpath={.metadata.uid}/{.metadata.labels.hoss\.dev/ledger}/{.metadata.labels.hoss\.dev/op}/{.metadata.labels.hoss\.dev/uid}/{.metadata.labels.hoss\.dev/epoch}'
-JPB="${JPS}/{.roleRef.name}/{.roleRef.kind}/{.subjects[*].name}/{.subjects[*].namespace}"
+JPB="${JPS}/{.roleRef.name}/{.roleRef.kind}{range .subjects[*]}/{.kind}/{.name}/{.namespace}{end}"
 JPK="jsonpath={.metadata.uid}/${LB}/{.type}"
 JPL='jsonpath={range .items[*]}{.kind}/{.metadata.namespace}/{.metadata.name}/{.metadata.uid}{"\n"}{end}'
 JPR='jsonpath={.metadata.uid}/{.metadata.resourceVersion}'
