@@ -800,6 +800,34 @@ class Args:
             setattr(self, k, v)
 
 
+class InstalledIdentityPair(unittest.TestCase):
+    @staticmethod
+    def run_evidence(digits):
+        return dict(result="PASS", guests_surviving_cleanup=[],
+                    guests_started=["rehearsal-boot1", "rehearsal-boot2", "rehearsal-boot3"],
+                    front_pin_sha256=digits[0] * 64,
+                    k8s_identity_digests=[dict(node_uid_digest=digits[1] * 64,
+                                               cluster_ca_sha256_digest=digits[2] * 64) for _ in range(3)])
+
+    def test_each_identity_must_differ(self):
+        a = self.run_evidence("abc")
+        RUN.verify_instance_pair(a, self.run_evidence("def"))
+        for digits in ("aef", "dbf", "dec", "abc", "x12"):
+            with self.subTest(digits=digits), self.assertRaises(RUN.O.InstrumentationError):
+                RUN.verify_instance_pair(a, self.run_evidence(digits))
+
+    def test_incomplete_or_unstable_run_cannot_advance(self):
+        a = self.run_evidence("abc")
+        for bad in (dict(result="FAIL"), dict(guests_surviving_cleanup=["boot3"]), dict(cleanup_errors=["disk"]),
+                    dict(teardown_failed=True), dict(guests_started=[]), dict(front_pin_sha256=None),
+                    dict(k8s_identity_digests=[]), dict(k8s_identity_digests=[{}] * 3)):
+            with self.subTest(bad=bad), self.assertRaises(RUN.O.InstrumentationError):
+                RUN.instance_identity({**a, **bad})
+        a["k8s_identity_digests"][1]["node_uid_digest"] = "0" * 64
+        with self.assertRaises(RUN.O.InstrumentationError):
+            RUN.instance_identity(a)
+
+
 class InstalledFrontPin(unittest.TestCase):
     ident = "ab1234567890"
     front = RUN.O.parse_pubkey_line(RUN.AD_SEED_KEY)

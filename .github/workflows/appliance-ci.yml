@@ -1606,7 +1606,7 @@ jobs:
             RUNNER_TEMP="$RUNNER_TEMP" GITHUB_SHA="$GITHUB_SHA" \
             GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
             /usr/bin/python3 - "$uid" "$gid" "$kvm_gid" <<'PY'
-          import json, os, pathlib, subprocess, sys, tempfile
+          import json, os, pathlib, subprocess, sys, tempfile, time
           uid, gid, kvm_gid = map(int, sys.argv[1:])
           if not uid or os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3 or os.getgroups() != [kvm_gid]:
               raise SystemExit("unexpected installed test credentials")
@@ -1637,25 +1637,34 @@ jobs:
               cache = pathlib.Path(tmp) / "cache"
               doc["build"] = dict(doc["build"], cache_dir=str(cache), offline=False)
               pins = artifacts.resolve(doc, tmp)
-              evidence = out / "installed-evidence"
+              from scripts.qemu_installed_runner import instance_identity, verify_instance_pair
               print(json.dumps({"source": manifest["source_sha"], "archive": manifest["artifact_sha256"],
                                 "pins": {k: v["sha256"] for k, v in pins.items()}}), flush=True)
-              try:
-                  subprocess.run([sys.executable, "appliance/scripts/qemu_installed_runner.py",
-                                  "--cache", str(cache), "--archive", str(archive), "--producer", producer,
-                                  "--sha256", manifest["artifact_sha256"], "--out", str(evidence),
-                                  "--max-seconds", "5400"], check=True, env=dict(os.environ, TMPDIR=str(root)))
-              finally:
-                  check_kvm("after runner")
-              result = json.loads((evidence / "evidence.json").read_text())
-              assert result["result"] == "PASS" and result["guests_surviving_cleanup"] == []
-              assert result["guests_started"] == ["rehearsal-boot1", "rehearsal-boot2", "rehearsal-boot3"]
-              assert result["rehearsal"]["archive_sha256"] == manifest["artifact_sha256"]
-              assert result["rehearsal"]["archive_record"] == {
-                  "name": "jumpbox-image", "source": producer, "signature_verified": False,
-                  "sha256": manifest["artifact_sha256"], "size": manifest["artifact_bytes"],
-                  "path_in_iso": "hoss/artifacts/hoss-jumpbox-image.tar"}
-              assert not result.get("cleanup_errors") and not result.get("teardown_failed")
+              # Two independent scratch disks, sequentially under the same total runner budget.
+              results = []
+              deadline = time.monotonic() + 5400
+              for name in ("installed-evidence", "installed-evidence-b"):
+                  evidence = out / name
+                  remaining = int(deadline - time.monotonic())
+                  if remaining < 2700:
+                      raise SystemExit("insufficient time for another installed run and teardown")
+                  try:
+                      subprocess.run([sys.executable, "appliance/scripts/qemu_installed_runner.py",
+                                      "--cache", str(cache), "--archive", str(archive), "--producer", producer,
+                                      "--sha256", manifest["artifact_sha256"], "--out", str(evidence),
+                                      "--max-seconds", str(remaining)], check=True, env=dict(os.environ, TMPDIR=str(root)))
+                  finally:
+                      check_kvm("after runner")
+                  result = json.loads((evidence / "evidence.json").read_text())
+                  instance_identity(result)
+                  assert result["rehearsal"]["archive_sha256"] == manifest["artifact_sha256"]
+                  assert result["rehearsal"]["archive_record"] == {
+                      "name": "jumpbox-image", "source": producer, "signature_verified": False,
+                      "sha256": manifest["artifact_sha256"], "size": manifest["artifact_bytes"],
+                      "path_in_iso": "hoss/artifacts/hoss-jumpbox-image.tar"}
+                  results.append(result)
+              verify_instance_pair(*results)
+              print("Independent installed disks have distinct front keys, node UIDs and cluster CAs")
           assert not pathlib.Path(tmp).exists()
           print("Installed test cache and scratch removed")
           PY

@@ -3032,6 +3032,29 @@ def verify_front_pin(lab, vm, hexid, expected):
              observed == expected)
 
 
+def instance_identity(result):
+    """Compare only full digests from successful, cleaned three-boot runs."""
+    if (result.get("result") != "PASS" or result.get("guests_surviving_cleanup") != []
+            or result.get("guests_started") != ["rehearsal-boot1", "rehearsal-boot2", "rehearsal-boot3"]
+            or result.get("cleanup_errors") or result.get("teardown_failed")):
+        raise O.InstrumentationError("installed run or cleanup incomplete")
+    boots = result.get("k8s_identity_digests")
+    if not isinstance(boots, list) or len(boots) != 3 or not isinstance(boots[0], dict) or not boots[0] == boots[1] == boots[2]:
+        raise O.InstrumentationError("missing or unstable Kubernetes identity")
+    fields = {k: boots[0].get(k + "_digest") for k in K8S_IDENTITY_KEYS}
+    fields["front_pin"] = result.get("front_pin_sha256")
+    if any(not isinstance(v, str) or not DIGEST_RX.fullmatch(v) for v in fields.values()):
+        raise O.InstrumentationError("missing or malformed installed identity")
+    return fields
+
+
+def verify_instance_pair(first, second):
+    a, b = instance_identity(first), instance_identity(second)
+    for field in a:
+        if a[field] == b[field]:
+            raise O.InstrumentationError(f"shared installed identity: {field}")
+
+
 def execute(lab, a):
     """The whole diagnostic; raises on the first failed requirement. Everything lives under lab.tmp (removed by Lab.finish)."""
     t_start = time.time()
@@ -3146,6 +3169,7 @@ def execute(lab, a):
     verify_persisted_home(lab, vm, tag, persisted, "after the other checks: still the same home, no recreation")
     verify_service_view(lab, vm, tag, persisted, "after readiness and persistence checks")
     verify_front_pin(lab, vm, front_id, front_pin)
+    lab.ev["front_pin_sha256"] = hashlib.sha256(front_pin.encode("ascii")).hexdigest()
     check_kubelet_slot_mount(lab, vm, tag, persisted, b3_ids[JB_TAG], b3_ids[BACKEND_RD])
     verify_persisted_home(lab, vm, tag, persisted, "after the kubelet read-only mount probe: unchanged home, no recreation")
     no_activation(lab, vm, f"{tag} after the kubelet mount probe")
