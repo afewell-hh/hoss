@@ -713,8 +713,8 @@ class Ignition(unittest.TestCase):
 
     def test_runner_binds_builder_oem_to_its_live_ignition(self):
         doc, _raw = RUN.config.load(RUN.EXAMPLE)
-        res = {n: {"path": "/c/" + n, "sha256": s} for n, s in SHAS.items() if n != "jumpbox-image"}
-        trust, oem, lv = RUN.internal_payload(doc, res, SHAS["jumpbox-image"])
+        res = {n: {"path": "/c/" + n, "sha256": s} for n, s in SHAS.items()}
+        trust, oem, lv = RUN.internal_payload(doc, res)
         self.assertEqual(oem, RUN.S.oem_cpio_gz(lv))
         self.assertEqual(lv, live(trust))
         orig = RUN._build.assemble_payload
@@ -725,13 +725,13 @@ class Ignition(unittest.TestCase):
         RUN._build.assemble_payload = drifted
         try:
             with self.assertRaises(RUN.Refused):
-                RUN.internal_payload(doc, res, SHAS["jumpbox-image"])
+                RUN.internal_payload(doc, res)
         finally:
             RUN._build.assemble_payload = orig
 
     def test_runner_refuses_changed_asset_content_before_launch(self):
         doc, _raw = RUN.config.load(RUN.EXAMPLE)
-        res = {n: {"path": "/c/" + n, "sha256": s} for n, s in SHAS.items() if n != "jumpbox-image"}
+        res = {n: {"path": "/c/" + n, "sha256": s} for n, s in SHAS.items()}
         orig = RUN._build.assemble_payload
 
         def changed(*a, **k):      # the builder packaged an asset whose content differs from what live_ignition yields
@@ -744,7 +744,7 @@ class Ignition(unittest.TestCase):
         RUN._build.assemble_payload = changed
         try:
             with self.assertRaises(RUN.Refused):
-                RUN.internal_payload(doc, res, SHAS["jumpbox-image"])
+                RUN.internal_payload(doc, res)
         finally:
             RUN._build.assemble_payload = orig
 
@@ -885,15 +885,41 @@ class RunnerResolve(unittest.TestCase):
 
     def test_builder_trust_is_the_generator_trust(self):
         doc, _raw = RUN.config.load(RUN.EXAMPLE)
-        res = {n: {"path": "/c/" + n, "sha256": s} for n, s in SHAS.items() if n != "jumpbox-image"}
-        self.assertEqual(RUN.internal_trust(doc, res, SHAS["jumpbox-image"]), R.make_trust(SHAS))
+        res = {n: {"path": "/c/" + n, "sha256": s} for n, s in SHAS.items()}
+        self.assertEqual(RUN.internal_trust(doc, res), R.make_trust(SHAS))
 
 
 class RunnerMedia(unittest.TestCase):
     RES = {n: {"path": "/c/" + n} for n in ("flatcar-image", "k3s-binary", "k3s-airgap-images")}
 
+    RES["jumpbox-image"] = {"path": "/s/archive.tar"}
+
+    def test_private_archive_record_and_media_use_the_pinned_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = (os.path.join(tmp, name) for name in ("input", "copy"))
+            Path(src).write_bytes(b"abc")
+            digest = hashlib.sha256(b"abc").hexdigest()
+            producer = ("https://github.com/afewell-hh/hoss/actions/runs/123/attempts/1#source_sha="
+                        + "a" * 40 + "&member=hoss-jumpbox-image.tar")
+            with self.assertRaises(RUN.Refused):
+                RUN.resolve_archive(src, dst, digest, producer + "&extra=data")
+            self.assertFalse(os.path.exists(dst))
+            entry = RUN.resolve_archive(src, dst, digest, producer)
+            Path(src).write_bytes(b"changed")
+            self.assertEqual(Path(dst).read_bytes(), b"abc")
+            self.assertEqual(os.stat(dst).st_mode & 0o777, 0o400)
+            resolved = {**self.RES, "jumpbox-image": entry}
+            row, = RUN._build.artifact_rows(resolved, RUN._build.JUMPBOX_ART_PATH)
+            self.assertEqual(row, dict(name="jumpbox-image", source=producer, sha256=digest, size=3,
+                                       path_in_iso="hoss/artifacts/hoss-jumpbox-image.tar", signature_verified=False))
+            self.assertIn((dst, "/" + row["path_in_iso"]), RUN.media_map(resolved))
+            with self.assertRaises(RUN.Refused):
+                RUN.resolve_archive(src, dst + ".bad", digest)
+            local = RUN.resolve_archive(dst, dst + ".local", digest)
+            self.assertEqual(local["source"], "urn:sha256:" + digest)
+
     def test_exactly_the_four_paths_and_label(self):
-        pairs = RUN.media_map(self.RES, "/s/archive.tar")
+        pairs = RUN.media_map(self.RES)
         self.assertEqual([d for _h, d in pairs], ["/" + p for _n, p in R.ARTIFACTS])
         self.assertEqual(len(pairs), 4)
         cmd = RUN.media_cmd("/s/m.iso", pairs)
@@ -920,7 +946,7 @@ class RunnerMedia(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, "\n".join("'%s'" % p for p in want + ["/extra"]), "")
             return subprocess.CompletedProcess(cmd, 0, "Volume Id : HOSS-ISO\n", "")
         with self.assertRaises(RUN.Refused):
-            RUN.build_media(self.RES, "/s/a.tar", iso, runner=runner)
+            RUN.build_media(self.RES, iso, runner=runner)
 
 
 class RunnerDisk(unittest.TestCase):

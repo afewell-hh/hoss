@@ -112,6 +112,13 @@ def assemble_payload(doc, resolved, epoch, layout=None):
     return art_path, params, trust, oem
 
 
+def artifact_rows(resolved, art_path):
+    """Manifest records for payload artifacts, excluding host paths."""
+    return [{"name": n, "source": resolved[n]["source"], "sha256": resolved[n]["sha256"],
+             "size": resolved[n]["size"], "path_in_iso": art_path[n],
+             "signature_verified": resolved[n]["signature_verified"]} for n in art_path]
+
+
 def build(cfg_path, out, repo_root):
     doc, raw, base = config.check(cfg_path, out)
     payload.require_tools(*TOOLS)
@@ -174,9 +181,7 @@ def build(cfg_path, out, repo_root):
                            "build_host": os.uname().nodename,
                            "built_at": datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
             "versions": {"flatcar": doc["versions"]["flatcar"], "k3s": doc["versions"]["k3s"]},
-            "artifacts": [{"name": n, "source": resolved[n]["source"], "sha256": resolved[n]["sha256"],
-                           "size": resolved[n]["size"], "path_in_iso": art_path[n],
-                           "signature_verified": resolved[n]["signature_verified"]} for n in art_path],
+            "artifacts": artifact_rows(resolved, art_path),
             "base_iso": {"name": "flatcar-live-iso", "source": resolved["flatcar-live-iso"]["source"],
                          "sha256": resolved["flatcar-live-iso"]["sha256"],
                          "signature_verified": resolved["flatcar-live-iso"]["signature_verified"]},

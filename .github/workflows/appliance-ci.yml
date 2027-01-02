@@ -1604,6 +1604,7 @@ jobs:
           sudo /usr/bin/setpriv --reuid="$uid" --regid="$gid" --groups="$kvm_gid" --no-new-privs \
             /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin PYTHONPATH="$PYTHONPATH" \
             RUNNER_TEMP="$RUNNER_TEMP" GITHUB_SHA="$GITHUB_SHA" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
             /usr/bin/python3 - "$uid" "$gid" "$kvm_gid" <<'PY'
           import json, os, pathlib, subprocess, sys, tempfile
           uid, gid, kvm_gid = map(int, sys.argv[1:])
@@ -1626,6 +1627,9 @@ jobs:
           assert manifest["source_sha"] == os.environ["GITHUB_SHA"]
           archive = out / "hoss-jumpbox-image.tar"
           assert artifacts.sha256_file(archive) == manifest["artifact_sha256"]
+          assert archive.stat().st_size == manifest["artifact_bytes"]
+          producer = (f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+                      f"/attempts/{os.environ['GITHUB_RUN_ATTEMPT']}#source_sha={manifest['source_sha']}&member={archive.name}")
           doc, _, _ = config.check("appliance/examples/hossfab.flatcar-4757.2.6-k3s-1.37.3.yaml", sys.stderr)
           # Only the input cache is disposable here. The runner owns its sibling scratch
           # directory and may retain it if process-group teardown is unverified.
@@ -1638,7 +1642,7 @@ jobs:
                                 "pins": {k: v["sha256"] for k, v in pins.items()}}), flush=True)
               try:
                   subprocess.run([sys.executable, "appliance/scripts/qemu_installed_runner.py",
-                                  "--cache", str(cache), "--archive", str(archive),
+                                  "--cache", str(cache), "--archive", str(archive), "--producer", producer,
                                   "--sha256", manifest["artifact_sha256"], "--out", str(evidence),
                                   "--max-seconds", "5400"], check=True, env=dict(os.environ, TMPDIR=str(root)))
               finally:
@@ -1647,6 +1651,10 @@ jobs:
               assert result["result"] == "PASS" and result["guests_surviving_cleanup"] == []
               assert result["guests_started"] == ["rehearsal-boot1", "rehearsal-boot2", "rehearsal-boot3"]
               assert result["rehearsal"]["archive_sha256"] == manifest["artifact_sha256"]
+              assert result["rehearsal"]["archive_record"] == {
+                  "name": "jumpbox-image", "source": producer, "signature_verified": False,
+                  "sha256": manifest["artifact_sha256"], "size": manifest["artifact_bytes"],
+                  "path_in_iso": "hoss/artifacts/hoss-jumpbox-image.tar"}
               assert not result.get("cleanup_errors") and not result.get("teardown_failed")
           assert not pathlib.Path(tmp).exists()
           print("Installed test cache and scratch removed")

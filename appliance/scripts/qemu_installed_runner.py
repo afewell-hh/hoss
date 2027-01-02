@@ -132,15 +132,29 @@ def resolve_inputs(cache, resolver=artifacts.resolve, example=EXAMPLE):
     return doc, res
 
 
-def internal_payload(doc, resolved, archive_sha, epoch=S.EPOCH):
+def resolve_archive(archive, dst, expected, producer=None):
+    """Producer is a CI attribution, never a signature or a download location."""
+    if producer is not None and not re.fullmatch(
+            r"https://github[.]com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/actions/runs/[1-9][0-9]*/attempts/[1-9][0-9]*"
+            r"#source_sha=[0-9a-f]{40}&member=hoss-jumpbox-image[.]tar", producer):
+        raise Refused("invalid archive producer")
+    digest = S.copy_hashed(archive, dst)
+    os.chmod(dst, 0o400)
+    if digest != expected:
+        raise Refused("archive does not match --sha256")
+    return {"path": dst, "size": os.stat(dst).st_size, "sha256": digest,
+            "source": producer or "urn:sha256:" + digest, "signature_verified": False}
+
+
+def internal_payload(doc, res, epoch=S.EPOCH):
     """(trust, oem, live_ignition) from the exact internal builder (build.assemble_payload, per-identity layout).
 
     trust must equal the generator's trust bytes, and the builder's OEM must be byte-identical to the OEM this harness would build from
     payload.live_ignition(trust) at S.EPOCH. That binds the live Ignition bytes (installer, trust and the four assets) to the builder's
     own packaging, so drift in asset files/paths/modes is refused before any guest launch."""
-    res = dict(resolved)
-    res["jumpbox-image"] = {"sha256": archive_sha}
     _art, _params, trust, oem = _build.assemble_payload(doc, res, epoch, layout=payload.JUMPBOX_LAYOUT)
+    if list(_art.items()) != R.ARTIFACTS:
+        raise Refused("builder paths differ from rehearsal media")
     shas = {n: res[n]["sha256"] for n, _ in R.ARTIFACTS}
     if trust != R.make_trust(shas, state_min_gib=doc["node"]["disk"]["state_min_gib"],
                              label=doc["node"]["disk"]["state_partition_label"], host=doc["node"]["hostname_default"]):
@@ -155,17 +169,15 @@ def internal_payload(doc, resolved, archive_sha, epoch=S.EPOCH):
     return trust, oem, live
 
 
-def internal_trust(doc, resolved, archive_sha, epoch=S.EPOCH):
+def internal_trust(doc, resolved, epoch=S.EPOCH):
     """The exact internal builder trust (see internal_payload)."""
-    return internal_payload(doc, resolved, archive_sha, epoch)[0]
+    return internal_payload(doc, resolved, epoch)[0]
 
 
 # ------------------------------------------------------------------------------------------------------------------ media
-def media_map(resolved, archive_copy):
+def media_map(resolved):
     """[(host_file, path_in_iso)] for exactly the four payload artifacts, in the builder's order."""
-    src = {"flatcar-image": resolved["flatcar-image"]["path"], "k3s-binary": resolved["k3s-binary"]["path"],
-           "k3s-airgap-images": resolved["k3s-airgap-images"]["path"], "jumpbox-image": archive_copy}
-    return [(src[n], "/" + p) for n, p in R.ARTIFACTS]
+    return [(resolved[n]["path"], "/" + p) for n, p in R.ARTIFACTS]
 
 
 def media_cmd(out_iso, pairs):
@@ -185,9 +197,9 @@ def parse_volid(text):
     return m.group(1) if m else None
 
 
-def build_media(resolved, archive_copy, iso, runner=subprocess.run):
+def build_media(resolved, iso, runner=subprocess.run):
     """Private data ISO HOSS-ISO with EXACTLY the four paths; verified by re-reading it."""
-    pairs = media_map(resolved, archive_copy)
+    pairs = media_map(resolved)
     r = runner(media_cmd(iso, pairs), capture_output=True, text=True, timeout=1200)
     if r.returncode != 0 or not os.path.isfile(iso):
         raise Refused("cannot build the private media ISO")
@@ -2948,17 +2960,17 @@ def execute(lab, a):
     lab.step("four upstream inputs resolved offline: digests verified, signatures verified where pinned", True,
              inputs={n: {"sha256": res[n]["sha256"], "signature_verified": res[n]["signature_verified"]} for n in UPSTREAM})
     arc = os.path.join(scratch, "archive.tar")
-    got = S.copy_hashed(a.archive, arc)
-    os.chmod(arc, 0o400)
-    lab.step("archive matches --sha256 (private read-only copy)", got == a.sha256)
-    trust, oem, live_ign = internal_payload(doc, res, a.sha256)
+    res["jumpbox-image"] = resolve_archive(a.archive, arc, a.sha256, a.producer)
+    archive_row, = _build.artifact_rows(res, _build.JUMPBOX_ART_PATH)
+    lab.step("archive matches --sha256 (private read-only copy)", True)
+    trust, oem, live_ign = internal_payload(doc, res)
     lab.step("exact internal builder trust equals the generator trust; builder OEM is byte-identical to its live Ignition OEM", True,
              trust_sha256=hashlib.sha256(trust).hexdigest(), oem_sha256=hashlib.sha256(oem).hexdigest())
     iso_copy = os.path.join(scratch, "flatcar-live.iso")
     lab.step("live ISO copy matches the pinned digest", S.copy_hashed(res["flatcar-live-iso"]["path"], iso_copy) == S.ISO_SHA256)
     vmlinuz, cpio = extract_live(iso_copy, scratch)
     media = os.path.join(scratch, "media.iso")
-    paths = build_media(res, arc, media)
+    paths = build_media(res, media)
     lab.step("private media ISO HOSS-ISO holds exactly the four payload paths", True, paths=paths, sha256=O.sha256(media))
     seed = make_seed(lab)
     nonce, dser, mser = secrets.token_hex(8), "HOSSIRD" + secrets.token_hex(7)[:13], "HOSSIRM" + secrets.token_hex(7)[:13]
@@ -2978,7 +2990,8 @@ def execute(lab, a):
     shutil.copyfile(O.OVMF_VARS, vars_fd)
     lab.ev["rehearsal"] = {"runner_sha256": O.sha256(os.path.abspath(__file__)), "generator_sha256": O.sha256(R.__file__),
                            "installer_sha256": O.sha256(R.INSTALLER), "guest_script_sha256": hashlib.sha256(script.encode()).hexdigest(),
-                           "archive_sha256": a.sha256, "trust_sha256": hashlib.sha256(trust).hexdigest(),
+                           "archive_sha256": archive_row["sha256"], "archive_record": archive_row,
+                           "trust_sha256": hashlib.sha256(trust).hexdigest(),
                            "oem_sha256": hashlib.sha256(oem).hexdigest(), "live_iso_sha256": S.ISO_SHA256, "media_sha256": O.sha256(media),
                            "disk_bytes": R.DISK_BYTES, "disk_serial": dser, "media_serial": mser, "network_live": "none",
                            "network_installed": "user,restrict=on (no forwards)"}
@@ -3071,6 +3084,7 @@ def main(argv=None):
     p.add_argument("--cache", required=True, help="local hossfab artifact cache populated for the pinned 4757.2.6 example")
     p.add_argument("--archive", required=True)
     p.add_argument("--sha256", required=True)
+    p.add_argument("--producer", help="optional same-run CI attribution for evidence only")
     p.add_argument("--out", required=True, help="NEW evidence directory")
     p.add_argument("--max-seconds", type=int, default=DEFAULT_SECONDS)
     p.add_argument("--mem", type=int, default=8192)
