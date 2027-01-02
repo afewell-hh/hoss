@@ -2983,6 +2983,55 @@ def boot_disk_only(lab, name, disk, vars_fd, diskser, password, a):
         lab.cmd_override = None
 
 
+# A component check on the disposable state disk, outside the seed-only topology.
+# Only the first boot of this check can create a key. The second must never repair it.
+def front_pin_cmd(hexid, *, create):
+    if not MP_HEX_RX.fullmatch(hexid):
+        raise ValueError("invalid front rehearsal id")
+    init = (
+        'mkdir -m 0700 "$d" && timeout -k 5 30 env -i PATH="$PATH" HOME=/root '
+        'HOSS_TOPO_SOURCE_ONLY=1 HOSS_TOPO_STATE="$d" bash -c '
+        f"'source {PF_TOPO} && topo_front_hostkey' </dev/null >/dev/null || exit 1; "
+    ) if create else ""
+    return (
+        f"(set -o pipefail; d=/var/lib/hoss/.front-test-{hexid}; k=$d/front/hostkey; "
+        "a=/etc/ssh/ssh_host_ed25519_key.pub; old=/var/lib/hoss/jumpbox; "
+        'findmnt --mountpoint /var/lib/hoss >/dev/null && [ ! -e "$old" ] && [ ! -L "$old" ] || exit 1; '
+        + init +
+        'for p in "$d" "$d/front"; do [ -d "$p" ] && [ ! -L "$p" ] && '
+        """[ "$(stat -c '%u:%g:%a' "$p")" = 0:0:700 ] || exit 1; done; """
+        """[ -f "$k" ] && [ ! -L "$k" ] && [ "$(stat -c '%u:%g:%a:%h' "$k")" = 0:0:600:1 ] && """
+        '[ -f "$a" ] && [ ! -L "$a" ] || exit 1; '
+        # Strip comments in the guest. Never read key file contents into the serial stream.
+        """pub() { awk 'NR != 1 || $1 != "ssh-ed25519" || NF < 2 {exit 1} """
+        """{print $1, $2} END {if (NR != 1) exit 1}'; }; """
+        """ssh-keygen -y -P '' -f "$k" | pub && pub < "$a") 2>/dev/null"""
+    )
+
+
+def read_front_pin(vm, hexid, *, create):
+    rc, out = vm.run(front_pin_cmd(hexid, create=create), 45)
+    lines = out.splitlines()
+    if rc or len(lines) != 2:
+        raise O.InstrumentationError("front or admin public identity unavailable")
+    keys = []
+    for line in lines:
+        key = O.parse_pubkey_line(line)
+        # Canonical OpenSSH Ed25519 wire encoding, including the 32-byte key length.
+        if key != line or not re.fullmatch(r"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-P][A-Za-z0-9+/]{42}", key):
+            raise O.InstrumentationError("invalid public identity")
+        keys.append(key)
+    if keys[0] == keys[1]:
+        raise O.InstrumentationError("front identity aliases host admin")
+    return keys[0]
+
+
+def verify_front_pin(lab, vm, hexid, expected):
+    observed = read_front_pin(vm, hexid, create=False)
+    lab.step("boot3: disposable front key matches the independent boot2 serial pin and differs from host admin",
+             observed == expected)
+
+
 def execute(lab, a):
     """The whole diagnostic; raises on the first failed requirement. Everything lives under lab.tmp (removed by Lab.finish)."""
     t_start = time.time()
@@ -3075,6 +3124,8 @@ def execute(lab, a):
             no_activation(lab, vm, f"{tag} after A2")
             persisted = persist_marker(lab, vm, tag)                       # boot2 only, once, after the A2 proof; digests stay in memory
             verify_service_view(lab, vm, tag, persisted, "after the marker write")
+            front_id = secrets.token_hex(6)
+            front_pin = read_front_pin(vm, front_id, create=True)
         O.check_no_failed_units(lab, vm, tag)
         O.check_no_secret_leaks(lab, vm, tag, seed)
         vm.send("reboot")                                                  # clean reboot of the same disk (boot1 -> boot2, boot2 -> boot3)
@@ -3094,6 +3145,7 @@ def execute(lab, a):
     check_topology_seed(lab, vm, tag, "after the reboot, with the seed intact, and after")
     verify_persisted_home(lab, vm, tag, persisted, "after the other checks: still the same home, no recreation")
     verify_service_view(lab, vm, tag, persisted, "after readiness and persistence checks")
+    verify_front_pin(lab, vm, front_id, front_pin)
     check_kubelet_slot_mount(lab, vm, tag, persisted, b3_ids[JB_TAG], b3_ids[BACKEND_RD])
     verify_persisted_home(lab, vm, tag, persisted, "after the kubelet read-only mount probe: unchanged home, no recreation")
     no_activation(lab, vm, f"{tag} after the kubelet mount probe")

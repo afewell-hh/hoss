@@ -800,6 +800,82 @@ class Args:
             setattr(self, k, v)
 
 
+class InstalledFrontPin(unittest.TestCase):
+    ident = "ab1234567890"
+    front = RUN.O.parse_pubkey_line(RUN.AD_SEED_KEY)
+    admin = front[:-1] + "A"
+
+    def test_reboot_never_creates_or_repins(self):
+        vm = mock.Mock()
+        lab = mock.Mock()
+        lab.step.side_effect = lambda label, ok: self.assertTrue(ok, label)
+        vm.run.return_value = (0, self.front + "\n" + self.admin)
+        pin = RUN.read_front_pin(vm, self.ident, create=True)
+        initial = vm.run.call_args[0][0]
+        self.assertIn("source /opt/bin/hoss-topology && topo_front_hostkey", initial)
+        self.assertIn('HOSS_TOPO_STATE="$d"', initial)
+        RUN.verify_front_pin(lab, vm, self.ident, pin)
+        reboot = vm.run.call_args[0][0]
+        for cmd in (initial, reboot):
+            self.assertIn("/var/lib/hoss/.front-test-" + self.ident, cmd)
+            self.assertIn('ssh-keygen -y', cmd)
+            self.assertIn('[ ! -e "$old" ] && [ ! -L "$old" ]', cmd)
+            self.assertNotRegex(cmd, r"kubectl|/data/hostkeys|ssh-keyscan|cat |hostfwd")
+            subprocess.run(["bash", "-n", "-c", cmd], check=True)
+        self.assertNotRegex(reboot, "mkdir|topo_front_hostkey|source |chmod")
+        vm.run.return_value = (0, self.front[:-1] + "B\n" + self.admin)
+        with self.assertRaises(AssertionError):
+            RUN.verify_front_pin(lab, vm, self.ident, pin)
+        self.assertEqual(vm.run.call_count, 3)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "shipped generator requires GNU mv, stat and timeout")
+    def test_disposable_key_with_real_generator(self):
+        # Redirect the guest paths, ownership and mount check only in this local fixture.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            admin = root / "admin.pub"
+            admin.write_text(self.admin + " test\n")
+            key = root / (".front-test-" + self.ident) / "front/hostkey"
+
+            def run(cmd, timeout):
+                cmd = cmd.replace("findmnt --mountpoint /var/lib/hoss >/dev/null", "true")
+                cmd = cmd.replace("/var/lib/hoss", shlex.quote(tmp)).replace("/etc/ssh/ssh_host_ed25519_key.pub", shlex.quote(str(admin)))
+                cmd = cmd.replace("source /opt/bin/hoss-topology", 'source "$TEST_TOPO"')
+                cmd = cmd.replace('env -i PATH=', 'env -i TEST_TOPO="$TEST_TOPO" PATH=')
+                cmd = cmd.replace("0:0:", f"{os.getuid()}:{os.getgid()}:")
+                r = subprocess.run(["bash", "-c", cmd], text=True, capture_output=True, timeout=timeout,
+                                   env=dict(os.environ, TEST_TOPO=os.path.join(ROOT, "jumpbox/host/hoss-topology")))
+                return r.returncode, r.stdout.strip()
+
+            vm = mock.Mock()
+            vm.run.side_effect = run
+            pin = RUN.read_front_pin(vm, self.ident, create=True)
+            self.assertEqual(pin, RUN.read_front_pin(vm, self.ident, create=False))
+            (root / "jumpbox").mkdir()
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.read_front_pin(vm, self.ident, create=False)
+            (root / "jumpbox").rmdir()
+            admin.write_text(pin + "\n")
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.read_front_pin(vm, self.ident, create=False)
+            admin.write_text(self.admin + "\n")
+            key.unlink()
+            with self.assertRaises(RUN.O.InstrumentationError):
+                RUN.read_front_pin(vm, self.ident, create=False)
+            self.assertFalse(key.exists())
+
+    def test_reject_ambiguous_or_missing_identity(self):
+        vm = mock.Mock()
+        for rc, out in [(1, self.front + "\n" + self.admin), (0, ""), (0, self.front),
+                        (0, self.admin + "\n" + self.admin), (0, self.front + "\n" + self.admin + "\nnoise"),
+                        (0, self.front[0:-1] + "\n" + self.admin), (0, self.front + "\nssh-ed25519 AAAA")]:
+            with self.subTest(rc=rc, out=out), self.assertRaises(RUN.O.InstrumentationError):
+                vm.run.return_value = (rc, out)
+                RUN.read_front_pin(vm, self.ident, create=False)
+        with self.assertRaises(ValueError):
+            RUN.read_front_pin(vm, "../topology", create=True)
+
+
 class RunnerPreflight(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
