@@ -26,6 +26,7 @@ SRC = os.path.join(ROOT, "scripts", "qemu_installed_rehearsal.py")
 _spec = importlib.util.spec_from_file_location("qemu_installed_rehearsal", SRC)
 R = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(R)
+from scripts import installed_identity  # noqa: E402
 
 INSTALLER_TEXT = Path(R.INSTALLER).read_text()
 NONCE, DSER, MSER = "ab12cd34ef56ab78", "HOSSIRDtest0001", "HOSSIRMtest0001"
@@ -811,21 +812,21 @@ class InstalledIdentityPair(unittest.TestCase):
 
     def test_each_identity_must_differ(self):
         a = self.run_evidence("abc")
-        RUN.verify_instance_pair(a, self.run_evidence("def"))
+        installed_identity.verify_instance_pair(a, self.run_evidence("def"))
         for digits in ("aef", "dbf", "dec", "abc", "x12"):
-            with self.subTest(digits=digits), self.assertRaises(RUN.O.InstrumentationError):
-                RUN.verify_instance_pair(a, self.run_evidence(digits))
+            with self.subTest(digits=digits), self.assertRaises(ValueError):
+                installed_identity.verify_instance_pair(a, self.run_evidence(digits))
 
     def test_incomplete_or_unstable_run_cannot_advance(self):
         a = self.run_evidence("abc")
         for bad in (dict(result="FAIL"), dict(guests_surviving_cleanup=["boot3"]), dict(cleanup_errors=["disk"]),
                     dict(teardown_failed=True), dict(guests_started=[]), dict(front_pin_sha256=None),
                     dict(k8s_identity_digests=[]), dict(k8s_identity_digests=[{}] * 3)):
-            with self.subTest(bad=bad), self.assertRaises(RUN.O.InstrumentationError):
-                RUN.instance_identity({**a, **bad})
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                installed_identity.instance_identity({**a, **bad})
         a["k8s_identity_digests"][1]["node_uid_digest"] = "0" * 64
-        with self.assertRaises(RUN.O.InstrumentationError):
-            RUN.instance_identity(a)
+        with self.assertRaises(ValueError):
+            installed_identity.instance_identity(a)
 
 
 class InstalledFrontPin(unittest.TestCase):

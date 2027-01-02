@@ -1637,7 +1637,7 @@ jobs:
               cache = pathlib.Path(tmp) / "cache"
               doc["build"] = dict(doc["build"], cache_dir=str(cache), offline=False)
               pins = artifacts.resolve(doc, tmp)
-              from scripts.qemu_installed_runner import instance_identity, verify_instance_pair
+              from scripts.installed_identity import instance_identity, verify_instance_pair
               print(json.dumps({"source": manifest["source_sha"], "archive": manifest["artifact_sha256"],
                                 "pins": {k: v["sha256"] for k, v in pins.items()}}), flush=True)
               # Two independent scratch disks, sequentially under the same total runner budget.
