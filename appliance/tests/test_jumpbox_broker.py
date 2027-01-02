@@ -5129,6 +5129,53 @@ class LifetimeSetSharedRelay(LifetimeSetRecovery):
             self.assertEqual(self.relay.adm.count(self.me), 4)           # worker completion never credits the relay budget
         self.drive(scenario)
 
+    def test_eight_mixed_connections_only_verified_failure_recovers_after_relay_quiet(self):
+        # Model the socket states visible to admission, not SSH authentication or its timers.
+        # 0-3 send nothing, 4-5 go idle after traffic, 6-7 keep exchanging data.
+        self.N = 8
+
+        def refused_before_start(starts, refusals):
+            extra = self.connect()
+            yield from self.until(lambda: self.refused(extra))
+            self.assertEqual((self.ls.starts, len(self.spawned), self.ls.refused), (starts, starts, refusals))
+
+        def scenario():
+            clients = [self.connect() for _ in range(self.N)]
+            yield from self.until(lambda: len(self.spawned) == 8)
+            self.assertEqual(self.spawned, list(range(8)))
+            for i in range(4, 8):
+                self.assertEqual(self.exchange(i, clients[i], b"hi"), b"pong:hi")
+            relay = self.relay_open()
+            self.assertEqual((yield from self.opened(relay)), {"ok": True})
+            self.assertEqual((self.ls.outer.capacity, self.ls.outer.used()), (8, 8))
+            yield from refused_before_start(8, 1)
+
+            # Both exit with the same status. Only slot 0 supplied the terminal frame.
+            verified, ambiguous = self.ls.lifetimes()[:2]
+            self.cmd(0, b"R", SUP_FAILED_CMD)
+            self.cmd(1, SUP_FAILED_CMD)
+            yield from self.until(lambda: self.ls.relay_deferred == 1 and ambiguous.collector.pending() == 0)
+            # An outer credit alone cannot start a worker while every inner slot is held.
+            self.assertEqual((self.ls.outer.used(), self.ls.snapshot()["held"]), (7, 8))
+            yield from refused_before_start(8, 2)
+            self.assertEqual(self.exchange(6, clients[6], b"ok"), b"pong:ok")
+            self.assertEqual((self.ls.renewals, len(self.relay.children)), (0, 1))
+
+            relay["s"].close()
+            yield from self.until(lambda: verified.generation == 1, 800)
+            self.assertTrue(self.ls._relay_quiet())
+            fresh = self.connect()
+            yield from self.until(lambda: len(self.spawned) == 9)
+            self.assertEqual(self.spawned[-1], 0)
+            self.assertEqual(self.exchange(0, fresh, b"ok"), b"pong:ok")
+            yield from refused_before_start(9, 3)
+            self.assertEqual(self.exchange(7, clients[7], b"ok"), b"pong:ok")
+            for i in (0, 2, 3, 4, 5, 6, 7):
+                yield from self.finish(i)
+            self.assertEqual((self.ls.renewals, ambiguous.generation), (1, 0))
+            self.assertEqual((self.ls.outer.used(), self.ls.outer.outstanding_for(ambiguous.broker)), (1, 1))
+        self.drive(scenario)
+
     # ---- recovery is held while a relay child may be alive, then bounded ----------------------------------------------------------
     def test_failed_worker_recovery_waits_for_relay_quiet_then_renews(self):
         def scenario():
