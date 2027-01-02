@@ -6032,6 +6032,50 @@ class InstalledSeedCommitStage(unittest.TestCase):
                     "create pod", "apply -f", "create token", "create secret", "get secret -o", "-o yaml", "-o json", "--raw", "logs "):
             self.assertNotIn(bad, c, bad)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux flock, procfs and GNU stat")
+    def test_stage_with_real_controller_lock_and_fresh_ledger(self):
+        # No CLI, API or issuance. The shipped controller only initializes the ledger under its real lock.
+        with tempfile.TemporaryDirectory() as root:
+            cmd = self.cmd(run=root, owner=str(os.getuid()), topo=str(Path(ROOT, "jumpbox/host/hoss-topology")))
+            head = cmd[:cmd.index("\nbody() {")]
+            probe = """
+mkdir -m 0700 "$D" && D_ID=$(stat -c %d:%i "$D") || exit 10
+stage && bound_stage || exit 11
+(
+  export HOSS_TOPO_STATE=$S HOSS_TOPO_SOURCE_ONLY=1
+  source "$TOPO" || exit 12
+  probe() {
+    [ "$TOPO_STATE" = "$S" ] && [ "$S/.lock" -ef /proc/self/fd/9 ] &&
+    [ -f "$S/seed/seedcommit/authorized_keys" ] && absent "$S/ledger.id" &&
+    topo_ledger_init && [[ $(topo_ledger_id) =~ ^[0-9a-f]{32}$ ]]
+  }
+  topo_locked probe
+) || exit 13
+bound_stage && rm -rf "$D" && absent "$D")"""
+            r = subprocess.run(["bash"], input=head + probe, text=True, capture_output=True, timeout=60,
+                               env={"PATH": os.environ["PATH"], "TMPDIR": root})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires GNU stat")
+    def test_stage_rejects_foreign_paths_and_replacement_before_cleanup(self):
+        for setup in ('foreign', 'S=$D/other', 'mkdir "$S" && touch "$S/.lock"', 'mkdir "$S" && ln -s missing "$S/.lock"',
+                      'mkdir "$S" && touch "$S/ledger.id"', 'chmod 0755 "$D"', 'D_ID=wrong',
+                      'stage && mv "$S/.lock" "$D/old" && touch "$S/.lock" && chmod 0600 "$S/.lock"',
+                      'stage && ln "$S/.lock" "$D/alias"', 'stage && mv "$S" "$D/old" && mkdir -m 0700 "$S"'):
+            with self.subTest(setup=setup), tempfile.TemporaryDirectory() as root:
+                cmd = self.cmd(run=root, owner=str(os.getuid() + int(setup == "foreign")))
+                if setup == "foreign":
+                    setup = ":"
+                check = "bound_stage" if setup.startswith("stage ") else "stage"
+                script = cmd[:cmd.index("\nbody() {")] + """
+mkdir -m 0700 "$D" && D_ID=$(stat -c %%d:%%i "$D") || exit 10
+%s || exit 11
+if %s; then exit 12; fi
+exit 0)""" % (setup, check)
+                r = subprocess.run(["bash"], input=script, text=True, capture_output=True, timeout=10)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_state_is_the_fresh_private_run_ledger_and_default_state_is_read_only(self):
         c = self.cmd()
         self.assertIn("D=/run/hoss-seedcommit-" + self.HEX, c)
@@ -6112,7 +6156,8 @@ class InstalledSeedCommitStage(unittest.TestCase):
 
     def test_cleanup_is_ownership_scoped_ordered_and_runs_on_all_paths(self):
         c = self.cmd()
-        self.assertIn("body; brc=$?\nclean; crc=$?", c)
+        self.assertIn('body; brc=$?\nif [ -n "$DMADE" ] && ! bound_stage; then fail CLEAN-LOCAL; exit 1; fi\n' +
+                      "clean; crc=$?", c)
         cl = re.search(r"clean\(\) \{.*?\n\}\n", c, re.S).group(0)
         for v in re.findall(r"k delete ([^\n]*)", cl):
             self.assertRegex(v, r"-l (hoss\.dev/ledger=\$l|hossjb-seedcommit=" + self.HEX + r")", v)
@@ -8033,7 +8078,7 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         m = re.search(r"\n  echo SC-EXISTING-UNCHANGED\n(.*?)\n\}\nclean\(\)", c, re.S)
         tail = m.group(1)                                   # the variant's REAL post() tail: backend, gate, rmprove
         self.assertEqual(tail, "  bkadmit || return 1\n  backend || return 1\n  bkgate || return 1\n  rmprove || return 1")
-        stubs = ("\npre() { return 0; }\nprereq() { return 0; }\nstage() { return 0; }\n" + (prebody or "run() { return 0; }\n") +
+        stubs = ("\npre() { return 0; }\nprereq() { return 0; }\n" + (prebody or "run() { return 0; }\n") +
                  'k() { case $1 in delete) echo "KDEL_$2" >> %(F)s/order;; esac; echo "$*" >> %(F)s/kcalls; return 0; }\n'
                  "revoke() { echo REVOKE >> %(F)s/order; return 0; }\n"
                  "rmfinish() { echo RMFINISH >> %(F)s/order; return 0; }\n"
@@ -8148,7 +8193,8 @@ class InstalledBackendComposedWithSeedCommand(unittest.TestCase):
         for w in ("delete clusterrolebinding", "revoke", "k delete $v", "delete namespace", "delete clusterrole", "rm -rf $D", "echo SC-CLEANED"):
             self.assertLess(cl.index("bkgate || return 1"), cl.index(w), w)
         self.assertLess(v.index("bkgate() {"), v.index("\nbody() {"))
-        self.assertIn("body; brc=$?\nclean; crc=$?\n[ $brc = 0 ] && [ $crc = 0 ] || exit 1\necho SC-DONE)", v)
+        self.assertIn('body; brc=$?\nif [ -n "$DMADE" ] && ! bound_stage; then fail CLEAN-LOCAL; exit 1; fi\n' +
+                      "clean; crc=$?\n[ $brc = 0 ] && [ $crc = 0 ] || exit 1\necho SC-DONE)", v)
 
     def test_variant_parses_and_shellchecks(self):
         v = self.variant(self.env())

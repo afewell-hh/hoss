@@ -1996,9 +1996,27 @@ prereq() {
   k create -f $D/role.yaml >/dev/null && o=$(k get clusterrole hoss-operator -o 'jsonpath={.metadata.labels.hossjb-seedcommit}/{.rules}') &&
     [ "$o" = '@HEX@/[{"apiGroups":[""],"resources":["nodes"],"verbs":["get","list","watch"]}]' ] || { fail PREREQ-ROLE; return 1; }
 }
+owned_stage() {
+  [ "$D" = @RUN@/hoss-seedcommit-@HEX@ ] && [ "$S" = "$D/state" ] &&
+  [ -d "$D" ] && [ ! -L "$D" ] && [ "$(stat -c %u:%a:%d:%i "$D")" = "@OWN@:700:$D_ID" ]
+}
+state_stamp() {
+  owned_stage && [ -d "$S" ] && [ ! -L "$S" ] && [ "$(stat -c %u:%a "$S")" = @OWN@:700 ] &&
+  [ -f "$S/.lock" ] && [ ! -L "$S/.lock" ] && [ "$(stat -c %u:%a:%h "$S/.lock")" = @OWN@:600:1 ] &&
+  stat -c %d:%i "$S" "$S/.lock"
+}
+bound_stage() {
+  local now
+  if [ -z "$SC_BIND" ]; then owned_stage && absent "$S"; return; fi
+  now=$(state_stamp) && [ "$now" = "$SC_BIND" ]
+}
 stage() {
-  mkdir -m 0700 $S $S/seed $S/seed/$N && printf '%s\n' '@KEY@' > $S/seed/$N/authorized_keys && chmod 0600 $S/seed/$N/authorized_keys &&
-  [ "$(sha256sum < $S/seed/$N/authorized_keys | cut -c1-64)" = @SEEDDIGEST@ ] || { fail STAGE; return 1; }
+  local key=$S/seed/$N/authorized_keys
+  owned_stage && mkdir -m 0700 "$S" && mkdir -m 0700 "$S/seed" "$S/seed/$N" &&
+  (umask 077; set -C; printf '%s\n' '@KEY@' > "$key" && : > "$S/.lock") &&
+  [ "$(stat -c %u:%a:%h "$key")" = @OWN@:600:1 ] && [ ! -L "$key" ] &&
+  [ "$(sha256sum < "$key" | cut -c1-64)" = @SEEDDIGEST@ ] &&
+  absent "$S/ledger.id" && absent "$S/ledger.version" && SC_BIND=$(state_stamp) && bound_stage || { fail STAGE; return 1; }
 }
 phase_label() {
   local f=$D/phase c acc='' l last=''
@@ -2133,21 +2151,25 @@ FORB="configmaps is forbidden: User \"$SAU\" cannot create resource \"configmaps
 FORBN="Error from server (Forbidden): nodes is forbidden: User \"$SAU\" cannot list resource \"nodes\" in API group \"\" at the cluster scope"
 REV=
 DMADE=
+D_ID=
+SC_BIND=
 RMROP=
 '''
 _SC_TAIL = r'''
 body() {
   pre || return 1
   echo SC-PRECONDITIONS
-  mkdir -m 0700 $D && DMADE=1 && [ "$(stat -c %u:%a $D)" = @OWN@:700 ] || { fail FRESH-DIR; return 1; }
+  mkdir -m 0700 $D && DMADE=1 && D_ID=$(stat -c %d:%i "$D") && owned_stage || { fail FRESH-DIR; return 1; }
   echo SC-FRESH-DIR
   prereq || return 1
   echo SC-PREREQS-CREATED
   stage || return 1
   run || return 1
+  bound_stage || { fail STAGE; return 1; }
   post || return 1
 }
 body; brc=$?
+if [ -n "$DMADE" ] && ! bound_stage; then fail CLEAN-LOCAL; exit 1; fi
 clean; crc=$?
 [ $brc = 0 ] && [ $crc = 0 ] || exit 1
 echo SC-DONE)'''
